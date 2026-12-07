@@ -36,9 +36,9 @@ description: "Create and start a development Instance in an Incus container on a
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp, Ansible, and ssh steps with a single whole-action `instance.create` order on NATS JetStream (`orbit.agent.{node}.orders`), phase progress events (`orbit.agent.{node}.progress`), and a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Replaced Swamp, Ansible, and ssh steps with a single whole-action `instance.create` order on NATS JetStream (`orbit.agent.{node}.orders`), phase progress events (`orbit.agent.{node}.progress`), `schedule.install_instance_definitions`, and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
 - Covered both `default` (image + seed) and copied Instances (seed clone) in one chart and aligned Route publication and withdrawal with `route.caddy_converge`.
-- Omitted `database_server`, per-container NIC ACLs, hostname files, Phpactor indexing, development mail units, and Conn Server setup, which are not part of the built `instance:create` handler.
+- Per-container NIC ACLs, hostname files, Phpactor indexing, `database_server` provisioning, development mail units, nested-fleet image selection, and Conn Server setup are kept in the flow as not built yet.
 - Aligned admission error statuses and codes with `orbit-gateway` (`422` for unknown Project or node; `409` eligibility codes).
 </Accordion>
 
@@ -49,7 +49,7 @@ description: "Create and start a development Instance in an Incus container on a
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and accepted `domain` directly instead of `--preview-name` plus node TLD.
 - Replaced Swamp, Ansible, ssh, and CSR signing steps with NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
-- Omitted `--branch`, `--sqlite-source-path`, and Schedule copies on clone, which are being built.
+- `--branch`, `--sqlite-source-path`, and Schedule copies on clone are kept in the flow as not built yet.
 - On failure, marks the Instance `failed` and withdraws the Route (keeping its domain reserved until destroy) instead of reusing the reserved Instance record on retry (`instance.clone_retry_conflict`).
 </Accordion>
 

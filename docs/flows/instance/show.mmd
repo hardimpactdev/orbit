@@ -1,6 +1,10 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/show.mmd
   %% command: instance:show
   %% kind: instance.show
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: looks up Instance by numeric id without PHP/Rust proxy contrast; omits stored .env secret values
+  %% not built yet: inline Routes and removal state projections in instance:show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue

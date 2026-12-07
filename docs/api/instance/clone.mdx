@@ -44,7 +44,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and accepted `domain` directly instead of `--preview-name` plus node TLD.
 - Replaced Swamp, Ansible, ssh, and CSR signing steps with NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
-- Omitted `--branch`, `--sqlite-source-path`, and Schedule copies on clone, which are being built.
+- `--branch`, `--sqlite-source-path`, and Schedule copies on clone are kept in the flow as not built yet.
 - On failure, marks the Instance `failed` and withdraws the Route (keeping its domain reserved until destroy) instead of reusing the reserved Instance record on retry (`instance.clone_retry_conflict`).
 </Accordion>
 

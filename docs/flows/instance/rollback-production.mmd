@@ -1,6 +1,13 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/instance/container/rollback-production.mmd
   %% command: instance:rollback
   %% kind: instance.rollback
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: NATS JetStream whole-action orders (instance.rollback, instance.release_read) and journaled receipts replace Swamp workflows over ssh
+  %% deviation: wake runs Laravel config:cache when cached config exists, checks PHP extensions (pcov/php_data_bridge), and probes exact HTTP 200
+  %% deviation: pre-verification failure runs release_unused to restore live and stop old again; unconditional readback records verified state
+  %% not built yet: Schedule handover on switch and guest-loopback SQL listeners
+  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -39,7 +46,11 @@ sequenceDiagram
     %%> - `ready`: verifies `HEAD` equals the retained commit, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, confirms the pinned bridge IPv4, and probes three consecutive exact `200` replies on `/up` or `/` per Route within 60 s (`deployment.not_ready`; skips `public/storage` link check)
     Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
     %%> What it does:
-    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and `live` link, validates and reloads Caddy, stops the current live's units and disables its autostart, and enables the rollback container's FrankenPHP, production Process units, and `boot.autostart=true` (Schedule handover on switch is being built)
+    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and `live` link, validates and reloads Caddy, stops the current live's units and disables its autostart, and enables the rollback container's FrankenPHP, production Process units, and `boot.autostart=true`
+    opt Not built yet (production rollback switch)
+      %% not built yet: Schedule handover on switch and guest-loopback SQL listeners
+      Note over A: Schedule handover · guest-loopback SQL listeners<br/>not built yet
+    end
     Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
     %%> What it does:
     %%> - `public`: probes every Route over HTTPS through Caddy (`200`) and confirms desired units are active, then saves `inventory.json` (swapping `live` and `old`)
@@ -61,10 +72,10 @@ sequenceDiagram
     N->>A: Verify inventory, live link, upstream, and artifact
     A-->>N: Publish receipt<br/>live · old · address · artifact
     N-->>G: Deliver receipt
-    G->>D: Record release state and finish Operation<br/>release_live · release_old · Processes
+    G->>D: Record release state, Deployment row, and finish Operation<br/>release_live · release_old · Processes
     %%> Result:
     %%> - records the verified `live`, `old`, `container`, `address`, and `artifact` from readback (`deployment.selection_unconfirmed` if readback fails), updates Process records, and finishes `instance.rollback`
-    %%> - automatic-deploy pause and commit blocking on rollback are being built
+    %%> - records the rollback Deployment history row, pausing automatic deployment until re-enabled and blocking the commit rolled away from
     loop every 2 s until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed

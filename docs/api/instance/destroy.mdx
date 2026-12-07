@@ -29,7 +29,7 @@ description: "Remove a development or production Instance along with its contain
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp, Ansible, and ssh removal steps with JetStream orders (`route.caddy_converge` and `instance.destroy` on `orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication is being built.
 - Added the production branch (`flavor: "production"`) removing preparation, live, and old release containers, the `instance-<id>-shared` custom volume, and `/var/lib/orbit/production/<id>/`, alongside development teardown steps.
-- Removed the `force` option, owned database drops, inner volumes, T3/Conn cleanup, and CI runner holds, which are not part of the built `instance:destroy` handler.
+- The `--force` guard, Conn unsaved-work acknowledgement and idempotency key, cancelling/waiting behind a running create, owned database drops, inner volumes, T3/Conn cleanup, and CI runner holds are kept in the flow as not built yet.
 - Aligned admission guards (`instance.default_has_copies`, `operation.target_busy`) and failure state (`failed` for retry) with `orbit-gateway`.
 </Accordion>
 

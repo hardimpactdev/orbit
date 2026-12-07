@@ -1,6 +1,14 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/instance/container/destroy.mmd
   %% command: instance:destroy
   %% kind: instance.destroy
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: NATS JetStream orders (route.caddy_converge, instance.destroy) and journaled receipts replace Swamp, Ansible, and ssh steps
+  %% deviation: covers both development (teardown steps + container/ACL/mirror/sleep cleanup) and production (flavor=production release containers + shared volume + release dir) in one chart
+  %% deviation: failed destroy marks Instance failed for retry; admission uses operation.target_busy and instance.default_has_copies
+  %% not built yet: --force guard, Conn unsaved-work acknowledgement and idempotency key, and cancelling/waiting behind a running create
+  %% not built yet: owned database drops, inner volumes, T3/Conn cleanup, and CI runner holds on destroy
+  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -15,11 +23,16 @@ sequenceDiagram
   C->>G: Destroy an Instance<br/>DELETE /api/v1/instances/{instance}
   %%> Request:
   %%> - `DELETE /api/v1/instances/{instance}` with a bearer token and numeric Instance `id` (no request body)
-  Note over G: Authenticate and check guards<br/>bearer token · busy · copies
-  %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
-  %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`)
-  %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
+    Note over G: Authenticate and check guards<br/>bearer token · busy · copies
+    %%> Requirements:
+    %%> - valid bearer token (`401 unauthorized`)
+    %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`)
+    %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
+    opt Not built yet (Orbit destroy admission and cleanup)
+      %% not built yet: --force guard, Conn unsaved-work acknowledgement and idempotency key, and cancelling/waiting behind a running create
+      %% not built yet: owned database drops, inner volumes, T3/Conn cleanup, and CI runner holds on destroy
+      Note over G,A: --force · Conn unsaved-work · owned DB drops · T3/Conn cleanup · CI holds<br/>not built yet
+    end
   alt allowed
     G->>D: Mark destroying and record Operation<br/>status: destroying · instance.destroy
     %%> What it does:

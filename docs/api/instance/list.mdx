@@ -20,7 +20,7 @@ description: "List Instances with optional filters and cursor pagination."
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Replaced the `auto_deploy` query parameter and Route/removal/auto-deploy projections with `project`, `node`, `limit`, and `cursor` pagination in `orbit-gateway`.
+- Replaced the `auto_deploy` query parameter with `project`, `node`, `limit`, and `cursor` pagination in `orbit-gateway`; the `auto_deploy` query filter and inline Route/removal projections are not built yet (production Instances still include their `auto_deploy` state in `data`).
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 

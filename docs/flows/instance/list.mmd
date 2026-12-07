@@ -1,6 +1,10 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/list.mmd
   %% command: instance:list
   %% kind: instance.list
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: query parameters are project, node, limit (1 to 200, default 50), and cursor instead of auto_deploy filter
+  %% not built yet: auto_deploy query filter and inline Route/removal projections in instance:list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue

@@ -20,10 +20,10 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
   2. Prepares production Project processes and publishes one whole-action `instance.rollback` order (with no build steps) on NATS JetStream (`orbit.agent.{node}.orders`, 30 min timeout; NATS authentication and sealed credentials are being built). If an earlier Operation left an unfinished journal on the node, the agent recovers it first (`recover`).
   3. **Wake**: confirms the `live` link, `inventory.json`, and retained release's saved artifact record; starts the retained `old` container; writes the current `.env`; regenerates Laravel's cached configuration (`php artisan config:cache`) when `bootstrap/cache/config.php` exists; and installs current production Project process units disabled.
   4. **Ready**, **switch**, **public**, and **retire** run as in [`instance:deploy`](/api/instance/deploy) (skipping the `public/storage` link check during readiness). The rolled-away live stops its web server, drains up to 600 seconds, and stops as the new `old`.
-  5. **Readback**: after every rollback—success and failure alike—the Gateway sends `instance.release_read` and records `live`, `old`, `container`, `address`, and `artifact` on the Instance. Every phase records its state in `.release/operation.json` and resumes after an agent or Gateway stop inside the whole action.
-- **Limits**: A rollback runs no build steps, runs no capacity check, and never restores database data. Keep database schema changes expand-only across one release so both `live` and `old` run safely against the current database.
+  5. **Readback and history**: after every rollback—success and failure alike—the Gateway sends `instance.release_read`, records `live`, `old`, `container`, `address`, and `artifact` on the Instance, and settles the rollback Deployment history row (pausing automatic deployment until re-enabled and blocking the commit rolled away from). Every phase records its state in `.release/operation.json` and resumes after an agent or Gateway stop inside the whole action.
+- **Limits**: A rollback runs no build or deploy steps, runs no capacity check, and never restores database data. Keep database schema changes expand-only across one release so both `live` and `old` run safely against the current database.
 - **On failure**: The current live keeps serving, and the woken `old` container drains and stops again so it stays retained.
-- **Being built**: [Schedule](/concepts/schedules) handover on switch, standalone [`process:*`](/concepts/processes) operations on production Instances, SQL listeners, and automatic-deploy pause and commit blocking on rollback are being built.
+- **Being built**: [Schedule](/concepts/schedules) handover on switch, standalone [`process:*`](/concepts/processes) operations on production Instances, and guest-loopback SQL listeners are being built.
 - **Tracking**: Poll [`operation:show`](/api/operation/show). The phases are `wake`, `ready`, `switch`, `public`, and `retire` (`release_unused` after a failure, plus `recover` when cleaning up an abandoned run), and the result names `action`, `commit`, `live`, `old`, `address`, `artifact`, `drain`, `processes_removed`, `phases`, and `seconds`.
 
 ## Flow
@@ -34,7 +34,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp workflow steps over ssh with NATS JetStream whole-action orders (`instance.rollback` and `instance.release_read`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
 - Added Laravel `config:cache` regeneration on wake when cached config is present, PHP extension verification (`pcov`/`php_data_bridge`), and exact HTTP `200` readiness probes.
-- Omitted Schedule handover on switch, SQL listeners, and automatic-deploy pause/commit blocking on rollback, which are being built.
+- Schedule handover on switch and guest-loopback SQL listeners are kept in the flow as not built yet.
 - Expanded pre-verification failure handling (`release_unused` restores live and stops `old` again) and unconditional post-rollback readback directly in the chart.
 </Accordion>
 

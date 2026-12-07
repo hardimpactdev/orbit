@@ -1,6 +1,15 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/create-default.mmd
   %% command: instance:create
   %% kind: instance.create
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: single whole-action instance.create order over NATS JetStream (orders, progress, receipts) replaces Swamp, Ansible, and ssh steps
+  %% deviation: covers both default (image + seed) and copied Instances (seed clone) in one chart; Route publication and withdrawal use route.caddy_converge
+  %% deviation: admission returns 422 for unknown Project or node and 409 for eligibility conflicts
+  %% not built yet: per-container NIC ACL and hostname files before first start
+  %% not built yet: Phpactor index build before taking the default seed
+  %% not built yet: database_server provisioning, development mail units, nested-fleet image selection, and Conn Server setup
+  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -44,6 +53,12 @@ sequenceDiagram
     %%> - `processes` and `start`: installs systemd Process units, removes other units, starts FrankenPHP on port `8080` (CLI uses static PHP) and desired Processes, and waits until active
     %%> - `seed` (`default` only): stops active units, writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, renames to `seed-{commit}`, starts units again, and removes older seeds
     %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
+    opt Not built yet (Orbit container steps)
+      %% not built yet: per-container NIC ACL and hostname files before first start
+      %% not built yet: Phpactor index build before taking the default seed
+      %% not built yet: database_server provisioning, development mail units, nested-fleet image selection, and Conn Server setup
+      Note over A: NIC ACL · hostname · Phpactor index · mail · Conn<br/>not built yet
+    end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
@@ -52,6 +67,12 @@ sequenceDiagram
     N-->>G: Deliver receipt
     alt order succeeds
       G->>D: Save container, Processes, and seed<br/>address · branch · starting_commit · seed
+      G->>N: Install Project schedules<br/>schedule.install_instance_definitions · timers disabled
+      %%> What it does:
+      %%> - records one Schedule per Project schedule that names `development` (timers disabled) and sends `schedule.install_instance_definitions` (also when empty, removing any inherited seed Schedules)
+      N->>A: Install Schedule timers
+      A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+      N-->>G: Deliver receipt
       opt Instance has a reserved Route
         G->>N: Publish route.caddy_converge order<br/>orbit.agent.{node}.orders
         N->>A: Converge web server sites

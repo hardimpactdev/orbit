@@ -1,6 +1,13 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/instance/container/deploy-default.mmd
   %% command: instance:deploy
   %% kind: instance.deploy
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: single whole-action instance.deploy order over NATS JetStream (orders, progress, receipts) replaces Swamp, Ansible, and ssh steps
+  %% deviation: early-exit branch (deployed: false) when workspace and seed already match commit, and check phase runs before retaking seed
+  %% not built yet: automatic every-minute deploy policy for development default Instances (automatic deploys are built for production Instances only)
+  %% not built yet: sleep/wake power helper, PHP version-link phase, Phpactor index phase, and nested-fleet sync during default deploy
+  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -55,6 +62,10 @@ sequenceDiagram
       %%> What it does:
       %%> - stops active units, writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, deletes any old `seed-{commit}`, renames `next-{commit}` to `seed-{commit}`, starts units again, and deletes older seeds
       %%> - a failed take deletes only `next-{commit}`, keeping the previous seed for copies
+      opt Not built yet (Orbit default deploy steps)
+        %% not built yet: sleep/wake power helper, PHP version-link phase, Phpactor index phase, and nested-fleet sync
+        Note over A: Power helper · PHP version link · Phpactor index · nested-fleet sync<br/>not built yet
+      end
       A-->>N: Publish receipt<br/>deployed: true · commit · seed · phases
     end
     N-->>G: Deliver receipt
