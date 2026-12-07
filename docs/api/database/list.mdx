@@ -19,6 +19,11 @@ description: "List managed database connections ordered by slug with optional se
 
 <div className="flow-at" data-chart="database/list"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
+- Added the optional `server` filter (`404 not_found` if unknown), cursor pagination (`limit`, `cursor`, `422 validation_failed`), an explicit refusal branch, and the built response fields (`server`, `node`, `port`, `users`, `users_count`, `has_password`).
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

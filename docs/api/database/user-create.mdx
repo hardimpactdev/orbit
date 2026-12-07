@@ -26,6 +26,12 @@ description: "Create or update a scoped user login on a managed PostgreSQL datab
 
 <div className="flow-at" data-chart="database/user-create"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane and WireGuard/node access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and the built admission refusal codes (`401`, `404`, `409`, `422`).
+- Replaced pre-admission Docker inspect and live `sqlx` role read plus old-verifier rollback with the built `database_user.create` NATS action (`orbit.agent.{node}.action`), where `orbit-agent` checks `wal_level` when `replication` is set (`database.wal_level`), applies the SCRAM-SHA-256 verifier and exact `public` schema grants in one `psql` batch over the socket, and verifies login, `CONNECT`, and `USAGE` over TCP.
+- Added `operation:show` polling to match the async API contract.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

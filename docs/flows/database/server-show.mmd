@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: database.server_show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
+  %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
@@ -14,24 +14,30 @@ sequenceDiagram
   Note over G: Check bearer token
   %%> Authentication:
   %%> - verifies the bearer token (`401 unauthorized`)
-  G->>D: Resolve server by slug<br/>database_servers
-  %%> What it does:
-  %%> - looks up the database server row by unique `slug`; makes no node contact and starts no Operation
-  alt server found
-    G->>D: Read hosted databases<br/>database_connections
+  alt token invalid
+    G--xC: 401 unauthorized
+    %%> Result:
+    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+  else token valid
+    G->>D: Resolve server by slug<br/>database_servers
     %%> What it does:
-    %%> - counts hosted databases (`databases_count`) and reads them ordered by `slug`
-    D-->>G: Server row and databases<br/>passwords omitted
-    %%> Returns:
-    %%> - server placement, status, `databases_count`, and the `databases` list without any passwords
-    G-->>C: 200 OK<br/>data
-    %%> Returns:
-    %%> - HTTP `200 OK` with the server record and its hosted databases
-  else server not found
-    D-->>G: Not found
-    %%> Result:
-    %%> - no database server has this slug
-    G--xC: 404 not_found
-    %%> Result:
-    %%> - HTTP `404 Not Found` (`not_found`)
+    %%> - looks up the database server row by unique `slug`; makes no node contact and starts no Operation
+    alt server found
+      G->>D: Read hosted databases<br/>database_connections
+      %%> What it does:
+      %%> - counts hosted databases (`databases_count`) and reads them ordered by `slug`
+      D-->>G: Server row and databases<br/>passwords omitted
+      %%> Returns:
+      %%> - server placement, status, `databases_count`, and the `databases` list without any passwords
+      G-->>C: 200 OK<br/>data
+      %%> Returns:
+      %%> - HTTP `200 OK` with the server record and its hosted databases
+    else server not found
+      D-->>G: Not found
+      %%> Result:
+      %%> - no database server has this slug
+      G--xC: 404 not_found
+      %%> Result:
+      %%> - HTTP `404 Not Found` (`not_found`)
+    end
   end

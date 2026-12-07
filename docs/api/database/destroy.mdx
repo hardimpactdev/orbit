@@ -23,6 +23,11 @@ description: "Drop a managed PostgreSQL database and its logins from its databas
 
 <div className="flow-at" data-chart="database/destroy"></div>
 
+<Accordion title="Changes from Orbit">
+- Removed the CLI lane and interactive `--force` confirmation step; replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`) and an explicit admission refusal branch (`401`, `404`, `409`).
+- Replaced synchronous external-connection deletion (`200`), Valkey refusal, and separate `docker.container.read`, `database.removal.read`, and `database.removal.drop` actions with the built `database.destroy` NATS action (`orbit.agent.{node}.action`), where `orbit-agent` checks PostgreSQL blockers (`database.in_use`), sets `ALLOW_CONNECTIONS false`, drops owned objects, the database, and its logins, and restores `ALLOW_CONNECTIONS true` on failure.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

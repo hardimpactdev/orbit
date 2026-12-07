@@ -15,6 +15,11 @@ description: "Show one database server and the databases hosted on it."
 
 <div className="flow-at" data-chart="database/server-show"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
+- Added explicit `401 unauthorized` and `404 not_found` branches and matched the built server and `databases` response view.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

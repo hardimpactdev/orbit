@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: database.destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
+  %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
@@ -19,60 +19,66 @@ sequenceDiagram
   %%> - database exists (`404 not_found`) and is neither attached to nor owned by an Instance (`409 database.connection_attached`)
   %%> - database status is not `pending` or `removing` (`409 operation.target_busy`)
   %%> - server exists (`404 not_found`) and its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
-  Note over G: Mark removing and start Operation<br/>database.destroy · owner and users
-  %%> What it does:
-  %%> - collects all recorded extra user logins plus the owner login
-  %%> - marks the row `removing` (keeping its previous status for rollback on failure) and starts a `database.destroy` Operation
-  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
-  %%> Next:
-  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-  G->>A: database.destroy<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends `database` and `users` over NATS to `orbit-agent` with a 30 s timeout
-  A->>PG: Check existence and blockers<br/>sessions · slots · prepared xacts
-  %%> What it does:
-  %%> - checks `pg_database` for the database; if present, counts active sessions, replication slots, and prepared transactions
-  alt blockers active
-    PG-->>A: Blockers found
-    %%> When:
-    %%> - one or more sessions, replication slots, or prepared transactions still use the database
-    A--xG: database.in_use<br/>nothing dropped
-    %%> Returns:
-    %%> - refuses before altering the database or dropping any role
-    Note over G: Restore previous status and fail<br/>record kept
-    %%> Result:
-    %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`
-  else no blockers
-    A->>PG: Block connections and drop<br/>DROP DATABASE · DROP ROLE
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409
+    %%> Failure:
+    %%> - keeps the database record and starts no Operation
+  else admitted
+    Note over G: Mark removing and start Operation<br/>database.destroy · owner and users
     %%> What it does:
-    %%> - if the database exists, sets `ALLOW_CONNECTIONS false`, runs `DROP OWNED BY` for each listed login, drops the database, then drops each listed login
-    %%> - if the drop batch fails, restores `ALLOW_CONNECTIONS true`
-    alt drop succeeds
-      PG-->>A: Database and logins dropped
-      %%> Returns:
-      %%> - confirms the database (if present) and all listed logins are removed
-      A-->>G: ActionResult reply<br/>dropped · users
-      %%> Returns:
-      %%> - `database`, `dropped` boolean, and `users` list
-      Note over G: Delete database record and finish<br/>users cascaded · succeeded
-      %%> Result:
-      %%> - deletes the `database_connections` row (cascading `database_users`) and marks `database.destroy` as `succeeded`
-    else drop fails or times out
-      A--xG: ActionResult error or timeout
+    %%> - collects all recorded extra user logins plus the owner login
+    %%> - marks the row `removing` (keeping its previous status for rollback on failure) and starts a `database.destroy` Operation
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    G->>A: database.destroy<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends `database` and `users` over NATS to `orbit-agent` with a 30 s timeout
+    A->>PG: Check existence and blockers<br/>sessions · slots · prepared xacts
+    %%> What it does:
+    %%> - checks `pg_database` for the database; if present, counts active sessions, replication slots, and prepared transactions
+    alt blockers active
+      PG-->>A: Blockers found
       %%> When:
-      %%> - SQL fails on the server or the 30 s NATS action times out
+      %%> - one or more sessions, replication slots, or prepared transactions still use the database
+      A--xG: database.in_use<br/>nothing dropped
+      %%> Returns:
+      %%> - refuses before altering the database or dropping any role
       Note over G: Restore previous status and fail<br/>record kept
       %%> Result:
       %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`
+    else no blockers
+      A->>PG: Block connections and drop<br/>DROP DATABASE · DROP ROLE
+      %%> What it does:
+      %%> - if the database exists, sets `ALLOW_CONNECTIONS false`, runs `DROP OWNED BY` for each listed login, drops the database, then drops each listed login
+      %%> - if the drop batch fails, restores `ALLOW_CONNECTIONS true`
+      alt drop succeeds
+        PG-->>A: Database and logins dropped
+        %%> Returns:
+        %%> - confirms the database (if present) and all listed logins are removed
+        A-->>G: ActionResult reply<br/>dropped · users
+        %%> Returns:
+        %%> - `database`, `dropped` boolean, and `users` list
+        Note over G: Delete database record and finish<br/>users cascaded · succeeded
+        %%> Result:
+        %%> - deletes the `database_connections` row (cascading `database_users`) and marks `database.destroy` as `succeeded`
+      else drop fails or times out
+        A--xG: ActionResult error or timeout
+        %%> When:
+        %%> - SQL fails on the server or the 30 s NATS action times out
+        Note over G: Restore previous status and fail<br/>record kept
+        %%> Result:
+        %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`
+      end
     end
-  end
-  loop every 2 s until terminal
-    C->>G: operation:show<br/>GET /api/v1/operations/{id}
-    %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    G-->>C: 200 OK<br/>running · succeeded · failed
-    %%> Returns:
-    %%> - the Operation status and final `result` or `error`
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
   end

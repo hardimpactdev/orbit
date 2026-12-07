@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: database_server.create
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
+  %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
@@ -17,54 +17,60 @@ sequenceDiagram
   %%> - `slug`: 1 to 63 lowercase letters or digits joined by single hyphens
   %%> - `node`: name of an online node with an active `database` role
   %%> - optional `driver` (`pgsql`, default `pgsql`), `tag` (`18`, default `18`), and `port` (1 to 65535, default `5432`)
-  Note over G: Authenticate, validate and check node<br/>active database role · online
+  Note over G: Authenticate, validate and check node<br/>active database role · online · slug
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
   %%> - valid `slug`, `driver`, `tag`, and `port` with no unknown fields (`422 validation_failed`)
   %%> - `node` exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and sent a heartbeat within 15 s (`409 database.node_offline`)
-  Note over G: Reserve server and start Operation<br/>database_server.create · status: pending
-  %%> What it does:
-  %%> - inserts a `pending` row in `database_servers`, or resets a `failed` row with the same `slug` and `node` to `pending` for retry
-  %%> - refuses a duplicate `slug` or a node that already hosts a database server (`409 database.server_slug_conflict`)
-  %%> - records a `database_server.create` Operation as `running`
-  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
-  %%> Next:
-  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-  G->>A: database_server.create<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends `driver`, `tag`, and `port` over NATS to `orbit-agent` on the database node with a 30 s timeout
-  A->>PG: Inspect container and check version<br/>SHOW server_version
-  %%> What it does:
-  %%> - confirms any requested `port` matches the database role's PostgreSQL port
-  %%> - inspects the database role's PostgreSQL container to confirm it is running `postgres:{tag}`
-  %%> - runs `SHOW server_version;` as `postgres` over the container's Unix socket and verifies the major version matches `{tag}`
-  alt server ready and version matches
-    PG-->>A: Running · postgres:{tag}
-    %%> Returns:
-    %%> - confirmed running container and PostgreSQL server version
-    A-->>G: ActionResult reply<br/>container · port · version
-    %%> Returns:
-    %%> - container name, published `port`, and `version`
-    Note over G: Mark server active and finish<br/>status: active · succeeded
-    %%> Result:
-    %%> - updates the server row to `active` with the reported `port` and marks `database_server.create` as `succeeded`
-  else container missing, mismatch, or timeout
-    A--xG: ActionResult error or timeout
-    %%> When:
-    %%> - the container is absent or stopped, the image or port does not match, `psql` fails, or the 30 s action times out
-    Note over G: Mark server failed<br/>status: failed · retryable
-    %%> Result:
-    %%> - marks the server row `failed` and marks `database_server.create` as `failed`
-    %%> Retry:
-    %%> - send the same `slug` and `node` again after fixing the node to reset the row to `pending`
-  end
-  loop every 2 s until terminal
-    C->>G: operation:show<br/>GET /api/v1/operations/{id}
+  %%> - `slug` is free (or retries a `failed` row on the same `node`) and `node` has no other database server (`409 database.server_slug_conflict`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - records nothing and starts no Operation
+  else admitted
+    Note over G: Reserve server and start Operation<br/>database_server.create · status: pending
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    G-->>C: 200 OK<br/>running · succeeded · failed
+    %%> - inserts a `pending` row in `database_servers`, or resets a `failed` row with the same `slug` and `node` to `pending` for retry
+    %%> - records a `database_server.create` Operation as `running`
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
-    %%> - the Operation status and final `result` or `error`
+    %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    G->>A: database_server.create<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends `driver`, `tag`, and `port` over NATS to `orbit-agent` on the database node with a 30 s timeout
+    A->>PG: Inspect container and check version<br/>SHOW server_version
+    %%> What it does:
+    %%> - confirms any requested `port` matches the database role's PostgreSQL port
+    %%> - inspects the database role's PostgreSQL container to confirm it is running `postgres:{tag}`
+    %%> - runs `SHOW server_version;` as `postgres` over the container's Unix socket and verifies the major version matches `{tag}`
+    alt server ready and version matches
+      PG-->>A: Running · postgres:{tag}
+      %%> Returns:
+      %%> - confirmed running container and PostgreSQL server version
+      A-->>G: ActionResult reply<br/>container · port · version
+      %%> Returns:
+      %%> - container name, published `port`, and `version`
+      Note over G: Mark server active and finish<br/>status: active · succeeded
+      %%> Result:
+      %%> - updates the server row to `active` with the reported `port` and marks `database_server.create` as `succeeded`
+    else container missing, mismatch, or timeout
+      A--xG: ActionResult error or timeout
+      %%> When:
+      %%> - the container is absent or stopped, the image or port does not match, `psql` fails, or the 30 s action times out
+      Note over G: Mark server failed<br/>status: failed · retryable
+      %%> Result:
+      %%> - marks the server row `failed` and marks `database_server.create` as `failed`
+      %%> Retry:
+      %%> - send the same `slug` and `node` again after fixing the node to reset the row to `pending`
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
   end

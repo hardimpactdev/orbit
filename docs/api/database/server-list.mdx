@@ -16,6 +16,11 @@ description: "List registered database servers ordered by slug with cursor pagin
 
 <div className="flow-at" data-chart="database/server-list"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
+- Added query validation (`limit`, `cursor`, `422 validation_failed`), an explicit refusal branch, cursor pagination (`meta.next_cursor`), and the built server fields (`node`, `created_at`, `updated_at`, without `process_id` or `default_open`).
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

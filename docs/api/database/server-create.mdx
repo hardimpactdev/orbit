@@ -27,6 +27,12 @@ description: "Register and verify the PostgreSQL database server on a database n
 
 <div className="flow-at" data-chart="database/server-create"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP`, added bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and an admission refusal branch (`401`, `404`, `409`, `422`).
+- Replaced multi-step image pull, Valkey ACL, and sealed-env MySQL/PostgreSQL container launch steps with the built `database_server.create` NATS action (`orbit.agent.{node}.action`), which verifies the database role's running `postgres:18` container, port, and `SHOW server_version;`.
+- Kept the `failed` server retry path and added `operation:show` polling.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

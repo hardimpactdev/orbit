@@ -29,6 +29,11 @@ description: "Create a managed PostgreSQL database and scoped owner login on an 
 
 <div className="flow-at" data-chart="database/create"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane, CLI flag `opt` blocks, and WireGuard/node access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and an admission refusal branch.
+- Replaced synchronous external registration (`201 Created`), MySQL/Valkey/test-pool options, and separate `docker.container.read` and `sqlx` actions with the built `database.create` NATS action (`orbit.agent.{node}.action`), where `orbit-agent` runs one `psql` batch over the container's socket with a SCRAM-SHA-256 verifier and verifies the owner login over TCP.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

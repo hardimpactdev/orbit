@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: database_user.create
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
+  %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=green
   %% lane PG icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
@@ -24,53 +24,59 @@ sequenceDiagram
   %%> - database exists (`404 not_found`) and is `active` (`409 operation.target_busy`); server node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
   %%> - `username` is not the owner of any database on this server or a user of another database on this server (`409 database.name_conflict`)
   %%> - checks whether `username` is already recorded on this database (`known_user`) so reruns update password and privileges
-  Note over G: Start Operation<br/>database_user.create · password omitted
-  %%> What it does:
-  %%> - starts a `database_user.create` Operation as `running` with `database`, `username`, `read_only`, and `replication` in `input` (never `password`)
-  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
-  %%> Next:
-  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-  G->>A: database_user.create<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` over NATS with a 30 s timeout
-  opt replication enabled
-    A->>PG: Check logical WAL level<br/>SHOW wal_level
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - leaves users unchanged and starts no Operation
+  else admitted
+    Note over G: Start Operation<br/>database_user.create · password omitted
     %%> What it does:
-    %%> - checks `wal_level` is `logical`; refuses with `database.wal_level` otherwise without changing server configuration
-  end
-  A->>PG: Set role, verifier and exact grants<br/>SCRAM-SHA-256 · schema public
-  %%> What it does:
-  %%> - computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
-  %%> - when `known_user` is `false`, refuses an unmanaged existing role with a different verifier (`database.name_conflict`)
-  %%> - creates or updates the unprivileged `LOGIN` role (`REPLICATION` or `NOREPLICATION`), revokes prior grants, and grants `CONNECT`, `USAGE` on `public`, and exact `read_only` (`SELECT`) or read-write table, sequence, and default privileges for `owner`
-  A->>PG: Verify login and grants over TCP<br/>current_user · CONNECT · USAGE
-  %%> What it does:
-  %%> - connects over `127.0.0.1` as the user with the password on stdin and checks `current_user`, database `CONNECT`, and `public` `USAGE`
-  alt login and grants verified
-    PG-->>A: Login and grants verified
+    %%> - starts a `database_user.create` Operation as `running` with `database`, `username`, `read_only`, and `replication` in `input` (never `password`)
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
-    %%> - PostgreSQL accepted the login and confirmed its database and schema privileges
-    A-->>G: ActionResult reply<br/>login_checked: true
-    %%> Returns:
-    %%> - `database`, `username`, `read_only`, `replication`, and `login_checked: true`
-    Note over G: Upsert user and finish<br/>database_users · succeeded
-    %%> Result:
-    %%> - inserts or updates the user in `database_users` and marks `database_user.create` as `succeeded`
-  else conflict, WAL check, or login failed
-    A--xG: ActionResult error or timeout
-    %%> When:
-    %%> - an unmanaged role collides (`database.name_conflict`), `wal_level` is not `logical` (`database.wal_level`), the login check fails, or the 30 s action times out
-    Note over G: Leave users unchanged and fail<br/>status: failed
-    %%> Result:
-    %%> - leaves `database_users` unchanged and marks `database_user.create` as `failed`
-  end
-  loop every 2 s until terminal
-    C->>G: operation:show<br/>GET /api/v1/operations/{id}
+    %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    G->>A: database_user.create<br/>orbit.agent.{node}.action
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    G-->>C: 200 OK<br/>running · succeeded · failed
-    %%> Returns:
-    %%> - the Operation status and final `result` or `error`
+    %%> - sends `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` over NATS with a 30 s timeout
+    opt replication enabled
+      A->>PG: Check logical WAL level<br/>SHOW wal_level
+      %%> What it does:
+      %%> - checks `wal_level` is `logical`; refuses with `database.wal_level` otherwise without changing server configuration
+    end
+    A->>PG: Set role, verifier and exact grants<br/>SCRAM-SHA-256 · schema public
+    %%> What it does:
+    %%> - computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
+    %%> - when `known_user` is `false`, refuses an unmanaged existing role with a different verifier (`database.name_conflict`)
+    %%> - creates or updates the unprivileged `LOGIN` role (`REPLICATION` or `NOREPLICATION`), revokes prior grants, and grants `CONNECT`, `USAGE` on `public`, and exact `read_only` (`SELECT`) or read-write table, sequence, and default privileges for `owner`
+    A->>PG: Verify login and grants over TCP<br/>current_user · CONNECT · USAGE
+    %%> What it does:
+    %%> - connects over `127.0.0.1` as the user with the password on stdin and checks `current_user`, database `CONNECT`, and `public` `USAGE`
+    alt login and grants verified
+      PG-->>A: Login and grants verified
+      %%> Returns:
+      %%> - PostgreSQL accepted the login and confirmed its database and schema privileges
+      A-->>G: ActionResult reply<br/>login_checked: true
+      %%> Returns:
+      %%> - `database`, `username`, `read_only`, `replication`, and `login_checked: true`
+      Note over G: Upsert user and finish<br/>database_users · succeeded
+      %%> Result:
+      %%> - inserts or updates the user in `database_users` and marks `database_user.create` as `succeeded`
+    else conflict, WAL check, or login failed
+      A--xG: ActionResult error or timeout
+      %%> When:
+      %%> - an unmanaged role collides (`database.name_conflict`), `wal_level` is not `logical` (`database.wal_level`), the login check fails, or the 30 s action times out
+      Note over G: Leave users unchanged and fail<br/>status: failed
+      %%> Result:
+      %%> - leaves `database_users` unchanged and marks `database_user.create` as `failed`
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
   end

@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: database.list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
+  %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
@@ -16,18 +16,24 @@ sequenceDiagram
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
   %%> - validates `limit` (1 to 200) and decodes `cursor` (`422 validation_failed`)
-  opt server filter supplied
-    G->>D: Resolve server by slug<br/>database_servers
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 422
+    %%> Failure:
+    %%> - returns `401` (`unauthorized`), `422` (`validation_failed`), or `404` (`not_found`) when `server` does not exist
+  else valid
+    opt server filter supplied
+      G->>D: Resolve server by slug<br/>database_servers
+      %%> What it does:
+      %%> - looks up the requested `server` slug; returns `404 not_found` when unknown
+    end
+    G->>D: Read databases by slug<br/>database_connections · users
     %%> What it does:
-    %%> - looks up the requested `server` slug; returns `404 not_found` when unknown
+    %%> - reads up to `limit + 1` databases ordered by `slug` after `cursor` to compute `meta.next_cursor`
+    %%> - loads each row's `server`, `node`, `port`, and `users`/`users_count`; makes no node contact
+    D-->>G: Database rows and user counts<br/>has_password · no secrets
+    %%> Returns:
+    %%> - connection metadata, `has_password`, `users`, and `users_count`; passwords are never returned
+    G-->>C: 200 OK<br/>data · meta.next_cursor
+    %%> Returns:
+    %%> - HTTP `200 OK` with `data` and `meta.next_cursor` (`null` on the last page)
   end
-  G->>D: Read databases by slug<br/>database_connections · users
-  %%> What it does:
-  %%> - reads up to `limit + 1` databases ordered by `slug` after `cursor` to compute `meta.next_cursor`
-  %%> - loads each row's `server`, `node`, `port`, and `users`/`users_count`; makes no node contact
-  D-->>G: Database rows and user counts<br/>has_password · no secrets
-  %%> Returns:
-  %%> - connection metadata, `has_password`, `users`, and `users_count`; passwords are never returned
-  G-->>C: 200 OK<br/>data · meta.next_cursor
-  %%> Returns:
-  %%> - HTTP `200 OK` with `data` and `meta.next_cursor` (`null` on the last page)
