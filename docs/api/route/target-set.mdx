@@ -24,6 +24,12 @@ description: "Point an existing Route at another Instance of the same Project."
 
 <div className="flow-at" data-chart="route/target-set"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp, Ansible, CSR signing, LAN firewall rules, production pool dispositions, and the private DNS lane with a single web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent`.
+- Refuses held nodes (`409 route.publication_held`) instead of queueing, and added the admission refusal branch (`401`, `404`, `409`, `422`).
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

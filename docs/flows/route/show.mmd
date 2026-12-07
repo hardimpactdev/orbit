@@ -1,29 +1,29 @@
 sequenceDiagram
+  %% command: route:show
   %% kind: route.show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=state tone=purple
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  C->>G: route:show<br/>GET /api/v1/routes/{route}
+  participant D as Database<br/>Gateway records
+  C->>G: route:show ROUTE<br/>GET /api/v1/routes/{route}
   %%> Request:
   %%> - `GET /api/v1/routes/{route}` with the numeric Route ID
-  %%> - MCP: `tools/call` with `route-show`
-  Note over G: Authenticate request<br/>bearer token
+  %%> - MCP: `tools/call route-show`
+  Note over G: Check bearer token<br/>Authorization header
   %%> Guards:
-  %%> - checks the bearer token (`401 unauthorized`)
+  %%> - requires a valid bearer token (`401 unauthorized`)
   alt allowed
-    G->>D: Read one Route<br/>routes · targets
+    G->>D: Read the Route<br/>by numeric id · targets
     %%> What it does:
-    %%> - looks up the Route by numeric `id` in SQLite (`404 not_found` when absent) and loads its `targets` in position order
+    %%> - reads the Route by numeric `id` from SQLite (`404 not_found` when absent), including its `targets` in position order
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
-    D-->>G: Route row
-    G-->>C: 200 OK<br/>data
-    %%> Returns:
-    %%> - HTTP `200 OK` with the Route's domain, publication, targets, and status
+    G-->>C: 200 Route<br/>data
+    %%> Result:
+    %%> - one Route with its domain, publication, targets, and status
   else refused or failed
     G--xC: Error reply<br/>401 · 404 · 500
     %%> Errors:

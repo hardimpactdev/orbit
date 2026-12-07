@@ -24,6 +24,12 @@ description: "Withdraw a Route from the web proxy and delete it."
 
 <div className="flow-at" data-chart="route/destroy"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp, Ansible, `cfgmgmt`, PHP-FPM pool convergence, LAN firewall cleanup, and the private DNS lane with a web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent`.
+- Renamed `--offline` to `force` (skipping node contact on an offline node and deleting the record immediately), refuses held nodes (`409 route.publication_held`) instead of queueing, and added the admission refusal branch.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

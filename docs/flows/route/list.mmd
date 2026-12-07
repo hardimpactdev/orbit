@@ -1,32 +1,34 @@
 sequenceDiagram
+  %% command: route:list
   %% kind: route.list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=state tone=purple
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
+  participant D as Database<br/>Gateway records
   C->>G: route:list<br/>GET /api/v1/routes
   %%> Request:
-  %%> - `GET /api/v1/routes`
-  %%> - MCP: `tools/call` with `route-list`
-  Note over G: Authenticate request<br/>bearer token
+  %%> - `GET /api/v1/routes` with optional `limit` (1 to 200, default 50) and `cursor`
+  %%> - MCP: `tools/call route-list`
+  Note over G: Check bearer token<br/>Authorization header
   %%> Guards:
-  %%> - checks the bearer token (`401 unauthorized`)
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - validates `limit` and `cursor` (`422 validation_failed`)
   alt allowed
-    G->>D: Read Routes newest first<br/>routes · targets
+    G->>D: Read the Routes<br/>id descending · targets
     %%> What it does:
     %%> - reads Route records from SQLite ordered by `id` descending, including each Route's `targets` in position order
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
-    D-->>G: Route rows
-    G-->>C: 200 OK<br/>data[] · meta
-    %%> Returns:
-    %%> - HTTP `200 OK` with the Route list and pagination metadata
+    G-->>C: 200 Routes<br/>data[] · meta.next_cursor
+    %%> Result:
+    %%> - the Route rows with `targets` and cursor pagination metadata
   else refused or failed
-    G--xC: Error reply<br/>401 · 500
+    G--xC: Error reply<br/>401 · 422 · 500
     %%> Errors:
     %%> - `401 unauthorized`: missing or invalid bearer token
+    %%> - `422 validation_failed`: invalid `limit` or `cursor`
     %%> - `500 internal`: internal database error
   end

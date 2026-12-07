@@ -1,53 +1,46 @@
 sequenceDiagram
   %% kind: route.caddy_converge
   autonumber
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane B icon=workflow pill=bus tone=green
-  %% lane A icon=server pill=executes tone=amber
-  %% lane H icon=server pill=host tone=purple
-  participant G as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant H as Serving node<br/>web proxy
-  Note over G: Build full node Route set<br/>pending · active Routes
+  participant N as Serving node<br/>web proxy
+  Note over GW: Build node Route set<br/>pending · active Routes
   %%> When:
   %%> - invoked as web proxy converge (`route.caddy_converge`) by `route:create`, `route:destroy`, `route:target:set`, or a node converge request
+  %%> Refused before an Operation starts:
+  %%> - node is unknown (`404 not_found`), has no active web proxy role or is offline (`409 route.executor_unavailable`), or already runs another Route change (`409 route.publication_held`)
+  GW->>A: Send web proxy converge<br/>orbit.agent.{node}.action
   %%> What it does:
-  %%> - verifies the node holds an active web proxy role, is online (`409 route.executor_unavailable`), and has no other Route change running (`409 route.publication_held`)
-  %%> - reads all `pending` and `active` Routes assigned to the serving node (omitting `removing` and `failed` Routes)
-  G->>B: Send web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
-  %%> What it does:
-  %%> - sends the complete site list for the serving node over NATS to `orbit-agent`
-  B->>A: Deliver web proxy converge
+  %%> - sends every `pending` and `active` Route served by the node (omitting `removing` and `failed` Routes) over NATS to `orbit-agent`
   Note over A: Lock and render site files<br/>one file per Route
   %%> What it does:
   %%> - acquires the node's converge lock so only one web proxy converge runs at a time
-  %%> - renders one managed site file per Route and preserves non-route site files on the node
-  A->>H: Stage and validate configuration<br/>candidate site set
+  %%> - renders one managed site file per Route and keeps non-route site files on the node
+  A->>N: Stage candidate files<br/>Routes and non-route sites
   %%> What it does:
-  %%> - writes the candidate site files into a temporary staging directory and validates the complete configuration before touching live files
+  %%> - writes the full candidate site set into a temporary staging directory beside the live configuration
+  A->>N: Validate configuration<br/>before touching live files
+  %%> Why:
+  %%> - validates the candidate configuration before publishing; failure removes the staged directory, leaves live files unchanged, and skips reload
   alt validation passes
-    A->>H: Swap changed files and prune<br/>atomic publish
+    A->>N: Swap changed files and prune<br/>atomic publish
     %%> What it does:
     %%> - atomically publishes changed Route site files and removes stale managed Route files no longer in Gateway state
     opt files changed or removed
-      A->>H: Reload web proxy<br/>apply live configuration
+      A->>N: Reload web proxy
       %%> What it does:
       %%> - reloads the web proxy only when at least one Route site file changed or was removed
     end
-    H-->>A: Web proxy converged
-    A-->>B: ActionResult reply<br/>sites · changed · removed · reloaded
-    B-->>G: Deliver ActionResult
-    Note over G: Record converge success<br/>status: succeeded
-    %%> Result:
-    %%> - records the converged site summary and marks `route.caddy_converge` as `succeeded`
+    N-->>A: Web proxy converged
+    A-->>GW: ActionResult reply<br/>sites · changed · removed · reloaded
+    Note over GW: Record converge result<br/>status: succeeded
   else validation or reload fails
-    H--xA: Validation or reload error
-    %%> What it does:
-    %%> - cleans up the temporary staging directory; a validation failure leaves the previous live web proxy configuration unchanged
-    A--xB: ActionResult error
-    B--xG: Deliver failure
-    Note over G: Record converge failure<br/>status: failed
-    %%> Result:
-    %%> - marks `route.caddy_converge` as `failed` with the error message
+    N--xA: Validation or reload error
+    A--xGW: ActionResult error
+    Note over GW: Record the failure<br/>status: failed
+    %%> On the node:
+    %%> - validation failure removes the staged candidate and keeps live files unchanged; reload failure leaves the validated configuration in place
   end

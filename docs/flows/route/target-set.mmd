@@ -1,68 +1,62 @@
 sequenceDiagram
+  %% command: route:target:set
   %% kind: route.target_set
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane B icon=workflow pill=bus tone=green
-  %% lane A icon=server pill=executes tone=amber
-  %% lane H icon=server pill=host tone=purple
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
+  participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant H as Serving node<br/>web proxy
-  C->>G: route:target:set<br/>PUT /api/v1/routes/{route}/target
+  participant N as Serving node<br/>web proxy
+  C->>GW: route:target:set<br/>PUT /api/v1/routes/{route}/target
   %%> Request:
   %%> - `PUT /api/v1/routes/{route}/target` with required `instance_id`
-  %%> - MCP: `tools/call` with `route-target-set`
-  Note over G: Validate and check guards<br/>auth · Instance · Project · hold
-  %%> Guards:
-  %%> - checks bearer authentication (`401 unauthorized`), body validation (`422 validation_failed`), and that the Route and Instance exist (`404 not_found`)
-  %%> - confirms the target Instance belongs to the same Project (`409 route.target_app_conflict`), is active (`409 route.target_inactive`), supports the Route's `web_root` (`422 route.web_root_unsupported`), and causes no primary-Route or node conflict (`409 route.target_conflict`)
-  %%> - confirms the serving node is not held (`409 route.publication_held`) and its agent is online (`409 route.executor_unavailable`)
+  %%> - MCP: `tools/call route-target-set`
+  Note over GW: Guard, check hold and target<br/>targets unchanged
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`), valid `instance_id` (`422 validation_failed`), and Route and Instance exist (`404 not_found`)
+  %%> - target is an active Instance (`409 route.target_inactive`) of the Route's Project (`409 route.target_app_conflict`) that supports the Route's `web_root` (`422 route.web_root_unsupported`) and causes no primary-Route or node conflict (`409 route.target_conflict`)
+  %%> - serving node is online (`409 route.executor_unavailable`) and not held by another Route change (`409 route.publication_held`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
-    Note over G: Start Operation<br/>route.target_set · status: running
-    %%> What it does:
-    %%> - records a `route.target_set` Operation as `running`
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
+    Note over GW: Start Operation<br/>route.target_set · status: running
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once
     alt target already matches instance_id
-      Note over G: Finish without node contact<br/>changed: false · succeeded
+      Note over GW: Finish without node contact<br/>changed: false · succeeded
       %%> Result:
       %%> - completes `route.target_set` immediately as `succeeded` with no web proxy converge
     else target changes
-      G->>B: Request web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
+      GW->>A: Send web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
       %%> What it does:
-      %%> - sends a web proxy converge (`route.caddy_converge`) action with the Route pointed at the new Instance
-      B->>A: Deliver web proxy converge
-      A->>H: Stage, validate, swap, reload<br/>cut over traffic
+      %%> - dispatches web proxy converge (`route.caddy_converge`) with the Route pointed at the new Instance
+      A->>N: Stage, validate, swap, reload<br/>cut over traffic
       %%> What it does:
-      %%> - renders the updated site for the new Instance, validates it, swaps it into place, and reloads the web proxy without removing the domain
-      alt web proxy converge succeeds
-        H-->>A: Traffic cut over
-        A-->>B: ActionResult reply<br/>status: ok
-        B-->>G: Deliver ActionResult
-        Note over G: Save new target and finish<br/>status: succeeded
+      %%> - renders the site for the new Instance, validates the full node configuration, swaps it in, and reloads the web proxy without removing the domain
+      alt every step succeeds
+        N-->>A: Traffic cut over
+        A-->>GW: ActionResult reply<br/>status: ok
+        Note over GW: Save new target<br/>status: succeeded
         %%> Result:
         %%> - updates the Route's `instance_id` in SQLite and marks `route.target_set` as `succeeded`
-      else converge fails or times out
-        H--xA: Converge failed
-        A--xB: ActionResult error or timeout
-        B--xG: Deliver failure
-        Note over G: Keep previous target<br/>status: failed
+      else a step fails
+        N--xA: Converge failed
+        A--xGW: ActionResult error or timeout
+        Note over GW: Keep previous target<br/>status: failed
         %%> Result:
-        %%> - keeps the previous Instance target serving and marks `route.target_set` as `failed` with the error message
+        %%> - keeps the previous Instance target serving and marks `route.target_set` as `failed`
+        %%> Retry:
+        %%> - run `route:target:set` again after fixing the cause
       end
     end
-    loop until finished
-      C->>G: GET /api/v1/operations/{id}
-      %%> What it does:
-      %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
     end
   end

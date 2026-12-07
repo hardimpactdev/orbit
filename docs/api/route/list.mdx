@@ -18,6 +18,11 @@ description: "List Routes across the fleet newest first."
 
 <div className="flow-at" data-chart="route/list"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the failed-call Activity row write, PHP and Rust contrast, and separate custom-proxy/analytics selects; matched the SQLite `id DESC` query with cursor pagination (`limit`, `cursor`) in `orbit-gateway`.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

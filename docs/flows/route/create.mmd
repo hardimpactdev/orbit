@@ -1,61 +1,57 @@
 sequenceDiagram
+  %% command: route:create
   %% kind: route.create
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane B icon=workflow pill=bus tone=green
-  %% lane A icon=server pill=executes tone=amber
-  %% lane H icon=server pill=host tone=purple
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
+  participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant H as Serving node<br/>web proxy
-  C->>G: route:create<br/>POST /api/v1/routes
+  participant N as Serving node<br/>web proxy
+  C->>GW: route:create<br/>POST /api/v1/routes
   %%> Request:
-  %%> - `POST /api/v1/routes` with `domain`, optional `publication` (`private` or `public`), and one target shape (Instance app Route, private custom proxy, or public custom proxy)
-  %%> - MCP: `tools/call` with `route-create`
-  Note over G: Validate and check guards<br/>auth · domain · target · hold
-  %%> Guards:
-  %%> - checks bearer authentication (`401 unauthorized`), domain and target shape (`422 validation_failed`, `422 route.upstream_invalid`, `422 route.target_web_root_unsupported`)
-  %%> - confirms referenced targets exist (`404 not_found`), the serving node has an active web proxy role and is online (`409 route.executor_unavailable`), no other Route change holds the node (`409 route.publication_held`), and the domain is free (`409 route.target_conflict`)
+  %%> - `POST /api/v1/routes` with `domain`, optional `publication` (`private` or `public`), and target fields (Instance app Route, private custom proxy, or public custom proxy)
+  %%> - MCP: `tools/call route-create`
+  Note over GW: Validate, check guards, reserve domain<br/>Route: pending · hold check
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`), valid domain and target shape (`422 validation_failed`, `422 route.upstream_invalid`, `422 route.target_web_root_unsupported`)
+  %%> - target exists (`404 not_found`), serving node has an active web proxy role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), and domain is free (`409 route.target_conflict`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
-    Note over G: Save Route pending and start<br/>route.create · status: running
+    Note over GW: Record pending Route, start Operation<br/>route.create · status: running
     %%> What it does:
-    %%> - records the Route as `pending` in SQLite and starts a `route.create` Operation as `running`
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
-    G->>B: Request web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
+    %%> - inserts the Route as `pending` in SQLite and starts a `route.create` Operation as `running`
+    GW->>A: Send web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
     %%> What it does:
-    %%> - loads every `pending` and `active` Route served by this node and sends a web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent`
-    B->>A: Deliver web proxy converge
-    A->>H: Stage, validate, swap, reload<br/>full node Route set
+    %%> - loads every `pending` and `active` Route on the serving node and dispatches web proxy converge (`route.caddy_converge`) over NATS to `orbit-agent`
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once
+    %%> Next:
+    %%> - follow the Operation with `operation:show`
+    A->>N: Stage, validate, swap, reload<br/>full node Route set
     %%> What it does:
     %%> - acquires the node converge lock, renders one site file per Route, validates the full staged configuration, atomically swaps changed files, and reloads the web proxy
     alt web proxy converge succeeds
-      H-->>A: Web proxy reloaded
-      A-->>B: ActionResult reply<br/>status: ok
-      B-->>G: Deliver ActionResult
-      Note over G: Mark Route active and finish<br/>status: succeeded
+      N-->>A: Web proxy reloaded
+      A-->>GW: ActionResult reply<br/>sites · changed · removed · reloaded
+      Note over GW: Mark Route active<br/>status: succeeded
       %%> Result:
       %%> - marks the Route `active` in SQLite and marks `route.create` as `succeeded`
-    else converge fails or times out
-      H--xA: Validation or reload failed
-      A--xB: ActionResult error or timeout
-      B--xG: Deliver failure
-      Note over G: Mark Route failed and finish<br/>status: failed
+    else a step fails
+      N--xA: Validation or reload failed
+      A--xGW: ActionResult error or timeout
+      Note over GW: Mark Route failed<br/>status: failed
       %%> Result:
-      %%> - marks the Route `failed` in SQLite and marks `route.create` as `failed` with the error message; live sites remain intact on validation failure
+      %%> - marks the Route `failed` in SQLite and marks `route.create` as `failed`; validation failure leaves live sites untouched
     end
-    loop until finished
-      C->>G: GET /api/v1/operations/{id}
-      %%> What it does:
-      %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
     end
   end

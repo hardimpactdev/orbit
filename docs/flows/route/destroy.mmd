@@ -1,68 +1,64 @@
 sequenceDiagram
+  %% command: route:destroy
   %% kind: route.destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane B icon=workflow pill=bus tone=green
-  %% lane A icon=server pill=executes tone=amber
-  %% lane H icon=server pill=host tone=purple
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
+  participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant H as Serving node<br/>web proxy
-  C->>G: route:destroy<br/>DELETE /api/v1/routes/{route}
+  participant N as Serving node<br/>web proxy
+  C->>GW: route:destroy<br/>DELETE /api/v1/routes/{route}
   %%> Request:
   %%> - `DELETE /api/v1/routes/{route}` with optional `force` boolean (default `false`)
-  %%> - MCP: `tools/call` with `route-destroy`
-  Note over G: Validate and check guards<br/>auth · primary Route · hold · node
-  %%> Guards:
-  %%> - checks bearer authentication (`401 unauthorized`), body validation (`422 validation_failed`), and that the Route exists (`404 not_found`)
-  %%> - confirms the Route is not already being removed or held (`409 route.publication_held`) and is not the primary Route of an active Instance (`409 route.target_conflict`)
-  %%> - checks the serving node is online (`409 route.executor_unavailable` when offline and `force` is `false`)
+  %%> - MCP: `tools/call route-destroy`
+  Note over GW: Guard, check hold and node<br/>Route: removing
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`), valid JSON body (`422 validation_failed`), and Route exists (`404 not_found`)
+  %%> - Route is not already being removed or held (`409 route.publication_held`) and is not the primary Route of an active Instance (`409 route.target_conflict`)
+  %%> - serving node is online (`409 route.executor_unavailable` when offline and `force` is `false`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
-    Note over G: Mark removing and start<br/>route.destroy · status: running
+    Note over GW: Mark removing, start Operation<br/>route.destroy · status: running
     %%> What it does:
-    %%> - marks the Route `removing` in SQLite and starts a `route.destroy` Operation as `running`
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
+    %%> - sets the Route status to `removing` in SQLite and starts a `route.destroy` Operation as `running`
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once
     alt serving node online
-      G->>B: Request web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
+      GW->>A: Send web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
       %%> What it does:
-      %%> - sends a web proxy converge (`route.caddy_converge`) action omitting `removing` Routes so the domain is withdrawn
-      B->>A: Deliver web proxy converge
-      A->>H: Validate, remove site, reload<br/>withdraw domain
+      %%> - dispatches web proxy converge (`route.caddy_converge`) omitting `removing` Routes so the domain is withdrawn
+      A->>N: Validate, remove site, reload<br/>withdraw domain
       %%> What it does:
       %%> - validates the remaining Route set, removes this Route's site file, and reloads the web proxy
-      alt web proxy converge succeeds
-        H-->>A: Domain withdrawn
-        A-->>B: ActionResult reply<br/>status: ok
-        B-->>G: Deliver ActionResult
-        Note over G: Delete Route and finish<br/>status: succeeded
+      alt every step succeeds
+        N-->>A: Domain withdrawn
+        A-->>GW: ActionResult reply<br/>status: ok
+        Note over GW: Delete the Route record<br/>status: succeeded
         %%> Result:
         %%> - deletes the Route record from SQLite and marks `route.destroy` as `succeeded`
-      else converge fails or times out
-        H--xA: Converge failed
-        A--xB: ActionResult error or timeout
-        B--xG: Deliver failure
-        Note over G: Restore previous status<br/>status: failed
+      else a step fails
+        N--xA: Converge failed
+        A--xGW: ActionResult error or timeout
+        Note over GW: Record the failure<br/>restore previous Route status
         %%> Result:
-        %%> - restores the Route's previous status in SQLite and marks `route.destroy` as `failed` with the error message
+        %%> - restores the Route's previous status in SQLite and marks `route.destroy` as `failed`
+        %%> Retry:
+        %%> - run `route:destroy` again after fixing the cause
       end
     else force is true and node offline
-      Note over G: Delete Route without contact<br/>status: succeeded
+      Note over GW: Delete Route without contact<br/>status: succeeded
       %%> What it does:
-      %%> - skips node contact, deletes the Route record immediately, and marks `route.destroy` as `succeeded`; the node drops the site on its next web proxy converge
+      %%> - skips node contact and deletes the Route record immediately; the node drops the site on its next web proxy converge
     end
-    loop until finished
-      C->>G: GET /api/v1/operations/{id}
-      %%> What it does:
-      %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
     end
   end

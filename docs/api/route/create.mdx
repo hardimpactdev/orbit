@@ -29,11 +29,22 @@ description: "Create a Route and publish it through the node's web proxy."
 
 <div className="flow-at" data-chart="route/create"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp, Ansible, CSR signing (`operation:direct:certificate-sign`), LAN firewall rules, TLS probing, and the private DNS lane with a single web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent`.
+- Refuses concurrent Route changes on a held node (`409 route.publication_held`) instead of queueing waiting Operations, and added the admission refusal branch (`401`, `404`, `409`, `422`).
+</Accordion>
+
 ### route.caddy_converge
 
 Every mutating Route Operation (`route.create`, `route.destroy`, `route.target_set`) runs web proxy converge (`route.caddy_converge`) on the serving node so the live web proxy always matches full Gateway state.
 
 <div className="flow-at" data-chart="route/caddy-converge"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced Swamp, `cfgmgmt`, and ssh steps with an `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
+- Stages one site file per Route alongside non-route site files, atomically swaps changed files, removes stale Route files, and reloads the web proxy only when files changed or were removed (matching `orbit-agent`).
+</Accordion>
 
 ## Error codes
 
