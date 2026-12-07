@@ -2,6 +2,10 @@
 
 Rules for every slice orchestrator and every agent it starts. AGENTS.md applies first, above all its section "Build on what already exists: this is a migration".
 
+## One phase at a time
+
+Nick, 2026-12-07: slow down and finish one phase at a time. The current phase is **slice 1**, then **slice 2**, in panel order. Only the current phase's orchestrator starts agents. Every other orchestrator keeps its plan and its `wip/<task>` branches and starts nothing until the main orchestrator opens its phase. A phase is done when its done-when holds, every family in it has a clean review and its proofs pass.
+
 ## The plan is the panel
 
 - The plan lives in hardimpactdev/orbit-omega-panel (local checkout `~/apps/orbit-omega-panel` on Nick's Mac). Your slice is `data/slice-<n>.json` or `data/ext-<name>.json`. Its `workstreams` (with `needs`), `families`, `done` and `decisions` are what you build.
