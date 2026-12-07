@@ -7,7 +7,7 @@
 
 ## Build on what already exists: this is a migration
 
-This repo is a migration of Orbit, not a new design. Before writing anything, take the existing work as context and port it. Write new code only where nothing exists, and say why in your hand-back.
+This repo is a migration of Orbit, not a new design. Before writing anything, take the existing work as context and port it. Write new code only where nothing exists, or where you read the existing solution and deliberately chose a better way. In both cases, say why in your hand-back and name the old source you considered.
 
 Sources, in this order (read only; never edit, commit or push there). Clone hardimpactdev/orbit read-only (for example to /tmp/orbit-old) and fetch the branch:
 
