@@ -1962,7 +1962,7 @@
                               "minLength": 1,
                               "maxLength": 32,
                               "pattern": "^[A-Z][A-Z0-9_]*$",
-                              "description": "Optional `.env` variable prefix (defaults to `DB` for SQL or `REDIS` for Valkey)."
+                              "description": "Optional `.env` variable prefix (defaults to `DB`)."
                             }
                           }
                         }

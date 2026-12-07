@@ -5,7 +5,8 @@ sequenceDiagram
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
   %% deviation: single whole-action instance.create order over NATS JetStream (orders, progress, receipts) replaces Swamp, Ansible, and ssh steps
   %% deviation: covers both default (image + seed) and copied Instances (seed clone) in one chart; Route publication and withdrawal use route.caddy_converge
-  %% deviation: admission returns 422 for unknown Project or node and 409 for eligibility conflicts
+  %% deviation: accepts optional databases array (slug strings defaulting to prefix DB, or {slug, prefix}) attached inside the resumable instance.create Operation via instance.connection_environment with per-prefix operation_steps checkpoints
+  %% deviation: admission returns 422 for unknown Project or node, 404 for missing database/server in databases, and 409 for eligibility conflicts
   %% not built yet: hostname files before first start
   %% not built yet: Phpactor index build before taking the default seed
   %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
@@ -23,13 +24,14 @@ sequenceDiagram
   C->>G: Create an Instance<br/>POST /api/v1/instances
   %%> Request:
   %%> - `POST /api/v1/instances` with a bearer token and optional `Idempotency-Key` header
-  %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, `domain`, and `seed_archive` (default only)
-  Note over G: Validate, reserve Instance and Route<br/>bearer token · guards · .env
+  %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, `domain`, `seed_archive` (default only), and `databases` (up to 16 active database slugs defaulting to prefix `DB`, or `{slug, prefix}` objects)
+  Note over G: Validate, reserve Instance and Route<br/>bearer token · guards · databases · .env
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused, duplicate `databases` prefixes refused)
   %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`) and private IPv4 `host` (`422`), free Conn Server port (`409 conn.port_unavailable`); retrying an existing Instance with the same placement replays or retries it, while differing placement returns `409 instance.placement_conflict` and a destroying Instance returns `409 instance.removal_conflict`
   %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`) with no running deploy
   %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`), an unused Route domain (`409 route.domain_conflict`), and no running Route publication on the node (`409 route.publication_held`)
+  %%> - each entry in `databases` exists with its server (`404 not_found`), is `active` (`409 operation.target_busy`), and has a reachable private or bridge address from the Instance's node (`422 database.network_unavailable`)
   alt valid request
     G->>D: Save Instance, optional Route, and Operation<br/>status: creating · instance.create
     %%> What it does:
@@ -66,10 +68,25 @@ sequenceDiagram
     %%> - records the result in the agent's results journal, publishes the receipt, then acknowledges the order
     N-->>G: Deliver receipt
     alt order succeeds
-      G->>D: Save container, Processes, and seed<br/>address · branch · starting_commit · seed
+      G->>D: Save container, Processes, seed, and checkpoint<br/>address · branch · starting_commit · create.container
+      %%> What it does:
+      %%> - saves container metadata, Processes, Conn environment ID, and seed, and records `create.container` in `operation_steps` (without secrets) so a resume skips completed container setup
+      opt databases requested
+        loop each database in databases (skip if checkpointed)
+          G->>N: Attach database<br/>instance.connection_environment · attach-db-&lt;prefix&gt;
+          %%> What it does:
+          %%> - publishes sealed `<op>.instance.connection-environment.attach-db-<prefix>` with `<PREFIX>_*` keys and the Instance's full network ACL set
+          N->>A: Open ACL, write .env, reload units
+          A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+          N-->>G: Deliver receipt
+          G->>D: Record attachment and step checkpoint<br/>database_connection_targets · create.attach.&lt;prefix&gt;
+          %%> What it does:
+          %%> - stores the attachment and encrypted keys in SQLite and checkpoints `create.attach.<prefix>` in `operation_steps` (without secrets) so a Gateway stop mid-attach resumes from the next pending attachment
+        end
+      end
       G->>N: Install Project schedules<br/>schedule.install_instance_definitions · timers disabled
       %%> What it does:
-      %%> - records one Schedule per Project schedule that names `development` (timers disabled) and sends `schedule.install_instance_definitions` (`<op>.schedule.install-instance-definitions.0`; also when empty, removing any inherited seed Schedules)
+      %%> - records one Schedule per Project schedule that names `development` (timers disabled), sends `schedule.install_instance_definitions` (`<op>.schedule.install-instance-definitions.0`; also when empty, removing any inherited seed Schedules), and checkpoints `create.schedules` in `operation_steps`
       N->>A: Install Schedule timers
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
       N-->>G: Deliver receipt
@@ -82,8 +99,8 @@ sequenceDiagram
       end
       G->>D: Mark active and succeed<br/>status: active · Operation succeeded
       %%> Result:
-      %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings
-    else order or Route publication fails
+      %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings (including `databases`, `schedules`, and `route`)
+    else order, attach, schedule, or Route fails
       G->>D: Mark Instance failed<br/>status: failed
       opt Instance has a reserved Route
         G->>N: Withdraw Route<br/>route.caddy_converge
@@ -101,7 +118,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 409 · 422 · 500
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `409` eligibility or conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict` and `operation.target_busy`), `422 validation.failed` or `database.network_unavailable`, or `500 internal`
   end
