@@ -22,23 +22,24 @@ gateway-rust already sends (branch `feat/gateway-rust-migration`). **(new)** mar
 
 - HTTP/MCP caller lane, no CLI: Omega has no CLI.
 - No node-access check by WireGuard identity: Omega has bearer auth only.
-- The Gateway records each Operation's steps and sends one order per step over NATS (Orbit's ADR 0271 state machine), instead
-  of starting one Swamp run.
+- The Gateway sends one order per whole action (for example `instance.create`) over NATS JetStream, instead of starting one
+  Swamp run. The step lists on these pages are the inside of that action, run by the agent.
 - Plain Orbit names, except Omega's own Incus project and pool on Beast (`omega-instances`, a new dataset of the fast pool).
 - Production uses release containers, as Orbit does.
 
+## Decided
+
+1. **Long orders and restarts.** Decided (Nick, 2026-12-07): JetStream orders and receipts as in Orbit's ADR 0271. Each
+   whole action is one order on the node's `ORDERS` stream and one receipt on the receipts stream. The agent keeps a results
+   journal, so a resent order gets the stored answer and does not run twice. The agent sends progress acknowledgements
+   during long steps, so a running step is not resent. A Gateway restart no longer fails running work. This replaces the
+   plain request/reply with 30 s, 20 min and 30 min waits.
+2. **Primitives or whole actions.** Decided (Nick, at the start): the agent carries out whole actions such as
+   `instance.create`, as Omega's `AGENTS.md` says. Orbit's one-primitive-per-resource rule (ADR 0271, N3) is dropped as the
+   cause of Orbit's slow migration. Where a page lists small orders, they are steps inside one whole action unless the page
+   says a step must stay separate. `AGENTS.md` stays as it is.
+
 ## Open questions
-
-Across all flows:
-
-1. **Long orders and restarts.** Omega sends one NATS request and waits (30 s, or 20 to 30 minutes for instance and role
-   actions); a Gateway restart marks the Operation failed. Deploy steps and builds run longer.
-   *Recommendation:* adopt ADR 0271 now: orders on a JetStream stream per node, receipts on their own stream, the Gateway
-   advances on each receipt, and the agent journals each (Operation, step) result so a resend answers the stored result.
-2. **Primitives or whole actions.** Omega's `AGENTS.md` says the agent carries out whole actions such as `instance.create`.
-   Orbit's ADR 0271 (N3) says one primitive per resource, composed by the Gateway.
-   *Recommendation:* Orbit's rule, as these pages draw it. Reuse Orbit's primitives and add only the few marked **(new)**.
-   Update `AGENTS.md` if Nick agrees.
 
 Per flow (details on each page):
 
@@ -69,3 +70,5 @@ Per flow (details on each page):
 - The database server is made by the role and listens on `127.0.0.1`, out of reach of Instance containers.
 - No `instance:database:add` or `instance:websocket:add`.
 - No `node.role_converge`; one action per role.
+- The Gateway uses plain NATS request/reply with fixed waits, so a restart fails running work; it must move to JetStream
+  orders, receipts and an agent results journal.
