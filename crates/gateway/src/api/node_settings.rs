@@ -280,6 +280,16 @@ async fn relocate(
             ),
         ));
     }
+    if role == "ingress"
+        && !crate::db::caddy::get(&source)
+            .await?
+            .is_some_and(|a| a.status != crate::db::caddy::status::RESTORED)
+    {
+        return Err(ApiError::conflict(
+            "ingress.sites_unknown",
+            format!("Orbit does not serve node {source}'s public sites; adopt its Caddy first"),
+        ));
+    }
     let source_node = find_node(&source).await?;
     if target.platform != "linux" || source_node.platform != "linux" {
         return Err(ApiError::validation(

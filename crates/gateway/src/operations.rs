@@ -4,6 +4,7 @@
 pub mod attach;
 pub mod converge;
 pub mod firewall;
+pub mod ingress_watch;
 pub mod instances;
 pub mod production;
 pub mod progress;
@@ -68,7 +69,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::TOOL_INSTALL
         | action::TOOL_UPDATE
         | action::TOOL_REMOVE
-        | action::TOOL_APT_REPOSITORY_ADD => ROLE_ACTION_TIMEOUT,
+        | action::TOOL_APT_REPOSITORY_ADD
+        | action::CADDY_ADOPT
+        | action::CADDY_ADOPT_RESTORE => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY => DEPLOY_ACTION_TIMEOUT,
         action::INSTANCE_CREATE
         | action::INSTANCE_DESTROY
