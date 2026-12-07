@@ -230,14 +230,22 @@ fn place(ctx: &Context, input: CreateInput, flavor: Flavor) -> Result<Placed, St
 
 /// A bare program name resolves to the runtime folder's PHP build or programs, which every
 /// Instance container mounts at the same path; any other name stays for systemd's search path.
-fn resolve(ctx: &Context, mut command: Vec<String>, flavor: Flavor) -> Vec<String> {
+fn resolve(ctx: &Context, command: Vec<String>, flavor: Flavor) -> Vec<String> {
+    let s = &ctx.roles;
+    resolve_in(
+        command,
+        &instances::php_bin(s, flavor),
+        &format!("{}/current/bin", runtime::root(s, flavor)),
+    )
+}
+
+fn resolve_in(mut command: Vec<String>, php_bin: &str, runtime_bin: &str) -> Vec<String> {
     if let Some(first) = command.first_mut()
         && !first.contains('/')
     {
-        let s = &ctx.roles;
         let candidates = [
-            format!("{}/{first}", instances::php_bin(s, flavor)),
-            format!("{}/current/bin/{first}", runtime::root(s, flavor)),
+            format!("{php_bin}/{first}"),
+            format!("{runtime_bin}/{first}"),
         ];
         if let Some(found) = candidates.into_iter().find(|c| Path::new(c).exists()) {
             *first = found;
@@ -1135,6 +1143,45 @@ mod tests {
         .unwrap();
         let out = logs(&mut s.node, &read(10)).unwrap();
         assert_eq!(out["output"], "");
+    }
+
+    #[test]
+    fn resolves_vp_and_node_from_the_runtime_current_bin() {
+        let root = std::env::temp_dir().join(format!("orbit-resolve-{}", uuid::Uuid::new_v4()));
+        let php_bin = root.join("current/php/8.5/bin");
+        let rt_bin = root.join("current/bin");
+        fs::create_dir_all(&php_bin).unwrap();
+        fs::create_dir_all(&rt_bin).unwrap();
+        fs::write(php_bin.join("php"), "").unwrap();
+        fs::write(rt_bin.join("node"), "").unwrap();
+        fs::write(rt_bin.join("vp"), "").unwrap();
+
+        let php = php_bin.to_str().unwrap();
+        let bin = rt_bin.to_str().unwrap();
+        assert_eq!(
+            resolve_in(
+                vec![
+                    "vp".into(),
+                    "dev".into(),
+                    "--host=0.0.0.0".into(),
+                    "--port=5173".into(),
+                    "--strictPort".into(),
+                    "--base=/__orbit/vite/".into(),
+                ],
+                php,
+                bin
+            )[0],
+            format!("{bin}/vp")
+        );
+        assert_eq!(
+            resolve_in(vec!["node".into(), "server.js".into()], php, bin)[0],
+            format!("{bin}/node")
+        );
+        assert_eq!(
+            resolve_in(vec!["php".into(), "artisan".into()], php, bin)[0],
+            format!("{php}/php")
+        );
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

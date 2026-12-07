@@ -1,7 +1,8 @@
 set -eu
-# Runs as root in the image build container, as Orbit's InstanceImage prepare: packages, the accounts, the workspace and the
-# container environment. `www-data` (33) runs FrankenPHP and the Processes; `agent` (2750) owns the workspace and runs the
-# setup steps, with passwordless sudo. instance-image.sh has read the package index through the proxy.
+# Runs as root in the image build container, as Orbit's InstanceImage prepare: packages, the accounts, the workspace, the
+# writable Vite+ home, apt's egress proxy and the container environment. `www-data` (33) runs FrankenPHP and the
+# Processes; `agent` (2750) owns the workspace and runs the setup steps, with passwordless sudo. instance-image.sh has
+# read the package index through the proxy.
 export DEBIAN_FRONTEND=noninteractive
 apt-get install --yes -q --no-install-recommends ca-certificates acl git nftables sudo bind9-dnsutils gcc libc6-dev binutils
 mkdir -p /etc/cloud
@@ -18,13 +19,20 @@ find /etc/sudoers.d -mindepth 1 ! -name README -delete
 printf 'agent ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/{{prefix}}-agent
 chmod 0440 /etc/sudoers.d/{{prefix}}-agent
 install -d -o root -g root -m 0755 /etc/{{prefix}}
+install -d -o root -g root -m 0755 /var/lib/{{prefix}}
 install -d -o agent -g www-data -m 2770 {{workspace}}
 setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- {{workspace}}
-echo 'proc /proc proc defaults,hidepid=invisible 0 0' >> /etc/fstab
+install -d -o agent -g www-data -m 2770 {{vp_home}}
+setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- {{vp_home}}
+install -d -o agent -g www-data -m 2770 {{vp_home}}/cache
+for part in bin js_runtime node_modules recipe config.json; do
+    ln -s {{shared_vp_home}}/$part {{vp_home}}/$part
+done
+{{apt_proxy}}echo 'proc /proc proc defaults,hidepid=invisible 0 0' >> /etc/fstab
 printf '# Managed by Orbit.\nuser.max_user_namespaces = 0\n' > /etc/sysctl.d/90-{{prefix}}-no-userns.conf
 mkdir -p /etc/systemd/system.conf.d
-printf '# Managed by Orbit.\n[Manager]\nDefaultEnvironment=PATH={{path}}\n' > /etc/systemd/system.conf.d/90-{{prefix}}-runtime.conf
-printf '# Managed by Orbit.\nexport PATH={{shell_path}}:$PATH\n' > /etc/profile.d/90-{{prefix}}-runtime.sh
+printf '# Managed by Orbit.\n[Manager]\nDefaultEnvironment={{systemd_environment}}\n' > /etc/systemd/system.conf.d/90-{{prefix}}-runtime.conf
+printf '# Managed by Orbit.\nexport {{shell_environment}}\n' > /etc/profile.d/90-{{prefix}}-runtime.sh
 apt-get clean
 find /var/lib/apt/lists -mindepth 1 -delete
 truncate --size 0 /etc/machine-id

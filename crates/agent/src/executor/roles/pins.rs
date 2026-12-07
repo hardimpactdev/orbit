@@ -1,8 +1,9 @@
 //! Pinned versions, copied from Orbit so both run the same software.
 //!
 //! - Caddy: `apps/gateway/app/Infrastructure/Nodes/AgentCaddyPackage.php` (`RELEASE`, `AMD64_SHA256`).
-//! - Static PHP with FrankenPHP and Composer: `instances.php` and `instances.runtime.composer` in
-//!   `apps/gateway/resources/machine-software/core.yaml`.
+//! - Static PHP with FrankenPHP, Composer, Node and Vite+: `instances.php`, `instances.runtime.{composer,node,vite-plus}`
+//!   and `tools.{node,vp,vp-cli}` in `apps/gateway/resources/machine-software/core.yaml`, with
+//!   `vite-plus-package-lock.json` (`node/runtime/vite-plus-package-lock.json`).
 //! - PostgreSQL: `DatabaseDriver::Pgsql => '18'` in `StoreDatabaseServerRequest.php`.
 //! - Reverb: `websocket.repository` and `websocket.ref` in `apps/gateway/config/orbit.php`.
 //! - Conn Server: the newest `linux_x64` release in `apps/gateway/resources/machine-software/conn-server-releases.yaml`.
@@ -33,6 +34,23 @@ pub const COMPOSER: Artifact = Artifact {
     url: "https://getcomposer.org/download/2.9.5/composer.phar",
     sha256: "c86ce603fe836bf0861a38c93ac566c8f1e69ac44b2445d9b7a6a17ea2e9972a",
 };
+
+/// Node.js 24.22.1 (`tools.node` and `instances.runtime.node` in Orbit's `core.yaml`).
+pub const NODE_VERSION: &str = "24.22.1";
+pub const NODE: Artifact = Artifact {
+    url: "https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz",
+    sha256: "6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6",
+};
+
+/// Vite+ 1.4.0 (`tools.vp-cli`, `tools.vp` and `instances.runtime.vite-plus` in Orbit's `core.yaml`).
+pub const VITE_PLUS_VERSION: &str = "1.4.0";
+pub const VP_CLI: Artifact = Artifact {
+    url: "https://github.com/voidzero-dev/vite-plus/releases/download/v1.4.0/vp-x86_64-unknown-linux-gnu.tar.gz",
+    sha256: "992558abc9621384434a22d80e06e117615680f14a3e17a58eb287fd30a07694",
+};
+/// SHA-256 of `node/runtime/vite-plus-package-lock.json` (`tools.vp.lock_sha256` in Orbit's `core.yaml`).
+pub const VITE_PLUS_LOCK_SHA256: &str =
+    "e7f3f6faaf20a62d2860fe195d3a6fac894f53038b1d096fb45824b0656a054a";
 
 /// PostgreSQL 18 (`postgres:18`), pinned to its multi-platform index digest.
 pub const POSTGRES_IMAGE: &str =

@@ -106,22 +106,83 @@ fn incus_deb(s: &Settings, name: &str) -> String {
     format!("{}/debs/{name}_{}.deb", s.cache(), pins::INCUS_VERSION)
 }
 
+/// The writable Vite+ home inside every Instance container (Orbit's `/var/lib/orbit/vite-plus-home`).
+/// Links `bin`, `js_runtime`, `node_modules`, `recipe` and `config.json` to the read-only shared
+/// runtime folder's `current/vite-plus-home`, keeping `cache` writable by `agent` and `www-data`.
+pub fn vp_home(s: &Settings) -> String {
+    format!("{}/vite-plus-home", s.lib())
+}
+
+/// The apt configuration drop-in that points apt in Instance containers at the egress proxy, so
+/// `sudo apt-get` works even though `sudo` resets proxy environment variables (Orbit's
+/// `/etc/apt/apt.conf.d/90orbit-egress`).
+pub fn apt_egress_conf(s: &Settings) -> String {
+    format!("/etc/apt/apt.conf.d/90{}-egress", s.prefix)
+}
+
+/// The container's egress proxy when it is a plain HTTP relay (`http://<host>:<port>`).
+fn container_proxy(proxy: Option<&str>) -> Option<&str> {
+    proxy.filter(|p| orbit_host::plain_proxy(p))
+}
+
+/// The environment every process in a container gets besides its `PATH`: Vite+'s home and, when
+/// the node sets an egress proxy, lower/upper-case proxy variables and `NODE_USE_ENV_PROXY=1`
+/// (Orbit's `InstanceImage::environment` and `InstanceEgress::environment`).
+fn environment(vp_home: &str, proxy: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut vars = vec![
+        ("VP_HOME", vp_home.to_owned()),
+        ("VP_NO_UPDATE_CHECK", "1".to_owned()),
+    ];
+    if let Some(proxy) = container_proxy(proxy) {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY"] {
+            vars.push((key, proxy.to_owned()));
+        }
+        vars.push(("NO_PROXY", "localhost,127.0.0.1".to_owned()));
+        for key in ["http_proxy", "https_proxy"] {
+            vars.push((key, proxy.to_owned()));
+        }
+        vars.push(("no_proxy", "localhost,127.0.0.1".to_owned()));
+        vars.push(("NODE_USE_ENV_PROXY", "1".to_owned()));
+    }
+    vars
+}
+
+fn assignments(path: &str, env: &[(&str, String)]) -> String {
+    let mut parts = Vec::with_capacity(env.len() + 1);
+    parts.push(format!("PATH={path}"));
+    for (key, value) in env {
+        parts.push(format!("{key}={value}"));
+    }
+    parts.join(" ")
+}
+
 /// The image's prepare script, with the node's names filled in.
 pub fn prepare(s: &Settings, flavor: Flavor) -> String {
+    let vp_home = vp_home(s);
+    let shared_vp_home = format!("{}/current/vite-plus-home", runtime::root(s, flavor));
+    let env = environment(&vp_home, s.instance_proxy.as_deref());
+    let shell_path = format!(
+        "{}:{}/current/bin:$PATH",
+        php_bin(s, flavor),
+        runtime::root(s, flavor)
+    );
+    let apt_proxy = match container_proxy(s.instance_proxy.as_deref()) {
+        Some(proxy) => format!(
+            "printf '// Managed by Orbit.\\nAcquire::http::Proxy \"%s\";\\nAcquire::https::Proxy \"%s\";\\n' '{proxy}' '{proxy}' > {conf}\nchmod 0644 {conf}\n",
+            conf = apt_egress_conf(s),
+        ),
+        None => String::new(),
+    };
     render(
         PREPARE,
         &[
             ("prefix", &s.prefix),
             ("workspace", WORKSPACE),
-            ("path", &path(s, flavor)),
-            (
-                "shell_path",
-                &format!(
-                    "{}:{}/current/bin",
-                    php_bin(s, flavor),
-                    runtime::root(s, flavor)
-                ),
-            ),
+            ("vp_home", &vp_home),
+            ("shared_vp_home", &shared_vp_home),
+            ("apt_proxy", &apt_proxy),
+            ("systemd_environment", &assignments(&path(s, flavor), &env)),
+            ("shell_environment", &assignments(&shell_path, &env)),
         ],
     )
 }
@@ -145,6 +206,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
             nested_source: nested_pool_source(s, flavor),
             runtime: runtime::root(s, flavor),
             path: path(s, flavor),
+            vp_home: vp_home(s),
             proxy: s.instance_proxy.clone(),
             guard_acl: access::guard_acl(s),
             guarded_ports: access::guarded_ports(s),
@@ -207,6 +269,8 @@ pub struct Host {
     pub runtime: String,
     /// The `PATH` of every process a container session starts.
     pub path: String,
+    /// The writable Vite+ home inside every container ([`vp_home`]).
+    pub vp_home: String,
     /// The HTTP proxy containers reach the internet through.
     pub proxy: Option<String>,
     /// The guard ACL every container NIC carries ([`access`]).
@@ -254,16 +318,8 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
 /// Every session gets the runtime folder's `PATH` and, with a proxy, the proxy variables.
 pub fn profile(host: &Host, nested: bool) -> serde_json::Value {
     let mut config = BTreeMap::from([("environment.PATH".to_owned(), host.path.clone())]);
-    if let Some(proxy) = &host.proxy {
-        for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
-            config.insert(format!("environment.{key}"), proxy.clone());
-        }
-        for key in ["no_proxy", "NO_PROXY"] {
-            config.insert(
-                format!("environment.{key}"),
-                "localhost,127.0.0.1".to_owned(),
-            );
-        }
+    for (key, value) in environment(&host.vp_home, host.proxy.as_deref()) {
+        config.insert(format!("environment.{key}"), value);
     }
     json!({
         "project": host.project, "name": "default", "state": "present", "timeout_ms": 60_000,
@@ -535,6 +591,52 @@ mod tests {
         );
         assert!(p.contains("install -d -o agent -g www-data -m 2770 /srv/workspace"));
         assert!(p.contains("/etc/sudoers.d/orbit-omega-agent"));
+        assert!(p.contains("VP_HOME=/var/lib/orbit-omega/vite-plus-home VP_NO_UPDATE_CHECK=1"));
+        assert!(p.contains(
+            "ln -s /opt/orbit-omega-runtime/current/vite-plus-home/$part /var/lib/orbit-omega/vite-plus-home/$part"
+        ));
+        assert!(!p.contains("/etc/apt/apt.conf.d/90orbit-omega-egress"));
+    }
+
+    #[test]
+    fn image_prepare_writes_apt_egress_proxy_config_when_proxied() {
+        let mut s = settings("orbit");
+        s.instance_proxy = Some("http://10.253.0.1:3128".into());
+        let p = prepare(&s, Flavor::Development);
+        assert!(
+            p.contains("Acquire::http::Proxy \"%s\";\\nAcquire::https::Proxy \"%s\";\\n' 'http://10.253.0.1:3128' 'http://10.253.0.1:3128' > /etc/apt/apt.conf.d/90orbit-egress"),
+            "{p}"
+        );
+        assert!(p.contains("chmod 0644 /etc/apt/apt.conf.d/90orbit-egress"));
+        assert!(p.contains("HTTP_PROXY=http://10.253.0.1:3128 HTTPS_PROXY=http://10.253.0.1:3128"));
+        assert!(p.contains("NODE_USE_ENV_PROXY=1"));
+
+        // Execute the rendered apt proxy line in a temp dir and verify apt-config parses it.
+        let dir = std::env::temp_dir().join(format!("orbit-apt-egress-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let conf = dir.join("d/90orbit-egress");
+        let snippet = p
+            .lines()
+            .find(|l| l.contains("Acquire::http::Proxy"))
+            .expect("apt proxy line")
+            .replace("/etc/apt/apt.conf.d/90orbit-egress", conf.to_str().unwrap());
+        let status = std::process::Command::new("sh")
+            .args(["-c", &snippet])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let content = std::fs::read_to_string(&conf).unwrap();
+        assert_eq!(
+            content,
+            "// Managed by Orbit.\nAcquire::http::Proxy \"http://10.253.0.1:3128\";\nAcquire::https::Proxy \"http://10.253.0.1:3128\";\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        // A non-plain proxy (credentials, path, shell chars) is ignored.
+        s.instance_proxy = Some("http://user:secret@10.253.0.1:3128".into());
+        let bad = prepare(&s, Flavor::Development);
+        assert!(!bad.contains("Acquire::http::Proxy"), "{bad}");
+        assert!(!bad.contains("secret"), "{bad}");
     }
 
     /// Runs `body` with stub `incus`, `ufw` and `systemd-detect-virt` first on `PATH`. The stubs log every call to
@@ -962,6 +1064,7 @@ esac
             nested_source: "/var/lib/orbit/instance-pool".into(),
             runtime: "/opt/orbit-runtime".into(),
             path: path(&s, Flavor::Development),
+            vp_home: vp_home(&s),
             proxy: Some("http://10.253.0.1:3128".into()),
             guard_acl: "orbit-instances".into(),
             guarded_ports: [5432, 8443].into(),
@@ -987,6 +1090,12 @@ esac
             real["config"]["environment.NO_PROXY"],
             "localhost,127.0.0.1"
         );
+        assert_eq!(
+            real["config"]["environment.VP_HOME"],
+            "/var/lib/orbit/vite-plus-home"
+        );
+        assert_eq!(real["config"]["environment.VP_NO_UPDATE_CHECK"], "1");
+        assert_eq!(real["config"]["environment.NODE_USE_ENV_PROXY"], "1");
         assert_eq!(profile(&host, true)["devices"]["runtime"]["shift"], "false");
         let plain = profile(
             &Host {
@@ -996,6 +1105,15 @@ esac
             false,
         );
         assert!(plain["config"].get("environment.http_proxy").is_none());
+        assert!(
+            plain["config"]
+                .get("environment.NODE_USE_ENV_PROXY")
+                .is_none()
+        );
+        assert_eq!(
+            plain["config"]["environment.VP_HOME"],
+            "/var/lib/orbit/vite-plus-home"
+        );
     }
 
     fn nested_host(dir: &std::path::Path) -> Host {
