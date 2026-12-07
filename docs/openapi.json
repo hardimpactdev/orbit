@@ -12282,7 +12282,8 @@
                     "running",
                     "done",
                     "skipped",
-                    "failed"
+                    "failed",
+                    "interrupted"
                   ]
                 },
                 "seconds": {
