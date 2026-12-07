@@ -1003,6 +1003,16 @@
                     "type": "string",
                     "description": "Optional registered node name for a `generic` Project. Disallowed for repository types.",
                     "example": "app-dev"
+                  },
+                  "instructions": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 32768,
+                    "description": "Optional. Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end. `null` or omitted means none.",
+                    "example": "# Shop\n\nRun `composer check` before you push.\n"
                   }
                 }
               }
@@ -1159,6 +1169,15 @@
                   "root": {
                     "type": "string",
                     "maxLength": 255
+                  },
+                  "instructions": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 32768,
+                    "description": "Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end. `null` clears them."
                   }
                 }
               }
@@ -9209,6 +9228,7 @@
           "default_branch",
           "root",
           "node",
+          "instructions",
           "created_at",
           "updated_at"
         ],
@@ -9273,6 +9293,13 @@
             "type": "string",
             "format": "date-time",
             "description": "UTC timestamp when the Project was last updated."
+          },
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end, or null when the Project has none."
           }
         }
       },

@@ -8,11 +8,12 @@ description: "Update one or more fields on a Project."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields and `null` values are rejected with `422`.
+- **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields and `null` values are rejected with `422`, except `instructions: null`, which clears the instructions.
 - **Rules**:
-  - Send at least one updatable field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, or `root`). An empty body returns `422` (`project.update_required`).
+  - Send at least one updatable field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, or `instructions`). An empty body returns `422` (`project.update_required`).
   - A Project cannot switch `type` between `generic` and a repository type.
-  - A `generic` Project accepts only `name`, `code`, and `type: "generic"`; sending `slug`, `repository_url`, `source_access`, `default_branch`, or `root` fails validation.
+  - `instructions` takes the rules of [`project:create`](/api/project/create); an omitted member keeps them, and `null` clears them. Every type takes it, alongside any other field.
+  - A `generic` Project accepts only `name`, `code`, `instructions`, and `type: "generic"`; sending `slug`, `repository_url`, `source_access`, `default_branch`, or `root` fails validation.
   - On repository Projects, `code` cannot be updated in the same request as source fields (`type`, `slug`, `repository_url`, `source_access`, `default_branch`, or `root`); doing so returns `422` (`project.code_update_separate`). Updating `code` alongside `name` alone is allowed.
   - Changing `type` away from a package type (`laravel-package` or `node-package`) while the stored `root` is `.` requires sending a valid web `root` in the same request.
   - Setting `source_access` to `gh_cli` requires the resulting `repository_url` to be a `github.com` URL.
@@ -39,5 +40,5 @@ description: "Update one or more fields on a Project."
 | `409` | `project.repository_identity_conflict` | Another Project already owns the requested repository. |
 | `422` | `project.update_required` | Request body contained no updatable fields. |
 | `422` | `project.code_update_separate` | `code` was combined with source fields in one request. |
-| `422` | `validation_failed` | A field is invalid, `null`, unknown, or disallowed for the Project type. |
+| `422` | `validation_failed` | A field is invalid, `null` (other than `instructions`), unknown, or disallowed for the Project type. |
 | `500` | `internal` | Internal database error. |

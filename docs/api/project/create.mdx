@@ -14,6 +14,7 @@ description: "Create a Project record in the Gateway."
   - `type`: required, one of `monorepo`, `laravel-app`, `symfony-app`, `laravel-package`, `node-package`, or `generic`.
   - `name`: optional, 1 to 255 characters. Defaults to `slug`.
   - `code`: optional, exactly three uppercase ASCII letters. When omitted, Orbit derives a unique code from `slug` (first three ASCII letters padded with `X`, falling back to the first free code from `AAA` to `ZZZ`).
+  - `instructions`: optional Markdown guidance for the agents that work on the Project, 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end. `null` or omitted means none. Every type takes it.
   - **Repository types** (all types except `generic`):
     - `repository_url`: required HTTPS or SSH Git origin (`https://host/path` without credentials, `ssh://[user@]host/path` without a password, or `git@host:path`), at most 2048 characters, with no whitespace, control characters, `?`, or `#`.
     - `root`: required normalized relative path, at most 255 characters, with no `.` or `..` segments. `.` is allowed only for `laravel-package` and `node-package`.
@@ -23,7 +24,7 @@ description: "Create a Project record in the Gateway."
   - **`generic` Projects**:
     - `node`: optional name of an existing registered node (at most one generic Project per node).
     - `repository_url`, `source_access`, `default_branch`, and `root` are not allowed.
-- **Idempotent retries**: Repeating `POST /api/v1/projects` with the same `slug` and matching creation fields returns HTTP `200 OK` with the existing Project. An omitted `code` matches the stored code, and an omitted `default_branch` matches whatever is stored. Sending different fields for an existing `slug` returns `409` (`project.identity_conflict`).
+- **Idempotent retries**: Repeating `POST /api/v1/projects` with the same `slug` and matching creation fields returns HTTP `200 OK` with the existing Project. An omitted `code` matches the stored code, and an omitted `default_branch` or `instructions` matches whatever is stored. Sending different fields for an existing `slug` returns `409` (`project.identity_conflict`).
 
 ## Flow
 

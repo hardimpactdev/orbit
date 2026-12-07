@@ -9,6 +9,7 @@ description: "Show one Project by slug."
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads the Project record from the Gateway database by `slug`. Makes no node contact and starts no Operation.
+- **Instructions**: `instructions` holds the Project's Markdown guidance for its agents, or `null` when it has none.
 
 ## Flow
 
