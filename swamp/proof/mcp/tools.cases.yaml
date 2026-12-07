@@ -60,6 +60,24 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: tools-call-extension-list
+    batch: fresh-fleet
+    read_only: true
+    covers: [main, tools-call]
+    summary: tools/call extension-list answers a valid JSON-RPC result carrying the Gateway's extension switches.
+    act:
+      - mcp:
+          tool: extension-list
+          arguments: {}
+          is_error: false
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: tools-call-gateway-status
     batch: fresh-fleet
     read_only: true

@@ -85,7 +85,7 @@ cases:
             - {path: state, equals: present}
             - {path: has.PROOF_SLICE4_KEY, equals: true}
       - sqlite_facts:
-          query: "SELECT * FROM instance_environment_values"
+          query: "SELECT * FROM instance_environment"
           lacks_substring: ["proof-secret-val-938471"]
           expect:
             - {path: count, gte: 1}
