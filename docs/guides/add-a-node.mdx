@@ -11,12 +11,14 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 - An **Ubuntu 26.04 (`resolute`)** machine reachable over key-only SSH as `root` (or as an existing `login_user`), using a key in the Gateway's key folder (`"gateway"` by default). Orbit checks `/etc/os-release` for Ubuntu 26.04 (`resolute`) before changing anything on the host.
 - The machine's SSH host key fingerprint (`SHA256:<base64>`, as `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it).
 - If `login_user` (`orbit` by default) already exists on the machine, it must not have `uid 0`, its home must not be `/`, and its SSH and sudoers paths must be real files and directories—Orbit writes no file through a symlink.
-- Optional `instance_proxy` (`http://<host>:<port>`) on [`node:add`](/api/node/add) if Instance containers need an egress proxy.
+- **Storage for `app-dev` on a real (non-nested) node**: either an existing ZFS parent dataset on the machine (passed in `settings.zfs_parent_dataset`, such as `"fast"`, so Orbit creates the child dataset `fast/orbit-instances`; bare root zpools are refused) or an existing ZFS Incus storage pool already created on a child dataset (`incus storage create orbit-instances zfs source=<zpool>/orbit-instances`). Without one, applying `app-dev` on a real node fails with `instance.host_unavailable`. (Nested nodes running inside a container create a btrfs pool automatically when `zfs_parent_dataset` is unset.)
+- Optional `settings` on [`node:add`](/api/node/add) to customize per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`). When `caddy_http_port` is not `80`, Caddy trusts loopback forwarding headers and serves private Routes on loopback HTTP so another web proxy on the same node can terminate TLS and forward to it.
+- Optional `instance_proxy` (`http://<host>:<port>`) on [`node:add`](/api/node/add) if the node's Squid egress proxy should forward container traffic through a parent HTTP proxy.
 - Nothing else on the machine: the bootstrap copies the Gateway's agent into `/opt/orbit-agent/current/bin/orbit-agent` when it is not there.
 
 <Steps>
   <Step title="Register and bootstrap the node with initial roles" titleSize="h2">
-    Call [`node:add`](/api/node/add) (MCP tool: `node-add`) with the node `name`, its `host`, its pinned `ssh_host_fingerprint`, and any initial `roles` you want applied.
+    Call [`node:add`](/api/node/add) (MCP tool: `node-add`) with the node `name`, its `host`, its pinned `ssh_host_fingerprint`, any initial `roles`, and any per-node role `settings` (for example `zfs_parent_dataset` on a real `app-dev` node).
 
     Available roles are `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, and `ingress`. See [Nodes and roles](/concepts/nodes-and-roles#roles) for what each role provides.
 
@@ -28,6 +30,9 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
         "name": "app-dev",
         "host": "10.0.0.2",
         "ssh_host_fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+        "settings": {
+          "zfs_parent_dataset": "fast"
+        },
         "roles": ["app-dev"]
       }'
     ```
@@ -51,6 +56,9 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
           "http_port": 80,
           "https_port": 443,
           "harden_ssh": true,
+          "settings": {
+            "zfs_parent_dataset": "fast"
+          },
           "roles": ["app-dev"]
         },
         "status": "running",
@@ -69,12 +77,12 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
   <Step title="What node.add runs on the machine" titleSize="h2">
     While `node.add` runs in the background, the Gateway performs these idempotent steps automatically:
 
-    1. **Pinned SSH bootstrap.** Connects over key-only SSH after verifying `ssh_host_fingerprint`, verifies `/etc/os-release` names **Ubuntu 26.04 (`resolute`)** before changing anything on the machine, creates or reuses `login_user` (`orbit` by default; refuses `uid 0`, home `/`, or any symlink path) with passwordless sudo and the Gateway's public key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if absent, installs the NATS nkey seed at `/etc/orbit/nats.nkey` (`root`, mode `0600`), writes `/etc/orbit/agent.env` (including `ORBIT_INSTANCE_PROXY` when `instance_proxy` is set), and starts `orbit-agent.service`.
+    1. **Pinned SSH bootstrap.** Connects over key-only SSH after verifying `ssh_host_fingerprint`, verifies `/etc/os-release` names **Ubuntu 26.04 (`resolute`)** before changing anything on the machine, creates or reuses `login_user` (`orbit` by default; refuses `uid 0`, home `/`, or any symlink path) with passwordless sudo and the Gateway's public key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if absent, installs the NATS nkey seed at `/etc/orbit/nats.nkey` (`root`, mode `0600`), writes `/etc/orbit/agent.env` (including `ORBIT_INSTANCE_PROXY` and any configured `settings`), and starts `orbit-agent.service`.
     2. **First heartbeat and seal key.** Waits for `orbit-agent` to connect with its nkey, generate its X25519 seal key, and publish its first heartbeat (up to 600 seconds by default). The first heartbeat records `version`, `last_seen`, and `seal_key`.
     3. **Sealed `node.setup`.** Sends a sealed `node.setup` order over NATS JetStream (up to **30 minutes** on a new machine). The agent re-checks Ubuntu 26.04 (`resolute`) and account/sudoers path safety (no `uid 0`, home not `/`, no symlinks), installs Orbit's base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `ufw`, `wireguard`), ensures `login_user`'s SSH access and sudoers rule, and when `harden_ssh` is `true` (default), verifies `login_user` key access and closes root SSH login (`PermitRootLogin no`) afterwards with automatic rollback checks.
-    4. **Initial roles.** Sends a sealed `role.add` order for each requested role in sorted order and marks each applied role `active`.
+    4. **Initial roles.** Sends a sealed `role.add` order (including the node's `settings` when non-empty) for each requested role in sorted order and marks each applied role `active`. Every host-mutating role verifies `/etc/os-release` first (`role.os_unsupported`); for `app-dev`, the agent prepares the ZFS child-dataset pool (or nested btrfs pool), ZFS ARC cap, per-node Incus project, guard ACL with IPv4/MAC NIC filtering, Squid egress proxy, Caddy, shared runtime, and Mailpit.
 
-    See [`node:add`](/api/node/add) for the `node.bootstrap_*` error codes (`node.bootstrap_os_unsupported`, `node.bootstrap_unsafe`, `node.bootstrap_failed`, `node.bootstrap_invalid`, `node.bootstrap_dns_refused`, `node.bootstrap_dns_recovery_failed`). After check-in, `orbit-agent` owns all ongoing node work over NATS.
+    See [`node:add`](/api/node/add) for the `node.bootstrap_*` error codes (`node.bootstrap_os_unsupported`, `node.bootstrap_unsafe`, `node.bootstrap_failed`, `node.bootstrap_invalid`, `node.bootstrap_dns_refused`, `node.bootstrap_dns_recovery_failed`) and [`node:role:add`](/api/node/role-add#role-execution-errors) for `role.os_unsupported` and `instance.host_unavailable`. After check-in, `orbit-agent` owns all ongoing node work over NATS.
   </Step>
 
   <Step title="Follow the node.add Operation" titleSize="h2">
@@ -160,6 +168,9 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
         "seal_key": "base64...",
         "platform": "linux",
         "wireguard_public_key": null,
+        "settings": {
+          "zfs_parent_dataset": "fast"
+        },
         "drift": {
           "reported_at": "2026-12-07T09:00:09Z",
           "observed_at": "2026-12-07T09:00:09Z",
@@ -193,7 +204,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
       -d '{"role": "database"}'
     ```
 
-    This returns HTTP `202 Accepted` with a `node.role_add` Operation. Poll `operation:show` until it finishes. If applying a role fails, its status becomes `failed` and you can retry by calling `node:role:add` again.
+    This returns HTTP `202 Accepted` with a `node.role_add` Operation. Poll `operation:show` until it finishes. If applying a role fails, its status becomes `failed` and you can retry by calling `node:role:add` again. You can also patch per-node role `settings` on [`node:update`](/api/node/update) (then run [`node:converge`](/api/node/converge)) or include `settings` directly in [`node:role:add`](/api/node/role-add); changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` requires removing `app-dev` first (`409 node.role_active`).
 
     To remove an `active` or `failed` role while keeping its data (such as database volumes), call [`node:role:remove`](/api/node/role-remove) (MCP tool: `node-role-remove`) with `force: true`, which returns a `node.role_remove` Operation. Without `force: true` the request is refused with `422` `validation.failed` (`details.reason: destructive_consent_required`):
 
