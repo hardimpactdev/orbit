@@ -12186,9 +12186,11 @@
       "OperationStatus": {
         "type": "string",
         "enum": [
+          "queued",
           "running",
           "succeeded",
-          "failed"
+          "failed",
+          "cancelled"
         ],
         "description": "Operation lifecycle status."
       },

@@ -21,17 +21,21 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::{db_err, instances as ops};
+use super::{db_err, instances as ops, production};
 use crate::{
     AppState,
     db::{
         self,
+        activities::{self as adb, NewActivity},
         deployments::{self as ddb, Deployment, kind, origin},
         instances::{self as idb, Instance},
         projects::{self as pdb, Project},
     },
+    release_alerts::{self, Alert, AlertKind},
     source::{self, Gate, SourceError},
 };
 
@@ -41,6 +45,99 @@ const RETRY_MINUTES: [i64; 2] = [10, 20];
 const CAPACITY_RETRY_MINUTES: i64 = 10;
 /// Failures before the deploy steps ran that block a commit.
 const ATTEMPTS: usize = 3;
+/// How long a failed `merge_check` waits before being rechecked (Orbit `docs/reference/deployments.md`).
+pub const GATE_RECHECK_MINUTES: i64 = 5;
+/// How long a commit waits before raising `instance_deploy_stalled` (Orbit `policy.ts`).
+pub const STALL_MINUTES: i64 = 30;
+
+/// Internal bookkeeping stored under `"_internal"` inside `instances.auto_deploy_state` and stripped from API views.
+pub const INTERNAL_KEY: &str = "_internal";
+
+/// Cached gate outcome for `(head, live, merge_check, blocked)`. `gate_failed` rechecks after 5 minutes;
+/// `no_green_commit` stays cached until head, live, merge_check, or blocked changes. `gate_pending` is never cached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateCache {
+    pub key: String,
+    pub result: String,
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl GateCache {
+    /// Whether this cached gate outcome still applies for `key` at `now`.
+    pub fn reusable(&self, key: &str, now: DateTime<Utc>) -> bool {
+        self.key == key && self.until.is_none_or(|until| now < until)
+    }
+}
+
+/// Tracks how long a commit has waited to deploy so a 30-minute stall alerts once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StallState {
+    sha: String,
+    since: DateTime<Utc>,
+    alerted: bool,
+}
+
+/// Deduplication marks so each release alert kind fires once per commit/pause/stall window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AlertMarks {
+    #[serde(default)]
+    instance_deploy_failed: Option<String>,
+    #[serde(default)]
+    instance_deploy_paused: Option<String>,
+    #[serde(default)]
+    instance_deploy_stalled: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct InternalState {
+    #[serde(default)]
+    gate: Option<GateCache>,
+    #[serde(default)]
+    stall: Option<StallState>,
+    #[serde(default)]
+    alerts: AlertMarks,
+}
+
+impl InternalState {
+    fn from_state(state: &Option<Value>) -> Self {
+        state
+            .as_ref()
+            .and_then(|s| s.get(INTERNAL_KEY))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// Stable cache key for a gate evaluation, matching Orbit's `JSON.stringify([head, live, blocked])` plus the gate name.
+pub fn gate_key(head: &str, live: &str, gate: &str, blocked: &BTreeSet<String>) -> String {
+    json!([head, live, gate, blocked]).to_string()
+}
+
+/// Whether a transition to `result` writes an `auto_deploy.<result>` Activity entry (Orbit `AutomaticDeployResult::isNotable`).
+pub fn is_notable(result: &str) -> bool {
+    !matches!(result, "up_to_date" | "deploying" | "gate_pending")
+}
+
+/// Whether `result` counts toward the 30-minute stalled-commit alert (Orbit `policy.ts`).
+fn counts_as_waiting(result: &str, commit: Option<&str>, holder_kind: Option<&str>) -> bool {
+    commit.is_some()
+        && matches!(
+            result,
+            "started" | "deploying" | "busy" | "backing_off" | "gate_pending" | "failed"
+        )
+        && !(result == "busy" && holder_kind == Some(production::ROLLBACK))
+}
+
+/// Returns the public view of `auto_deploy_state` without internal cache/dedup fields.
+pub fn public_state(state: &Option<Value>) -> Value {
+    let Some(mut v) = state.clone() else {
+        return Value::Null;
+    };
+    if let Value::Object(map) = &mut v {
+        map.remove(INTERNAL_KEY);
+    }
+    v
+}
 
 /// Why automatic deployment is paused: the manual run after it last resumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,32 +324,22 @@ async fn rows(instance_id: i64) -> Result<Vec<Deployment>, String> {
     Ok(rows)
 }
 
-/// The policy memory of an Instance, for `instance:show` and admission.
-pub async fn memory(i: &Instance) -> Result<History, String> {
-    Ok(history(&rows(i.id).await?, i.auto_deploy.resumed_after))
+/// Shared context for one automatic-deployment tick on an Instance.
+struct TickCtx<'a> {
+    state: &'a AppState,
+    instance: &'a Instance,
+    project: &'a Project,
+    now: DateTime<Utc>,
 }
 
-/// Reads the source facts: the head, and with a gate the candidates and their checks.
-async fn facts(
+/// Reads the gated candidates and their checks after `head` was already fetched.
+async fn gated_facts(
     api: &str,
     p: &Project,
     branch: &str,
     live: &str,
-    gate: Option<&str>,
+    gate: &str,
 ) -> Result<Facts, SourceError> {
-    let head = source::head(api, p, branch).await?;
-    let Some(gate) = gate else {
-        return Ok(Facts {
-            head,
-            candidates: None,
-        });
-    };
-    if head == live {
-        return Ok(Facts {
-            head,
-            candidates: Some(Vec::new()),
-        });
-    }
     let walked = source::commits(api, p, branch, live).await?;
     let mut candidates = Vec::with_capacity(walked.commits.len());
     for c in walked.commits {
@@ -278,8 +365,9 @@ pub async fn tick(state: &AppState) {
             return;
         }
     };
+    let now = Utc::now();
     for i in instances {
-        if let Err(err) = tick_one(state, &i).await {
+        if let Err(err) = tick_one_at(state, &i, now).await {
             tracing::warn!(instance = i.id, %err, "auto-deploy tick");
         }
     }
@@ -289,106 +377,418 @@ fn result(r: &str, commit: Option<&str>, head: Option<&str>) -> Value {
     json!({"result": r, "commit": commit, "head": head, "error_code": null, "message": null})
 }
 
-async fn store(i: &Instance, mut next: Value) -> Result<(), String> {
+/// Evaluates whether the newest finished automatic deployment after `resumed_after` failed and needs an alert.
+fn failed_deploy_alert(
+    i: &Instance,
+    p: &Project,
+    rows: &[Deployment],
+    marks: &mut AlertMarks,
+) -> Option<Alert> {
+    let last = rows.iter().rev().find(|d| {
+        d.id > i.auto_deploy.resumed_after
+            && d.origin == origin::AUTOMATIC
+            && d.status != ddb::status::RUNNING
+            && d.error_code.as_deref() != Some("deployment.paused")
+    })?;
+    if last.status != ddb::status::FAILED {
+        return None;
+    }
+    let sha = last.commit.as_deref()?;
+    if marks.instance_deploy_failed.as_deref() == Some(sha) {
+        return None;
+    }
+    marks.instance_deploy_failed = Some(sha.to_owned());
+    let guidance = if transient(last) {
+        "Automatic retries follow the deployment retry policy."
+    } else {
+        "The commit does not deploy automatically again until a new commit or a manual deployment."
+    };
+    let summary = format!(
+        "The automatic deployment {} of Instance {} failed at {}: {}. {guidance}",
+        last.id,
+        i.id,
+        last.failed_step.as_deref().unwrap_or("unknown"),
+        last.error_code.as_deref().unwrap_or("unknown"),
+    );
+    Some(Alert {
+        kind: AlertKind::Failed,
+        instance_id: i.id,
+        node: i.node.clone(),
+        repository: release_alerts::repository_name(p),
+        sha: sha.to_owned(),
+        release_id: Some(format!("deployment-{}", last.id)),
+        summary,
+    })
+}
+
+/// Evaluates whether a pause needs an `instance_deploy_paused` alert (once per pause deployment).
+fn paused_alert(
+    i: &Instance,
+    p: &Project,
+    pause: &Pause,
+    marks: &mut AlertMarks,
+) -> Option<Alert> {
+    let key = pause.deployment_id.to_string();
+    if marks.instance_deploy_paused.as_deref() == Some(&key) {
+        return None;
+    }
+    marks.instance_deploy_paused = Some(key);
+    let sha = pause.commit.as_deref()?;
+    let label = if pause.reason == "rollback" {
+        "Rollback"
+    } else {
+        "Manual deployment"
+    };
+    let summary = format!(
+        "{label} {} of Instance {} paused automatic deployment. Enable automatic deployment on Instance {} to resume.",
+        pause.deployment_id, i.id, i.id,
+    );
+    Some(Alert {
+        kind: AlertKind::Paused,
+        instance_id: i.id,
+        node: i.node.clone(),
+        repository: release_alerts::repository_name(p),
+        sha: sha.to_owned(),
+        release_id: Some(format!("deployment-{}", pause.deployment_id)),
+        summary,
+    })
+}
+
+/// Updates stall tracking and returns an `instance_deploy_stalled` alert once after 30 minutes.
+fn update_stall(
+    ctx: &TickCtx<'_>,
+    internal: &mut InternalState,
+    res_str: &str,
+    commit: Option<&str>,
+    error_code: Option<&str>,
+    holder_kind: Option<&str>,
+) -> Option<Alert> {
+    if !counts_as_waiting(res_str, commit, holder_kind) {
+        internal.stall = None;
+        return None;
+    }
+    let sha = commit?;
+    match &mut internal.stall {
+        Some(stall) if stall.sha == sha => {
+            if !stall.alerted && ctx.now - stall.since >= Duration::minutes(STALL_MINUTES) {
+                stall.alerted = true;
+                let key = format!("{}:{}", stall.sha, stall.since.to_rfc3339());
+                if internal.alerts.instance_deploy_stalled.as_deref() == Some(&key) {
+                    return None;
+                }
+                internal.alerts.instance_deploy_stalled = Some(key);
+                let short = sha.get(..12).unwrap_or(sha);
+                let err_suffix = error_code.map_or_else(String::new, |c| format!(" {c}"));
+                let summary = format!(
+                    "Commit {short} of Instance {} has waited to deploy since {}. The last tick: {res_str}{err_suffix}.",
+                    ctx.instance.id,
+                    stall.since.to_rfc3339(),
+                );
+                return Some(Alert {
+                    kind: AlertKind::Stalled,
+                    instance_id: ctx.instance.id,
+                    node: ctx.instance.node.clone(),
+                    repository: release_alerts::repository_name(ctx.project),
+                    sha: sha.to_owned(),
+                    release_id: None,
+                    summary,
+                });
+            }
+            None
+        }
+        _ => {
+            internal.stall = Some(StallState {
+                sha: sha.to_owned(),
+                since: ctx.now,
+                alerted: false,
+            });
+            None
+        }
+    }
+}
+
+async fn store_and_notify(
+    ctx: &TickCtx<'_>,
+    mut next: Value,
+    mut internal: InternalState,
+    holder_kind: Option<&str>,
+    mut alerts: Vec<Alert>,
+) -> Result<(), String> {
+    let i = ctx.instance;
+    let res_str = next["result"].as_str().unwrap_or_default().to_owned();
+    let commit = next["commit"].as_str().map(str::to_owned);
+    let error_code = next["error_code"].as_str().map(str::to_owned);
+    if let Some(stalled) = update_stall(
+        ctx,
+        &mut internal,
+        &res_str,
+        commit.as_deref(),
+        error_code.as_deref(),
+        holder_kind,
+    ) {
+        alerts.push(stalled);
+    }
+    if res_str == "gate_failed"
+        && let Some(until) = internal.gate.as_ref().and_then(|g| g.until)
+    {
+        next["gate_recheck_at"] = json!(until);
+    }
+    if let Some(stall) = &internal.stall
+        && stall.alerted
+    {
+        next["stalled_since"] = json!(stall.since);
+    }
     let prev = i.auto_deploy.state.clone().unwrap_or(Value::Null);
     let same = prev["result"] == next["result"] && prev["commit"] == next["commit"];
     next["since"] = if same && !prev["since"].is_null() {
         prev["since"].clone()
     } else {
-        json!(Utc::now())
+        json!(ctx.now)
     };
-    if prev == next {
-        return Ok(());
+    next[INTERNAL_KEY] = serde_json::to_value(&internal).expect("serializable internal state");
+    if prev != next {
+        if !same {
+            tracing::info!(
+                instance = i.id,
+                result = %next["result"],
+                commit = %next["commit"],
+                "auto-deploy result"
+            );
+        }
+        idb::set_auto_deploy_state(i.id, &next)
+            .await
+            .map_err(db_err)?;
     }
-    if !same {
-        tracing::info!(instance = i.id, result = %next["result"], commit = %next["commit"], "auto-deploy result");
+    if !same && is_notable(&res_str) {
+        record_tick_activity(i, &res_str, &next, ctx.now).await;
     }
-    idb::set_auto_deploy_state(i.id, &next)
-        .await
-        .map_err(db_err)
+    for alert in alerts {
+        release_alerts::notify(ctx.state, &alert).await;
+    }
+    Ok(())
 }
 
-async fn tick_one(state: &AppState, i: &Instance) -> Result<(), String> {
+async fn record_tick_activity(i: &Instance, res_str: &str, next: &Value, now: DateTime<Utc>) {
+    let message = next["message"].as_str().map(orbit_redact::redact_text);
+    let properties = crate::api::audit::sanitize(&json!({
+        "instance_id": i.id,
+        "result": res_str,
+        "commit": next["commit"],
+        "head": next["head"],
+        "operation_id": next["operation"],
+        "error_code": next["error_code"],
+        "message": message,
+    }));
+    let row = NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: format!("auto_deploy.{res_str}"),
+        method: "INTERNAL".to_owned(),
+        path: format!("/api/v1/instances/{}/auto-deploy", i.id),
+        status: if res_str == "failed" {
+            "failed"
+        } else {
+            "succeeded"
+        },
+        http_status: None,
+        error_code: next["error_code"].as_str().map(str::to_owned),
+        message,
+        caller_ip: None,
+        target_node: Some(i.node.clone()),
+        target_type: Some("instance".to_owned()),
+        target_id: Some(i.id.to_string()),
+        operation_id: next["operation"].as_str().map(str::to_owned),
+        duration_ms: 0,
+        properties,
+        created_at: now,
+    };
+    if let Err(err) = adb::insert(&row).await {
+        tracing::error!(%err, instance = i.id, result = res_str, "record auto-deploy Activity");
+    }
+}
+
+/// Runs one tick for `i` at `now`. Exposed for deterministic time-based tests (gate recheck, stall alert).
+pub async fn tick_one_at(state: &AppState, i: &Instance, now: DateTime<Utc>) -> Result<(), String> {
     let p = pdb::get_project_by_id(i.project_id)
         .await
         .map_err(db_err)?
         .ok_or("the Instance's Project is gone")?;
-    let h = memory(i).await?;
+    let ctx = TickCtx {
+        state,
+        instance: i,
+        project: &p,
+        now,
+    };
+    let all_rows = rows(i.id).await?;
+    let h = history(&all_rows, i.auto_deploy.resumed_after);
+    let mut internal = InternalState::from_state(&i.auto_deploy.state);
+    let mut alerts = Vec::new();
+    if let Some(alert) = failed_deploy_alert(i, &p, &all_rows, &mut internal.alerts) {
+        alerts.push(alert);
+    }
     if let Some(pause) = &h.pause {
+        internal.gate = None;
+        if let Some(alert) = paused_alert(i, &p, pause, &mut internal.alerts) {
+            alerts.push(alert);
+        }
         let mut v = result("paused", pause.commit.as_deref(), None);
         v["pause"] = pause.to_json();
-        return store(i, v).await;
+        return store_and_notify(&ctx, v, internal, None, alerts).await;
     }
     let Some(live) = i.release_live.clone() else {
-        return store(i, result("not_deployed", None, None)).await;
+        internal.gate = None;
+        return store_and_notify(&ctx, result("not_deployed", None, None), internal, None, alerts)
+            .await;
     };
-    if let Some(running) = running_deploy(i.id).await? {
-        let r = if running == origin::AUTOMATIC {
+    if let Some(holder) = running_holder(i.id).await? {
+        let r = if holder.origin == origin::AUTOMATIC {
             "deploying"
         } else {
             "busy"
         };
-        return store(i, result(r, None, None)).await;
+        return store_and_notify(
+            &ctx,
+            result(r, holder.commit.as_deref(), None),
+            internal,
+            Some(&holder.kind),
+            alerts,
+        )
+        .await;
     }
     let branch = i
         .deployment_branch()
         .ok_or("the Instance has no deployment branch")?;
-    let facts = match facts(
-        &state.github_api,
-        &p,
-        branch,
-        &live,
-        i.auto_deploy.merge_check.as_deref(),
-    )
-    .await
-    {
-        Ok(f) => f,
+    let head = match source::head(&state.github_api, &p, branch).await {
+        Ok(head) => head,
         Err(e) => {
             let mut v = result("failed", None, None);
             v["error_code"] = json!(e.code());
             v["message"] = json!(e.to_string());
-            return store(i, v).await;
+            return store_and_notify(&ctx, v, internal, None, alerts).await;
         }
     };
-    match decide(&live, &facts, &h, Utc::now()) {
-        Decision::Rest(r, commit) => {
-            store(i, result(r, commit.as_deref(), Some(&facts.head))).await
-        }
-        Decision::Deploy(commit) => {
-            let v = match admit(state, i.id, &commit).await {
-                Ok(op) => {
-                    let mut v = result("started", Some(&commit), Some(&facts.head));
-                    v["operation"] = json!(op.id);
-                    v
-                }
-                Err((code, message)) => {
-                    let mut v = result("failed", Some(&commit), Some(&facts.head));
-                    v["error_code"] = json!(code);
-                    v["message"] = json!(message);
-                    v
-                }
-            };
-            store(i, v).await
-        }
+    if head == live {
+        internal.gate = None;
+        return store_and_notify(
+            &ctx,
+            result("up_to_date", Some(&head), Some(&head)),
+            internal,
+            None,
+            alerts,
+        )
+        .await;
     }
+    let decision = match i.auto_deploy.merge_check.as_deref() {
+        None => {
+            internal.gate = None;
+            decide(
+                &live,
+                &Facts {
+                    head: head.clone(),
+                    candidates: None,
+                },
+                &h,
+                now,
+            )
+        }
+        Some(gate) => {
+            let key = gate_key(&head, &live, gate, &h.blocked);
+            if let Some(cached) = internal.gate.as_ref().filter(|g| g.reusable(&key, now)) {
+                match cached.result.as_str() {
+                    "gate_failed" => Decision::Rest("gate_failed", Some(head.clone())),
+                    _ => Decision::Rest("no_green_commit", Some(head.clone())),
+                }
+            } else {
+                let facts = match gated_facts(&state.github_api, &p, branch, &live, gate).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut v = result("failed", Some(&head), Some(&head));
+                        v["error_code"] = json!(e.code());
+                        v["message"] = json!(e.to_string());
+                        return store_and_notify(&ctx, v, internal, None, alerts).await;
+                    }
+                };
+                let decision = if facts.head != head {
+                    Decision::Rest("gate_pending", Some(facts.head.clone()))
+                } else {
+                    decide(&live, &facts, &h, now)
+                };
+                internal.gate = match &decision {
+                    Decision::Rest("gate_failed", _) => Some(GateCache {
+                        key,
+                        result: "gate_failed".into(),
+                        until: Some(now + Duration::minutes(GATE_RECHECK_MINUTES)),
+                    }),
+                    Decision::Rest("no_green_commit", _) => Some(GateCache {
+                        key,
+                        result: "no_green_commit".into(),
+                        until: None,
+                    }),
+                    _ => None,
+                };
+                decision
+            }
+        }
+    };
+    let v = match decision {
+        Decision::Rest(r, commit) => result(r, commit.as_deref(), Some(&head)),
+        Decision::Deploy(commit) => match admit(state, i.id, &commit).await {
+            Ok(op) => {
+                let mut v = result("started", Some(&commit), Some(&head));
+                v["operation"] = json!(op.id);
+                v
+            }
+            Err((code, message)) => {
+                let mut v = result("failed", Some(&commit), Some(&head));
+                v["error_code"] = json!(code);
+                v["message"] = json!(message);
+                v
+            }
+        },
+    };
+    store_and_notify(&ctx, v, internal, None, alerts).await
 }
 
-/// The origin of a deploy or rollback that holds the Instance now.
-async fn running_deploy(instance_id: i64) -> Result<Option<String>, String> {
-    let busy = idb::busy(instance_id, &ops::holding_kinds())
+struct Holder {
+    origin: String,
+    kind: String,
+    commit: Option<String>,
+}
+
+/// The open Operation holding the Instance now (its origin, kind, and target commit if known).
+async fn running_holder(instance_id: i64) -> Result<Option<Holder>, String> {
+    let open = idb::open_holding(instance_id, &ops::holding_kinds())
         .await
         .map_err(db_err)?;
-    if !busy {
+    let Some(first) = open.first() else {
         return Ok(None);
-    }
+    };
     let running = ddb::for_instance(instance_id)
         .await
         .map_err(db_err)?
         .into_iter()
         .find(|d| d.status == ddb::status::RUNNING);
-    Ok(Some(
-        running.map_or_else(|| origin::MANUAL.to_owned(), |d| d.origin),
-    ))
+    if let Some(d) = running {
+        let kind = if d.kind == kind::ROLLBACK {
+            production::ROLLBACK
+        } else {
+            ops::DEPLOY
+        };
+        return Ok(Some(Holder {
+            origin: d.origin,
+            kind: kind.to_owned(),
+            commit: d.commit,
+        }));
+    }
+    let origin = first.input["origin"]
+        .as_str()
+        .unwrap_or(origin::MANUAL)
+        .to_owned();
+    let commit = first.input["commit"].as_str().map(str::to_owned);
+    Ok(Some(Holder {
+        origin,
+        kind: first.kind.clone(),
+        commit,
+    }))
 }
 
 /// Admits an automatic deploy of `commit` under the Instance's row: still on, unpaused, not blocked and free, as Orbit's
@@ -436,7 +836,7 @@ pub async fn admit(
                 format!("instance {id} is busy"),
             )));
         }
-        let op = super::record(
+        let op = super::record_queued(
             &i.node,
             ops::DEPLOY,
             json!({"instance_id": id, "commit": commit, "origin": origin::AUTOMATIC}),
@@ -644,5 +1044,57 @@ mod tests {
             (sha(3), true, Gate::Passed),
         ]);
         assert_eq!(decide(&sha(1), &f, &blocked, now), Decision::Deploy(sha(3)));
+    }
+
+    #[test]
+    fn failed_gate_cache_reuses_for_five_minutes_and_invalidates_on_change() {
+        let now = Utc::now();
+        let blocked = BTreeSet::new();
+        let key = gate_key(&sha(4), &sha(1), "ci", &blocked);
+        let cache = GateCache {
+            key: key.clone(),
+            result: "gate_failed".into(),
+            until: Some(now + Duration::minutes(GATE_RECHECK_MINUTES)),
+        };
+        assert!(cache.reusable(&key, now + Duration::seconds(299)));
+        assert!(!cache.reusable(&key, now + Duration::minutes(5)));
+        assert!(!cache.reusable(&gate_key(&sha(5), &sha(1), "ci", &blocked), now));
+        assert!(!cache.reusable(&gate_key(&sha(4), &sha(1), "other-ci", &blocked), now));
+        // `no_green_commit` stays cached until inputs change.
+        let perm = GateCache {
+            key: key.clone(),
+            result: "no_green_commit".into(),
+            until: None,
+        };
+        assert!(perm.reusable(&key, now + Duration::hours(24)));
+        assert!(!perm.reusable(&gate_key(&sha(5), &sha(1), "ci", &blocked), now));
+    }
+
+    #[test]
+    fn notable_results_and_public_state_match_orbit() {
+        for quiet in ["up_to_date", "deploying", "gate_pending"] {
+            assert!(!is_notable(quiet), "{quiet}");
+        }
+        for notable in [
+            "started",
+            "paused",
+            "failed",
+            "gate_failed",
+            "no_green_commit",
+            "commit_failed",
+            "busy",
+            "backing_off",
+            "not_deployed",
+        ] {
+            assert!(is_notable(notable), "{notable}");
+        }
+        let raw = Some(json!({
+            "result": "gate_failed",
+            "commit": sha(2),
+            "_internal": {"gate": {"key": "k", "result": "gate_failed", "until": null}},
+        }));
+        let pub_view = public_state(&raw);
+        assert_eq!(pub_view["result"], "gate_failed");
+        assert!(pub_view.get(INTERNAL_KEY).is_none());
     }
 }

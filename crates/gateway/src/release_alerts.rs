@@ -1,0 +1,349 @@
+//! Release alerts for automatic production deployments: records a `release:alert` Activity entry (which also publishes
+//! `activity.created` over NATS realtime events) and optionally posts a signed webhook when
+//! `ORBIT_RELEASE_ALERT_WEBHOOK_URL` and `ORBIT_RELEASE_ALERT_WEBHOOK_SECRET` are configured.
+//!
+//! Ported from Orbit's `App\Domain\Releases\{ReleaseAlertKind, GatewayReleaseAlertNotifier}`,
+//! `App\Infrastructure\Releases\HttpReleaseAlertWebhook`, and `App\Domain\Instances\Deployment\AutomaticDeployAlerts`.
+//! Left out: the autonomous factory's `ProblemCollector` (that belongs to Extension 6).
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use laravel::http::client::reqwest;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    db::{
+        activities::{self as adb, NewActivity},
+        projects::Project,
+    },
+};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Maximum summary length stored on an alert, matching Orbit's `GatewayReleaseAlertNotifier::SummaryLimit`.
+const SUMMARY_LIMIT: usize = 1000;
+/// Webhook timeouts, matching Orbit's `HttpReleaseAlertWebhook`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Activity command recorded for every release alert, matching Orbit.
+pub const COMMAND: &str = "release:alert";
+
+/// Optional signed webhook settings (`ORBIT_RELEASE_ALERT_WEBHOOK_URL` and `ORBIT_RELEASE_ALERT_WEBHOOK_SECRET`).
+/// Both URL and secret are redacted in `Debug` because a webhook URL is itself a credential.
+#[derive(Clone)]
+pub struct WebhookConfig {
+    pub url: String,
+    pub secret: String,
+}
+
+impl fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookConfig")
+            .field("url", &orbit_redact::REDACTED)
+            .field("secret", &orbit_redact::REDACTED)
+            .finish()
+    }
+}
+
+/// The kind of automatic deployment release alert, matching Orbit's `ReleaseAlertKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    Failed,
+    Stalled,
+    Paused,
+}
+
+impl AlertKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Failed => "instance_deploy_failed",
+            Self::Stalled => "instance_deploy_stalled",
+            Self::Paused => "instance_deploy_paused",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Failed => "Automatic deployment failed",
+            Self::Stalled => "Automatic deployment stalled",
+            Self::Paused => "Automatic deployment paused",
+        }
+    }
+}
+
+/// One automatic-deployment release alert to record and (when configured) deliver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub kind: AlertKind,
+    pub instance_id: i64,
+    pub node: String,
+    pub repository: String,
+    pub sha: String,
+    pub release_id: Option<String>,
+    pub summary: String,
+}
+
+/// Outcome of the optional webhook delivery step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebhookStep {
+    Skipped(&'static str),
+    Done,
+    Failed {
+        reason: &'static str,
+        status: Option<u16>,
+    },
+}
+
+impl WebhookStep {
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Skipped(reason) => json!({"outcome": "skipped", "reason": reason}),
+            Self::Done => json!({"outcome": "done"}),
+            Self::Failed { reason, status } => {
+                let mut v = json!({"outcome": "failed", "reason": reason});
+                if let Some(code) = status {
+                    v["status"] = json!(code);
+                }
+                v
+            }
+        }
+    }
+}
+
+/// Repository identifier for alert subjects: `owner/repo` for GitHub Projects, else the Project's slug.
+pub fn repository_name(project: &Project) -> String {
+    if let Some(identity) = project.repository_identity.as_deref() {
+        return identity
+            .strip_prefix("github.com/")
+            .unwrap_or(identity)
+            .to_owned();
+    }
+    project.slug.clone()
+}
+
+/// Raises a release alert: posts the optional signed webhook and writes a `release:alert` Activity entry.
+/// Runs outside database transactions; failures are logged and never abort the caller's tick.
+pub async fn notify(state: &AppState, alert: &Alert) -> Option<i64> {
+    let started = Instant::now();
+    let request_id = Uuid::new_v4().to_string();
+    let occurred_at = Utc::now();
+    let summary = format_summary(&alert.summary);
+    let subject = json!({
+        "target": format!("instance:{}", alert.instance_id),
+        "repository": alert.repository,
+        "sha": alert.sha,
+        "release_id": alert.release_id,
+    });
+    let details = json!({
+        "kind": alert.kind.as_str(),
+        "subject": subject,
+        "summary": summary,
+    });
+    let webhook = match &state.release_alert_webhook {
+        None => WebhookStep::Skipped("not_configured"),
+        Some(cfg) => {
+            let payload = json!({
+                "event": "release.alert",
+                "kind": alert.kind.as_str(),
+                "subject": details["subject"],
+                "summary": summary,
+                "text": format_text(alert, &summary),
+                "occurred_at": occurred_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                "request_id": request_id,
+            });
+            send_webhook(cfg, &payload, occurred_at.timestamp()).await
+        }
+    };
+    let error_code = webhook
+        .failed()
+        .then(|| "release.alert_webhook_failed".to_owned());
+    let mut properties = details;
+    properties["webhook"] = webhook.to_json();
+    let row = NewActivity {
+        request_id,
+        command: COMMAND.to_owned(),
+        method: "INTERNAL".to_owned(),
+        path: format!("/api/v1/instances/{}/auto-deploy", alert.instance_id),
+        status: if error_code.is_some() {
+            "failed"
+        } else {
+            "succeeded"
+        },
+        http_status: None,
+        error_code,
+        message: Some(summary),
+        caller_ip: None,
+        target_node: Some(alert.node.clone()),
+        target_type: Some("instance".to_owned()),
+        target_id: Some(alert.instance_id.to_string()),
+        operation_id: None,
+        duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        properties,
+        created_at: occurred_at,
+    };
+    match adb::insert(&row).await {
+        Ok(id) => Some(id),
+        Err(err) => {
+            tracing::error!(%err, instance = alert.instance_id, kind = alert.kind.as_str(), "record release alert Activity");
+            None
+        }
+    }
+}
+
+fn format_summary(raw: &str) -> String {
+    let redacted = orbit_redact::redact_text(raw);
+    let trimmed = redacted.trim();
+    if trimmed.chars().count() <= SUMMARY_LIMIT {
+        trimmed.to_owned()
+    } else {
+        let truncated: String = trimmed.chars().take(SUMMARY_LIMIT).collect();
+        format!("{truncated}...")
+    }
+}
+
+/// One chat line, Slack-escaped (`&`, `<`, `>`), matching Orbit's `GatewayReleaseAlertNotifier::text`.
+fn format_text(alert: &Alert, summary: &str) -> String {
+    let short_sha = alert.sha.get(..12).unwrap_or(&alert.sha);
+    let collapsed = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = format!(
+        "{} for instance:{} {}@{}: {}",
+        alert.kind.label(),
+        alert.instance_id,
+        alert.repository,
+        short_sha,
+        collapsed,
+    );
+    line.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// HMAC-SHA256 signature of `{timestamp}.{body}` as lowercase hex, matching `HttpReleaseAlertWebhook`.
+pub fn sign(timestamp: i64, body: &str, secret: &str) -> String {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(format!("{timestamp}.{body}").as_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+async fn send_webhook(cfg: &WebhookConfig, payload: &Value, timestamp: i64) -> WebhookStep {
+    let Ok(body) = serde_json::to_string(payload) else {
+        return WebhookStep::Failed {
+            reason: "error",
+            status: None,
+        };
+    };
+    let signature = sign(timestamp, &body, &cfg.secret);
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return WebhookStep::Failed {
+            reason: "error",
+            status: None,
+        };
+    };
+    match client
+        .post(&cfg.url)
+        .header("content-type", "application/json")
+        .header("X-Orbit-Timestamp", timestamp.to_string())
+        .header("X-Orbit-Signature", format!("sha256={signature}"))
+        .body(body)
+        .send()
+        .await
+    {
+        Ok(res) if res.status().is_success() => WebhookStep::Done,
+        Ok(res) => WebhookStep::Failed {
+            reason: "rejected",
+            status: Some(res.status().as_u16()),
+        },
+        Err(err) if err.is_connect() || err.is_timeout() => WebhookStep::Failed {
+            reason: "unreachable",
+            status: None,
+        },
+        Err(_) => WebhookStep::Failed {
+            reason: "error",
+            status: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_redacts_secrets_and_truncates_at_limit() {
+        let long = format!(
+            "Bearer abcdefgh12345678 {}",
+            "x".repeat(SUMMARY_LIMIT + 50)
+        );
+        let formatted = format_summary(&long);
+        assert!(!formatted.contains("abcdefgh12345678"), "{formatted}");
+        assert!(formatted.ends_with("..."));
+        assert_eq!(formatted.chars().count(), SUMMARY_LIMIT + 3);
+    }
+
+    #[test]
+    fn slack_text_escapes_markup_and_collapses_whitespace() {
+        let alert = Alert {
+            kind: AlertKind::Failed,
+            instance_id: 7,
+            node: "prod".into(),
+            repository: "acme/shop".into(),
+            sha: "a".repeat(40),
+            release_id: Some("deployment-4".into()),
+            summary: "failed <step> & \n  retry".into(),
+        };
+        let text = format_text(&alert, &alert.summary);
+        assert_eq!(
+            text,
+            "Automatic deployment failed for instance:7 acme/shop@aaaaaaaaaaaa: failed &lt;step&gt; &amp; retry"
+        );
+    }
+
+    #[test]
+    fn hmac_signature_matches_sha256_of_timestamp_and_body() {
+        let sig = sign(1_700_000_000, r#"{"event":"release.alert"}"#, "topsecret");
+        assert_eq!(sig.len(), 64);
+        assert!(sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(
+            sig,
+            sign(1_700_000_000, r#"{"event":"release.alert"}"#, "topsecret")
+        );
+        assert_ne!(
+            sig,
+            sign(1_700_000_001, r#"{"event":"release.alert"}"#, "topsecret")
+        );
+    }
+
+    #[test]
+    fn webhook_config_debug_redacts_url_and_secret() {
+        let cfg = WebhookConfig {
+            url: "https://hooks.slack.com/services/T0/B0/SECRET".into(),
+            secret: "hunter2".into(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("hooks.slack.com"), "{dbg}");
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+    }
+}

@@ -651,7 +651,8 @@ async fn deploy(
             ));
         }
     };
-    let i = crate::api::transaction(async || {
+    let manual = crate::db::deployments::origin::MANUAL;
+    let (id, op) = crate::api::transaction(async || {
         let i = find(&id).await?;
         if !i.is_default() && !i.is_production() {
             return Err(ApiError::conflict(
@@ -672,16 +673,14 @@ async fn deploy(
                 format!("project {} holds no repository", p.slug),
             ));
         }
-        Ok(i)
+        let input = json!({"instance_id": i.id, "commit": commit, "origin": manual});
+        let op = operations::record_queued(&i.node, ops::DEPLOY, input).await?;
+        Ok((i.id, op))
     })
     .await?;
-    let id = i.id;
-    let manual = crate::db::deployments::origin::MANUAL;
-    let input = json!({"instance_id": id, "commit": commit, "origin": manual});
-    let op = operations::start(&state, &i.node, ops::DEPLOY, input, move |s| {
+    operations::run(&state, op.clone(), move |s| {
         ops::deploy(s, id, commit, manual.to_owned())
-    })
-    .await?;
+    });
     Ok(accepted(op))
 }
 

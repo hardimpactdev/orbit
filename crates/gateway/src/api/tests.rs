@@ -166,7 +166,7 @@ pub(crate) async fn finished(state: &TestState, id: &str) -> Value {
             None,
         )
         .await;
-        if body["data"]["status"] != "running" {
+        if !matches!(body["data"]["status"].as_str(), Some("queued" | "running")) {
             return body["data"].clone();
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -182,7 +182,7 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                     };
                     matches!(
                         crate::db::get_operation(op).await,
-                        Ok(Some(op)) if op.status == crate::db::Status::Running
+                        Ok(Some(op)) if op.status.is_open()
                     )
                 };
                 if let Err(err) = router.bus.route_receipts(receipts, running).await {

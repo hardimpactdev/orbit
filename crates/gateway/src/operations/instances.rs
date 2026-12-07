@@ -451,9 +451,15 @@ async fn conn_url(id: i64) -> Result<Option<String>, String> {
 ///
 /// Each run is one row of the Instance's deployment history; `origin` names who started it.
 pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: String) -> JobResult {
+    if let Some(op_id) = super::current_operation()
+        && crate::db::claim_operation(op_id).await.map_err(db_err)? == crate::db::Claim::Cancelled
+    {
+        return Err("operation.superseded: deploy was superseded before it started".into());
+    }
     let (i, p) = load(id).await?;
     let run = super::deployments::Run {
         instance_id: i.id,
+        node: &i.node,
         kind: crate::db::deployments::kind::DEPLOY,
         origin: &origin,
         branch: if i.is_production() {

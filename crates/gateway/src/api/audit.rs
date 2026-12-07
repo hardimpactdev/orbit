@@ -243,7 +243,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
             } else {
                 "failed"
             },
-            http_status: status.as_u16(),
+            http_status: Some(status.as_u16()),
             error_code: error["code"].as_str().map(str::to_owned),
             message: error["message"].as_str().map(orbit_redact::redact_text),
             caller_ip: caller_ip.clone(),

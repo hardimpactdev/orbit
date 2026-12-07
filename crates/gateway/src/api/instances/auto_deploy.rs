@@ -31,7 +31,7 @@ pub(super) fn view(i: &Instance) -> Value {
         "enabled": i.auto_deploy.enabled,
         "merge_check": i.auto_deploy.merge_check,
         "resumed_after": i.auto_deploy.resumed_after,
-        "last": i.auto_deploy.state,
+        "last": crate::operations::auto_deploy::public_state(&i.auto_deploy.state),
     })
 }
 

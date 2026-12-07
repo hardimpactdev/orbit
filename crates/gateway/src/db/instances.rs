@@ -572,10 +572,48 @@ pub async fn count_for_project(project_id: i64) -> Result<i64> {
         .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
-/// Whether an Operation of `kinds` still runs for the Instance.
+/// An open (`queued` or `running`) Operation holding an Instance.
+#[derive(Debug, Clone)]
+pub struct OpenHolding {
+    pub id: uuid::Uuid,
+    pub kind: String,
+    pub status: crate::db::Status,
+    pub input: Value,
+}
+
+/// Every open (`queued` or `running`) Operation of `kinds` holding Instance `id`, oldest first.
+pub async fn open_holding(id: i64, kinds: &[&str]) -> Result<Vec<OpenHolding>> {
+    let kinds = Value::from(kinds.to_vec()).to_string();
+    let rows = sql(
+        "SELECT id, kind, status, params FROM operations
+         WHERE status IN ('queued', 'running')
+           AND kind IN (SELECT value FROM json_each(?2))
+           AND json_extract(params, '$.instance_id') = ?1
+         ORDER BY rowid ASC",
+    )?
+    .bind(id)
+    .bind(kinds)
+    .select()
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let raw_id: String = r.try_get(0)?;
+            let raw_status: String = r.try_get(2)?;
+            let raw_params: String = r.try_get(3)?;
+            Ok(OpenHolding {
+                id: raw_id.parse().unwrap_or_default(),
+                kind: r.try_get(1)?,
+                status: crate::db::Status::parse(&raw_status).unwrap_or(crate::db::Status::Running),
+                input: serde_json::from_str(&raw_params).unwrap_or(Value::Null),
+            })
+        })
+        .collect()
+}
+
+/// Whether an Operation of `kinds` is queued or running for the Instance.
 pub async fn busy(id: i64, kinds: &[&str]) -> Result<bool> {
     let kinds = Value::from(kinds.to_vec()).to_string();
-    sql("SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+    sql("SELECT EXISTS (SELECT 1 FROM operations WHERE status IN ('queued', 'running')
              AND kind IN (SELECT value FROM json_each(?2)) AND json_extract(params, '$.instance_id') = ?1)")?.bind(id).bind(kinds).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 

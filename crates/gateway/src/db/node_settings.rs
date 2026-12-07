@@ -33,7 +33,7 @@ pub async fn set_wireguard_key(node: &str, key: &str) -> Result<()> {
 /// Whether any Operation on the node is still running.
 pub async fn has_running_operation(node: &str) -> Result<bool> {
     Ok(
-        sql("SELECT 1 FROM operations WHERE node = ?1 AND status = 'running' LIMIT 1")?
+        sql("SELECT 1 FROM operations WHERE node = ?1 AND status IN ('queued', 'running') LIMIT 1")?
             .bind(node)
             .scalar::<i64>()
             .await?

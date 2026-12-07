@@ -29,7 +29,7 @@ fn row(op: OperationSummary) -> Value {
 }
 
 fn with_poll(mut v: Value, status: Status) -> Value {
-    v["poll_after_seconds"] = json!((status == Status::Running).then_some(POLL_AFTER_SECS));
+    v["poll_after_seconds"] = json!(status.is_open().then_some(POLL_AFTER_SECS));
     v
 }
 
@@ -49,7 +49,9 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
         match q.status.as_deref() {
             None => None,
             Some(s) => Some(Status::parse(s).ok_or_else(|| {
-                ApiError::validation("status must be running, succeeded or failed")
+                ApiError::validation(
+                    "status must be queued, running, succeeded, failed or cancelled",
+                )
             })?),
         };
     let before = match q.cursor.as_deref() {

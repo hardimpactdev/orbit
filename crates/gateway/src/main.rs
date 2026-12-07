@@ -17,6 +17,7 @@ mod nats_auth;
 mod operations;
 mod realtime;
 mod redact;
+mod release_alerts;
 mod schedule_runs;
 mod secret;
 mod source;
@@ -49,6 +50,9 @@ pub struct Config {
     pub gateway_url: String,
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
+    /// Optional signed release-alert webhook (`ORBIT_RELEASE_ALERT_WEBHOOK_URL` +
+    /// `ORBIT_RELEASE_ALERT_WEBHOOK_SECRET`).
+    pub release_alert_webhook: Option<release_alerts::WebhookConfig>,
 }
 
 /// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
@@ -104,6 +108,15 @@ impl Config {
                 .filter(|u| !u.is_empty()),
             gateway_url: var("ORBIT_GATEWAY_URL", &format!("http://{listen}")),
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
+            release_alert_webhook: std::env::var("ORBIT_RELEASE_ALERT_WEBHOOK_URL")
+                .ok()
+                .filter(|u| !u.is_empty())
+                .zip(
+                    std::env::var("ORBIT_RELEASE_ALERT_WEBHOOK_SECRET")
+                        .ok()
+                        .filter(|s| !s.is_empty()),
+                )
+                .map(|(url, secret)| release_alerts::WebhookConfig { url, secret }),
         })
     }
 
@@ -155,6 +168,17 @@ impl Config {
             api::routes::normalize_upstream(&self.gateway_url).is_some(),
             "ORBIT_GATEWAY_URL must be an http:// or https:// origin such as http://10.6.0.1:8080"
         );
+        if let Some(webhook) = &self.release_alert_webhook {
+            anyhow::ensure!(
+                ["https://", "http://"]
+                    .iter()
+                    .any(|scheme| webhook.url.starts_with(scheme))
+                    && !webhook
+                        .url
+                        .contains(|c: char| c.is_whitespace() || c.is_control()),
+                "ORBIT_RELEASE_ALERT_WEBHOOK_URL must be an http or https URL"
+            );
+        }
         Ok(())
     }
 }
@@ -193,6 +217,8 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    /// Optional signed release-alert webhook (`ORBIT_RELEASE_ALERT_WEBHOOK_*`).
+    pub release_alert_webhook: Option<release_alerts::WebhookConfig>,
 }
 
 impl AppState {
@@ -226,6 +252,7 @@ impl AppState {
             gateway_url: config.gateway_url.trim_end_matches('/').into(),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            release_alert_webhook: config.release_alert_webhook.clone(),
         })
     }
 }
@@ -267,6 +294,7 @@ impl AppState {
             gateway_url: "http://10.0.0.1:8080".into(),
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
+            release_alert_webhook: None,
         }
     }
 }

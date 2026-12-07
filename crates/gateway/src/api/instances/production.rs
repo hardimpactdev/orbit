@@ -348,9 +348,12 @@ async fn clone(
     Ok(accepted(op))
 }
 
-/// Starts instance.rollback of a production Instance with a retained release.
+/// Starts instance.rollback of a production Instance with a retained release. A rollback supersedes a queued deploy
+/// (manual or automatic) that has not started yet: in one transaction the queued deploy ends `cancelled` with
+/// `operation.superseded` and the rollback is admitted. An already-running deploy or any other open Operation refuses
+/// with `409 operation.target_busy`.
 async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let i = crate::api::transaction(async || {
+    let (id, op) = crate::api::transaction(async || {
         let i = find(&id).await?;
         if !i.is_production() {
             return Err(ApiError::conflict(
@@ -358,12 +361,10 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
                 "only a production Instance rolls back",
             ));
         }
-        if i.status != status::ACTIVE
-            || idb::busy(i.id, &crate::operations::instances::holding_kinds()).await?
-        {
+        if i.status != status::ACTIVE {
             return Err(ApiError::conflict(
                 "operation.target_busy",
-                format!("instance {} is {} or busy", i.id, i.status),
+                format!("instance {} is {}", i.id, i.status),
             ));
         }
         if i.release_old.is_none() {
@@ -372,18 +373,28 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
                 format!("instance {} has no retained release", i.id),
             ));
         }
-        Ok(i)
+        let open =
+            idb::open_holding(i.id, &crate::operations::instances::holding_kinds()).await?;
+        if let Some(blocker) = open
+            .iter()
+            .find(|h| h.kind != crate::operations::instances::DEPLOY || h.status != db::Status::Queued)
+        {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("instance {} is busy", i.id),
+            )
+            .with_details(json!({"operation_id": blocker.id})));
+        }
+        let op =
+            operations::record(&i.node, ops::ROLLBACK, json!({"instance_id": i.id})).await?;
+        let now = Utc::now();
+        for queued in &open {
+            db::cancel_superseded_operation(queued.id, op.id, now).await?;
+        }
+        Ok((i.id, op))
     })
     .await?;
-    let id = i.id;
-    let op = operations::start(
-        &state,
-        &i.node,
-        ops::ROLLBACK,
-        json!({"instance_id": id}),
-        move |s| ops::rollback(s, id),
-    )
-    .await?;
+    operations::run(&state, op.clone(), move |s| ops::rollback(s, id));
     Ok(accepted(op))
 }
 

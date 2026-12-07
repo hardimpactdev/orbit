@@ -191,12 +191,26 @@ where
 /// Records a running Operation, so a caller can check and record in one transaction. [`run`]
 /// then starts its job, after the transaction commits.
 pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<Operation> {
+    record_with_status(node, kind, input, Status::Running).await
+}
+
+/// Records a queued Operation (such as `instance.deploy`), so a rollback can supersede it before its job claims it.
+pub async fn record_queued(node: &str, kind: &str, input: Value) -> crate::db::Result<Operation> {
+    record_with_status(node, kind, input, Status::Queued).await
+}
+
+async fn record_with_status(
+    node: &str,
+    kind: &str,
+    input: Value,
+    status: Status,
+) -> crate::db::Result<Operation> {
     let op = Operation {
         id: Uuid::new_v4(),
         node: node.into(),
         kind: kind.into(),
         input,
-        status: Status::Running,
+        status,
         result: None,
         error: None,
         created_at: Utc::now(),
@@ -255,8 +269,14 @@ fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'stati
     // A stop does not wait for the job: the next start resumes it from the orders it sent.
     laravel::task::spawn(STEPS.scope(steps, async move {
         conclude(&mut op, job.await);
-        if let Err(err) = db::finish_operation(&op).await {
-            tracing::error!(%err, id = %op.id, "store operation outcome");
+        match db::finish_operation(&op).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation already terminal (superseded)");
+            }
+            Err(err) => {
+                tracing::error!(%err, id = %op.id, "store operation outcome");
+            }
         }
     }));
 }

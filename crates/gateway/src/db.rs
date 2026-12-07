@@ -362,41 +362,61 @@ pub async fn delete_role(node: &str, role: &str) -> Result<()> {
 
 // ---- operations ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
+    Queued,
     Running,
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
+            Status::Queued => "queued",
             Status::Running => "running",
             Status::Succeeded => "succeeded",
             Status::Failed => "failed",
+            Status::Cancelled => "cancelled",
         }
     }
 
+    /// Whether the Operation has not reached a terminal state yet.
+    pub fn is_open(self) -> bool {
+        matches!(self, Status::Queued | Status::Running)
+    }
+
     /// The state a phase still `running` takes when the Operation ends with this status: `done` when it succeeded, and
-    /// `interrupted` when it failed, as the phase that failed reported `failed` itself. None while it runs.
+    /// `interrupted` when it failed or was cancelled, as the phase that failed reported `failed` itself. None while open.
     pub fn settled_phase(self) -> Option<&'static str> {
         match self {
-            Status::Running => None,
+            Status::Queued | Status::Running => None,
             Status::Succeeded => Some("done"),
-            Status::Failed => Some("interrupted"),
+            Status::Failed | Status::Cancelled => Some("interrupted"),
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "queued" => Some(Status::Queued),
             "running" => Some(Status::Running),
             "succeeded" => Some(Status::Succeeded),
             "failed" => Some(Status::Failed),
+            "cancelled" => Some(Status::Cancelled),
             _ => None,
         }
     }
+}
+
+/// Result of claiming a queued (or resumed running) Operation before its job touches any node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// The Operation is now `running` and owned by this job.
+    Claimed,
+    /// The Operation was superseded/cancelled (or already ended) before the job claimed it.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -432,16 +452,23 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
 }
 
 /// Records an Operation's outcome and forgets its secret ([`put_operation_secret`]) and plan ([`put_operation_plan`]).
-pub async fn finish_operation(op: &Operation) -> Result<()> {
+/// Returns `false` if the Operation was already terminal (e.g. superseded and cancelled while queued).
+pub async fn finish_operation(op: &Operation) -> Result<bool> {
     laravel::db::transaction(async |_| {
-        sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
-            .bind(op.id.to_string())
-            .bind(op.status.as_str())
-            .bind(op.result.as_ref().map(|v| v.to_string()))
-            .bind(&op.error)
-            .bind(op.finished_at.map(ts))
-            .update()
-            .await?;
+        let updated = sql(
+            "UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5
+             WHERE id = ?1 AND status IN ('queued', 'running')",
+        )?
+        .bind(op.id.to_string())
+        .bind(op.status.as_str())
+        .bind(op.result.as_ref().map(|v| v.to_string()))
+        .bind(&op.error)
+        .bind(op.finished_at.map(ts))
+        .update()
+        .await?;
+        if updated == 0 {
+            return Ok(false);
+        }
         // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
         if let Some(settled) = op.status.settled_phase() {
             sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?
@@ -457,9 +484,65 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
         ] {
             sql(forget)?.bind(op.id.to_string()).delete().await?;
         }
-        Ok(())
+        Ok(true)
     })
     .await
+}
+
+/// Atomically moves a `queued` Operation to `running` when its job starts, or accepts an already `running` Operation
+/// on Gateway resume. Returns [`Claim::Cancelled`] if a rollback superseded it before it started.
+pub async fn claim_operation(id: Uuid) -> Result<Claim> {
+    let updated =
+        sql("UPDATE operations SET status = 'running' WHERE id = ?1 AND status = 'queued'")?
+            .bind(id.to_string())
+            .update()
+            .await?;
+    if updated > 0 {
+        return Ok(Claim::Claimed);
+    }
+    let current = sql("SELECT status FROM operations WHERE id = ?1")?
+        .bind(id.to_string())
+        .scalar::<String>()
+        .await?;
+    Ok(if current.as_deref() == Some(Status::Running.as_str()) {
+        Claim::Claimed
+    } else {
+        Claim::Cancelled
+    })
+}
+
+/// Marks a `queued` Operation `cancelled` with `operation.superseded` when a rollback takes over the Instance.
+/// Returns `true` if the Operation was still `queued` and got superseded.
+pub async fn cancel_superseded_operation(
+    id: Uuid,
+    superseded_by: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let result = serde_json::json!({
+        "superseded_by": superseded_by,
+        "cancel_requested": true,
+    })
+    .to_string();
+    let error = format!("operation.superseded: superseded by rollback {superseded_by}");
+    let updated = sql(
+        "UPDATE operations SET status = 'cancelled', result = ?2, error = ?3, finished_at = ?4
+         WHERE id = ?1 AND status = 'queued'",
+    )?
+    .bind(id.to_string())
+    .bind(result)
+    .bind(error)
+    .bind(ts(now))
+    .update()
+    .await?;
+    if updated > 0 {
+        for forget in [
+            "DELETE FROM operation_secrets WHERE operation = ?1",
+            "DELETE FROM operation_plans WHERE operation = ?1",
+        ] {
+            sql(forget)?.bind(id.to_string()).delete().await?;
+        }
+    }
+    Ok(updated > 0)
 }
 
 /// Keeps, encrypted, the secret a running Operation needs and no record holds (Orbit's execution intent). It goes when
@@ -610,13 +693,12 @@ pub async fn list_operations(
     .collect()
 }
 
-/// Every running Operation, whole, newest first: a resume rebuilds each job from its input.
+/// Every open (`queued` or `running`) Operation, whole, newest first: a resume rebuilds each job from its input.
 pub async fn running_operations() -> Result<Vec<Operation>> {
     sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at
-         FROM operations WHERE status = ?1 ORDER BY rowid DESC",
+         FROM operations WHERE status IN ('queued', 'running') ORDER BY rowid DESC",
     )?
-    .bind(Status::Running.as_str())
     .select()
     .await?
     .iter()
