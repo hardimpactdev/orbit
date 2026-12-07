@@ -45,7 +45,7 @@ Editing or deleting a Project process updates the template for future Instances 
 ## How Project processes run inside Instances
 
 <Note>
-  **What is built vs. being built:** `process:*` runs `systemd` Processes on nodes and inside development Instance containers. Docker Processes and production Instances are being built.
+  **What is built vs. being built:** `process:*` runs `systemd` Processes on nodes and inside development Instance containers. `orbit-agent` also creates and updates `docker` Processes on a node; their Gateway endpoints and production Instances are being built.
 </Note>
 
 When Orbit creates an Instance on an `app-dev` node, it installs and starts the Instance's Processes directly inside the container through the Process family:
@@ -71,6 +71,30 @@ Each running Process on a node or inside an Instance container is managed throug
 | [`process:destroy`](/api/process/destroy) | `process.destroy` | Stop the unit, remove it from the node or container, and delete the Process record. |
 
 To pick up configuration or code changes in a running worker, call [`process:restart`](/api/process/restart). Attaching or detaching a database or websocket app automatically cycles the Instance's running units after updating `.env`.
+
+### Upgrade a Process
+
+A Process is upgraded where its version lives:
+
+| Process | Where its version lives | How it is upgraded |
+| --- | --- | --- |
+| `docker` | its image, pinned as `repository@sha256:<digest>` | Update the Process with a new image. |
+| `systemd` running a [Tool](/concepts/tools)'s program | the Tool | Update the Tool. The Process names the Tool it runs. |
+| `systemd` running the app's code | the Instance's code | Deploy the Instance. |
+
+Both upgrades end with the same step. `orbit-agent` restarts each affected Process and checks it: the Process runs within 30 seconds, still runs 5 seconds later without having restarted, and then passes its own health check when it has one. When a Process fails the check, `orbit-agent` switches back to the previous version and checks every Process again.
+
+A health check is a command, without a shell, that exits 0 when the Process serves, with an optional `timeout_seconds` (1 to 120, default 30). It runs in the container for a `docker` Process or a Process in an Instance, and on the Node otherwise. It must not contain a secret.
+
+```json
+{"command": ["redis-cli", "ping"], "timeout_seconds": 15}
+```
+
+#### Update a docker Process
+
+Updating a `docker` Process with a new image pulls the image, creates the new container beside the old one, stops the old one and keeps it, and moves the new one onto the Process's container name `orbit-process-<id>-<name>`. When the check passes, the old container is removed. When it fails, the new container is removed and the old one comes back with its own image, settings and data, and starts again (`process.upgrade_rolled_back`). Named volumes stay throughout. Old images stay on the Node.
+
+A container with the Process's name that Orbit did not create is never replaced (`process.name_collision`). The Process's environment values reach the container only through a root-only file on the Node.
 
 ### Desired state and live status
 

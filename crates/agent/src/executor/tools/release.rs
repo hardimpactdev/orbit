@@ -26,8 +26,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::apt::{Kind, valid_package};
-use super::{ToolError, ToolInput, write_file};
+use super::apt::{Apt, Kind, valid_package};
+use super::{ToolError, ToolInput, verify_processes, write_file};
+use crate::executor::processes::check::Revert;
 
 /// The largest tarball a release download may be.
 const MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
@@ -328,12 +329,11 @@ pub(crate) fn unpack<S: System>(
 }
 
 pub fn write<S: System>(
-    system: &S,
-    fs_root: &Path,
-    prefix: &str,
+    apt: &Apt<'_, S>,
     kind: Kind,
     input: &ToolInput,
 ) -> Result<Value, ToolError> {
+    let (system, fs_root, prefix) = (apt.system, apt.root.as_path(), apt.prefix.as_str());
     let release = input
         .release
         .as_ref()
@@ -342,6 +342,7 @@ pub fn write<S: System>(
     if !valid_package(&input.package) {
         return Err(ToolError::new("tool.package_invalid", "package"));
     }
+    input.validate_processes(prefix)?;
     let version = input
         .desired_version
         .as_deref()
@@ -420,17 +421,28 @@ pub fn write<S: System>(
         let _ = fs::remove_file(&next);
         return Err(failed("link", e));
     }
-    let restore = |why: String| {
+    // The switch back: the old link, or none, and the unit restarted on it.
+    let switch_back = || -> Result<(), String> {
         if let Some(old) = &current {
             let back = layout.link.with_extension(format!("back-{run}"));
-            let _ = std::os::unix::fs::symlink(&old.target, &back)
-                .and_then(|()| fs::rename(&back, &layout.link));
-            if let Some(unit) = unit {
-                let _ = restart(system, unit);
-            }
+            std::os::unix::fs::symlink(&old.target, &back)
+                .and_then(|()| fs::rename(&back, &layout.link))
+                .map_err(|e| format!("link: {e}"))?;
         } else {
-            let _ = fs::remove_file(&layout.link);
+            match fs::remove_file(&layout.link) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("link: {e}"));
+                }
+                _ => {}
+            }
         }
+        match unit {
+            Some(unit) => restart(system, unit),
+            None => Ok(()),
+        }
+    };
+    let restore = |why: String| {
+        let _ = switch_back();
         why
     };
     if fs::read_link(&layout.link).ok().as_deref() != Some(binary.as_path()) {
@@ -450,6 +462,8 @@ pub fn write<S: System>(
         }
         None => false,
     };
+    // Every Process that runs this Tool's program restarts on the new version; one that fails switches the Tool back.
+    verify_processes(apt, input, || switch_back().map_err(Revert::Failed))?;
     new_folder.keep();
 
     // Keep the new and the previous version; prune Orbit's other version folders.

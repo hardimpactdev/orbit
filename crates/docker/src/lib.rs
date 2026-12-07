@@ -3,6 +3,8 @@
 //!
 //! - [`container_ensure`]: one container, running, stopped or absent. With `create` it can create a missing container from
 //!   a pinned image.
+//! - [`container_update`]: as `container_ensure` with `create`, but a replaced container stays parked until the caller
+//!   commits the replacement or restores the previous container.
 //! - [`container_read`]: one container's run, status and image. With `labels`, also the named labels and the networks it
 //!   is attached to, when that answer fits one reply. It changes nothing.
 //! - [`image_ensure`]: one image at a named digest, present or absent.
@@ -22,6 +24,7 @@ mod tests;
 
 pub use api::NodeSystem;
 pub use container::{container_ensure, container_read, Container};
+pub use create::{update as container_update, Held, Update};
 pub use image::image_ensure;
 pub use volume::volume_ensure;
 

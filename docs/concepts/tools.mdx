@@ -64,6 +64,16 @@ A release Tool, such as the Conn Server, installs one pinned version:
 
 A link that already points at the pinned version and tarball digest is `unchanged`. A link Orbit did not make is refused (`tool.release_destination_unmanaged`). The new and previous version folders are kept. A removal drops the link and Orbit's version folders, and leaves the unit as it is.
 
+## Processes that use a Tool
+
+A systemd [Process](/concepts/processes#upgrade-a-process) that runs a Tool's program names that Tool. When an install, update or converge changes the Tool, the action carries those Processes in `processes`, and `orbit-agent` restarts and checks each one on the new version. When one fails its check, the Tool goes back to its previous version and every Process is checked again:
+
+- A release Tool's link moves back to the previous version folder, which is always kept, and the failed version's folder is removed (`tool.upgrade_rolled_back`).
+- An apt Tool's previous version is installed again when the repository still offers it (`tool.upgrade_rolled_back`). When it does not, the new version stays and the action fails with `tool.rollback_unavailable`.
+- A switch back that fails, or a Process that also fails on the previous version, is `tool.rollback_failed`. The Node then needs a person.
+
+An action that leaves the Tool `unchanged` restarts nothing.
+
 ## The agent Tool
 
 The agent is the core Tool `orbit-agent` (manager `agent`). Every node has it, and it cannot be removed or turned off: `tool.remove` refuses it with `tool.core`. Its desired version per node is stored in the Gateway database. A rollout converges one node, checks it, then converges the rest.
@@ -103,10 +113,13 @@ A Tool in params:
   "desired_version": null,
   "package_owned": false,
   "repository": null,
-  "repository_packages": []
+  "repository_packages": [],
+  "processes": [{"process_id": 5, "name": "svc", "instance_id": null, "health_check": null}]
 }
 ```
 
 For `release`, add `"release": {"url", "sha256", "source", "unit"}` and an exact `desired_version`. An apt result adds `manager_version`, `held`, and `source` (the repository name or `archive`). A release result adds `source_sha256`, `binary_sha256`, `path`, `unit`, and whether the unit was cycled.
+
+`processes` lists the Processes on the Node that run the Tool's program, each by its id and name, with the Instance that holds it and an optional health check ([Processes that use a Tool](#processes-that-use-a-tool)).
 
 A failed action answers `"<code>: <detail>"`, for example `tool.package_held: jq is held at 1.7`.

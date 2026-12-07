@@ -105,6 +105,10 @@ pub enum ProcessError {
         step: String,
         output: Output,
     },
+    /// An upgrade failed its check and the previous version runs again.
+    UpgradeRolledBack {
+        detail: String,
+    },
 }
 
 /// The most of standard error an error message keeps.
@@ -128,6 +132,7 @@ impl ProcessError {
             Self::ActivationFailed { .. } => "process.activation_failed",
             Self::RollbackFailed { .. } => "process.rollback_failed",
             Self::RecoveryRequired { .. } => "process.recovery_required",
+            Self::UpgradeRolledBack { .. } => "process.upgrade_rolled_back",
         }
     }
 
@@ -150,6 +155,9 @@ impl ProcessError {
             }
             Self::RollbackFailed { .. } => "restoring the previous unit failed",
             Self::RecoveryRequired { .. } => "the unit needs an operator to recover it",
+            Self::UpgradeRolledBack { .. } => {
+                "the new version failed its check, and the previous one runs again"
+            }
         }
     }
 }
@@ -163,6 +171,7 @@ impl fmt::Display for ProcessError {
                 return write!(f, " (step {step}, {artifact})");
             }
             Self::NotFound { step } => return write!(f, " (step {step})"),
+            Self::UpgradeRolledBack { detail } => return write!(f, " ({detail})"),
             Self::TargetUnavailable {} => return Ok(()),
             Self::StartFailed {
                 step,

@@ -252,11 +252,118 @@ fn root() -> Root {
     Root(path)
 }
 
+/// Waits without sleeping: time stands still.
+struct NoWait;
+impl Wait for NoWait {
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn sleep(&self, _: Duration) {}
+}
+
+/// Processes that run whatever version is installed, healthy when `healthy` says so, and log each restart with it.
+struct FakeChecks<'a> {
+    healthy: Box<dyn Fn() -> bool + 'a>,
+    restarts: RefCell<Vec<String>>,
+}
+
+impl<'a> FakeChecks<'a> {
+    fn new(healthy: impl Fn() -> bool + 'a) -> Self {
+        Self {
+            healthy: Box::new(healthy),
+            restarts: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+struct FakeProcess<'a, 'b> {
+    checks: &'b FakeChecks<'a>,
+    name: String,
+    reads: u32,
+}
+
+impl Checked for FakeProcess<'_, '_> {
+    fn label(&self) -> String {
+        self.name.clone()
+    }
+    fn restart(&mut self) -> Result<(), String> {
+        let state = if (self.checks.healthy)() {
+            "healthy"
+        } else {
+            "broken"
+        };
+        self.checks
+            .restarts
+            .borrow_mut()
+            .push(format!("{} {state}", self.name));
+        Ok(())
+    }
+    fn read(&mut self) -> Result<check::Run, String> {
+        self.reads += 1;
+        // A broken program exits and systemd starts it again: every read sees a new start.
+        let start = if (self.checks.healthy)() {
+            0
+        } else {
+            self.reads
+        };
+        Ok(check::Run {
+            up: true,
+            start: start.to_string(),
+        })
+    }
+    fn health(&mut self) -> Option<Result<(), String>> {
+        None
+    }
+    fn health_within(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+impl Checks for FakeChecks<'_> {
+    fn targets(&self, processes: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError> {
+        Ok(processes
+            .iter()
+            .map(|p| {
+                Box::new(FakeProcess {
+                    checks: self,
+                    name: p.name.clone(),
+                    reads: 0,
+                }) as Box<dyn Checked + '_>
+            })
+            .collect())
+    }
+    fn wait(&self) -> &dyn Wait {
+        &NoWait
+    }
+    fn timing(&self) -> Timing {
+        Timing::DEFAULT
+    }
+}
+
+/// Processes that are always healthy.
+struct Healthy;
+impl Checks for Healthy {
+    fn targets(&self, processes: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError> {
+        assert!(
+            processes.is_empty(),
+            "a test with Processes names its checks"
+        );
+        Ok(Vec::new())
+    }
+    fn wait(&self) -> &dyn Wait {
+        &NoWait
+    }
+    fn timing(&self) -> Timing {
+        Timing::DEFAULT
+    }
+}
+
 fn apt<'a>(fake: &'a Fake, root: &Root) -> Apt<'a, Fake> {
     Apt {
         system: fake,
         root: root.0.clone(),
         prefix: "orbit".into(),
+        checks: &Healthy,
     }
 }
 
@@ -668,6 +775,7 @@ fn a_tool_from_a_repository_is_preferred_only_once_verified() {
         system: &fresh,
         root: apt.root.clone(),
         prefix: "orbit".into(),
+        checks: &Healthy,
     };
     write(&apt, Kind::Install, &input, true).unwrap_err();
     assert_eq!(
@@ -971,4 +1079,119 @@ fn converge_hands_the_agent_tool_to_the_agent_manager_last() {
     assert_eq!(out["changed"], 0);
     let error = install_action(&ctx, &agent_tool()).unwrap_err();
     assert!(error.starts_with("tool.agent_"), "{error}");
+}
+
+fn with_processes(mut tool: ToolInput) -> ToolInput {
+    tool.processes = serde_json::from_value(json!([
+        {"process_id": 3, "name": "web"},
+        {"process_id": 4, "name": "worker", "instance_id": 9, "health_check": {"command": ["/usr/bin/true"]}},
+    ]))
+    .unwrap();
+    tool
+}
+
+#[test]
+fn a_release_update_restarts_and_checks_every_process_that_uses_the_tool() {
+    let (fake, root) = (Fake::default(), root());
+    let link = root.0.join("opt/orbit/tools/bin/conn-server");
+    let watched = link.clone();
+    // A Process runs whatever the link points at; 0.7.1's binary exits at once.
+    let checks = FakeChecks::new(move || {
+        !fs::read_to_string(&watched).is_ok_and(|text| text.contains("0.7.1"))
+    });
+    let apt = Apt {
+        checks: &checks,
+        ..apt(&fake, &root)
+    };
+    let (old, old_sha) = tarball("0.7.0");
+    *fake.tarball.borrow_mut() = Some(old);
+    write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.0", &old_sha, false),
+        true,
+    )
+    .unwrap();
+    let before = fs::read_link(&link).unwrap();
+    let (good, good_sha) = tarball("0.7.2");
+    *fake.tarball.borrow_mut() = Some(good);
+    let out = write(
+        &apt,
+        Kind::Update,
+        &with_processes(release_tool("0.7.2", &good_sha, true)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["installed_version"], "0.7.2");
+    assert_eq!(*checks.restarts.borrow(), ["web healthy", "worker healthy"]);
+
+    // A version whose binary exits: the link and the Processes go back to 0.7.2.
+    checks.restarts.borrow_mut().clear();
+    let running = fs::read_link(&link).unwrap();
+    assert_ne!(running, before);
+    let (bad, bad_sha) = tarball("0.7.1");
+    *fake.tarball.borrow_mut() = Some(bad);
+    let error = write(
+        &apt,
+        Kind::Update,
+        &with_processes(release_tool("0.7.1", &bad_sha, true)),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.upgrade_rolled_back", "{error}");
+    assert!(error.detail.contains("web stopped or restarted"), "{error}");
+    assert_eq!(fs::read_link(&link).unwrap(), running);
+    assert_eq!(
+        *checks.restarts.borrow(),
+        ["web broken", "web healthy", "worker healthy"]
+    );
+    assert_eq!(
+        fs::read_dir(root.0.join("opt/orbit/tools/conn-server"))
+            .unwrap()
+            .count(),
+        2,
+        "the failed version's folder is gone; 0.7.0 and 0.7.2 stay"
+    );
+}
+
+#[test]
+fn an_apt_update_that_breaks_a_process_reinstalls_the_previous_version_when_offered() {
+    let (fake, root) = (Fake::default(), root());
+    let checks = FakeChecks::new(|| fake.version("jq").as_deref() != Some("1.8"));
+    let apt = Apt {
+        checks: &checks,
+        ..apt(&fake, &root)
+    };
+    fake.has("jq", "1.7");
+    fake.offer("jq", &["1.8", "1.7"]);
+    let jq = || {
+        with_processes(tool(
+            json!({"package": "jq", "package_owned": true, "desired_version": "1.8"}),
+        ))
+    };
+    let error = write(&apt, Kind::Update, &jq(), true).unwrap_err();
+    assert_eq!(error.code, "tool.upgrade_rolled_back", "{error}");
+    assert_eq!(fake.version("jq").as_deref(), Some("1.7"));
+
+    // The repository no longer offers 1.7: the new version stays and the Gateway is told.
+    fake.offer("jq", &["1.8"]);
+    let error = write(&apt, Kind::Update, &jq(), true).unwrap_err();
+    assert_eq!(error.code, "tool.rollback_unavailable", "{error}");
+    assert!(
+        error.detail.contains("jq=1.7 is no longer offered"),
+        "{error}"
+    );
+    assert_eq!(fake.version("jq").as_deref(), Some("1.8"));
+}
+
+#[test]
+fn a_tool_names_its_processes_by_their_units() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let mut bad = tool(json!({"package": "jq", "package_owned": true}));
+    bad.processes = serde_json::from_value(json!([{"process_id": 0, "name": "web"}])).unwrap();
+    assert_eq!(
+        write(&apt, Kind::Install, &bad, true).unwrap_err().code,
+        "tool.invalid"
+    );
 }

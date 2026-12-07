@@ -50,6 +50,8 @@ pub struct Apt<'a, S: System> {
     pub system: &'a S,
     pub root: PathBuf,
     pub prefix: String,
+    /// Restarts and checks a Tool's Processes after a write.
+    pub checks: &'a dyn super::Checks,
 }
 
 impl<S: System> Apt<'_, S> {

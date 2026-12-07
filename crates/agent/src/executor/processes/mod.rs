@@ -10,7 +10,9 @@
 //! `process.install_instance_definitions` installs a new Instance's Processes and removes every
 //! other Process unit its container holds, such as the ones a copy brings from its seed.
 
+pub mod check;
 pub mod container;
+pub mod docker;
 pub mod journal;
 pub mod render;
 pub mod unit;
@@ -126,10 +128,45 @@ pub struct CreateInput {
 /// Params [`CreateInput`]. Installs the unit and sets its desired state; a repeat with the
 /// same content changes nothing but the state.
 pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if docker::is_docker(params) {
+        let input: docker::DockerInput = parse(params)?;
+        let dir = environment_dir(ctx);
+        let place = docker::Place {
+            prefix: &ctx.roles.prefix,
+            environment_dir: &dir,
+        };
+        return docker::create(&docker::Docker, &place, &input).map_err(|e| e.to_string());
+    }
     let input: CreateInput = parse(params)?;
     let placed = place(ctx, input)?;
     on_target!(ctx, placed.instance_id, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
         .map_err(|e| e.to_string()))
+}
+
+/// Params [`docker::DockerInput`]. Changes a docker Process: a new image is pulled, the container replaced and checked,
+/// and the previous container comes back when the check fails. A systemd Process has its version in its Tool or its
+/// Instance's code, and changes its unit with `process.create`.
+pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if !docker::is_docker(params) {
+        return Err(invalid(
+            "process.update changes a docker Process; a systemd Process follows its Tool or its Instance's code",
+        )
+        .to_string());
+    }
+    let input: docker::DockerInput = parse(params)?;
+    let dir = environment_dir(ctx);
+    let place = docker::Place {
+        prefix: &ctx.roles.prefix,
+        environment_dir: &dir,
+    };
+    docker::update(
+        &docker::Docker,
+        &place,
+        &input,
+        &check::Clock::new(),
+        check::Timing::DEFAULT,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// A create input placed on its system: the unit's spec and whether to start it.
@@ -368,6 +405,36 @@ pub fn owned_unit(ctx: &Context, process_id: u64, name: &str) -> Result<String, 
         .to_string());
     }
     Ok(unit)
+}
+
+/// The restart-and-check targets of the Processes that use a Tool: each one's unit on the node or in its Instance's
+/// container.
+pub fn dependent_targets(
+    ctx: &Context,
+    processes: &[check::Dependent],
+) -> Result<Vec<Box<dyn check::Checked>>, String> {
+    let mut targets: Vec<Box<dyn check::Checked>> = Vec::new();
+    for p in processes {
+        p.validate(&ctx.roles.prefix)?;
+        let unit =
+            unit_name(&ctx.roles.prefix, p.process_id, &p.name).map_err(|e| e.to_string())?;
+        let health_check = p.health_check.clone();
+        match p.instance_id {
+            None => targets.push(Box::new(check::Unit {
+                node: node_with(ctx, System, Local),
+                process_id: p.process_id,
+                unit,
+                health_check,
+            })),
+            Some(id) => targets.push(Box::new(check::Unit {
+                node: in_container(ctx, id)?,
+                process_id: p.process_id,
+                unit,
+                health_check,
+            })),
+        }
+    }
+    Ok(targets)
 }
 
 #[derive(Debug, Deserialize)]

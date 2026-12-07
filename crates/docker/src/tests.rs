@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::{container_ensure, container_read, image_ensure, volume_ensure};
+use super::{container_ensure, container_read, container_update, image_ensure, volume_ensure};
 
 #[derive(Clone)]
 struct Container {
@@ -755,7 +755,16 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
             image,
             config_image: requested,
             label_bytes: 0,
-            labels: BTreeMap::new(),
+            labels: spec
+                .get("Labels")
+                .and_then(Value::as_object)
+                .map(|labels| {
+                    labels
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default(),
             networks: Vec::new(),
             secret: None,
             volumes: Vec::new(),
@@ -2547,4 +2556,80 @@ fn ports_and_restart_policies_outside_their_shape_refuse_before_any_request() {
         );
     }
     assert_eq!(fake.requests(), Vec::<String>::new());
+}
+
+#[test]
+fn labels_are_created_and_a_missing_label_replaces_the_container() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
+    let mut order = create_order(&fake, "running");
+    order["labels"] = json!({"orbit.process.id": "7"});
+    assert_eq!(ensure_code(&order), Ok(1));
+    assert_eq!(
+        fake.state.lock().expect("state").containers["web-1"].labels["orbit.process.id"],
+        "7"
+    );
+    assert_eq!(ensure_code(&order), Ok(0));
+    order["labels"] = json!({"orbit.process.id": "8"});
+    assert_eq!(ensure_code(&order), Ok(1));
+    assert_eq!(creates(&fake).len(), 2);
+    order["labels"] = json!({"bad key": "x"});
+    assert_eq!(ensure_code(&order), Err("docker.input_invalid"));
+}
+
+#[test]
+fn an_update_parks_the_previous_container_until_it_is_committed_or_restored() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
+    hold_image(&fake, "redis", OTHER_DIGEST, OTHER_DIGEST, &[]);
+    let old = create_order(&fake, "running");
+    assert_eq!(ensure_code(&old), Ok(1));
+    fake.change("web-1", |container| container.layer = "kept".to_owned());
+    let old_id = fake.state.lock().expect("state").containers["web-1"]
+        .id
+        .clone();
+    let mut new = old;
+    new["image"] = json!(format!("redis@{OTHER_DIGEST}"));
+
+    // Restore: the previous container is back on its name with its id and layer, running; the replacement is gone.
+    let update = container_update(&new).expect("update");
+    assert_eq!(update.changes, 1);
+    {
+        let state = fake.state.lock().expect("state");
+        assert_eq!(state.containers["web-1"].image, OTHER_DIGEST);
+        assert_eq!(
+            state.containers.len(),
+            2,
+            "the previous container stays parked"
+        );
+        let parked = state
+            .containers
+            .values()
+            .find(|c| c.id == old_id)
+            .expect("parked");
+        assert_eq!(parked.status, "exited");
+    }
+    update.held.expect("held").restore().expect("restore");
+    {
+        let state = fake.state.lock().expect("state");
+        assert_eq!(state.containers.len(), 1);
+        let back = &state.containers["web-1"];
+        assert_eq!(
+            (back.id.as_str(), back.status.as_str(), back.layer.as_str()),
+            (old_id.as_str(), "running", "kept")
+        );
+    }
+
+    // Commit: the replacement stays and the parked container is removed.
+    let update = container_update(&new).expect("update");
+    update.held.expect("held").commit().expect("commit");
+    let state = fake.state.lock().expect("state");
+    assert_eq!(state.containers.len(), 1);
+    assert_eq!(state.containers["web-1"].image, OTHER_DIGEST);
+
+    // A repeat that already matches holds nothing.
+    drop(state);
+    let update = container_update(&new).expect("update");
+    assert_eq!(update.changes, 0);
+    assert!(update.held.is_none());
 }

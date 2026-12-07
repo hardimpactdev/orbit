@@ -114,6 +114,9 @@ pub mod action {
     /// a Process's systemd unit, then starts it or leaves it stopped. Every `process.*` action
     /// takes an optional `instance_id`: the unit is then in that Instance's container.
     pub const PROCESS_CREATE: &str = "process.create";
+    /// Params `{"process_id", "name", "runtime": "docker", "image", ...}`. Pulls a docker Process's new image, replaces
+    /// its container, checks it, and brings the previous container back when the check fails.
+    pub const PROCESS_UPDATE: &str = "process.update";
     /// Params `{"instance_id"}`. Puts a running development Instance to sleep: its asleep marker first (Caddy then sends
     /// a visit to the Gateway's activation endpoint), then an Incus freeze with memory pushed to swap; a container whose
     /// memory does not fit in swap is stopped instead. Refuses while Caddy's loaded Route lacks the wake handler.

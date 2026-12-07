@@ -1,6 +1,6 @@
 //! The `create` input of `docker.container.ensure`: one container from a pinned image.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 use serde::Deserialize;
@@ -33,6 +33,9 @@ struct CreateInput {
     /// Docker's restart policy: `no`, `always` or `unless-stopped`. Left out, it is not compared.
     #[serde(default)]
     restart: Option<String>,
+    /// Labels the container carries, such as its owner. Named, each must be on the container; others may be too.
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
     timeout_seconds: u64,
     create: bool,
 }
@@ -93,6 +96,7 @@ struct Spec {
     env: Vec<String>,
     ports: BTreeSet<Port>,
     restart: String,
+    labels: BTreeMap<String, String>,
 }
 
 struct Want<'a> {
@@ -106,6 +110,7 @@ struct Want<'a> {
     env: Option<&'a [String]>,
     ports: Option<&'a BTreeSet<Port>>,
     restart: Option<&'a str>,
+    labels: Option<&'a BTreeMap<String, String>>,
 }
 
 /// `O_NOFOLLOW`: a link in the env file's place is never followed.
@@ -131,6 +136,83 @@ const NONBLOCK: i32 = 0o4_000;
 /// `docker.container_state_unsupported` before a replace or a state change; `docker.api_failed` when Docker refuses a
 /// request; `docker.timeout` past the budget; `docker.readback_mismatch` when the container does not read back as ordered.
 pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
+    let update = update(input)?;
+    if let Some(held) = update.held {
+        held.commit()?;
+    }
+    Ok(update.changes)
+}
+
+/// The answer of [`update`]: the number of changes, and the previous container when a replacement now holds its name.
+#[derive(Debug)]
+pub struct Update {
+    /// 0 when the container already matched, else 1.
+    pub changes: u32,
+    /// The previous container, stopped and parked under a backup name, until [`Held::commit`] or [`Held::restore`].
+    pub held: Option<Held>,
+}
+
+/// A previous container parked beside its replacement.
+#[derive(Debug)]
+pub struct Held {
+    socket: Option<String>,
+    timeout_seconds: u64,
+    name: String,
+    backup: Backup,
+}
+
+impl Held {
+    /// The replacement stays: the parked container is removed, its volumes kept.
+    ///
+    /// # Errors
+    ///
+    /// `docker.api_failed` or `docker.timeout` when the removal fails; the parked container then stays.
+    pub fn commit(self) -> Result<(), Failure> {
+        remove(
+            &system(self.socket.as_deref(), self.timeout_seconds),
+            &self.backup.id,
+        )
+    }
+
+    /// The previous container comes back: the replacement is stopped and removed, the parked container takes the name
+    /// again with its id, settings and writable layer, and starts when it was running.
+    ///
+    /// # Errors
+    ///
+    /// `docker.readback_mismatch` when the name does not hold the previous container afterwards, or it does not run as
+    /// it did.
+    pub fn restore(self) -> Result<(), Failure> {
+        let docker = system(self.socket.as_deref(), self.timeout_seconds);
+        restore_backup(&docker, &self.name, &self.backup);
+        let want = match self.backup.previous {
+            PreviousRun::Running => "running",
+            PreviousRun::Idle => "",
+        };
+        match read_spec(&docker, &self.name)? {
+            Some(found)
+                if found.id == self.backup.id && (want.is_empty() || found.status == want) =>
+            {
+                Ok(())
+            }
+            other => Err(Failure::new(
+                "docker.readback_mismatch",
+                format!(
+                    "{} reads {:?}, not the previous container",
+                    self.name,
+                    other.map(|f| f.status)
+                ),
+            )),
+        }
+    }
+}
+
+/// As [`ensure`], but a replaced container stays parked, stopped, until the caller commits or restores it: an upgrade
+/// checks the replacement first.
+///
+/// # Errors
+///
+/// As [`ensure`].
+pub fn update(input: &Value) -> Result<Update, Failure> {
     if input
         .as_object()
         .is_some_and(|fields| fields.values().any(Value::is_null))
@@ -155,6 +237,13 @@ pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
     {
         return Err(invalid("restart"));
     }
+    if input.labels.as_ref().is_some_and(|labels| {
+        labels.len() > 32
+            || labels.keys().any(|k| !label_key_ok(k))
+            || labels.values().any(|v| v.len() > 256 || v.contains('\0'))
+    }) {
+        return Err(invalid("labels"));
+    }
     let env = input.env.as_deref().map(read_env).transpose()?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     let declared = image_volumes(&docker, &input.image)?;
@@ -167,6 +256,7 @@ pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
         env: env.as_deref(),
         ports: ports.as_ref(),
         restart: input.restart.as_deref(),
+        labels: input.labels.as_ref(),
     };
     let found = read_spec(&docker, want.name)?;
     let (changes, backup) = match &found {
@@ -187,10 +277,23 @@ pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
         }
         return Err(error);
     }
-    if let Some(backup) = backup {
-        remove(&docker, &backup.id)?;
-    }
-    Ok(changes)
+    Ok(Update {
+        changes,
+        held: backup.map(|backup| Held {
+            socket: input.socket.clone(),
+            timeout_seconds: input.timeout_seconds,
+            name: input.name.clone(),
+            backup,
+        }),
+    })
+}
+
+/// A label key: 1 to 128 characters of letters, digits, `.`, `-` and `_`.
+fn label_key_ok(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
 }
 
 fn settled(found: &Spec, want: &Want<'_>) -> bool {
@@ -216,6 +319,12 @@ fn drift(found: &Spec, want: &Want<'_>) -> Option<&'static str> {
     }
     if want.restart.is_some_and(|policy| policy != found.restart) {
         return Some("restart policy differs");
+    }
+    if want
+        .labels
+        .is_some_and(|labels| labels.iter().any(|(k, v)| found.labels.get(k) != Some(v)))
+    {
+        return Some("labels differ");
     }
     None
 }
@@ -310,6 +419,7 @@ fn replace(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<Backup,
 }
 
 /// The previous container, renamed aside and still present, and the replacement that now holds the ordered name.
+#[derive(Debug)]
 struct Backup {
     id: String,
     previous: PreviousRun,
@@ -374,7 +484,7 @@ fn rename(docker: &NodeSystem, id: &str, name: &str) -> Result<(), Failure> {
 }
 
 /// How the current container was running before a swap. A failure starts it again when it was running.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum PreviousRun {
     Running,
     Idle,
@@ -533,6 +643,9 @@ fn spec_body(want: &Want<'_>) -> Value {
     if let Some(policy) = want.restart {
         spec["HostConfig"]["RestartPolicy"] = json!({"Name": policy});
     }
+    if let Some(labels) = want.labels {
+        spec["Labels"] = json!(labels);
+    }
     spec
 }
 
@@ -624,6 +737,17 @@ fn read_spec(docker: &NodeSystem, name: &str) -> Result<Option<Spec>, Failure> {
         })
         .unwrap_or_default();
     let ports = ports_of(&answer.body);
+    let labels = answer
+        .body
+        .pointer("/Config/Labels")
+        .and_then(Value::as_object)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
     let restart = answer
         .body
         .pointer("/HostConfig/RestartPolicy/Name")
@@ -639,6 +763,7 @@ fn read_spec(docker: &NodeSystem, name: &str) -> Result<Option<Spec>, Failure> {
         mounts,
         env,
         ports,
+        labels,
         restart: if restart.is_empty() {
             "no".to_owned()
         } else {

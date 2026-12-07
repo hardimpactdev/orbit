@@ -22,6 +22,7 @@ use orbit_host::{NodeSystem, System};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::processes::check::{self, Checked, Dependent, Failure, Revert, Timing, Wait};
 use super::{Context, agent_install};
 use apt::{Apt, Kind, confirmed_packages, held_packages, valid_package};
 use repository::Repository;
@@ -104,6 +105,10 @@ pub struct ToolInput {
     /// For the `release` manager: the pinned tarball, its SHA-256, the binary in it and an optional unit.
     #[serde(default)]
     pub release: Option<release::ReleaseInput>,
+    /// The Processes on this node that run this Tool's program. A write that changes the Tool restarts and checks each,
+    /// and switches the Tool back when one fails (see [`check::verify`]).
+    #[serde(default)]
+    pub processes: Vec<Dependent>,
 }
 
 impl ToolInput {
@@ -141,18 +146,99 @@ impl ToolInput {
         }
         Ok(())
     }
+
+    /// The Processes' unit names and health checks.
+    pub(crate) fn validate_processes(&self, prefix: &str) -> Result<(), ToolError> {
+        for process in &self.processes {
+            process
+                .validate(prefix)
+                .map_err(|e| ToolError::new("tool.invalid", format!("processes: {e}")))?;
+        }
+        Ok(())
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
     T::deserialize(params).map_err(|e| format!("tool.invalid: invalid params: {e}"))
 }
 
-fn node_apt<'a>(ctx: &Context, system: &'a NodeSystem) -> Apt<'a, NodeSystem> {
+/// What restarts and checks a Tool's Processes after a write.
+pub trait Checks {
+    /// The Processes, each ready to restart and check.
+    fn targets(&self, processes: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError>;
+    fn wait(&self) -> &dyn Wait;
+    fn timing(&self) -> Timing;
+}
+
+/// The node's Processes and the wall clock.
+pub struct NodeChecks<'a> {
+    ctx: &'a Context,
+    clock: check::Clock,
+}
+
+impl<'a> NodeChecks<'a> {
+    pub fn new(ctx: &'a Context) -> Self {
+        Self {
+            ctx,
+            clock: check::Clock::new(),
+        }
+    }
+}
+
+impl Checks for NodeChecks<'_> {
+    fn targets(&self, processes: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError> {
+        super::processes::dependent_targets(self.ctx, processes)
+            .map_err(|e| ToolError::new("tool.invalid", e))
+    }
+    fn wait(&self) -> &dyn Wait {
+        &self.clock
+    }
+    fn timing(&self) -> Timing {
+        Timing::DEFAULT
+    }
+}
+
+fn node_apt<'a>(
+    ctx: &Context,
+    system: &'a NodeSystem,
+    checks: &'a dyn Checks,
+) -> Apt<'a, NodeSystem> {
     Apt {
         system,
         root: PathBuf::from("/"),
         prefix: ctx.roles.prefix.clone(),
+        checks,
     }
+}
+
+/// Restarts and checks the Tool's Processes after a write changed it; `revert` puts the previous version back.
+pub(crate) fn verify_processes<S: System>(
+    apt: &Apt<'_, S>,
+    input: &ToolInput,
+    revert: impl FnOnce() -> Result<(), Revert>,
+) -> Result<(), ToolError> {
+    if input.processes.is_empty() {
+        return Ok(());
+    }
+    let mut targets = apt.checks.targets(&input.processes)?;
+    check::verify(&mut targets, apt.checks.wait(), apt.checks.timing(), revert).map_err(|failed| {
+        match failed {
+            Failure::RolledBack { reason } => ToolError::new(
+                "tool.upgrade_rolled_back",
+                format!(
+                    "{reason}; {} is back on its previous version",
+                    input.package
+                ),
+            ),
+            Failure::RollbackUnavailable { reason, why } => {
+                ToolError::new("tool.rollback_unavailable", format!("{reason}; {why}"))
+            }
+            Failure::RollbackFailed { reason, why } => ToolError::new(
+                "tool.rollback_failed",
+                format!("{reason}; switching back: {why}"),
+            ),
+        }
+    })
 }
 
 fn locked<T>(work: impl FnOnce() -> T) -> T {
@@ -166,9 +252,16 @@ pub fn install_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     if agent_install::is_agent(&input) {
         return agent_install::write(ctx, &input).map_err(|e| e.to_string());
     }
-    let system = NodeSystem::new();
-    locked(|| write(&node_apt(ctx, &system), Kind::Install, &input, true))
-        .map_err(|e| e.to_string())
+    let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
+    locked(|| {
+        write(
+            &node_apt(ctx, &system, &checks),
+            Kind::Install,
+            &input,
+            true,
+        )
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Params [`ToolInput`]. Updates an owned Tool to its pin or the manager's candidate.
@@ -177,15 +270,16 @@ pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     if agent_install::is_agent(&input) {
         return agent_install::write(ctx, &input).map_err(|e| e.to_string());
     }
-    let system = NodeSystem::new();
-    locked(|| write(&node_apt(ctx, &system), Kind::Update, &input, true)).map_err(|e| e.to_string())
+    let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
+    locked(|| write(&node_apt(ctx, &system, &checks), Kind::Update, &input, true))
+        .map_err(|e| e.to_string())
 }
 
 /// Params [`ToolInput`], with `repository_packages` the owned members that stay. Removes an owned Tool's package.
 pub fn remove_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: ToolInput = parse(params)?;
-    let system = NodeSystem::new();
-    locked(|| remove(&node_apt(ctx, &system), &input)).map_err(|e| e.to_string())
+    let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
+    locked(|| remove(&node_apt(ctx, &system, &checks), &input)).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,8 +297,8 @@ pub fn apt_repository_add_action(ctx: &Context, params: &Value) -> Result<Value,
     if !input.packages.iter().all(|p| valid_package(p)) {
         return Err(ToolError::new("tool.package_invalid", "packages").to_string());
     }
-    let system = NodeSystem::new();
-    locked(|| node_apt(ctx, &system).publish(&input.repository, &input.packages))
+    let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
+    locked(|| node_apt(ctx, &system, &checks).publish(&input.repository, &input.packages))
         .map_err(|e| e.to_string())
 }
 
@@ -217,8 +311,8 @@ pub struct RemoveRepositoryInput {
 /// Params `{"name"}`. Removes a repository's source, keyring, preference and login.
 pub fn apt_repository_remove_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: RemoveRepositoryInput = parse(params)?;
-    let system = NodeSystem::new();
-    locked(|| node_apt(ctx, &system).unpublish(&input.name)).map_err(|e| e.to_string())
+    let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
+    locked(|| node_apt(ctx, &system, &checks).unpublish(&input.name)).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,8 +336,8 @@ pub fn converge_action(ctx: &Context, params: &Value) -> Result<Value, String> {
         .drain(..)
         .partition::<Vec<_>, _>(agent_install::is_agent);
     input.tools = tools;
-    let system = NodeSystem::new();
-    let mut out = locked(|| converge(&node_apt(ctx, &system), &input))?;
+    let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
+    let mut out = locked(|| converge(&node_apt(ctx, &system, &checks), &input))?;
     for (index, tool) in agents.iter().enumerate() {
         let result = if index > 0 {
             Err(ToolError::new(
@@ -390,9 +484,10 @@ pub fn write<S: System>(
     refresh: bool,
 ) -> Result<Value, ToolError> {
     if input.manager == "release" {
-        return release::write(apt.system, &apt.root, &apt.prefix, kind, input);
+        return release::write(apt, kind, input);
     }
     input.validate()?;
+    input.validate_processes(&apt.prefix)?;
     let package = &input.package;
     let manager_version = apt.manager_version()?;
     let installed = apt.installed(package)?;
@@ -431,6 +526,8 @@ pub fn write<S: System>(
     let after = apt.installed(package)?;
     match after {
         Some(found) if found.version == version => {
+            let previous = installed.as_ref().map(|i| i.version.clone());
+            verify_processes(apt, input, || revert_apt(apt, input, previous.as_deref()))?;
             if let Some(repository) = repository {
                 apt.pin(
                     repository,
@@ -443,6 +540,34 @@ pub fn write<S: System>(
             "tool.installed_version_mismatch",
             format!("{package} is not at {version} after the write"),
         )),
+    }
+}
+
+/// Installs the version that ran before an apt write, when the repository still offers it.
+fn revert_apt<S: System>(
+    apt: &Apt<'_, S>,
+    input: &ToolInput,
+    previous: Option<&str>,
+) -> Result<(), Revert> {
+    let package = &input.package;
+    let Some(previous) = previous else {
+        return Err(Revert::Unavailable(format!(
+            "{package} had no version before this write"
+        )));
+    };
+    let version = apt
+        .candidate(package, Some(previous), input.repository.as_ref())
+        .map_err(|e| match e.code {
+            "tool.desired_version_unavailable" => {
+                Revert::Unavailable(format!("{package}={previous} is no longer offered"))
+            }
+            _ => Revert::Failed(e.to_string()),
+        })?;
+    apt.write(package, &version)
+        .map_err(|e| Revert::Failed(e.to_string()))?;
+    match apt.installed(package) {
+        Ok(Some(found)) if found.version == version => Ok(()),
+        _ => Err(Revert::Failed(format!("{package} is not at {version}"))),
     }
 }
 

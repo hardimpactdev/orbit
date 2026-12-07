@@ -97,6 +97,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_TRANSFER_RESTORE => instance::transfer_restore(ctx, &req.params),
         action::LOG_STREAMS_APPLY => logs::streams_apply(ctx, &req.params),
         action::PROCESS_CREATE => processes::create_action(ctx, &req.params),
+        action::PROCESS_UPDATE => processes::update_action(ctx, &req.params),
         action::PROCESS_START => processes::start_action(ctx, &req.params),
         action::PROCESS_STOP => processes::stop_action(ctx, &req.params),
         action::PROCESS_RESTART => processes::restart_action(ctx, &req.params),
