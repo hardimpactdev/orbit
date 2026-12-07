@@ -49,7 +49,7 @@ sequenceDiagram
       %%> - Reverb closes only the removed app's connections while other apps keep running
       A->>R: Verify revision and app dropped<br/>runtime report + GET /apps/{app_id}/channels
       %%> What it does:
-      %%> - polls every 500 ms (up to 25 s) until Reverb's fresh runtime report (at most 15 s old) confirms serving the snapshot's epoch at that revision or later and a signed Pusher API request answers HTTP `404`
+      %%> - polls every 500 ms (up to 25 s) until a new Reverb runtime report (at most 15 s old) confirms serving the snapshot's epoch at that revision or later and a signed Pusher API request answers HTTP `404`
       R-->>A: Confirmed revision + 404 · app dropped
       %%> Returns:
       %%> - confirms Reverb applied the revision and no longer serves the removed app; any other status or stale revision does not confirm
