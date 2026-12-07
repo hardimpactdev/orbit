@@ -19,19 +19,20 @@ sequenceDiagram
   %% deviation: renamed --offline to force and refuses held nodes (409 route.publication_held) instead of queueing waiting Operations
   Note over GW: Guard, check hold and node<br/>Route: removing
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid JSON body with no unknown fields (`422 validation_failed`), and Route and serving node exist (`404 not_found`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise), valid JSON body with no unknown fields (`422 validation.failed`), and Route and serving node exist (`404 not_found`)
   %%> - an empty body means the defaults; the Route's Instance is not `active` (`409 route.target_conflict`, also with `force`: destroy the Instance first, which withdraws its Routes)
   %%> - Route is not already being removed and no other Route Operation runs on the serving node (`409 route.publication_held`)
   %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable` when unavailable and `force` is `false`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
     Note over GW: Mark removing, start Operation<br/>route.destroy · status: running
     %%> What it does:
     %%> - saves the Route's previous status, sets status to `removing` in SQLite, and starts a `route.destroy` Operation as `running`
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     alt serving node online
@@ -40,7 +41,7 @@ sequenceDiagram
         GW->>N: Remove private DNS and wait 31 s<br/>not built yet
       end
       %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, and PHP-FPM pool convergence (FrankenPHP runs inside each Instance container)
-      GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
+      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout) omitting `removing` Routes so the domain is withdrawn
       A->>N: Validate, remove site, reload<br/>withdraw domain
@@ -71,7 +72,7 @@ sequenceDiagram
       %%> What it does:
       %%> - skips node contact and deletes the Route record immediately (`contacted: false`); the node drops the site on its next web proxy converge
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: status + result
     end

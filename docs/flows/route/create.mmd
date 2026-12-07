@@ -17,27 +17,28 @@ sequenceDiagram
   %%> - `POST /api/v1/routes` with `domain`, optional `publication` (`private` or `public`), and either `instance_id` (Instance app Route) or `node` + `upstream` (custom proxy)
   %%> - MCP: `tools/call route-create`
   %% deviation: refuses concurrent Route changes on a held node (409 route.publication_held) instead of queueing waiting Operations; web_root is refused because FrankenPHP serves the Instance's own root
-  %% not built yet: process_id and ingress_node_id Route target shapes (currently return 422 validation_failed)
+  %% not built yet: process_id and ingress_node_id Route target shapes (currently return 422 validation.failed)
   Note over GW: Validate, check guards, reserve domain<br/>Route: pending · hold check
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`); valid domain, suffix, and target shape with no unknown or unsupported fields (`422 validation_failed`, `422 route.upstream_invalid`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise); valid domain, suffix, and target shape with no unknown or unsupported fields (`422 validation.failed`, `422 route.upstream_invalid`)
   %%> - target Instance or serving node exists (`404 not_found`); Instance is `active` (`409 route.target_inactive`) and serves web pages (`409 route.target_conflict`)
   %%> - serving node holds an active `app-dev`, `app-prod`, or `websocket` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), domain is free (`409 route.domain_conflict`), and an app Route's Instance has no other Route (`409 route.target_conflict`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
     Note over GW: Record pending Route, start Operation<br/>route.create · status: running
     %%> What it does:
     %%> - inserts the Route as `pending` in SQLite and starts a `route.create` Operation as `running`
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
     %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, and cfgmgmt; default private/public sites use Caddy's internal CA or ACME instead of per-site CSR signing (operation:direct:certificate-sign)
-    GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
+    GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - loads every `active` Route plus this `pending` Route on the serving node (resolving development app Routes to port 8080 and production Routes to `upstream.caddy`) and publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout)
     A->>N: Stage, validate, swap, reload<br/>full node Route set
@@ -60,7 +61,7 @@ sequenceDiagram
       %%> Result:
       %%> - marks the Route `failed` in SQLite and marks `route.create` as `failed`; validation failure leaves live sites untouched
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: status + result
     end

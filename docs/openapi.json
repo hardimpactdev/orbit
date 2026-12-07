@@ -3771,7 +3771,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route serves it, `route.domain_conflict`, `route.publication_held`, or `route.executor_unavailable`).",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route serves it, `route.domain_conflict`, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3782,6 +3782,16 @@
           },
           "422": {
             "description": "Validation failed (`validation.failed` or `route.upstream_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3846,7 +3856,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.executor_unavailable` or `route.publication_held`).",
+            "description": "Conflict (`route.executor_unavailable`, `route.publication_held`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3857,6 +3867,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3952,7 +3972,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict`, `route.publication_held` or `route.executor_unavailable`).",
+            "description": "Conflict (`route.target_conflict`, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3963,6 +3983,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       },
@@ -4028,7 +4058,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), or another Route change runs on it (`route.publication_held`).",
+            "description": "Another Route serves the domain (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), another Route change runs on it or the Route is removing (`route.publication_held`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4039,6 +4069,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -4099,7 +4139,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict`, `route.target_app_conflict`, `route.target_inactive`, `route.publication_held`, or `route.executor_unavailable`).",
+            "description": "Conflict (`route.target_conflict`, `route.target_app_conflict`, `route.target_inactive`, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4110,6 +4150,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

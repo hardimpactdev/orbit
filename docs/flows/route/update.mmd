@@ -20,11 +20,12 @@ sequenceDiagram
   %% not built yet: 200 OK no-op short-circuit (route.update_unchanged), custom-proxy refusal (route.kind_unsupported), immutable generated domain guard (route.domain_immutable), public-requires-production guard (route.reconciliation_required), and projection lock (app-dev.projection_busy)
   Note over GW: Validate, check hold and domain<br/>bearer · domain · publication · node
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), non-empty JSON object with valid `domain`, `publication`, and optional `web_root: null` (`422 validation_failed`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise), non-empty JSON object with valid `domain`, `publication`, and optional `web_root: null` (`422 validation.failed`)
   %%> - private domain ends in Gateway domain suffix; Route exists (`404 not_found`) and is not `removing` (`409 route.publication_held`)
   %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable`), has no other Route change running (`409 route.publication_held`), and new domain is free (`409 route.domain_conflict`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - records nothing and changes no node
   else nothing to change (not built yet)
@@ -32,15 +33,14 @@ sequenceDiagram
     GW-->>C: 200 OK · route.update_unchanged<br/>not built yet
   else admitted
     Note over GW: Start Operation<br/>route.update · status: running
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     Note over GW: Record new domain and publication<br/>and Instance domain if own Route
     %%> What it does:
     %%> - writes the new `domain` and `publication` in SQLite (and updates the Instance's `domain` when the Route is its own Route); previous values are kept in the Operation input so a failed render restores them
     %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, per-site CSR signing (operation:direct:certificate-sign), and separate old-site withdrawal (stale route file is pruned atomically after validation)
-    %% not built yet: NATS authentication for agent orders
-    GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
+      GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes the node's full Route set over NATS JetStream (`route.caddy_converge`, 30 s timeout)
     A->>N: Stage, validate, swap, prune old site, reload<br/>atomic web proxy converge
@@ -70,7 +70,7 @@ sequenceDiagram
       %%> Result:
       %%> - restores the Route's previous `domain` and `publication` (and Instance `domain`) in SQLite; validation failure leaves live web proxy files untouched
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: status + result
     end

@@ -8,15 +8,16 @@ description: "Withdraw a Route from the web proxy and delete it."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `route.destroy` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body** (optional):
   - An empty body means the defaults, also with `Content-Type: application/json`.
   - `force`: optional boolean (default `false`). When `true` and the serving node is unavailable (`route.executor_unavailable`), skips node contact and deletes the Route record immediately; the node drops the site on its next web proxy converge. Unknown fields are rejected.
 - **Execution**:
-  1. Checks that the Route exists, that the Instance it serves is not `active` (an active Instance keeps its Route, even with `force`; [`instance:destroy`](/api/instance/destroy) withdraws it), that the Route is not already `removing`, and that the serving node exists, is not held by another running Route Operation, and is online with an active `app-dev`, `app-prod`, `websocket`, or `ingress` role (unless `force` is `true` on an unavailable node).
+  1. Checks that the Route exists, that the Instance it serves is not `active` (an active Instance keeps its Route, even with `force`; [`instance:destroy`](/api/instance/destroy) withdraws it), that the Route is not already `removing`, and that the serving node exists, is not held by another running Route Operation (`409 route.publication_held`), has known liveness (`503 node.liveness_unknown` if the heartbeat subscriber is not current), and is online with an active `app-dev`, `app-prod`, `websocket`, or `ingress` role (unless `force` is `true` on an unavailable node).
   2. Saves the Route's previous status, marks it `removing`, starts a `route.destroy` Operation, and returns HTTP `202 Accepted`.
-  3. When contacting the node, publishes a sealed web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) omitting `removing` Routes and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
+  3. When contacting the node, publishes a sealed web proxy converge (`route.caddy_converge`, order ID `<operation>.route.caddy-converge.0`) order over NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) omitting `removing` Routes and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
   4. On success (or when forced without node contact), deletes the Route record and marks the Operation `succeeded`. On failure, restores the Route's previous status and marks the Operation `failed`.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -38,5 +39,7 @@ description: "Withdraw a Route from the web proxy and delete it."
 | `409` | `route.target_conflict` | The Route serves an `active` Instance. Destroy the Instance instead; it withdraws its Routes. |
 | `409` | `route.publication_held` | The Route is already being removed, or another Route change already runs on the serving node. |
 | `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role while `force` is `false`. |
-| `422` | `validation_failed` | `force` is not a boolean, the JSON body is invalid, or the body has unknown fields. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.destroy` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `force` is not a boolean, the JSON body is invalid or has unknown fields, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged. |

@@ -18,7 +18,7 @@ sequenceDiagram
   Note over G: Check bearer token and query<br/>Authorization · filters · cursor
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - validates `instance`, `limit`, and `cursor` (`422 validation_failed`)
+  %%> - validates `instance`, `limit`, and `cursor` (`422 validation.failed`)
   alt allowed
     %% deviation: single SQLite query by id descending with cursor pagination replaces separate custom-proxy and analytics batched selects
     G->>D: Read the Routes<br/>id descending
@@ -34,6 +34,6 @@ sequenceDiagram
     G--xC: Error reply<br/>401 · 422 · 500
     %%> Errors:
     %%> - `401 unauthorized`: missing or invalid bearer token
-    %%> - `422 validation_failed`: invalid `instance`, `limit`, or `cursor`
+    %%> - `422 validation.failed`: invalid `instance`, `limit`, or `cursor`
     %%> - `500 internal`: internal database error
   end

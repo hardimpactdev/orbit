@@ -31,5 +31,5 @@ description: "List Routes across the fleet newest first with cursor pagination."
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | `instance` is not an integer, `limit` is outside `1` to `200`, or `cursor` is invalid. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `instance` is not an integer, `limit` is outside `1` to `200`, or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

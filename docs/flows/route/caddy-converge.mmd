@@ -18,10 +18,11 @@ sequenceDiagram
   %%> - MCP: `tools/call route-converge`
   Note over GW: Authenticate and check serving node<br/>role · online · hold check
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `node` with no unknown fields (`422 validation_failed`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise) and valid `node` with no unknown fields (`422 validation.failed`)
   %%> - node exists (`404 not_found`), holds an active `app-dev`, `app-prod`, or `websocket` role and is online (`409 route.executor_unavailable`), and runs no other Route Operation (`409 route.publication_held`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - starts no Operation and changes no node
   else admitted
@@ -30,11 +31,11 @@ sequenceDiagram
     %%> What it does:
     %%> - starts a `route.caddy_converge` Operation as `running`
     %%> - loads every `active` Route on the node (plus any `pending` Route this Operation makes live), resolving development Instance Routes to container port 8080 (with wake handler) and production Routes to `upstream.caddy`
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     %% deviation: NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp operation-route-caddy, SSH, and cfgmgmt
-    GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
+    GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes the full site set as a sealed JetStream order (`orbit.agent.{node}.orders`, 30 s timeout)
     Note over A: Lock and render site files<br/>one file per Route
@@ -69,7 +70,7 @@ sequenceDiagram
       %%> On the node:
       %%> - validation failure removes the staged candidate and keeps live files unchanged; reload failure leaves the validated configuration in place
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: status + result
     end
