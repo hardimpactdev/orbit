@@ -94,8 +94,8 @@ mod tests {
     fn refuses_unknown_roles_and_fields() {
         let ctx = ctx();
         assert_eq!(
-            converge(&ctx, &json!({"roles": ["vpn"]})).unwrap_err(),
-            "unknown role: vpn"
+            converge(&ctx, &json!({"roles": ["nope"]})).unwrap_err(),
+            "unknown role: nope"
         );
         assert!(converge(&ctx, &json!({"roles": [], "base": true})).is_err());
         assert!(converge(&ctx, &json!({})).is_err());

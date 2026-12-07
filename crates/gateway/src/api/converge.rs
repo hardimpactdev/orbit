@@ -276,7 +276,7 @@ mod tests {
         let (status, body) = post(
             &state,
             "/api/v1/nodes/n1/converge",
-            Some(json!({"roles": ["vpn"]})),
+            Some(json!({"roles": ["nope"]})),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
