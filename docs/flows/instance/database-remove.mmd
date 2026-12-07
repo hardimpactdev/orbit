@@ -1,31 +1,59 @@
 sequenceDiagram
-  %% kind: instance.database.remove
+  %% command: instance:database:remove
+  %% kind: instance.database_remove
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
-  %% lane D icon=database pill=target tone=amber
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  C->>G: Detach a database connection<br/>DELETE /api/v1/instances/{instance}/database-connections/{connection}
+  participant D as Database<br/>Gateway records
+  participant N as NATS JetStream<br/>orders · receipts
+  participant A as app-dev agent<br/>orbit-agent · Incus
+  C->>G: Detach a database connection<br/>DELETE /api/v1/instances/{instance}/database-connections/{database}
   %%> Request:
-  %%> - `DELETE /api/v1/instances/{instance}/database-connections/{database_connection}` with a bearer token and optional `prefix` (default `DB`)
-  Note over G: Authenticate and validate<br/>bearer token · prefix
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`) and validates `prefix` (`^[A-Z][A-Z0-9_]{0,31}$`) (`422 validation_failed`)
+  %%> - `DELETE /api/v1/instances/{instance}/database-connections/{database}` with a bearer token and optional `prefix` (default `DB`)
+  Note over G: Authenticate and check guards<br/>bearer token · Instance · attachment
+  %%> Guards:
+  %%> - valid bearer token (`401 unauthorized`) and valid `prefix` / JSON body (`422 validation_failed`)
+  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle or attach Operation (`409 instance.lifecycle_busy`)
+  %%> - database exists (`404 not_found`) and is attached to this Instance under `prefix` (`404 database.attachment_missing`)
   alt allowed
-    G->>D: Remove attachment and clear keys<br/>instance_database_connections · <PREFIX>_*
+    G->>D: Record Operation<br/>instance.database_remove
     %%> What it does:
-    %%> - confirms the Instance and database attachment exist (`404 not_found`)
-    %%> - detaches the connection and removes `<PREFIX>_*` keys from the Instance's stored environment and `.env`, keeping all other environment keys intact
-    %%> Not included:
-    %%> - starts no Operation
-    D-->>G: Attachment removed
-    G-->>C: 200 OK<br/>cleared keys · changed
-    %%> Returns:
-    %%> - HTTP `200 OK` with the cleared key names and change status
+    %%> - records `instance.database_remove` as `running`; keeps the attachment until the node answers
+    D-->>G: Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - sends SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never secret values) and the remaining attachment access list (5 min timeout; NATS auth is being built)
+    N->>A: Deliver order<br/>journal check first
+    Note over A: Update container ACL and edit .env<br/>drop ACL rule · remove matched lines · reload units
+    %%> What it does:
+    %%> - drops the server's `allow` rule from the container's network ACL unless another attachment shares that server (and deletes the container's own ACL when no attachments remain)
+    %%> - removes each `<PREFIX>_*` line matching its fingerprint; keeps hand-edited or `${...}` lines under `kept`
+    %%> - when `.env` changed, removes `bootstrap/cache/config.php` and reloads active container units
+    A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+    %%> What it does:
+    %%> - journals and publishes key names only (`removed`, `kept`), then acknowledges the order
+    N-->>G: Deliver receipt
+    alt node succeeds
+      G->>D: Delete attachment and stored keys<br/>database stays
+      %%> Result:
+      %%> - deletes the attachment and stored keys in one transaction and marks `instance.database_remove` `succeeded`; the database itself stays
+    else node fails or times out
+      G->>D: Mark Operation failed<br/>attachment stays
+      %%> Result:
+      %%> - leaves the attachment recorded and marks `instance.database_remove` `failed`
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, or `422 validation_failed`
+    %%> - `401 unauthorized`, `404 not_found` or `database.attachment_missing`, `409 env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.runtime_unavailable`, `422 validation_failed`, or `500 internal`
   end

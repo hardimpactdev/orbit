@@ -8,16 +8,24 @@ description: "Detach a WebSocket app from an Instance and remove its Reverb keys
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Requirements**: The Instance holds this app, the Instance is `active`, its node is online, and no other change of the Instance is running.
+- **Request body**: None.
+- **Requirements**: The Instance holds this app, the Instance is `active`, its node is online, and no other lifecycle or attachment Operation of the Instance is running.
 - **Execution**:
   1. Starts an `instance.websocket_remove` Operation and answers HTTP `202 Accepted`.
-  2. The node removes each of the seven keys' lines that is exactly what Orbit wrote, so the app's secret does not stay in the file. A line someone changed stays and is reported under `kept`. When `.env` changed, Laravel's cached configuration goes and the running units restart.
-  3. After the node answers, the Gateway deletes the attachment and the stored keys. The app stays registered.
-- **Result**: the same fields as [`instance:websocket:add`](/api/instance/websocket-add), with `operation` `detach`.
+  2. Publishes an `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`) carrying SHA-256 fingerprints of the seven Orbit-written Reverb lines (never plaintext secrets) and the remaining attachment access list. NATS authentication is being built.
+  3. On the node, `orbit-agent` removes the Reverb `allow` rule from the container's network ACL (and removes the container's own ACL if no attachments remain), removes the `reverb.<suffix>` hosts line and the listener's CA certificate from the container's trust store, and removes each Reverb line in `{application}/.env` that matches its fingerprint. A line changed by hand or holding a `${...}` reference stays and is reported under `kept`. When `.env` changed, removes Laravel's cached configuration (`bootstrap/cache/config.php`) and reloads the Instance's active units.
+  4. After the journaled receipt (`orbit.agent.{node}.receipts`) succeeds, the Gateway deletes the attachment and stored keys. The app stays registered.
+- **Result**: `instance_id`, `name`, `keys`, `operation` (`detach`), `changed`, `key_count`, and the node's report of `removed` and `kept` key names.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/websocket-remove"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Changed the detach from a synchronous Gateway-only record write into an `instance.websocket_remove` Operation (`202 Accepted`) over NATS JetStream (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that cleans up the container's network ACL, hosts line, CA trust, and Orbit-written `.env` lines by SHA-256 fingerprint; NATS authentication is being built.
+- Omitted public web-proxy cleanup and aligned refusal codes (`websocket.attachment_missing`, `env.owner_unavailable`, `instance.lifecycle_busy`) with `orbit-gateway`.
+</Accordion>
 
 ## Error codes
 
@@ -27,5 +35,5 @@ description: "Detach a WebSocket app from an Instance and remove its Reverb keys
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
 | `404` | `websocket.attachment_missing` | This WebSocket app is not attached to the Instance. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
-| `409` | `instance.lifecycle_busy` | Another create, destroy or attach change of the Instance is running. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle or attachment Operation of the Instance is running. |
 | `500` | `internal` | Internal database error. |

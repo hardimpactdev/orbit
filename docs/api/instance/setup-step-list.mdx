@@ -5,19 +5,20 @@ openapi: "/openapi.json GET /api/v1/projects/{project}/setup-steps"
 description: "List a Project's setup steps in run order."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the Project's ordered list of setup steps from SQLite. Makes no node contact and starts no Operation.
-- **Lifecycle**: Setup steps execute in order during [`instance:create`](/api/instance/create) via the `instance:create` and `instance:deploy` Operation.
+- **Execution**: Reads the Project's ordered list of setup steps from the Gateway database by Project `slug`. Makes no node contact and starts no Operation.
+- **Lifecycle**: Setup steps execute in order as `agent` in the application folder during [`instance:create`](/api/instance/create) and [`instance:deploy`](/api/instance/deploy). Commands may hold secrets and are returned only to authenticated callers.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/setup-step-list"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the PHP/Rust proxy contrast; looks up the Project by `slug` and returns ordered setup steps with `inputs` in `orbit-gateway`.
+</Accordion>
 
 ## Error codes
 

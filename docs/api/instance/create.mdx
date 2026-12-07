@@ -2,44 +2,55 @@
 title: "instance:create"
 sidebarTitle: "instance:create"
 openapi: "/openapi.json POST /api/v1/instances"
-description: "Create and start an Instance on a node."
+description: "Create and start a development Instance in an Incus container on an app-dev node."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body**:
+- **Request body** (unknown fields are rejected with `422`):
   - `project`: required Project slug (must be a repository Project, not `generic`).
-  - `node`: required target node name (`app-dev` for development Instances, `app-prod` for production Instances).
-  - `name`: required Instance name (1 to 63 lowercase letters, digits, or inner hyphens).
-  - `branch`: optional Git branch name; defaults to the Project's `default_branch`.
-  - `root`: optional relative web-root override; defaults to the Project's `root`.
-  - `domain`: optional Route domain (such as `app-dev.orbit`). The create reserves a Route with this domain together with the Instance: a domain another Route holds is refused (`409` `route.target_conflict`), and a Project that serves no web pages takes none (`422`). The Route is `private` when the domain ends in the Gateway's domain suffix, else `public`. It goes live after the Instance starts; a failed create withdraws it from the node's web proxy and keeps the domain until the destroy.
-  - `database_server`: optional database server name used to provision a database for the Instance before setup steps run.
+  - `node`: required target node name with an active `app-dev` role.
+  - `name`: required Instance name (1 to 63 lowercase letters, digits, or inner hyphens). A name matching `default` or the Project's `default_branch` resolves to `default`.
+  - `branch`: optional Git branch name. Defaults to the Project's `default_branch` (or the repository's `HEAD` branch when unset) for `default`, and to the Instance `name` for copies.
+  - `root`: optional relative web-root override (validated against the Project type). Defaults to the Project's `root`.
+  - `domain`: optional lowercase DNS domain (at most 253 characters, at least two labels, such as `app-dev.orbit`). Reserves a Route in the same transaction (`private` when it ends with the Gateway's domain suffix, else `public`). Package Projects serve no web pages and cannot set a `domain` (`422`). A domain already served by another Route is refused (`409` `route.target_conflict`).
+- **Default vs. copies**:
+  - A Project's first Instance must be its `default`. Its Incus container is built from the Instance image and becomes the Project's seed (`seed-<commit>`).
+  - Every other Instance is a copy of the `default`'s seed snapshot on the `default`'s node. Its initial `.env` inherits the `default`'s `APP_KEY` (for Laravel apps), drops the `default`'s database and WebSocket attachment keys, guards its credential values, and rewrites references to the `default`'s domain to the copy's domain.
 - **Execution**:
-  1. Validates the request and checks that the Project, target node, and Instance name are eligible.
-  2. Starts an `instance.create` Operation and returns HTTP `202 Accepted`.
-  3. Records one [Process](/concepts/processes) per development Project process and sends the node one `instance.create` action. On the node, `orbit-agent` creates the container (from the stock image for the Project's `default`, or as a copy of the default's seed for every other Instance), checks out the branch, writes `.env`, runs the Project's [setup steps](/concepts/projects-and-instances#instance-setup-steps), installs and starts the web server and the Processes, and for the `default` takes the seed snapshot `seed-<commit>`. Then the Instance's Route goes live.
-  4. If the node or the Gateway restarts during the create, the action continues where it stopped: the container, the checkout, each passed setup step and the seed are kept, and only the rest runs.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`. Its `progress` lists each phase as the node reports it (`container`, `checkout`, `environment`, `steps`, `processes`, `start`, `seed`), and the result holds each phase's seconds.
+  1. Validates the request and checks Project, node, `default`/seed eligibility, development Project process runtimes (`systemd`), and optional Route domain in one transaction.
+  2. Stores the Instance as `creating` (with encrypted initial `.env` values), reserves any `pending` Route, records an `instance.create` Operation, and returns HTTP `202 Accepted`.
+  3. Records one [Process](/concepts/processes) per `development` Project process and publishes one whole-action `instance.create` order on NATS JetStream (`orbit.agent.{node}.orders`). NATS authentication and sealed credentials for agent orders are being built.
+  4. On the node, `orbit-agent` creates and starts the Incus container (`instance-<id>`), checks out the branch in `/srv/workspace` through the node's mirror, merges `.env` into the application folder, runs the Project's [setup steps](/concepts/projects-and-instances#instance-setup-steps) as `agent`, installs systemd Process units, starts **FrankenPHP** on port `8080` (for web-serving Projects; the container CLI uses static PHP) and the desired Processes, and for `default` takes `seed-<commit>` through `next-<commit>`.
+  5. When the agent's journaled receipt (`orbit.agent.{node}.receipts`) succeeds, the Gateway saves the container, address, branch, `starting_commit`, Processes, and seed, publishes any reserved Route via `route.caddy_converge`, and marks the Instance `active`. On failure the Instance is marked `failed` and any reserved Route is withdrawn from the node's web server (marked `failed` while keeping the domain reserved until destroy).
+  6. If the node or Gateway stops and starts again mid-create, `instance.create` resumes with deterministic order IDs; completed container phases are skipped on redelivery.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`. Its `progress` lists each phase reported by the node (`container`, `checkout`, `environment`, `steps`, `processes`, `start`, and `seed` for `default`), and the result holds each phase's seconds.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/create"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp, Ansible, and ssh steps with a single whole-action `instance.create` order on NATS JetStream (`orbit.agent.{node}.orders`), phase progress events (`orbit.agent.{node}.progress`), and a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Covered both `default` (image + seed) and copied Instances (seed clone) in one chart and aligned Route publication and withdrawal with `route.caddy_converge`.
+- Omitted `database_server`, per-container NIC ACLs, hostname files, Phpactor indexing, development mail units, and Conn Server setup, which are not part of the built `instance:create` handler.
+- Aligned admission error statuses and codes with `orbit-gateway` (`422` for unknown Project or node; `409` eligibility codes).
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | The Project or target node does not exist. |
 | `409` | `project.repository_required` | A `generic` Project cannot have Instances. |
-| `409` | `instance.exists` | An Instance with this name already exists on the Project. |
-| `409` | `instance.default_seed_in_flight` | The Project's default has no seed yet, or a deploy is retaking it. Create the copy when it ends. |
-| `409` | `operation.target_busy` | Another Operation already holds the target. |
-| `422` | `validation_failed` | One or more body fields are invalid. |
+| `409` | `instance.host_unavailable` | The target node does not have an active `app-dev` role. |
+| `409` | `instance.exists` | An Instance with this resolved name already exists on the Project. |
+| `409` | `instance.default_missing` | Creating a non-default Instance before the Project has a `default` Instance. |
+| `409` | `instance.default_seed_in_flight` | The Project's `default` has no seed yet, or a deploy is retaking it. |
+| `409` | `instance.default_elsewhere` | A copy must run on the same node as the Project's `default` Instance. |
+| `409` | `process.target_unsupported` | A `development` Project process does not use the `systemd` runtime. |
+| `409` | `route.target_conflict` | Another Route already serves the requested `domain`. |
+| `422` | `validation_failed` | One or more body fields are invalid or unknown, `project` or `node` does not exist, or `domain` was set on a package Project. |
 | `500` | `internal` | Internal database error. |

@@ -2,34 +2,39 @@
 title: "instance:destroy"
 sidebarTitle: "instance:destroy"
 openapi: "/openapi.json DELETE /api/v1/instances/{instance}"
-description: "Remove an Instance and its container, Route, Processes, and attachments."
+description: "Remove an Instance along with its Incus container, Route, Processes, mirror, and attachments."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body** (optional):
-  - `force`: when `true`, removes source even if it has uncommitted or unpushed changes. Defaults to `false`.
+- **Request body**: None.
 - **Execution**:
-  1. Checks that the Instance exists and is not busy with another Operation.
-  2. Starts an `instance.destroy` Operation and returns HTTP `202 Accepted`.
-  3. Withdraws the Instance's Routes, stops and removes its Processes, removes the container and attachments via `orbit-agent`, and deletes the Instance record.
+  1. Checks that the numeric Instance ID exists, that the Instance is not `creating`, `destroying`, or held by a running lifecycle or attachment Operation, and that a `default` Instance has no remaining copied Instances (`409` `instance.default_has_copies`).
+  2. Marks the Instance `destroying`, starts an `instance.destroy` Operation, and returns HTTP `202 Accepted`.
+  3. If the Instance has Routes, withdraws them from the node's web server via `route.caddy_converge` on NATS JetStream (`orbit.agent.{node}.orders`) and deletes the Route records before touching the container.
+  4. Publishes an `instance.destroy` order on NATS JetStream (`orbit.agent.{node}.orders`). NATS authentication is being built. On the node, `orbit-agent` force-deletes the Incus container (`instance-<id>`) and its snapshots, removes its container network ACL, removes the node's bare Git mirror, and clears any sleep state, asleep marker, and access logs, then publishes a journaled receipt on `orbit.agent.{node}.receipts`.
+  5. On success, deletes the Instance record from the Gateway database (cascading its Processes, stored `.env`, and database/WebSocket attachments) and marks `instance.destroy` `succeeded`. On failure, marks the Instance `failed` so the destroy can be called again.
+  6. `instance.destroy` resumes across Gateway stops using deterministic order IDs.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/destroy"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp, Ansible, and ssh removal steps with JetStream orders (`route.caddy_converge` and `instance.destroy` on `orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication is being built.
+- Removed the `force` option, owned database drops, inner volumes, T3/Conn cleanup, and CI runner holds, which are not part of the built `instance:destroy` handler.
+- Aligned admission guards (`instance.default_has_copies`, `operation.target_busy`) and failure state (`failed` for retry) with `orbit-gateway`.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Instance matches this identifier. |
-| `409` | `operation.target_busy` | Another Operation already holds this Instance. |
-| `422` | `validation_failed` | `force` is not a boolean or the JSON body is invalid. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `operation.target_busy` | The Instance is `creating`, `destroying`, or held by another running Operation. |
+| `409` | `instance.default_has_copies` | Destroy the Instances copied from this `default` Instance first. |
 | `500` | `internal` | Internal database error. |

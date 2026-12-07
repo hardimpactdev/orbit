@@ -5,31 +5,34 @@ openapi: "/openapi.json PATCH /api/v1/projects/{project}/setup-steps/{step}"
 description: "Update a named setup step on a Project."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Updates the named setup step on the Project in SQLite and returns HTTP `200 OK` with the updated step. Changes Project configuration only; makes no node contact and starts no Operation.
-- **Request body**:
-  - `command`: replacement shell command (at most 4096 characters, no NUL bytes).
-  - `timeout_seconds`: integer from 1 to 540.
-  - `inputs`: optional list of at most 32 distinct paths relative to the repository root, such as `composer.lock` or `database/migrations`. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run in that workspace. A step without inputs runs on every new commit. A path missing at the commit makes the step run every time. An update replaces the whole list.
-  - `before` / `after`: move the step before or after another named step (mutually exclusive).
-  - `rebalance`: list of `NAME=SECONDS` entries to adjust other steps' timeouts atomically so the list total stays within 540 seconds.
+- **Execution**: Updates the named setup step on the Project in the Gateway database and returns HTTP `200 OK` with the updated step. Changes Project configuration only; makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`.
+- **Request body** (send at least one change, else `422` `setup_step.update_required`):
+  - `command`: replacement shell command (1 to 4096 characters, no NUL bytes).
+  - `timeout_seconds`: integer from `1` to `540`.
+  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root, such as `composer.lock` or `package-lock.json`. Replaces the step's whole `inputs` list. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run in that workspace.
+  - `before` / `after`: move the step before or after another existing step (mutually exclusive).
+  - `rebalance`: list of up to 32 `{ "name": "...", "timeout_seconds": ... }` objects to adjust other existing steps' timeouts atomically so the total stays within 540 seconds (or does not raise an existing larger total).
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/setup-step-update"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Added the `inputs` field and aligned `rebalance` (`[{name, timeout_seconds}]`) and error codes (`404 setup_step.not_found`, `422 setup_step.update_required`, `422 validation_failed`) with `orbit-gateway`.
+- Removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Project has this slug, or the named step does not exist. |
-| `409` | `setup_step.conflict` | The requested placement or rebalance conflicts with the current step list. |
-| `422` | `validation_failed` | A field is invalid, `before` and `after` are combined, or the 540-second budget is exceeded. |
+| `404` | `not_found` | No Project has this slug. |
+| `404` | `setup_step.not_found` | No setup step with this name exists on the Project. |
+| `422` | `setup_step.update_required` | Request body contained no changes. |
+| `422` | `validation_failed` | A field is invalid or unknown, `before` and `after` are both set, a referenced `before`/`after`/`rebalance` step is unknown, or the 540-second budget is exceeded. |
 | `500` | `internal` | Internal database error. |

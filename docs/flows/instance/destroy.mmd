@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% command: instance:destroy
   %% kind: instance.destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -8,53 +9,62 @@ sequenceDiagram
   %% lane A icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  participant N as NATS<br/>message bus
-  participant A as Node agent<br/>orbit-agent
+  participant D as Database<br/>Gateway records
+  participant N as NATS JetStream<br/>orders · receipts
+  participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Destroy an Instance<br/>DELETE /api/v1/instances/{instance}
   %%> Request:
-  %%> - `DELETE /api/v1/instances/{instance}` with a bearer token and optional `force` boolean
+  %%> - `DELETE /api/v1/instances/{instance}` with a bearer token and numeric Instance `id` (no request body)
   Note over G: Authenticate and check guards<br/>bearer token · busy · copies
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`) and validates `force` if sent (`422 validation_failed`)
-  %%> - loads the Instance (`404 not_found`), checks no other Operation holds it (`409 operation.target_busy`), and refuses to remove a `default` Instance while copies remain (`409 instance.default_has_copies`)
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`)
+  %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
   alt allowed
-    G->>D: Mark destroying and start Operation<br/>status: destroying · instance.destroy
+    G->>D: Mark destroying and record Operation<br/>status: destroying · instance.destroy
     %%> What it does:
-    %%> - sets the Instance status to `destroying` and records an `instance.destroy` Operation as `running`
+    %%> - sets Instance `status` to `destroying` in one transaction and records `instance.destroy` as `running`
     D-->>G: Operation ID
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation record and poll hint
-    G->>N: Request instance.destroy<br/>orbit.agent.{node}.action
-    %%> What it does:
-    %%> - verifies the node is online and sends `instance.destroy` over NATS to `orbit-agent`
-    N->>A: Deliver instance.destroy
-    Note over A: Remove container and mirror<br/>routes · processes · snapshots
-    %%> What it does:
-    %%> - withdraws the Instance's Routes, stops and removes its Processes, deletes the container with its snapshots, and removes the node's mirror directory
-    %%> - an already-removed container counts as removed
-    alt destroy succeeds
-      A-->>N: ActionResult ok<br/>container · removed
-      N-->>G: Deliver ActionResult
-      G->>D: Delete Instance and finish<br/>Operation succeeded
-      %%> Result:
-      %%> - deletes the Instance record from the Gateway database and marks `instance.destroy` as `succeeded`
-    else destroy fails or times out
-      A--xN: ActionResult error or timeout
-      N--xG: Deliver failure
-      G->>D: Record failure<br/>status: failed · Operation failed
-      %%> Result:
-      %%> - marks the Instance `failed` and finishes `instance.destroy` as `failed` with the error message
-    end
-    loop every 2 s until finished
-      C->>G: GET /api/v1/operations/{id}
+    %%> - HTTP `202 Accepted` with the running `instance.destroy` Operation
+    opt Instance has Routes
+      G->>D: Mark Routes removing
+      G->>N: Publish route.caddy_converge order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - polls `operation:show` while `running`
+      %%> - confirms the node is online and withdraws the Instance's Routes from the node's web server before removing the container
+      N->>A: Converge web server sites
+      A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+      N-->>G: Deliver receipt
+      G->>D: Delete Route records
+    end
+    G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - confirms the node is online and publishes `instance.destroy` on NATS JetStream (30 min timeout; NATS auth is being built)
+    N->>A: Deliver order<br/>journal check first
+    Note over A: Remove container, mirror, and traces<br/>Incus · mirror · sleep state
+    %%> What it does:
+    %%> - force-deletes the Incus container `instance-{id}` along with its snapshots (an already-absent container counts as removed) and deletes its container network ACL
+    %%> - removes the node's bare Git mirror directory and clears any sleep state, asleep marker, and access logs
+    A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+    %%> What it does:
+    %%> - records the result in the agent's results journal, publishes the receipt (`container`, `removed`), then acknowledges the order
+    N-->>G: Deliver receipt
+    alt destroy succeeds
+      G->>D: Delete Instance and finish<br/>cascades Processes · .env · attachments
+      %%> Result:
+      %%> - deletes the Instance record (cascading its Processes, stored `.env`, and attachments) and marks `instance.destroy` as `succeeded`
+    else node offline, Route withdraw fails, or destroy fails
+      G->>D: Mark Instance failed<br/>status: failed · Operation failed
+      %%> Result:
+      %%> - sets Instance `status` to `failed` so the destroy can be retried, and marks `instance.destroy` as `failed`
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, or `422 validation_failed`
+    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, `409 instance.default_has_copies`, or `500 internal`
   end

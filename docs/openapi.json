@@ -1412,7 +1412,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Lists Instances with optional filters and cursor pagination.",
+        "description": "Lists Instances ordered by ID ascending with optional Project or node filters and cursor pagination.",
         "parameters": [
           {
             "name": "project",
@@ -1468,6 +1468,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
           }
@@ -1479,13 +1482,14 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.create` Operation that sends one whole `instance.create` action: container, checkout, `.env`, setup steps, Processes, start and, for a default, the seed. A resent action continues from its last finished phase.",
+        "description": "Starts an `instance.create` Operation that sends one whole `instance.create` order over NATS JetStream: Incus container, checkout, `.env`, setup steps, Processes, FrankenPHP/Process start and, for a `default`, the seed snapshot. A resent order continues from its last finished phase.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": [
                   "project",
                   "node",
@@ -1494,12 +1498,12 @@
                 "properties": {
                   "project": {
                     "type": "string",
-                    "description": "Project slug.",
+                    "description": "Repository Project slug.",
                     "example": "acme"
                   },
                   "node": {
                     "type": "string",
-                    "description": "Target node name.",
+                    "description": "Target node name with an active `app-dev` role.",
                     "example": "app-dev"
                   },
                   "name": {
@@ -1507,13 +1511,13 @@
                     "minLength": 1,
                     "maxLength": 63,
                     "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
-                    "description": "Instance name.",
-                    "example": "acme-dev"
+                    "description": "Instance name. A name equal to `default` or the Project's `default_branch` resolves to `default`.",
+                    "example": "default"
                   },
                   "branch": {
                     "type": "string",
                     "maxLength": 255,
-                    "description": "Optional source branch override."
+                    "description": "Optional Git branch override."
                   },
                   "root": {
                     "type": "string",
@@ -1523,12 +1527,8 @@
                   "domain": {
                     "type": "string",
                     "maxLength": 253,
-                    "description": "Optional explicit Route domain.",
+                    "description": "Optional Route domain for web-serving Projects (reserved together with the Instance).",
                     "example": "acme-dev.orbit"
-                  },
-                  "database_server": {
-                    "type": "string",
-                    "description": "Optional database server name to provision a database before setup."
                   }
                 }
               }
@@ -1549,11 +1549,8 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.exists`, or `operation.target_busy`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, or `route.target_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1575,10 +1572,10 @@
         "tags": [
           "Instances"
         ],
-        "description": "Returns one Instance record.",
+        "description": "Returns one Instance record by numeric ID.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           }
         ],
         "responses": {
@@ -1614,29 +1611,12 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.destroy` Operation that withdraws Routes and removes the container, Processes, attachments, and Instance record.",
+        "description": "Starts an `instance.destroy` Operation that withdraws Routes, removes the Incus container, snapshots, mirror, and sleep traces on the node, and deletes the Instance record along with its Processes, `.env`, and attachments.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           }
         ],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "force": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Delete source even when it has uncommitted or unpushed changes."
-                  }
-                }
-              }
-            }
-          }
-        },
         "responses": {
           "202": {
             "description": "Accepted. Returns the running `instance.destroy` Operation.",
@@ -1655,7 +1635,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds this Instance (`operation.target_busy`).",
+            "description": "Conflict (`operation.target_busy` or `instance.default_has_copies`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1663,9 +1643,6 @@
                 }
               }
             }
-          },
-          "422": {
-            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -1677,10 +1654,10 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.deploy` Operation that moves a Project's default development Instance to a new commit of its branch: start, fetch and probe; when already deployed, nothing more. Otherwise check out, run the setup steps whose inputs changed, install and start the Processes, check, and retake the seed through `next-<commit>`. A failed deploy keeps the old seed. Clones of the default are refused while it runs.",
+        "description": "Starts an `instance.deploy` Operation that moves a Project's `default` development Instance to a new commit of its branch: start, fetch, and probe; when already deployed, nothing more. Otherwise check out, run setup steps whose inputs changed, install and start FrankenPHP and Processes, check, and retake the seed through `next-<commit>`. A failed deploy keeps the old seed. Copies of the default are refused while it runs.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           }
         ],
         "requestBody": {
@@ -1689,11 +1666,15 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                   "commit": {
-                    "type": "string",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
-                    "description": "Full lowercase hex commit on the branch's first-parent chain. Omitted deploys the branch head."
+                    "description": "Full lowercase hex commit on the branch's first-parent chain. Omitted or null deploys the branch head."
                   }
                 }
               }
@@ -1748,7 +1729,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Ordered setup steps.",
+            "description": "Ordered setup steps for the Project.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1778,7 +1759,7 @@
       },
       "post": {
         "operationId": "instance-setup-step-create",
-        "summary": "Create a setup step",
+        "summary": "Add a setup step",
         "tags": [
           "Instances"
         ],
@@ -1794,6 +1775,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": [
                   "name",
                   "command"
@@ -1804,36 +1786,22 @@
                     "minLength": 1,
                     "maxLength": 63,
                     "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
-                    "example": "install-php"
+                    "description": "Unique setup step name within the Project.",
+                    "example": "composer"
                   },
                   "command": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 4096,
+                    "description": "Shell command run as `agent` in the application folder.",
                     "example": "composer install --no-interaction"
                   },
                   "timeout_seconds": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 540,
-                    "default": 240
-                  },
-                  "before": {
-                    "type": "string",
-                    "maxLength": 63,
-                    "description": "Insert before this step name."
-                  },
-                  "after": {
-                    "type": "string",
-                    "maxLength": 63,
-                    "description": "Insert after this step name."
-                  },
-                  "rebalance": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    },
-                    "description": "Adjust other step timeouts in the same write as `NAME=SECONDS`."
+                    "default": 240,
+                    "description": "Step timeout in seconds (1 to 540, default 240)."
                   },
                   "inputs": {
                     "type": "array",
@@ -1842,7 +1810,23 @@
                       "type": "string",
                       "maxLength": 1024
                     },
-                    "description": "Paths relative to the repository root. A deploy runs the step again only when its command or the Git object ID of one of these paths changed; a step without inputs runs on every new commit."
+                    "description": "Distinct workspace-relative paths that decide whether a deploy runs the step again."
+                  },
+                  "before": {
+                    "type": "string",
+                    "description": "Place this step before the named existing step (mutually exclusive with `after`)."
+                  },
+                  "after": {
+                    "type": "string",
+                    "description": "Place this step after the named existing step (mutually exclusive with `before`)."
+                  },
+                  "rebalance": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "$ref": "#/components/schemas/SetupStepRebalance"
+                    },
+                    "description": "Other existing steps whose timeouts are adjusted in the same write."
                   }
                 }
               }
@@ -1850,8 +1834,8 @@
           }
         },
         "responses": {
-          "201": {
-            "description": "Created setup step.",
+          "200": {
+            "description": "The created setup step.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1873,16 +1857,6 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "description": "A setup step with this name already exists (`setup_step.name_taken`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -1912,6 +1886,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                   "command": {
                     "type": "string",
@@ -1923,20 +1898,6 @@
                     "minimum": 1,
                     "maximum": 540
                   },
-                  "before": {
-                    "type": "string",
-                    "maxLength": 63
-                  },
-                  "after": {
-                    "type": "string",
-                    "maxLength": 63
-                  },
-                  "rebalance": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
                   "inputs": {
                     "type": "array",
                     "maxItems": 32,
@@ -1944,7 +1905,23 @@
                       "type": "string",
                       "maxLength": 1024
                     },
-                    "description": "Replaces the step's inputs."
+                    "description": "Replaces the step's workspace-relative input path list."
+                  },
+                  "before": {
+                    "type": "string",
+                    "description": "Move this step before the named existing step (mutually exclusive with `after`)."
+                  },
+                  "after": {
+                    "type": "string",
+                    "description": "Move this step after the named existing step (mutually exclusive with `before`)."
+                  },
+                  "rebalance": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "$ref": "#/components/schemas/SetupStepRebalance"
+                    },
+                    "description": "Other existing steps whose timeouts are adjusted in the same write."
                   }
                 }
               }
@@ -1953,7 +1930,7 @@
         },
         "responses": {
           "200": {
-            "description": "Updated setup step.",
+            "description": "The updated setup step.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1974,10 +1951,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "description": "Conflict with current setup step list (`setup_step.conflict`).",
+            "description": "Project not found (`not_found`) or setup step not found (`setup_step.not_found`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1987,17 +1961,24 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Validation failed (`validation_failed` or `setup_step.update_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       },
       "delete": {
         "operationId": "instance-setup-step-destroy",
-        "summary": "Delete a setup step",
+        "summary": "Remove a setup step",
         "tags": [
           "Instances"
         ],
-        "description": "Removes one named setup step from a Project.",
+        "description": "Deletes a named setup step from a Project.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -2008,7 +1989,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The deleted setup step.",
+            "description": "The removed setup step.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2029,7 +2010,14 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "$ref": "#/components/responses/NotFound"
+            "description": "Project not found (`not_found`) or setup step not found (`setup_step.not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2041,10 +2029,10 @@
         "tags": [
           "Instances"
         ],
-        "description": "Attaches a database connection to an Instance and writes its `<PREFIX>_*` environment keys.",
+        "description": "Starts an `instance.database_add` Operation that attaches a database connection, updates the container's network ACL, writes `<PREFIX>_*` keys into `.env`, and records the attachment after the node answers. Returns `200 OK` with `changed: false` when already attached with identical stored values.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -2056,29 +2044,18 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                  "replace": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Allow replacing existing keys for the prefix."
-                  },
-                  "shared": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Keep this attachment when cloning containers."
-                  },
-                  "network": {
-                    "type": "string",
-                    "enum": [
-                      "wireguard",
-                      "lan"
-                    ],
-                    "default": "wireguard"
-                  },
                   "prefix": {
                     "type": "string",
                     "pattern": "^[A-Z][A-Z0-9_]{0,31}$",
-                    "default": "DB"
+                    "default": "DB",
+                    "description": "Uppercase environment key prefix."
+                  },
+                  "replace": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Allow replacing existing stored keys for the prefix."
                   }
                 }
               }
@@ -2087,7 +2064,7 @@
         },
         "responses": {
           "200": {
-            "description": "Database attachment result.",
+            "description": "Attachment already matches stored values (`database.attachment_unchanged`). No Operation started.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2100,6 +2077,16 @@
                       "$ref": "#/components/schemas/DatabaseConnectionAttachment"
                     }
                   }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running `instance.database_add` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
@@ -2111,7 +2098,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Existing keys conflict with this prefix (`database.attachment_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `operation.target_busy`, `database.environment_conflict`, or `websocket.runtime_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2121,7 +2108,14 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Validation failed (`validation_failed`) or database server records no reachable address (`database.network_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       },
@@ -2131,10 +2125,10 @@
         "tags": [
           "Instances"
         ],
-        "description": "Detaches a database connection from an Instance and clears its `<PREFIX>_*` environment keys.",
+        "description": "Starts an `instance.database_remove` Operation that removes Orbit-written `<PREFIX>_*` lines from `.env`, updates the container's network ACL, and deletes the attachment record.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -2146,11 +2140,13 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                   "prefix": {
                     "type": "string",
                     "pattern": "^[A-Z][A-Z0-9_]{0,31}$",
-                    "default": "DB"
+                    "default": "DB",
+                    "description": "Uppercase environment key prefix."
                   }
                 }
               }
@@ -2158,20 +2154,12 @@
           }
         },
         "responses": {
-          "200": {
-            "description": "Database detachment result.",
+          "202": {
+            "description": "Accepted. Returns the running `instance.database_remove` Operation.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "data"
-                  ],
-                  "properties": {
-                    "data": {
-                      "$ref": "#/components/schemas/DatabaseConnectionAttachment"
-                    }
-                  }
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
@@ -2180,7 +2168,24 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "$ref": "#/components/responses/NotFound"
+            "description": "Resource not found (`not_found`) or database not attached under this prefix (`database.attachment_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.runtime_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -2195,34 +2200,18 @@
         "tags": [
           "Instances"
         ],
-        "description": "Attaches a WebSocket app to an Instance and writes its Reverb environment keys.",
+        "description": "Starts an `instance.websocket_add` Operation that updates the container's network ACL, hosts entry, and Reverb CA trust, writes the seven Reverb environment keys into `.env`, and records the attachment after the node answers. Returns `200 OK` with `changed: false` when already attached with identical stored values.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/WebSocketAppName"
           }
         ],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "public": {
-                    "type": "boolean",
-                    "description": "Publish Pusher paths on the Instance's existing public app Route."
-                  }
-                }
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
-            "description": "WebSocket attachment result.",
+            "description": "Attachment already matches stored values (`websocket.attachment_unchanged`). No Operation started.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2235,6 +2224,16 @@
                       "$ref": "#/components/schemas/WebSocketAppAttachment"
                     }
                   }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running `instance.websocket_add` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
@@ -2246,7 +2245,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The reserved `gateway` app cannot be attached (`websocket.app_reserved`).",
+            "description": "Conflict (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.runtime_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2254,9 +2253,6 @@
                 }
               }
             }
-          },
-          "422": {
-            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       },
@@ -2266,30 +2262,22 @@
         "tags": [
           "Instances"
         ],
-        "description": "Detaches a WebSocket app from an Instance and clears its Reverb environment keys.",
+        "description": "Starts an `instance.websocket_remove` Operation that removes the Reverb network ACL rule, hosts line, CA trust, and Orbit-written Reverb keys from `.env`, and deletes the attachment record.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/WebSocketAppName"
           }
         ],
         "responses": {
-          "200": {
-            "description": "WebSocket detachment result.",
+          "202": {
+            "description": "Accepted. Returns the running `instance.websocket_remove` Operation.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "data"
-                  ],
-                  "properties": {
-                    "data": {
-                      "$ref": "#/components/schemas/WebSocketAppAttachment"
-                    }
-                  }
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
@@ -2299,6 +2287,16 @@
           },
           "404": {
             "description": "Resource not found (`not_found`) or app not attached (`websocket.attachment_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (`env.owner_unavailable` or `instance.lifecycle_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4906,6 +4904,17 @@
           "pattern": "^[A-Z][A-Z0-9_]*$"
         },
         "example": "APP_NAME"
+      },
+      "InstanceId": {
+        "name": "instance",
+        "in": "path",
+        "required": true,
+        "description": "Numeric Instance ID.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "example": 12
       }
     },
     "responses": {
@@ -5903,14 +5912,23 @@
         "required": [
           "id",
           "project",
+          "project_id",
           "node",
           "name",
-          "environment",
+          "default",
+          "status",
           "branch",
           "root",
+          "effective_root",
           "domain",
           "url",
-          "status",
+          "container",
+          "address",
+          "web_port",
+          "checkout_path",
+          "starting_commit",
+          "source_instance_id",
+          "seed",
           "created_at",
           "updated_at"
         ],
@@ -5923,35 +5941,52 @@
             "type": "string",
             "description": "Owning Project slug."
           },
+          "project_id": {
+            "type": "integer",
+            "description": "Owning Project numeric ID."
+          },
           "node": {
             "type": "string",
             "description": "Node name hosting the Instance."
           },
           "name": {
             "type": "string",
-            "description": "Instance name."
+            "description": "Instance name (`default` for the Project's seed Instance)."
           },
-          "environment": {
+          "default": {
+            "type": "boolean",
+            "description": "True when this Instance is the Project's `default` seed Instance."
+          },
+          "status": {
             "type": "string",
             "enum": [
-              "development",
-              "production"
+              "creating",
+              "active",
+              "failed",
+              "destroying"
             ],
-            "description": "Instance environment."
+            "description": "Instance lifecycle status."
           },
           "branch": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Checked-out Git branch."
+            "description": "Git branch the Instance follows, or null until resolved."
           },
           "root": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Effective relative web root."
+            "description": "Instance-specific relative web-root override, or null."
+          },
+          "effective_root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Effective relative web root (the Instance's `root` override, else the Project's `root`)."
           },
           "domain": {
             "type": [
@@ -5965,11 +6000,71 @@
               "string",
               "null"
             ],
-            "description": "Primary Route URL, or null."
+            "description": "Primary HTTPS Route URL, or null."
           },
-          "status": {
+          "container": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Incus container name (`instance-<id>`), or null until created."
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Container IPv4 address on the node's Instance bridge, or null until started."
+          },
+          "web_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Internal FrankenPHP HTTP port (`8080`) for web-serving Projects, or null for package Projects."
+          },
+          "checkout_path": {
             "type": "string",
-            "description": "Instance lifecycle status."
+            "description": "Workspace checkout path inside the Incus container.",
+            "example": "/srv/workspace"
+          },
+          "starting_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Git commit checked out during creation, or null until checked out."
+          },
+          "source_instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "ID of the Project's `default` Instance this copy was cloned from, or null for the `default`."
+          },
+          "seed": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Latest seed snapshot metadata for a `default` Instance, or null.",
+            "required": [
+              "snapshot",
+              "commit"
+            ],
+            "properties": {
+              "snapshot": {
+                "type": "string",
+                "description": "Seed snapshot name (`seed-<commit>`)."
+              },
+              "commit": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Git commit captured in the seed snapshot."
+              }
+            }
           },
           "created_at": {
             "type": "string",
@@ -5998,7 +6093,7 @@
           },
           "command": {
             "type": "string",
-            "description": "Shell command run from the checkout root."
+            "description": "Shell command run as `agent` in the application folder."
           },
           "timeout_seconds": {
             "type": "integer",
@@ -6013,7 +6108,7 @@
               "type": "string",
               "maxLength": 1024
             },
-            "description": "Paths relative to the repository root. A deploy runs the step again only when its command or the Git object ID of one of these paths changed; a step without inputs runs on every new commit."
+            "description": "Distinct paths relative to the workspace root. A deploy runs the step again only when its command or the Git object ID of one of these paths changed; a step without inputs runs on every new commit."
           }
         }
       },
@@ -6055,31 +6150,34 @@
               "string",
               "null"
             ],
-            "description": "Database host written, or null."
+            "description": "Database host written (Instance bridge address on the same node, else server node private address), or null on detach."
           },
           "port": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "Database port written, or null."
+            "description": "Database server port written, or null on detach."
           },
           "operation": {
             "type": "string",
             "enum": [
-              "attached",
-              "replaced",
-              "detached"
+              "attach",
+              "detach"
             ],
             "description": "Attachment action performed."
           },
           "changed": {
             "type": "boolean",
-            "description": "True when stored environment values changed."
+            "description": "False when the attachment and stored values were already unchanged."
+          },
+          "code": {
+            "type": "string",
+            "description": "Present (`database.attachment_unchanged`) when no change was needed."
           },
           "key_count": {
             "type": "integer",
-            "description": "Number of environment keys affected."
+            "description": "Total number of stored environment keys on the Instance."
           }
         }
       },
@@ -6107,24 +6205,27 @@
             "items": {
               "type": "string"
             },
-            "description": "Environment key names written or cleared."
+            "description": "Reverb environment key names written or cleared."
           },
           "operation": {
             "type": "string",
             "enum": [
-              "attached",
-              "replaced",
-              "detached"
+              "attach",
+              "detach"
             ],
             "description": "Attachment action performed."
           },
           "changed": {
             "type": "boolean",
-            "description": "True when stored environment values changed."
+            "description": "False when the attachment and stored values were already unchanged."
+          },
+          "code": {
+            "type": "string",
+            "description": "Present (`websocket.attachment_unchanged`) when no change was needed."
           },
           "key_count": {
             "type": "integer",
-            "description": "Number of environment keys affected."
+            "description": "Total number of stored environment keys on the Instance."
           }
         }
       },
@@ -7162,6 +7263,26 @@
           "tool.manager_list"
         ],
         "description": "Allow-listed debug action kind accepted by `POST /api/v1/nodes/{node}/actions`."
+      },
+      "SetupStepRebalance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "timeout_seconds"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Existing setup step name to rebalance."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 540,
+            "description": "New timeout in seconds for the referenced step."
+          }
+        }
       }
     }
   }

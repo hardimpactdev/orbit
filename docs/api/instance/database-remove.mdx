@@ -8,19 +8,26 @@ description: "Detach a database connection from an Instance and remove its keys 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body** (optional):
+- **Request body** (optional; unknown fields are rejected with `422`):
   - `prefix`: uppercase environment key prefix matching `^[A-Z][A-Z0-9_]{0,31}$`. Defaults to `DB`.
-- **Requirements**: The Instance attaches this database under the prefix, the Instance is `active`, its node is online, and no other change of the Instance is running.
+- **Requirements**: The Instance attaches this database under `prefix`, the Instance is `active`, its node is online, and no other lifecycle or attachment Operation of the Instance is running.
 - **Execution**:
   1. Starts an `instance.database_remove` Operation and answers HTTP `202 Accepted`.
-  2. The node removes each `<PREFIX>_*` line that is exactly what Orbit wrote. A line someone changed by hand, or one that holds a `${...}` reference, stays and is reported under `kept`. Every other line stays.
-  3. The container's path to the server goes unless another attachment of the Instance uses the same server. When `.env` changed, Laravel's cached configuration goes and the Instance's running units restart.
-  4. After the node answers, the Gateway deletes the attachment and the stored keys. The database itself stays.
-- **Result**: the same fields as [`instance:database:add`](/api/instance/database-add), with `operation` `detach` and the node's `removed` and `kept` key names.
+  2. Publishes an `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`) carrying SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never plaintext values) and the remaining attachment access list. NATS authentication is being built.
+  3. On the node, `orbit-agent` updates the container's network ACL to remove the `allow` rule for this server (unless another attachment of the Instance uses the same server; the container's own ACL is removed when no attachments remain).
+  4. Removes each `<PREFIX>_*` line that matches its fingerprint. A line changed by hand or holding a `${...}` reference stays and is reported under `kept`. When `.env` changed, removes Laravel's cached configuration (`bootstrap/cache/config.php`) and reloads the Instance's active units.
+  5. After the journaled receipt (`orbit.agent.{node}.receipts`) succeeds, the Gateway deletes the attachment and stored keys. The database itself stays.
+- **Result**: `instance_id`, `slug`, `prefix`, `keys`, `host` (`null`), `port` (`null`), `operation` (`detach`), `changed`, `key_count`, and the node's report of `removed` and `kept` key names.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/database-remove"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Changed the detach from a synchronous Gateway-only record write into an `instance.database_remove` Operation (`202 Accepted`) over NATS JetStream (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that updates the container's network ACL and removes Orbit-written `.env` lines by SHA-256 fingerprint; NATS authentication is being built.
+- Aligned refusal codes (`database.attachment_missing`, `env.owner_unavailable`, `instance.lifecycle_busy`) with `orbit-gateway`.
+</Accordion>
 
 ## Error codes
 
@@ -28,8 +35,9 @@ description: "Detach a database connection from an Instance and remove its keys 
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The Instance or database connection does not exist. |
-| `404` | `database.attachment_missing` | The Instance does not attach this database under the prefix. |
+| `404` | `database.attachment_missing` | The Instance does not attach this database under `prefix`. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
-| `409` | `instance.lifecycle_busy` | Another create, destroy or attach change of the Instance is running. |
-| `422` | `validation_failed` | `prefix` is invalid. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle or attachment Operation of the Instance is running. |
+| `409` | `websocket.runtime_unavailable` | The Instance also attaches a WebSocket app, but no websocket node has applied the registry yet. |
+| `422` | `validation_failed` | `prefix` is invalid, or the body holds an unknown field. |
 | `500` | `internal` | Internal database error. |

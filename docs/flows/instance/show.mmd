@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% command: instance:show
   %% kind: instance.show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -6,26 +7,26 @@ sequenceDiagram
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
+  participant D as Database<br/>Gateway records
   C->>G: Show an Instance<br/>GET /api/v1/instances/{instance}
   %%> Request:
-  %%> - `GET /api/v1/instances/{instance}` with a bearer token and Instance identifier
+  %%> - `GET /api/v1/instances/{instance}` with a bearer token and numeric Instance `id`
   Note over G: Authenticate request<br/>bearer token
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
-  G->>D: Read Instance and Project<br/>instances · projects
-  %%> What it does:
-  %%> - looks up the Instance record and its owning Project from the Gateway database (never returning stored `.env` secret values)
-  %%> Not included:
-  %%> - makes no node contact and starts no Operation
-  D-->>G: Instance row or missing
-  alt found
-    G-->>C: 200 OK<br/>data
-    %%> Returns:
-    %%> - HTTP `200 OK` with the Instance record in `data`
-  else missing or unauthorized
-    G--xC: Error reply<br/>401 · 404
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  alt allowed
+    G->>D: Read the records<br/>instances · projects
+    %%> What it does:
+    %%> - looks up the Instance by numeric `id` (`404 not_found` when absent or non-numeric) and its owning Project
+    %%> - never returns stored `.env` secret values
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    D-->>G: Instance and Project rows
+    G-->>C: 200 Instance<br/>data
+    %%> Result:
+    %%> - the Instance record in `data`
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized` on missing or invalid bearer token
-    %%> - `404 not_found` when no Instance matches this identifier
+    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
   end

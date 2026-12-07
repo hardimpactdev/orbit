@@ -2,26 +2,27 @@
 title: "instance:show"
 sidebarTitle: "instance:show"
 openapi: "/openapi.json GET /api/v1/instances/{instance}"
-description: "Show one Instance with its Project, node, branch, Route, and status."
+description: "Show one Instance with its Project, node, branch, container, Route, and seed state."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads one Instance record from SQLite by ID or name. Makes no node contact and starts no Operation.
+- **Execution**: Reads one Instance record and its owning Project from the Gateway database by numeric `id`. Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/show"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the PHP/Rust proxy contrast and Route/target/auto-deploy projections; looks up the Instance by numeric `id` in `orbit-gateway`.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Instance matches this identifier. |
+| `404` | `not_found` | No Instance has this numeric ID. |
 | `500` | `internal` | Internal database error. |

@@ -8,20 +8,27 @@ description: "Attach a WebSocket app to an Instance and write its Reverb keys in
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body**: none.
-- **Requirements**: The app is not the reserved `gateway` app, the Instance is `active`, its node is online, no other change of the Instance is running, and a websocket node has applied the registry.
+- **Request body**: None.
+- **Requirements**: The app is not the reserved `gateway` app, the numeric Instance ID is `active`, its node is online, no other lifecycle or attachment Operation of the Instance is running, and at least one `websocket` node has applied the registry (`409` `websocket.runtime_unavailable` otherwise).
 - **Execution**:
-  1. Builds the seven keys `BROADCAST_CONNECTION=reverb`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST=reverb.<suffix>` (the Gateway's domain suffix, such as `reverb.orbit`), `REVERB_PORT=8443` and `REVERB_SCHEME=https`.
-  2. When the Instance already holds this app with the same stored values, answers HTTP `200 OK` with `changed: false` and `code: websocket.attachment_unchanged`.
-  3. Otherwise starts an `instance.websocket_add` Operation and answers HTTP `202 Accepted`. The Instance uses Reverb's listener on its own node when that node serves Reverb, else on the first websocket node by name. The node adds an `allow` rule to that listener (`8443`) to the container's own network ACL, the hosts line `reverb.<suffix>` with the listener's address (the Instance bridge's address on its own node, else that node's private address), and the listener's certificate authority to the container's trust store. It writes the keys into `.env` in place, removes Laravel's cached configuration and restarts the Instance's running units. An Instance holds one app, so adding another app replaces the first one's values.
-  4. After the node wrote `.env`, the Gateway records the attachment and stores the keys.
-- **Result**: `instance_id`, `name`, `keys`, `operation` (`attach`), `changed`, `key_count` and the node's report of key names. Values never appear.
+  1. Builds the seven keys `BROADCAST_CONNECTION=reverb`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST=reverb.<suffix>` (using the Gateway's domain suffix, such as `reverb.orbit`), `REVERB_PORT=8443`, and `REVERB_SCHEME=https`.
+  2. When the Instance already holds this app with the same stored values, answers HTTP `200 OK` with `changed: false` and `code: websocket.attachment_unchanged`. Nothing runs.
+  3. Otherwise starts an `instance.websocket_add` Operation and answers HTTP `202 Accepted`. The Instance uses Reverb's listener on its own node when that node serves Reverb (at the Instance bridge's address), else on the first `websocket` node by name (at its private address). The Gateway publishes an `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`). NATS authentication and sealed credentials for agent orders are being built.
+  4. On the node, `orbit-agent` adds an `allow` rule for the listener (port `8443`) to the Incus container's own network ACL, writes the hosts line `reverb.<suffix>` with the listener's address, installs the listener's certificate authority into the container's trust store, edits `{application}/.env` in place, removes Laravel's cached configuration (`bootstrap/cache/config.php`), reloads the Instance's active units, and publishes a journaled receipt on `orbit.agent.{node}.receipts`. An Instance holds one app, so adding another app replaces the first one's values.
+  5. After the receipt succeeds, the Gateway records the attachment and stores the encrypted keys.
+- **Result**: `instance_id`, `name`, `keys`, `operation` (`attach`), `changed`, `key_count`, and the node's report of key names. Secret values never appear.
 
-Publishing an app on a public Route (Orbit's `public`) is not supported.
+Publishing an app on a public Route (`public`) is not supported.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/websocket-add"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Changed the attachment write from a synchronous Gateway-only record write into a short `instance.websocket_add` Operation (`202 Accepted`, or `200 OK` when unchanged) over NATS JetStream (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that configures the container's network ACL, hosts entry, and Reverb CA trust; NATS authentication and sealed credentials are being built.
+- Omitted the `public` body option and public web-proxy publication, and aligned refusal codes (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.runtime_unavailable`) with `orbit-gateway`.
+</Accordion>
 
 ## Error codes
 
@@ -31,6 +38,6 @@ Publishing an app on a public Route (Orbit's `public`) is not supported.
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
 | `409` | `websocket.app_reserved` | The reserved `gateway` WebSocket app cannot be attached to an Instance. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
-| `409` | `instance.lifecycle_busy` | Another create, destroy or attach change of the Instance is running. |
-| `409` | `websocket.runtime_unavailable` | No websocket node has applied the registry, so there is no listener to reach. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle or attachment Operation of the Instance is running. |
+| `409` | `websocket.runtime_unavailable` | No `websocket` node has applied the registry yet, so there is no listener to reach. |
 | `500` | `internal` | Internal database error. |

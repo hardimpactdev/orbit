@@ -1,31 +1,64 @@
 sequenceDiagram
-  %% kind: instance.websocket.add
+  %% command: instance:websocket:add
+  %% kind: instance.websocket_add
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
-  %% lane D icon=database pill=target tone=amber
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
+  participant D as Database<br/>Gateway records
+  participant N as NATS JetStream<br/>orders · receipts
+  participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Attach a WebSocket app<br/>PUT /api/v1/instances/{instance}/websocket-apps/{app}
   %%> Request:
-  %%> - `PUT /api/v1/instances/{instance}/websocket-apps/{websocket_app}` with a bearer token and optional `public` boolean
-  Note over G: Authenticate and validate<br/>bearer token · public · reserved check
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`) and validates `public` (`422 validation_failed`)
-  %%> - refuses attaching the reserved `gateway` app (`409 websocket.app_reserved`)
-  alt allowed
-    G->>D: Save attachment and Reverb keys<br/>instance_websocket_apps · .env · web proxy
+  %%> - `PUT /api/v1/instances/{instance}/websocket-apps/{app}` with a bearer token (no request body)
+  Note over G: Authenticate and check guards<br/>bearer token · reserved check · Instance · listener
+  %%> Guards:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - WebSocket app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
+  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle or attach Operation (`409 instance.lifecycle_busy`)
+  %%> - at least one `websocket` node has applied the registry (`409 websocket.runtime_unavailable`)
+  alt already attached with matching stored values
+    G-->>C: 200 OK<br/>changed: false · websocket.attachment_unchanged
+    %%> Result:
+    %%> - nothing runs on the node; returns the summary with `changed: false` and `key_count` (no secret values)
+  else allowed change
+    G->>D: Record Operation<br/>instance.websocket_add
     %%> What it does:
-    %%> - confirms the Instance and WebSocket app exist (`404 not_found`)
-    %%> - attaches the app (replacing any previously attached app) and writes `BROADCAST_CONNECTION`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` into stored environment and `.env`
-    %%> - when `public` is `true`, checks for conflicting `/app` or `/apps` routes and updates the serving node's web proxy configuration (using `REVERB_PORT=443`); otherwise uses `reverb.orbit` (`REVERB_PORT=8443`)
-    D-->>G: Attachment saved
-    G-->>C: 200 OK<br/>key names · changed
-    %%> Returns:
-    %%> - HTTP `200 OK` with the written key names and change status; secret values are never returned
+    %%> - records `instance.websocket_add` as `running`; does not save the attachment or keys yet
+    D-->>G: Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - chooses Reverb's listener (own node's bridge address if it serves Reverb, else first `websocket` node's private address) and publishes ACL endpoint, hosts line, listener CA, and the seven Reverb keys on NATS JetStream (5 min timeout; NATS auth and sealed credentials are being built)
+    N->>A: Deliver order<br/>journal check first
+    Note over A: Update ACL, hosts, CA trust, and .env<br/>Incus ACL · /etc/hosts · CA · dotenv edit · reload units
+    %%> What it does:
+    %%> - adds port `8443` `allow` rule to the container's network ACL, writes the `reverb.{suffix}` hosts line, and installs the listener's CA certificate
+    %%> - edits `{application}/.env` in place (preserving owner, mode, and `${...}` references)
+    %%> - when `.env` changed, removes `bootstrap/cache/config.php` and reloads active container units
+    A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+    %%> What it does:
+    %%> - journals and publishes key names only (never secret values), then acknowledges the order
+    N-->>G: Deliver receipt
+    alt node succeeds
+      G->>D: Save attachment and stored keys<br/>replaces any previous app
+      %%> Result:
+      %%> - records the attachment and encrypted keys in one transaction and marks `instance.websocket_add` `succeeded`
+    else node fails or times out
+      G->>D: Mark Operation failed<br/>nothing recorded
+      %%> Result:
+      %%> - records no attachment or keys, so the caller can run the same call again
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 websocket.app_reserved`, or `422 validation_failed`
+    %%> - `401 unauthorized`, `404 not_found`, `409 websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.runtime_unavailable`, or `500 internal`
   end

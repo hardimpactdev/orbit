@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% command: instance:deploy
   %% kind: instance.deploy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -8,50 +9,70 @@ sequenceDiagram
   %% lane A icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  participant N as NATS<br/>message bus
-  participant A as Node agent<br/>orbit-agent
+  participant D as Database<br/>Gateway records
+  participant N as NATS JetStream<br/>orders · receipts · progress
+  participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Deploy a Project's default<br/>POST /api/v1/instances/{instance}/deploy
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token and an optional full lowercase hex `commit`
+  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token and optional full lowercase hex `commit` (40 or 64 chars)
   %%> - when `commit` is omitted, deploys the head of the default's branch
   Note over G: Authenticate and check guards<br/>bearer token · commit · default · busy
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`) and validates `commit` (`422 validation_failed`)
-  %%> - confirms the Instance exists (`404 not_found`) and is a Project's default (`409 instance.deploy_unsupported`)
-  %%> - confirms the default is active and no other Operation holds it (`409 operation.target_busy`)
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid `commit` if given (`422 validation_failed`, unknown fields refused)
+  %%> - Instance exists (`404 not_found`), is a Project's `default` (`409 instance.deploy_unsupported`), is `active` with no other running lifecycle or attach Operation (`409 operation.target_busy`), and its Project holds a repository (`409 project.repository_required`)
   alt allowed
-    G->>D: Record Operation and Processes<br/>instance.deploy · removed Processes: removing
+    G->>D: Record Operation<br/>instance.deploy
     %%> What it does:
-    %%> - records an `instance.deploy` Operation as `running`; while it runs, a clone of the default is refused with `409 instance.default_seed_in_flight`
-    %%> - records the current development Processes and marks those whose Project process no longer matches `removing`
+    %%> - records `instance.deploy` as `running`; while it runs, creating a copy of the default refuses `409 instance.default_seed_in_flight`
+    D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    G->>N: Order instance.deploy<br/>one whole action · JetStream
-    N->>A: Deliver instance.deploy
-    Note over A: Start, fetch, probe<br/>container running · mirror · workspace
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation
+    G->>D: Prepare Instance Processes<br/>removed Project processes marked removing
+    G->>N: Publish instance.deploy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - starts a stopped container and fetches the branch into the node's mirror; a `commit` off the branch's first-parent chain fails with `deployment.commit_not_on_branch`
-    %%> - refuses tracked changes (`deployment.checkout_dirty`), a workspace off the branch or with commits the branch lacks (`deployment.branch_diverged`) and a commit older than the workspace (`deployment.commit_behind_checkout`)
-    alt workspace at the commit and the seed holds it
-      A-->>N: Receipt<br/>deployed: false · seed
-    else default is behind
-      Note over A: Check out, steps, Processes<br/>bundle · clean · changed steps only
+    %%> - confirms the node is online and publishes one whole-action `instance.deploy` order (30 min timeout; NATS auth is being built)
+    N->>A: Deliver order<br/>journal check first
+    Note over A: Start, fetch, probe<br/>Incus running · mirror · workspace
+    %%> What it does:
+    %%> - `start`: starts the Incus container if stopped
+    %%> - `fetch`: fetches the branch into the node's mirror; verifies `commit` is on the branch's first-parent chain (`deployment.commit_not_on_branch`)
+    %%> - `probe`: refuses tracked changes (`deployment.checkout_dirty`), a wrong or diverged branch (`deployment.branch_diverged`), or a commit older than `HEAD` (`deployment.commit_behind_checkout`)
+    A--)N: Progress per phase<br/>orbit.agent.{node}.progress
+    N--)G: Record Operation progress
+    alt workspace at commit and seed holds it
+      A-->>N: Publish receipt<br/>deployed: false · seed
       %%> What it does:
-      %%> - brings only the missing commits in as a bundle, checks out the commit, removes untracked files Git does not ignore (`.env` stays) and repacks for at most 30 s
-      %%> - runs each setup step only when its command or the Git object IDs of its `inputs` changed (a step without inputs runs on every new commit)
-      %%> - installs new and changed Process units, removes removed ones, starts the web server and the Processes, and checks the branch and the units
+      %%> - journals and publishes the receipt without touching the workspace or seed
+    else default is behind or seed missing
+      Note over A: Check out, steps, Processes, check<br/>bundle · clean · changed steps · units
+      %%> What it does:
+      %%> - `checkout`: bundles missing commits, checks out `commit`, cleans untracked non-ignored files (`.env` stays), and runs a bounded repack
+      %%> - `steps`: runs each setup step as `agent` only when its command or any `inputs` Git object ID changed (steps without `inputs` run on every new commit)
+      %%> - `processes` and `start_units`: installs updated systemd Process units, removes removed ones, starts FrankenPHP (CLI uses static PHP) and desired Processes, and waits until active
+      %%> - `check`: confirms the workspace is on its branch at `commit` (`deployment.branch_changed`) and started units are active (`deployment.processes_inactive`) before replacing the seed
       Note over A: Retake the seed<br/>next-{commit} · rename · older seeds go
       %%> What it does:
-      %%> - stops the units, writes the seed manifest, snapshots `next-{commit}`, deletes the old `seed-{commit}` if any, renames the new one and starts the units
-      %%> - a failed take deletes only `next-{commit}`, so clones keep the last seed
-      A-->>N: Receipt<br/>commit · seed · step outcomes · phase seconds
+      %%> - stops active units, writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, deletes any old `seed-{commit}`, renames `next-{commit}` to `seed-{commit}`, starts units again, and deletes older seeds
+      %%> - a failed take deletes only `next-{commit}`, keeping the previous seed for copies
+      A-->>N: Publish receipt<br/>deployed: true · commit · seed · phases
     end
     N-->>G: Deliver receipt
-    G->>D: Save seed and Processes<br/>seed_snapshot · seed_commit · removing Processes deleted
-    loop every 2 s until finished
-      C->>G: GET /api/v1/operations/{id}
-      G-->>C: 200 OK<br/>status · progress · result
+    alt deploy succeeds
+      G->>D: Save seed and Processes<br/>seed_snapshot · seed_commit · finish Operation
+      %%> Result:
+      %%> - updates `seed_snapshot` and `seed_commit`; when `deployed` is `true`, updates Process records and deletes `removing` Processes (otherwise restores them to `active`); marks `instance.deploy` `succeeded`
+    else deploy fails or times out
+      G->>D: Mark Operation failed<br/>previous seed and records stay
+      %%> Result:
+      %%> - keeps the previous seed so copies continue starting from the last deployed commit; marks `instance.deploy` `failed`
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes, `422 validation_failed`, or `500 internal`
   end

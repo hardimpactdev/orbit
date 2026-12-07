@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% command: instance:create
   %% kind: instance.create
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -8,66 +9,78 @@ sequenceDiagram
   %% lane A icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  participant N as NATS<br/>message bus
-  participant A as Node agent<br/>orbit-agent
+  participant D as Database<br/>Gateway records
+  participant N as NATS JetStream<br/>orders · receipts · progress
+  participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Create an Instance<br/>POST /api/v1/instances
   %%> Request:
   %%> - `POST /api/v1/instances` with a bearer token
-  %%> - body: `project`, `node`, `name`, optional `branch`, `root`, `domain`, and `database_server`
-  Note over G: Authenticate and check guards<br/>bearer token · fields · eligibility
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`) and validates body fields (`422 validation_failed`)
-  %%> - confirms the Project exists (`404`) and holds a repository (`409 project.repository_required`), the target node exists with an active host role (`409 instance.host_unavailable`), and the Instance name is free (`409 instance.exists`)
-  %%> - for non-default copies, confirms the Project's `default` Instance is active with a seed snapshot on the same node, and confirms no conflicting Operation holds the target (`409 operation.target_busy`)
+  %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, and `domain`
+  Note over G: Validate, reserve Instance and Route<br/>bearer token · guards · .env
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid JSON fields (`422 validation_failed`, unknown fields refused)
+  %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`), and name is free (`409 instance.exists`)
+  %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`) with no running deploy
+  %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`) and an unused Route domain (`409 route.target_conflict`)
   alt valid request
-    G->>D: Save Instance and Operation<br/>status: creating · instance.create
+    G->>D: Save Instance, optional Route, and Operation<br/>status: creating · instance.create
     %%> What it does:
-    %%> - inserts the Instance record as `creating` with its initial `.env` values
-    %%> - starts an `instance.create` Operation as `running`
+    %%> - inserts the Instance (`creating`) with encrypted initial `.env` values, reserves any `pending` Route in the same transaction, and records `instance.create` as `running`
     D-->>G: Instance ID · Operation ID
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation record and poll hint
+    %%> - HTTP `202 Accepted` with the running `instance.create` Operation
     G->>D: Record the Instance's Processes<br/>one per development Project process
-    G->>N: Order instance.create<br/>one whole action · JetStream
+    G->>N: Publish instance.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the target node is online and publishes one `instance.create` order with the Project's setup steps, the Process specs and, for the default, the seed request
-    N->>A: Deliver instance.create
-    Note over A: Run the phases<br/>container · checkout · .env · steps · processes · start · seed
+    %%> - confirms the target node is online and publishes one whole-action `instance.create` order (30 min timeout; NATS auth and sealed credentials are being built)
+    N->>A: Deliver order<br/>journal check first
+    Note over A: Run container phases in Incus<br/>container · checkout · environment · steps · processes · start · seed
     %%> What it does:
-    %%> - container: creates it from the stock image for the `default` Instance, or copies the `default` seed snapshot, then starts it
-    %%> - checkout: fetches the branch into the node's mirror, checks it out in `/srv/workspace` and marks the checkout with the Instance and commit
-    %%> - environment: merges the rendered `.env` into the application folder
-    %%> - steps: runs each setup step whose record in `.git/orbit-deploy-steps` does not match, and records it when it passes
-    %%> - processes and start: installs the Process units, removes other Process units (a copy's seed units), then starts the web server and the Processes and waits until they are active
-    %%> - seed (default only): stops the units, writes the seed manifest, snapshots `next-{commit}`, renames it to `seed-{commit}`, starts the units and deletes older seeds
-    %%> - each phase whose result already exists is skipped, so a resent order after a node or Gateway restart continues where the last run stopped
-    A--)N: Progress per phase<br/>running · done · skipped · failed
-    N--)G: Store phase progress
-    A-->>N: Receipt<br/>container · commit · seed · phase seconds
+    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot (writing its own machine ID and unshifting ID maps), then starts it
+    %%> - `checkout`: fetches the branch into the node's mirror, pushes a bundle to `/srv/workspace` as `agent`, checks out the branch, and writes the checkout mark
+    %%> - `environment`: merges rendered `.env` into the application folder (copies drop and guard default attachment keys and rewrite the default's domain) and excludes `.env` in Git
+    %%> - `steps`: runs each Project setup step as `agent` in the application folder, skipping steps whose record in `.git/orbit-deploy-steps/done` matches
+    %%> - `processes` and `start`: installs systemd Process units, removes other units, starts FrankenPHP on port `8080` (CLI uses static PHP) and desired Processes, and waits until active
+    %%> - `seed` (`default` only): stops active units, writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, renames to `seed-{commit}`, starts units again, and removes older seeds
+    %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
+    A--)N: Progress per phase<br/>orbit.agent.{node}.progress
+    N--)G: Record Operation progress
+    A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+    %%> What it does:
+    %%> - records the result in the agent's results journal, publishes the receipt, then acknowledges the order
     N-->>G: Deliver receipt
-    G->>D: Save container, Processes and seed<br/>commit · seed_snapshot · seed_commit
-    opt Instance has a domain
-      G->>N: Publish the Route<br/>route.caddy_converge
-    end
-    alt all phases pass
+    alt order succeeds
+      G->>D: Save container, Processes, and seed<br/>address · branch · starting_commit · seed
+      opt Instance has a reserved Route
+        G->>N: Publish route.caddy_converge order<br/>orbit.agent.{node}.orders
+        N->>A: Converge web server sites
+        A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+        N-->>G: Deliver receipt
+        G->>D: Mark Route active
+      end
       G->>D: Mark active and succeed<br/>status: active · Operation succeeded
       %%> Result:
-      %%> - updates the Instance to `active` and finishes `instance.create` as `succeeded` with phase timings
-    else a phase fails or times out
-      G->>D: Record failure<br/>status: failed · Operation failed
+      %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings
+    else order or Route publication fails
+      G->>D: Mark Instance failed<br/>status: failed
+      opt Instance has a reserved Route
+        G->>N: Withdraw Route<br/>route.caddy_converge
+        N->>A: Remove site from web server
+        A-->>N: Receipt
+        N-->>G: Deliver receipt
+        G->>D: Mark Route failed<br/>domain stays reserved for destroy
+      end
+      G->>D: Mark Operation failed<br/>status: failed
       %%> Result:
-      %%> - marks the Instance `failed` and finishes `instance.create` as `failed` with the error message
+      %%> - marks the Instance `failed`, withdraws any published Route, and records the error on `instance.create`
     end
-    loop every 2 s until finished
-      C->>G: GET /api/v1/operations/{id}
-      %%> What it does:
-      %%> - polls `operation:show` while `running`
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` (`project.repository_required`, `instance.exists`, `operation.target_busy`), or `422 validation_failed`
+    %%> - `401 unauthorized`, `409` eligibility or conflict codes, `422 validation_failed`, or `500 internal`
   end

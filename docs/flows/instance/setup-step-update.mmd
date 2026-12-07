@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% command: instance:setup-step:update
   %% kind: instance.setup_step.update
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -6,34 +7,34 @@ sequenceDiagram
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
+  participant D as Database<br/>Gateway records
   C->>G: Update a setup step<br/>PATCH /api/v1/projects/{project}/setup-steps/{step}
   %%> Request:
   %%> - `PATCH /api/v1/projects/{project}/setup-steps/{step}` with a bearer token
-  %%> - body: at least one of `command`, `timeout_seconds`, `before` or `after`, or `rebalance`
+  %%> - body: at least one of `command`, `timeout_seconds`, `inputs`, `before` or `after`, or `rebalance` (`[{name, timeout_seconds}]`)
   Note over G: Authenticate and validate fields<br/>bearer token · non-empty · fields
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - requires at least one change (`422 setup_step.update_required`) and validates `command`, `timeout_seconds` (1 to 540), and mutually exclusive `before`/`after` (`422 validation_failed`)
-  G->>D: Load Project and current steps<br/>projects · setup_steps
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires at least one change (`422 setup_step.update_required`) and validates `command`, `timeout_seconds`, `inputs`, and JSON shape (`422 validation_failed`)
+  G->>D: Load Project and current steps<br/>projects · project_setup_steps
   %%> What it does:
-  %%> - looks up the Project by `slug` and locates the named step (`404 not_found` / `setup_step.not_found`)
+  %%> - looks up the Project by `slug` (`404 not_found`) and locates the named step (`404 setup_step.not_found`) in one transaction
   D-->>G: Project and step list
   Note over G: Update, move, rebalance, check budget<br/>max 32 steps · max 540 s total
-  %%> What it does:
-  %%> - updates `command` and `timeout_seconds`, repositions the step if `before` or `after` is given, applies `rebalance` timeouts atomically, and checks the 540-second budget
+  %%> Checks:
+  %%> - applies field edits, moves the step if `before` or `after` is given, applies `rebalance` timeouts, and enforces the 540-second budget (`422 validation_failed`)
   alt valid
-    G->>D: Save updated step list<br/>setup_steps
+    G->>D: Write the record<br/>project_setup_steps
     %%> What it does:
-    %%> - saves the updated ordered setup step list in the Gateway database
+    %%> - saves the updated ordered setup step list in one transaction
     %%> Not included:
-    %%> - changes Project configuration only; makes no node contact and starts no Operation
+    %%> - no node contact, no Operation, no JetStream order
     D-->>G: Saved
     G-->>C: 200 OK<br/>data
-    %%> Returns:
-    %%> - HTTP `200 OK` with the updated setup step in `data`
+    %%> Result:
+    %%> - the updated setup step in `data`
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 setup_step.conflict`, or `422 validation_failed`
+    %%> - `401 unauthorized`, `404 not_found` or `setup_step.not_found`, `422 setup_step.update_required` or `validation_failed`, or `500 internal`
   end
