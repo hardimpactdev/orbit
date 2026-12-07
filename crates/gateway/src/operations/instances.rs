@@ -713,7 +713,7 @@ async fn deploy_default(
     // Whether or not the default moved, the agent converged its Processes to the plan.
     let removed = laravel::db::transaction(async |_| {
         idb::set_seed(id, &seed, &commit, Utc::now()).await?;
-        jobs::apply_instance_plan(&plan, &out["started"]).await
+        jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"])).await
     })
     .await
     .map_err(db_err)?;

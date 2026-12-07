@@ -498,6 +498,40 @@ pub fn instance_params(records: &[Process]) -> Vec<Value> {
         .collect()
 }
 
+/// What a deploy or rollback's whole action did to the Instance's Processes.
+#[derive(Debug, Clone, Copy)]
+pub enum Outcome<'a> {
+    /// The action installed and started the planned units (the new release serves, or the dev deploy succeeded). Holds
+    /// the agent's `started` array, or `Value::Null` when a production release switched and a later phase failed.
+    Installed(&'a Value),
+    /// The serving container did not change (a deploy or rollback failed before switching).
+    Unchanged,
+}
+
+/// Records an Instance deploy or rollback's Process outcome inside the caller's transaction:
+///
+/// - [`Outcome::Installed`]: every planned Process takes its planned spec and becomes `active` with the state the
+///   agent saw (`started` lists the ones it started), and every `removing` Process is deleted. Answers the removed
+///   names.
+/// - [`Outcome::Unchanged`]: existing records stay as they were, and only the `creating` rows that
+///   [`plan_instance_processes`] inserted for Project processes are deleted. Answers an empty list.
+pub async fn record_result(
+    plan: &InstancePlan,
+    outcome: Outcome<'_>,
+) -> crate::db::Result<Vec<String>> {
+    match outcome {
+        Outcome::Installed(started) => apply_instance_plan(plan, started).await,
+        Outcome::Unchanged => {
+            for p in &plan.records {
+                if p.status == "creating" && p.project_process_id.is_some() {
+                    pdb::delete_process(p.id).await?;
+                }
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// After the whole action passed (a deploy that moved to a new commit or found none): each planned Process takes its
 /// planned spec and is `active` with the state the agent saw (`started` lists the ones it started), and the removed
 /// records go. Answers the removed names. Run it in the transaction that records the rest of the action's result.
@@ -529,14 +563,12 @@ pub async fn apply_instance_plan(
 }
 
 /// After a failed deploy, the records stay as they were: the Processes this plan recorded `creating` for a Project
-/// process go again, and nothing else changes. A unit the action already installed for one goes with the next deploy,
-/// which removes every unit its order does not list.
+/// process go again in one transaction, and nothing else changes. A unit the action already installed for one goes
+/// with the next deploy, which removes every unit its order does not list.
 pub async fn abandon_instance_plan(plan: &InstancePlan) -> Result<(), String> {
-    for p in &plan.records {
-        if p.status == "creating" && p.project_process_id.is_some() {
-            pdb::delete_process(p.id).await.map_err(db_err)?;
-        }
-    }
+    laravel::db::transaction(async |_| record_result(plan, Outcome::Unchanged).await)
+        .await
+        .map_err(db_err)?;
     Ok(())
 }
 
@@ -874,8 +906,43 @@ mod tests {
         assert_eq!(queue.project_process_id.as_deref(), Some("id-queue-2"));
         assert_eq!(queue.spec["command"], json!(["/bin/sleep", "1"]));
         assert!(get(own.id).await.is_some());
+        // Shared record_result: Unchanged removes only creating rows and keeps existing ones; Installed applies specs
+        // and deletes removing rows.
+        save("ssr", "/bin/ssr").await;
+        save("web", "/bin/updated").await;
+        let sixth = plan_instance_processes(&target).await.unwrap();
+        let ssr_id = sixth.records.iter().find(|p| p.name == "ssr").unwrap().id;
+        assert_eq!(get(ssr_id).await.unwrap().status, "creating");
+        assert!(
+            record_result(&sixth, Outcome::Unchanged)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(get(ssr_id).await.is_none());
+        assert_eq!(
+            get(web_id).await.unwrap().spec["command"],
+            json!(["/bin/false"])
+        );
+        let seventh = plan_instance_processes(&target).await.unwrap();
+        let ssr_id = seventh.records.iter().find(|p| p.name == "ssr").unwrap().id;
+        record_result(
+            &seventh,
+            Outcome::Installed(&json!([{"process_id": ssr_id, "state": "active"}])),
+        )
+        .await
+        .unwrap();
+        let ssr = get(ssr_id).await.unwrap();
+        assert_eq!(
+            (ssr.status.as_str(), ssr.runtime_status.as_deref()),
+            ("active", Some("active"))
+        );
+        assert_eq!(
+            get(web_id).await.unwrap().spec["command"],
+            json!(["/bin/updated"])
+        );
         // A failed create fails each planned Process.
-        fail_instance_plan(&fifth).await.unwrap();
+        fail_instance_plan(&seventh).await.unwrap();
         assert_eq!(get(web_id).await.unwrap().status, "failed");
     }
 }

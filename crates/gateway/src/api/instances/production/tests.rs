@@ -637,6 +637,11 @@ async fn a_rollback_asks_github_for_no_token(app: Application) {
     db::record_heartbeat("prod", "0.1.0", Utc::now())
         .await
         .unwrap();
+    for r in db::routes::for_instance(id).await.unwrap() {
+        db::routes::set_status(r.id, "active", Utc::now())
+            .await
+            .unwrap();
+    }
     let identity = db::github::Identity {
         app_id: 77,
         slug: "orbit-acme".into(),
@@ -672,4 +677,363 @@ async fn a_rollback_asks_github_for_no_token(app: Application) {
         .expect("the rollback order went out");
     assert!(rollback.get("source_token").is_none(), "{rollback}");
     http.assert_nothing_sent();
+}
+
+/// Whether the fake node's last release switched over before failing: its readback then names `4…` live.
+static SWITCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A prod node whose releases fail (at readiness before switching, or after switching when [`SWITCHED`] is set)
+/// and whose Caddy converges succeed.
+fn failing_releases() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| {
+            use orbit_proto::action;
+            let gib = 1u64 << 30;
+            match kind {
+                action::INSTANCE_CAPACITY_READ => Ok(json!({
+                    "mem_available": 64 * gib, "pool": {"total": 100 * gib, "used": 0},
+                    "preparation": null, "live": null, "live_build_bytes": 0,
+                })),
+                action::INSTANCE_RELEASE_READ => {
+                    let live = if SWITCHED.load(std::sync::atomic::Ordering::SeqCst) {
+                        "4".repeat(40)
+                    } else {
+                        "2".repeat(40)
+                    };
+                    Ok(
+                        json!({"live": live, "old": "1".repeat(40), "address": "10.253.0.30",
+                        "artifact": null}),
+                    )
+                }
+                action::INSTANCE_DEPLOY | action::INSTANCE_ROLLBACK => {
+                    if SWITCHED.load(std::sync::atomic::Ordering::SeqCst) {
+                        Err("deployment.step_failed: after-activation step 1 failed; the new release serves".into())
+                    } else {
+                        Err("deployment.not_ready: shop.orbit answered 502 through Caddy".into())
+                    }
+                }
+                action::ROUTE_CADDY_CONVERGE => Ok(json!({"sites": 1, "skipped": []})),
+                _ => Err("unexpected action".into()),
+            }
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A failed deploy or rollback keeps the Process records of the release that still serves (and applies the plan
+/// when the failure happened after switching), and releases and Caddy converges consider only active Routes.
+#[laravel::test(app = failing_releases)]
+async fn a_failed_release_follows_what_serves_and_uses_only_active_routes(app: Application) {
+    use crate::db::{processes as pdb, routes as rdb};
+    SWITCHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    db::record_seal_key("prod", &agent.seal_key("prod"))
+        .await
+        .unwrap();
+    db::record_heartbeat("prod", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    // `shop.orbit` serves; `www`, `pending`, and `gone` are not active and must never be probed or published.
+    for r in rdb::for_instance(id).await.unwrap() {
+        rdb::set_status(r.id, "active", Utc::now()).await.unwrap();
+    }
+    for (domain, st) in [
+        ("www.shop.orbit", "failed"),
+        ("pending.shop.orbit", "pending"),
+        ("gone.shop.orbit", "removing"),
+    ] {
+        let rid = rdb::insert(
+            &rdb::NewRoute {
+                domain: domain.into(),
+                publication: "public".into(),
+                node: "prod".into(),
+                instance_id: Some(id),
+                web_root: None,
+                upstream: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(rid, st, Utc::now()).await.unwrap();
+    }
+    // Caddy converge on `prod` publishes only the active Route `shop.orbit`, never the failed/pending/removing ones.
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/routes/converge",
+        Some(json!({"node": "prod"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    settle(&s, &res["data"]).await;
+    let published_domains: Vec<String> = agent
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == orbit_proto::action::ROUTE_CADDY_CONVERGE)
+        .expect("converge ran")
+        .params["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|site| site["domain"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(published_domains, ["shop.orbit"]);
+
+    // Processes: an Instance-owned `worker`, a `queue` whose Project process left production, a `web` whose
+    // Project process command changed, and a brand-new `ssr` Project process in production.
+    let i = idb::get(id).await.unwrap().unwrap();
+    let save_def = |pid: &str, name: &str, envs: Vec<&str>, cmd: &str| {
+        let project_id = i.project_id;
+        let pid = pid.to_owned();
+        let name = name.to_owned();
+        let envs: Vec<String> = envs.into_iter().map(str::to_owned).collect();
+        let cmd = cmd.to_owned();
+        async move {
+            db::projects::save_project_process(
+                &db::projects::ProjectProcess {
+                    id: pid,
+                    project_id,
+                    name,
+                    environments: envs,
+                    spec: json!({"runtime": "systemd", "command": [cmd]})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    save_def("id-queue", "queue", vec!["development"], "/bin/queue").await;
+    save_def("id-web", "web", vec!["production"], "/bin/new").await;
+    save_def("id-ssr", "ssr", vec!["production"], "/bin/ssr").await;
+
+    let mut existing = Vec::new();
+    for (name, from, cmd) in [
+        ("worker", None, "/bin/worker"),
+        ("queue", Some("id-queue".to_owned()), "/bin/queue"),
+        ("web", Some("id-web".to_owned()), "/bin/old"),
+    ] {
+        let p = pdb::insert_process(
+            &pdb::NewProcess {
+                node: "prod".into(),
+                instance_id: Some(id),
+                project_process_id: from,
+                name: name.into(),
+                runtime: "systemd".into(),
+                spec: json!({"command": [cmd]}).as_object().unwrap().clone(),
+                desired_state: "running".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        pdb::set_state(p.id, "active", None, Some("active"), Utc::now())
+            .await
+            .unwrap();
+        existing.push(p.id);
+    }
+    let (worker_id, queue_id, web_id) = (existing[0], existing[1], existing[2]);
+    let owner = pdb::Owner::Instance(id);
+    let release = async |path: &str, body: Option<serde_json::Value>| {
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/{path}"),
+            body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        settle(&s, &res["data"]).await;
+        let op = res["data"]["id"].as_str().unwrap().to_owned();
+        let (_, done) = call(&s, Method::GET, &format!("/api/v1/operations/{op}"), None).await;
+        assert_eq!(done["data"]["status"], "failed", "{done}");
+        done["data"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let sent_routes = |kind: &str| {
+        agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| r.params["routes"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Failing before the switch: deploy and rollback leave existing records untouched and remove the new `creating` row.
+    let err = release("deploy", Some(json!({"commit": "3".repeat(40)}))).await;
+    assert!(err.starts_with("deployment.not_ready"), "{err}");
+    for pid in [worker_id, queue_id, web_id] {
+        let p = pdb::get_process(pid).await.unwrap().unwrap();
+        assert_eq!(
+            (p.status.as_str(), p.runtime_status.as_deref()),
+            ("active", Some("active")),
+            "process {} changed on pre-switch failure",
+            p.name
+        );
+    }
+    assert_eq!(
+        pdb::get_process(web_id).await.unwrap().unwrap().spec["command"],
+        json!(["/bin/old"])
+    );
+    assert!(pdb::find_by_name(&owner, "ssr").await.unwrap().is_none());
+
+    let err = release("rollback", None).await;
+    assert!(err.starts_with("deployment.not_ready"), "{err}");
+    assert!(pdb::find_by_name(&owner, "ssr").await.unwrap().is_none());
+    assert_eq!(
+        pdb::get_process(queue_id).await.unwrap().unwrap().status,
+        "active"
+    );
+
+    let only_active = json!([{"domain": "shop.orbit", "publication": "private"}]);
+    assert_eq!(
+        sent_routes(orbit_proto::action::INSTANCE_DEPLOY),
+        std::slice::from_ref(&only_active)
+    );
+    assert_eq!(
+        sent_routes(orbit_proto::action::INSTANCE_ROLLBACK),
+        std::slice::from_ref(&only_active)
+    );
+
+    // Failing after the switch (e.g. required after_activation step): readback confirms `4…` serves, so the
+    // records follow the new release atomically (`web` takes its new command, `ssr` becomes active, `queue` goes).
+    SWITCHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = release("deploy", Some(json!({"commit": "4".repeat(40)}))).await;
+    assert!(err.starts_with("deployment.step_failed"), "{err}");
+    let inst = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(inst.release_live.as_deref(), Some("4".repeat(40).as_str()));
+    let worker = pdb::get_process(worker_id).await.unwrap().unwrap();
+    assert_eq!(
+        (worker.status.as_str(), worker.runtime_status.as_deref()),
+        ("active", Some("unknown"))
+    );
+    let web = pdb::get_process(web_id).await.unwrap().unwrap();
+    assert_eq!(
+        (web.status.as_str(), web.runtime_status.as_deref()),
+        ("active", Some("unknown"))
+    );
+    assert_eq!(web.spec["command"], json!(["/bin/new"]));
+    let ssr = pdb::find_by_name(&owner, "ssr").await.unwrap().unwrap();
+    assert_eq!(
+        (ssr.status.as_str(), ssr.runtime_status.as_deref()),
+        ("active", Some("unknown"))
+    );
+    assert!(pdb::get_process(queue_id).await.unwrap().is_none());
+
+    // With no active Route, deploy and rollback fail with `deployment.route_unavailable` before contacting the node.
+    for r in rdb::for_instance(id).await.unwrap() {
+        rdb::set_status(r.id, "failed", Utc::now()).await.unwrap();
+    }
+    let runs_before = agent.runs().len();
+    let err = release("deploy", Some(json!({"commit": "5".repeat(40)}))).await;
+    assert!(err.starts_with("deployment.route_unavailable"), "{err}");
+    let err = release("rollback", None).await;
+    assert!(err.starts_with("deployment.route_unavailable"), "{err}");
+    assert_eq!(agent.runs().len(), runs_before);
+}
+
+/// A prod node whose deploy succeeds (reporting started Processes) while its follow-up readback fails.
+fn readback_fails_agent() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            use orbit_proto::action;
+            let gib = 1u64 << 30;
+            match kind {
+                action::INSTANCE_CAPACITY_READ => Ok(json!({
+                    "mem_available": 64 * gib, "pool": {"total": 100 * gib, "used": 0},
+                    "preparation": null, "live": null, "live_build_bytes": 0,
+                })),
+                action::INSTANCE_DEPLOY => {
+                    let started: Vec<_> = params["processes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|p| json!({"process_id": p["process_id"], "state": "active"}))
+                        .collect();
+                    Ok(json!({
+                        "action": "deploy", "commit": params["commit"], "phases": {},
+                        "started": started,
+                    }))
+                }
+                action::INSTANCE_RELEASE_READ => Err("node unreachable".into()),
+                _ => Err("unexpected action".into()),
+            }
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// When a production deploy succeeds on the node and only readback fails (`deployment.selection_unconfirmed`),
+/// the Gateway still records the agent's Process result in one transaction.
+#[laravel::test(app = readback_fails_agent)]
+async fn a_succeeded_release_whose_readback_fails_still_records_processes(app: Application) {
+    use crate::db::{processes as pdb, routes as rdb};
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let agent = s.bus.agent().unwrap().clone();
+    db::record_seal_key("prod", &agent.seal_key("prod"))
+        .await
+        .unwrap();
+    db::record_heartbeat("prod", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    for r in rdb::for_instance(id).await.unwrap() {
+        rdb::set_status(r.id, "active", Utc::now()).await.unwrap();
+    }
+    let i = idb::get(id).await.unwrap().unwrap();
+    db::projects::save_project_process(
+        &db::projects::ProjectProcess {
+            id: "id-ssr".into(),
+            project_id: i.project_id,
+            name: "ssr".into(),
+            environments: vec!["production".into()],
+            spec: json!({"runtime": "systemd", "command": ["/bin/ssr"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": "3".repeat(40)})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    settle(&s, &res["data"]).await;
+    let op = res["data"]["id"].as_str().unwrap().to_owned();
+    let (_, done) = call(&s, Method::GET, &format!("/api/v1/operations/{op}"), None).await;
+    assert_eq!(done["data"]["status"], "failed", "{done}");
+    assert!(
+        done["data"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("deployment.selection_unconfirmed"),
+        "{done}"
+    );
+    let ssr = pdb::find_by_name(&pdb::Owner::Instance(id), "ssr")
+        .await
+        .unwrap()
+        .expect("new Process from succeeded release was recorded");
+    assert_eq!(
+        (ssr.status.as_str(), ssr.runtime_status.as_deref()),
+        ("active", Some("active"))
+    );
 }

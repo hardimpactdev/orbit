@@ -65,12 +65,28 @@ async fn nodes(agent: &Agent) {
     }
 }
 
-/// An active production Instance on `prod`, with or without a live release.
+/// An active production Instance on `prod`, with an active Route and with or without a live release.
 async fn production(live: bool) -> i64 {
+    let now = Utc::now();
     let id = instance_on("prod", "shop", "laravel-app", status::ACTIVE).await;
-    idb::set_production(id, id, "main", &"1".repeat(40), Utc::now())
+    idb::set_production(id, id, "main", &"1".repeat(40), now)
         .await
         .unwrap();
+    let route = db::routes::insert(
+        &db::routes::NewRoute {
+            domain: "shop.orbit".into(),
+            publication: "private".into(),
+            node: "prod".into(),
+            instance_id: Some(id),
+            web_root: None,
+            upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
     if live {
         let sha = "1".repeat(40);
         idb::set_release(
@@ -82,7 +98,7 @@ async fn production(live: bool) -> i64 {
                 old: None,
                 artifact: None,
             },
-            Utc::now(),
+            now,
         )
         .await
         .unwrap();

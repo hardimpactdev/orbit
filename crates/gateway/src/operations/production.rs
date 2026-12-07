@@ -34,6 +34,7 @@ use super::{
 };
 use crate::{
     AppState,
+    api::routes::published,
     db::{
         capacity::{self as cdb, Held},
         instances::{self as idb, Instance, status},
@@ -147,23 +148,34 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     }))
 }
 
+/// The Routes a release checks and switches: the Instance's active ones, as Caddy serves them. A Route that failed,
+/// is pending, or is being removed serves nothing, so the node neither probes nor switches for it.
+async fn release_routes(i: &Instance) -> Result<Vec<Value>, String> {
+    let routes: Vec<Value> = published(rdb::for_instance(i.id).await.map_err(db_err)?, &[])
+        .into_iter()
+        .map(|r| json!({"domain": r.domain, "publication": r.publication}))
+        .collect();
+    if routes.is_empty() {
+        return Err(
+            "deployment.route_unavailable: the Instance needs an active Route for release readiness and traffic switching"
+                .into(),
+        );
+    }
+    Ok(routes)
+}
+
 /// The release's plan, as the node's `instance.deploy` and `instance.rollback` take it. Its `environment` is a secret.
 async fn plan(
     state: &AppState,
     i: &Instance,
     p: &Project,
     commit: &str,
+    routes: Vec<Value>,
     prepared: &jobs::InstancePlan,
 ) -> Result<Value, String> {
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
         .to_string();
-    let routes: Vec<Value> = rdb::for_instance(i.id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|r| json!({"domain": r.domain, "publication": r.publication}))
-        .collect();
     let root =
         web_root(i, p).ok_or("deployment.not_ready: a production Instance serves web pages")?;
     let app = application(i, p);
@@ -263,17 +275,29 @@ pub async fn deploy(
             "deployment.selection_invalid: {commit} is already retained as live or old; deploy another commit, or roll back to old"
         ));
     }
+    let routes = release_routes(i).await?;
     let t = Instant::now();
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
         .to_string();
     reserve(state, i, &operation).await?;
     let capacity_secs = secs(t);
-    let released = release(state, i, p, &commit).await;
+    let released = release(state, i, p, &commit, routes).await;
     // The release ended: its preparation and candidate hold nothing the node's figures do not show.
     cdb::free(&operation).await.map_err(db_err)?;
     let (prepared, res) = released?;
-    finish(state, i, &prepared, res, started, Some(capacity_secs)).await
+    finish(
+        state,
+        ReleaseFinish {
+            instance: i,
+            commit: &commit,
+            prepared: &prepared,
+            started,
+            capacity_secs: Some(capacity_secs),
+        },
+        res,
+    )
+    .await
 }
 
 /// The deploy's release on the node, once its capacity is reserved.
@@ -282,6 +306,7 @@ async fn release(
     i: &Instance,
     p: &Project,
     commit: &str,
+    routes: Vec<Value>,
 ) -> Result<(jobs::InstancePlan, JobResult), String> {
     // Only a deploy fetches, so only a deploy mints: a rollback never asks GitHub. Before the Processes are prepared, so
     // a failed mint leaves none behind.
@@ -290,7 +315,7 @@ async fn release(
             .await?
             .map(|t| t.token);
     let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
-    let mut params = match plan(state, i, p, commit, &prepared).await {
+    let mut params = match plan(state, i, p, commit, routes, &prepared).await {
         Ok(params) => params,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
@@ -353,8 +378,9 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
         .release_old
         .clone()
         .ok_or("rollback.release_not_retained: the Instance has no retained release")?;
+    let routes = release_routes(&i).await?;
     let prepared = jobs::plan_instance_processes(&target(&i, &p)).await?;
-    let mut params = match plan(state, &i, &p, &old, &prepared).await {
+    let mut params = match plan(state, &i, &p, &old, routes, &prepared).await {
         Ok(params) => params,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
@@ -365,7 +391,18 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     params["steps"] = json!([]);
     params["after_steps"] = json!([]);
     let res = send_action(state, &i.node, action::INSTANCE_ROLLBACK, params).await;
-    finish(state, &i, &prepared, res, started, None).await
+    finish(
+        state,
+        ReleaseFinish {
+            instance: &i,
+            commit: &old,
+            prepared: &prepared,
+            started,
+            capacity_secs: None,
+        },
+        res,
+    )
+    .await
 }
 
 /// env.sync of a production Instance (Orbit's production `env:sync`): the live release gets the `.env` the Gateway
@@ -410,45 +447,75 @@ pub async fn sync_environment(state: AppState, id: i64) -> JobResult {
     }))
 }
 
-/// Records the readback (after success and failure alike) and the Processes.
-async fn finish(
-    state: &AppState,
-    i: &Instance,
-    prepared: &jobs::InstancePlan,
-    res: JobResult,
+struct ReleaseFinish<'a> {
+    instance: &'a Instance,
+    /// The commit the release action switches to.
+    commit: &'a str,
+    prepared: &'a jobs::InstancePlan,
     started: Instant,
     capacity_secs: Option<f64>,
-) -> JobResult {
+}
+
+async fn record_readback(
+    instance_id: i64,
+    r: &Value,
+    now: chrono::DateTime<Utc>,
+) -> crate::db::Result<()> {
+    let container = r["live"]
+        .as_str()
+        .map(|sha| format!("instance-{instance_id}-{}", &sha[..sha.len().min(12)]));
+    idb::set_release(
+        instance_id,
+        &idb::Release {
+            container: container.as_deref(),
+            address: r["address"].as_str(),
+            live: r["live"].as_str(),
+            old: r["old"].as_str(),
+            artifact: r["artifact"].as_str(),
+        },
+        now,
+    )
+    .await
+}
+
+/// Records the readback (after success and failure alike) and the Processes in one transaction.
+async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> JobResult {
     let read = send_action(
         state,
-        &i.node,
+        &ctx.instance.node,
         action::INSTANCE_RELEASE_READ,
-        json!({"instance_id": i.id}),
+        json!({"instance_id": ctx.instance.id}),
     )
     .await;
-    if let Ok(r) = &read {
-        let container = r["live"]
-            .as_str()
-            .map(|sha| format!("instance-{}-{}", i.id, &sha[..sha.len().min(12)]));
-        idb::set_release(
-            i.id,
-            &idb::Release {
-                container: container.as_deref(),
-                address: r["address"].as_str(),
-                live: r["live"].as_str(),
-                old: r["old"].as_str(),
-                artifact: r["artifact"].as_str(),
-            },
-            Utc::now(),
-        )
-        .await
-        .map_err(db_err)?;
-    }
+    let outcome = match &res {
+        Ok(out) => jobs::Outcome::Installed(&out["started"]),
+        Err(_) => {
+            // A failure before the switch leaves the previous release serving with its units; one after it (a
+            // required after-activation step, or the cleanup) leaves the new release serving with the units it
+            // checked.
+            let switched = read
+                .as_ref()
+                .is_ok_and(|r| r["live"].as_str() == Some(ctx.commit));
+            if switched {
+                jobs::Outcome::Installed(&Value::Null)
+            } else {
+                jobs::Outcome::Unchanged
+            }
+        }
+    };
+    let instance_id = ctx.instance.id;
+    let read_ok = read.as_ref().ok();
+    let removed = laravel::db::transaction(async |_| {
+        if let Some(r) = read_ok {
+            record_readback(instance_id, r, Utc::now()).await?;
+        }
+        jobs::record_result(ctx.prepared, outcome).await
+    })
+    .await
+    .map_err(db_err)?;
     let out = match res {
         Ok(out) => out,
         Err(e) => {
-            // The live release did not change, so neither do the records.
-            jobs::abandon_instance_plan(prepared).await?;
             return Err(match read {
                 Ok(_) => e,
                 Err(r) => {
@@ -458,18 +525,12 @@ async fn finish(
         }
     };
     let read = read.map_err(|e| format!("deployment.selection_unconfirmed: {e}"))?;
-    let started_units = &out["started"];
-    let removed = laravel::db::transaction(async |_| {
-        jobs::apply_instance_plan(prepared, started_units).await
-    })
-    .await
-    .map_err(db_err)?;
     let mut phases = out["phases"].clone();
-    if let Some(s) = capacity_secs {
+    if let Some(s) = ctx.capacity_secs {
         phases["capacity"] = json!({"state": "done", "seconds": s});
     }
     Ok(json!({
-        "instance_id": i.id,
+        "instance_id": ctx.instance.id,
         "action": out["action"],
         "commit": out["commit"],
         "live": read["live"],
@@ -480,7 +541,7 @@ async fn finish(
         "best_effort_failed": out["best_effort_failed"],
         "processes_removed": removed,
         "phases": phases,
-        "seconds": secs(started),
+        "seconds": secs(ctx.started),
     }))
 }
 
