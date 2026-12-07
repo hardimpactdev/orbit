@@ -30,6 +30,11 @@ description: "List Activity records newest first with filters and cursor paginat
 
 <div className="flow-at" data-chart="activity/list"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer identity and node access checks (`403 peer.identity_unknown`, `node_access.required`) with bearer token authentication (`401 unauthorized`).
+- Used plain `orbit-gateway` naming and aligned error codes (`validation_failed`, `internal`) and `meta.next_cursor` pagination with the current API envelope.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

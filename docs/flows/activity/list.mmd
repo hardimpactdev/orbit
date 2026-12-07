@@ -3,49 +3,48 @@ sequenceDiagram
   %% kind: activity.list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: activity:list<br/>GET /api/v1/activities
   %%> Request:
-  %%> - `GET /api/v1/activities` with optional `limit`, `cursor`, `since`, `target_type`, `target_id`, `caller_node_id`, `command`, `status`, `request_id`, and `include_reads`
+  %%> - `GET /api/v1/activities?since=TIME&target_type=TYPE&target_id=ID`
   %%> - MCP: `tools/call` with name `activity-list` and the same parameters as arguments
   %%> Input:
-  %%> - every parameter is optional; with none, returns the newest 25 changes and failures
+  %%> - every parameter is optional; with none, the newest 25 changes and failures
   Note over G: Check bearer token<br/>Authorization header
-  %%> Validation:
-  %%> - verifies the bearer token in `Authorization`; missing or invalid tokens fail with `401 unauthorized`
+  %%> Why:
+  %%> - the caller is authenticated by its bearer token in `Authorization`
+  %%> - a missing or invalid token is refused before validation (`401 unauthorized`)
   Note over G: Validate filters<br/>limit · cursor · since · target
   %%> What it does:
-  %%> - refuses invalid values with `422 validation_failed`
-  %%> - `limit` must be 1 to 200 (default 25); `target_id` requires `target_type`; `caller_node_id` is a positive integer node ID
+  %%> - refuse a bad value with `validation_failed` (`422`)
+  %%> - `target_id` needs `target_type`; `caller_node_id` is a numeric node ID, never a name
   alt valid request
     G->>D: Select matching rows<br/>since · target · include_reads
     %%> What it does:
-    %%> - one indexed select ordered by `id` descending, fetching up to `limit` rows plus one extra to compute `meta.next_cursor`
-    %%> - `since` filters `created_at >= since` using the timestamp index (honoring explicit offset/`Z` or Gateway timezone)
-    %%> - `target_type=node` with `target_id` matches rows whose target is that node or that ran on that node
-    %%> - omits successful `GET`/`HEAD` reads unless `include_reads=true`; failed and running reads always remain
-    %%> - returns narrow columns and only `error_message` on failure; full `properties` stay on `activity:show`
+    %%> - one indexed select, ordered by id, newest first, at most `limit` rows
+    %%> - `since` becomes `created_at >= since` on the `created_at` index, not an id bound
+    %%> - `since` is a loose date: an offset or `Z` is honored, no offset means the Gateway's timezone
+    %%> - `target_type=node` with a `target_id` matches subject = that node OR `target_node_id` = that node; without one, subject only
+    %%> - successful reads are left out unless `include_reads`
+    %%> - narrow columns only; `properties` are not read except `error_message`
     %%> Not included:
     %%> - no node contact, no NATS action, and no Operation started
-    D-->>G: Activity rows
-    %%> Returns:
-    %%> - matching lean rows and whether an older page exists
     G-->>C: 200 Rows<br/>data[] · meta.next_cursor
     %%> Result:
-    %%> - lean rows newest first, or an empty `data[]` when nothing matches
-    %%> - `meta.next_cursor` is `null` on the last page
+    %%> - lean rows, newest first; an empty `data[]` when nothing matches
+    %%> - `meta.next_cursor` is `null` when there is no older page
     %%> - a successful list call writes no Activity row
   else refused or failed
     G->>D: Record the failed call<br/>one Activity row
     %%> Why:
-    %%> - records a self-audit row only on failure so polling does not fill the table
-    %%> - stores `error_code` and `request_id` so the caller can inspect the failure
-    G--xC: Error reply<br/>401 · 422 · 500
+    %%> - the self-audit row exists only on failure, so polling does not fill the table
+    %%> - the row carries `error_code` and `request_id`, so the caller can find it again
+    G--xC: Error reply<br/>401 · 422 · 500 · error.code
     %%> Result:
-    %%> - returns the standard error envelope (`unauthorized`, `validation_failed`, or `internal`)
+    %%> - the standard error envelope (`unauthorized`, `validation_failed`, or `internal`)
     %%> - MCP returns `isError: true` with the same envelope and HTTP status
   end

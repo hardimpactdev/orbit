@@ -3,45 +3,44 @@ sequenceDiagram
   %% kind: activity.show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: activity:show<br/>GET /api/v1/activities/{activity}
   %%> Request:
-  %%> - `GET /api/v1/activities/{activity}` with the positive integer ID from `activity:list`
-  %%> - MCP: `tools/call` with name `activity-show` and `{"activity": ID}`
+  %%> - `GET /api/v1/activities/{activity}` with the numeric ID from `activity:list`
+  %%> - MCP: `tools/call` with name `activity-show` and `{"activity": ID}` as arguments
   %%> Input:
-  %%> - `activity` is required and must be a positive integer
+  %%> - `activity` is required: a positive integer
   Note over G: Check bearer token<br/>Authorization header
   %%> Why:
-  %%> - verifies the bearer token before any lookup so unauthenticated callers get `401 unauthorized` and cannot probe IDs
+  %%> - the caller is authenticated by its bearer token in `Authorization`
+  %%> - authentication is checked before the lookup, so an unauthenticated caller gets `401 unauthorized` for any ID and cannot probe which IDs exist
   Note over G: Parse the ID<br/>positive integer
   %%> What it does:
-  %%> - over HTTP, a path that is not a positive integer returns `404 not_found`, matching an unknown ID
-  %%> - over MCP, a missing or non-integer `activity` argument returns `422 validation_failed` before any lookup
+  %%> - over HTTP, a path that is not a positive integer returns `404 not_found`, as for an unknown ID
+  %%> - over MCP, a missing or non-integer `activity` is refused with `validation_failed` (`422`) before any lookup
   alt row exists
     G->>D: Select the row<br/>by primary key
     %%> What it does:
-    %%> - selects the row by ID and maps `target_type` to its entity kind
-    %%> - redacts secrets from `properties` and ensures `properties` is always a JSON object (`{}` when empty)
+    %%> - one select by ID; `target_type` maps to the entity kind; a node subject also fills `target_node_id`
+    %%> - the properties sanitizer redacts secrets; `properties` is always a JSON object (`{}` when empty)
     %%> Not included:
     %%> - no node contact, no NATS action, and no Operation started
-    D-->>G: Activity record
-    %%> Returns:
-    %%> - the stored row with redacted `properties`
     G-->>C: 200 Record<br/>data
     %%> Result:
-    %%> - every field of an `activity:list` row plus `request_id`, `caller_ip`, `exit_code`, and `properties`
-    %%> - `message` holds the full redacted error message on failed rows
+    %%> - every field of an `activity:list` row, plus `request_id`, `caller_ip`, `exit_code`, and `properties`
+    %%> - `message` holds the whole redacted error message of a failed row
     %%> - a successful show call writes no Activity row
   else refused, unknown, or failed
     G->>D: Record the failed call<br/>one Activity row
     %%> Why:
-    %%> - records a self-audit row only on failure, matching `activity:list`
-    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    %%> - the self-audit row exists only on failure, as for `activity:list`
+    %%> - the row carries `error_code` and `request_id`, so the caller can find it again
+    G--xC: Error reply<br/>401 · 404 · 422 · 500 · error.code
     %%> Result:
-    %%> - returns the standard error envelope (`unauthorized`, `not_found`, `validation_failed`, or `internal`)
+    %%> - the standard error envelope (`unauthorized`, `not_found`, `validation_failed`, or `internal`)
     %%> - MCP returns `isError: true` with the same envelope and HTTP status
   end
