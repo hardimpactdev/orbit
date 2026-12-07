@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/read.mmd (combined with docs/cli/database/write.mmd)
   %% command: database:query
   %% kind: database.read
   autonumber
@@ -6,15 +7,19 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
+  %% deviation: combined separate read.mmd and write.mmd into one database/query chart; HTTP / MCP caller lane replaces CLI / MCP lane — single POST /query endpoint with write flag
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and JetStream database.read / database.write orders dialing server private address replace docker.container.read and database.sql.* — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
   participant A as Server node<br/>orbit-agent
+  %% not built yet: MySQL, SQLite, and registered external database queries, plus write-outcome recovery fence and MySQL drain check
   participant PG as PostgreSQL<br/>database role
   C->>G: database:query<br/>POST /api/v1/database-connections/{database}/query
   %%> Request:
   %%> - `POST /api/v1/database-connections/{database}/query` with a bearer token in `Authorization`
   %%> Input:
   %%> - JSON `{"sql": "...", "write": false}`; `write` accepts `true`, `false`, `1`, `0`, `"1"`, `"0"`, or `null`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check (node_access.required) and Idempotency-Key; SQL validation moved to orbit-agent so Gateway never inspects or stores SQL — bearer auth and zero-SQL-storage design
   Note over G: Authenticate, validate shape and check guards<br/>SQL not read or stored
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -56,9 +61,16 @@ sequenceDiagram
       A->>PG: Execute statement as owner login<br/>25 s timeout
       %%> What it does:
       %%> - executes the single statement on the server's private address and returns only the affected row count
+      %% deviation: write receipt returns row_count and truncated: false without backend field — matches built handler
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>row_count · truncated: false
       %%> Failure:
       %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or `database.write_outcome_unknown` (write may have committed)
+      %% not built yet: holding write fence and verifying session drain after database.write_outcome_unknown
+      opt outcome unconfirmed (being built)
+        Note over G,A: Hold write fence & verify session stopped (being built)
+        %%> Status:
+        %%> - being built: holding the write fence during recovery and confirming a running session stopped
+      end
     end
     Note over G: Record Operation outcome<br/>succeeded or failed
     loop every 2 s until terminal

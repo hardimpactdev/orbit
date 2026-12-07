@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/destroy.mmd
   %% command: database:destroy
   %% kind: database.destroy
   autonumber
@@ -6,13 +7,16 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane and interactive --force confirmation — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and whole-action JetStream database.destroy order/receipt replace separate docker.container.read, database.removal.read, and database.removal.drop orders — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
   participant A as Target node<br/>orbit-agent
   participant PG as PostgreSQL<br/>database role
   C->>G: database:destroy<br/>DELETE /api/v1/database-connections/{database}
   %%> Request:
   %%> - `DELETE /api/v1/database-connections/{database}` with a bearer token in `Authorization`
+  %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) and Idempotency-Key — bearer auth only
   Note over G: Authenticate and check guards<br/>attachments · settled · online node
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -23,7 +27,13 @@ sequenceDiagram
     G--xC: Error reply<br/>401 · 404 · 409
     %%> Failure:
     %%> - keeps the database record and starts no Operation
-  else admitted
+  else external or SQLite connection (being built)
+    %% not built yet: synchronous record-only deletion (200) for external or SQLite connections without a server
+    Note over G: Delete only the record (being built)<br/>200 OK · external database kept
+    %%> Status:
+    %%> - being built: deleting an external or SQLite connection record synchronously without contacting a server
+  else managed server admitted
+    %% not built yet: MySQL/Valkey destroy, test-database pool drop, and create-attempt OID ownership proof (database.ownership_unproven)
     Note over G: Mark removing and start Operation<br/>database.destroy · owner and users
     %%> What it does:
     %%> - collects all recorded extra user logins plus the owner login

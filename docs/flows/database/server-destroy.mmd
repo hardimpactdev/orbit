@@ -1,16 +1,20 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/server-destroy.mmd
   %% command: database:server:destroy
   %% kind: database_server.destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane, interactive --force prompt, and Idempotency-Key — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and whole-action JetStream database_server.destroy order/receipt replace Process-linked container identity inspection and database.executor_unavailable fence — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
   participant A as Server node<br/>orbit-agent
   C->>G: database:server:destroy<br/>DELETE /api/v1/database-servers/{server}
   %%> Request:
   %%> - `DELETE /api/v1/database-servers/{server}` with a bearer token in `Authorization`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer access check (403) — bearer auth only
   Note over G: Authenticate and check guards<br/>online node · unused · settled
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -22,7 +26,13 @@ sequenceDiagram
     G--xC: Error reply<br/>401 · 404 · 409
     %%> Failure:
     %%> - keeps the server record and starts no Operation
+  else no Process is linked (being built)
+    %% not built yet: record-only fast delete (202 succeeded) when no Process is linked to the Database server
+    Note over G: Delete server record immediately (being built)<br/>202 Accepted · Operation succeeded
+    %%> Status:
+    %%> - being built: deleting a server record immediately without contacting the node when no Process is linked
   else admitted
+    %% not built yet: MySQL and Valkey server destroy drivers
     Note over G: Mark removing and start Operation<br/>database_server.destroy · save previous status
     %%> What it does:
     %%> - rechecks guards and marks the server `removing` in one transaction, keeping its previous status for rollback on failure
@@ -47,6 +57,7 @@ sequenceDiagram
       A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
       %%> - container removal fails (`database.server_remove_failed`), container remains (`database.server_remove_incomplete`), or the 30 s order times out
+      %% deviation: restores server's previous status on removal failure instead of marking it failed — preserves active/failed state cleanly across retries
       Note over G: Restore previous status and fail<br/>record kept
       %%> Result:
       %%> - restores the server's previous status and marks `database_server.destroy` as `failed`

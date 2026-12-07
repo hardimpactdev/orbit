@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/database/list.mmd
   %% command: database:list
   %% kind: database.list
   autonumber
@@ -6,12 +7,15 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of API handler — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
+  %% deviation: adds optional server slug filter and cursor pagination (limit, cursor, meta.next_cursor) — standard paginated list API
   C->>G: database:list<br/>GET /api/v1/database-connections
   %%> Request:
   %%> - `GET /api/v1/database-connections` with a bearer token in `Authorization`
   %%> - optional query parameters: `server` (filter by server slug), `limit` (1 to 200, default 50), and opaque `cursor`
+  %% deviation: bearer token check (401 unauthorized), query validation (422 validation_failed), and explicit refusal branch replace WireGuard peer and Gateway access checks (403) — bearer auth only
   Note over G: Authenticate and validate query<br/>server · limit · cursor
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -26,6 +30,7 @@ sequenceDiagram
       %%> What it does:
       %%> - looks up the requested `server` slug; returns `404 not_found` when unknown
     end
+    %% deviation: returns server, node, port, users, users_count, and has_password directly without Process LAN-host derivation — matches built SQLite schema
     G->>D: Read databases by slug<br/>database_connections · users
     %%> What it does:
     %%> - reads up to `limit + 1` databases ordered by `slug` after `cursor` to compute `meta.next_cursor`

@@ -38,7 +38,8 @@ description: "Run one SQL statement on a database as its owner login: a bounded 
 <Accordion title="Changes from Orbit">
 - Combined the separate `database/read` and `database/write` flow charts into one `database/query` chart with `read` and `write` branches.
 - Moved SQL validation from the Gateway to `orbit-agent` so the Gateway never inspects or stores SQL.
-- Replaced the CLI lane, WireGuard peer access checks, `Idempotency-Key`, write fences, `docker.container.read`, and external/SQLite paths with bearer token authentication (`401 unauthorized`) and a single `database.read` or `database.write` order over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- Replaced the CLI lane, WireGuard peer access checks, `Idempotency-Key`, and `docker.container.read` with bearer token authentication (`401 unauthorized`) and a single `database.read` or `database.write` order over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- Kept Orbit's write-outcome recovery fence (plus MySQL, SQLite, and external database paths) in the chart as not built yet.
 - Write results return `row_count` and `truncated: false` without a `backend` field.
 </Accordion>
 

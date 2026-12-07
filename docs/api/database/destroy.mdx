@@ -25,7 +25,8 @@ description: "Drop a managed PostgreSQL database and its logins from its databas
 
 <Accordion title="Changes from Orbit">
 - Removed the CLI lane and interactive `--force` confirmation step; replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`) and an explicit admission refusal branch (`401`, `404`, `409`).
-- Replaced synchronous external-connection deletion (`200`), Valkey refusal, and separate `docker.container.read`, `database.removal.read`, and `database.removal.drop` actions with a `database.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), where `orbit-agent` checks PostgreSQL blockers (`database.in_use`), sets `ALLOW_CONNECTIONS false`, drops owned objects, the database, and its logins, and restores `ALLOW_CONNECTIONS true` on failure.
+- Replaced separate `docker.container.read`, `database.removal.read`, and `database.removal.drop` actions with a whole-action `database.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), where `orbit-agent` checks PostgreSQL blockers (`database.in_use`), sets `ALLOW_CONNECTIONS false`, drops owned objects, the database, and its logins, and restores `ALLOW_CONNECTIONS true` on failure.
+- Kept Orbit's synchronous external/SQLite record-only deletion (`200 OK`), MySQL/Valkey destroy, test-pool drop, and create-attempt OID ownership proof (`database.ownership_unproven`) in the chart as not built yet.
 </Accordion>
 
 ## Error codes

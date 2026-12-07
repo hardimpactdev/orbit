@@ -25,9 +25,9 @@ description: "Check fields on a managed database connection. Managed connections
 <div className="flow-at" data-chart="database/update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane, `database.update_required` client check, `Idempotency-Key`, and WireGuard peer access checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
-- `node` takes the server's node name instead of a numeric node ID, and `host` and `path` are omitted because only managed PostgreSQL connections are supported (no external or SQLite connections).
-- Removed the Valkey database-index live check (Swamp / SSH lane); every matching update settles immediately in the Gateway with no node contact.
+- Replaced the CLI lane, `database.update_required` client check, `Idempotency-Key`, Swamp/SSH lane, and WireGuard peer access checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- `node` takes the server's node name instead of a numeric node ID.
+- Kept Orbit's external/SQLite record updates (`host`, `path`, credentials) and managed Valkey database-index live check in the chart as not built yet; matching managed PostgreSQL updates settle immediately in the Gateway with no node contact.
 </Accordion>
 
 ## Error codes

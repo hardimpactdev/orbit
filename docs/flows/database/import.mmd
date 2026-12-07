@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/import.mmd
   %% command: database:import
   %% kind: database.import
   autonumber
@@ -7,16 +8,20 @@ sequenceDiagram
   %% lane O icon=database pill=stores tone=green
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
+  %% deviation: HTTP / MCP caller uploads dump in HTTP body streamed to JetStream object store instead of --file=PATH owned by node SSH user — eliminates host-file path checks and SSH file staging
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and JetStream database.import / database.import_read orders dialing server private address replace docker.container.read and database.dump.load.* — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
   participant O as Object store<br/>{prefix}-database-dumps
   participant A as Server node<br/>orbit-agent
+  %% not built yet: MySQL dump import (DELIMITER, sql_mode, per-table commits)
   participant PG as PostgreSQL<br/>database role
   C->>G: database:import<br/>POST /api/v1/database-connections/{database}/import
   %%> Request:
   %%> - `POST /api/v1/database-connections/{database}/import` with a bearer token in `Authorization`
   %%> Body:
   %%> - raw PostgreSQL `pg_dump` plain-format dump (`.sql` or gzipped), 1 byte to 4 GiB, up to 1 hour upload timeout
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer access check (node_access.required) and Idempotency-Key — bearer auth only
   Note over G: Authenticate, check guards and take hold<br/>active · one import at a time
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`); database, server, and node exist (`404 not_found`)

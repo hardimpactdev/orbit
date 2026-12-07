@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/database/show.mmd
   %% command: database:show
   %% kind: database.show
   autonumber
@@ -6,11 +7,13 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of API handler — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: database:show<br/>GET /api/v1/database-connections/{database}
   %%> Request:
   %%> - `GET /api/v1/database-connections/{database}` with a bearer token in `Authorization`
+  %% deviation: bearer token check (401 unauthorized) and explicit 401/404 branches replace WireGuard peer and Gateway access checks (403) — bearer auth only
   Note over G: Check bearer token
   %%> Authentication:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -23,6 +26,7 @@ sequenceDiagram
     %%> What it does:
     %%> - looks up the database row by unique `slug`; makes no node contact and starts no Operation
     alt database found
+      %% deviation: returns users array alongside users_count, server, node, port, and has_password — matches built database show view
       G->>D: Load server and users<br/>database_servers · database_users
       %%> What it does:
       %%> - loads the hosting server's `slug`, `node`, and `port`, plus all recorded extra users

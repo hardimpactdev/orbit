@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/database/server-show.mmd
   %% command: database:server:show
   %% kind: database.server_show
   autonumber
@@ -6,11 +7,13 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of API handler — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: database:server:show<br/>GET /api/v1/database-servers/{server}
   %%> Request:
   %%> - `GET /api/v1/database-servers/{server}` with a bearer token in `Authorization`
+  %% deviation: bearer token check (401 unauthorized) and explicit 401/404 branches replace WireGuard peer and Gateway access checks (403) — bearer auth only
   Note over G: Check bearer token
   %%> Authentication:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -23,6 +26,7 @@ sequenceDiagram
     %%> What it does:
     %%> - looks up the database server row by unique `slug`; makes no node contact and starts no Operation
     alt server found
+      %% deviation: omits process_id and default_open and returns built server and databases view — matches built SQLite schema
       G->>D: Read hosted databases<br/>database_connections
       %%> What it does:
       %%> - counts hosted databases (`databases_count`) and reads them ordered by `slug`

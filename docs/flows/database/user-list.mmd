@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/database/user-list.mmd
   %% command: database:user:list
   %% kind: database.user_list
   autonumber
@@ -6,11 +7,13 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: removed PHP-to-Rust family socket forwarding lane and branch — every route runs directly inside orbit-gateway
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: database:user:list<br/>GET /api/v1/database-connections/{database}/users
   %%> Request:
   %%> - `GET /api/v1/database-connections/{database}/users` with a bearer token in `Authorization`
+  %% deviation: bearer token check (401 unauthorized) and explicit 401/404 refusal branch replace WireGuard peer and Gateway access checks (403) — bearer auth only
   Note over G: Authenticate and resolve database<br/>slug lookup
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -20,6 +23,7 @@ sequenceDiagram
     %%> Failure:
     %%> - returns `401` (`unauthorized`) or `404` (`not_found`)
   else found
+    %% deviation: omits id and created_by and returns database_connection, read_only, privileges, replication, and created_at — bearer-auth schema
     G->>D: Read database users<br/>database_users ordered by username
     %%> What it does:
     %%> - loads every recorded user for the database ordered by `username`; makes no node contact

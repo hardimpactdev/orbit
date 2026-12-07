@@ -1,16 +1,22 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/server-update.mmd
   %% command: database:server:update
   %% kind: database_server.close
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=green
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane and Idempotency-Key — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and orbit-agent labels instead of Rust engine and Node executor — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
+  participant A as Server node<br/>orbit-agent
   C->>G: database:server:update<br/>PATCH /api/v1/database-servers/{server}
   %%> Request:
   %%> - `PATCH /api/v1/database-servers/{server}` with a bearer token in `Authorization`
   %%> Input:
   %%> - JSON body `{"require_password": true}`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer access check — bearer auth only
   Note over G: Authenticate, validate and look up server<br/>require_password · slug
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -21,8 +27,25 @@ sequenceDiagram
     G--xC: Error reply<br/>401 · 404 · 422
     %%> Failure:
     %%> - returns `401` (`unauthorized`), `404` (`not_found`), `422` (`validation_failed`), or `422` (`database.require_password_required`)
-  else server found
+  else PostgreSQL server (built)
     G--xC: 422 database.driver_unsupported<br/>PostgreSQL server · no Operation
     %%> Result:
-    %%> - only Valkey (`redis`) servers have a passwordless default user to close; the `database` role runs PostgreSQL only, so no Operation starts
+    %%> - only Valkey (`redis`) servers have a passwordless default user to close; PostgreSQL servers always require credentials, so no Operation starts
+  else Valkey server close admitted (being built)
+    %% not built yet: Valkey database_server.close JetStream order (check default clients, close/verify live and saved ACL, probe passwordless PING -> NOAUTH)
+    G-->>C: 202 Accepted (being built)<br/>Operation ID · poll_after_seconds: 2
+    G->>A: Order database_server.close (being built)<br/>orbit.agent.{node}.orders · ACL · NOAUTH
+    %%> Status:
+    %%> - being built: checking for active default clients (`database.server_in_use`), closing and verifying live and saved Valkey ACLs (`ACL LOAD`), and probing passwordless `PING` for `NOAUTH`
+    alt another default client connected
+      A--xG: Receipt database.server_in_use
+      Note over G: Record failure<br/>server stays open
+    else ACL closed and NOAUTH verified
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>default_open: false
+      Note over G: Record server closed<br/>status: succeeded
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
   end

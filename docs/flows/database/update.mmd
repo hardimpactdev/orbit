@@ -1,16 +1,20 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/database/update.mmd
   %% command: database:update
   %% kind: database.update
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI database.update_required client check, no Idempotency-Key, no Swamp/SSH lane) — Orbit has no CLI or Swamp
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
+  %% deviation: node takes server node name instead of numeric node ID — nodes are keyed by name
   C->>G: database:update<br/>PATCH /api/v1/database-connections/{database}
   %%> Request:
   %%> - `PATCH /api/v1/database-connections/{database}` with a bearer token in `Authorization`
   %%> Input:
   %%> - JSON object with at least one of `driver`, `node`, `port`, `database`, `username`, or `password`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer access check (403) — bearer auth only
   Note over G: Authenticate, validate and check guards<br/>fields · types · settled
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -21,7 +25,17 @@ sequenceDiagram
     G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and starts no Operation
-  else admitted
+  else external or SQLite connection (being built)
+    %% not built yet: updating external or SQLite database connection records (host, path, credentials)
+    Note over G: Write external/SQLite update (being built)<br/>202 Accepted · succeeded Operation
+    %%> Status:
+    %%> - being built: updating fields on external or SQLite connections (`host`, `path`, `password`, etc.)
+  else new managed Valkey index (being built)
+    %% not built yet: live Valkey CONFIG GET databases check on database:update
+    Note over G: Check Valkey index fits via agent order (being built)<br/>database.index_invalid on overflow
+    %%> Status:
+    %%> - being built: checking the live Valkey server's database count over NATS JetStream before updating a managed Valkey index
+  else managed PostgreSQL admitted
     Note over G: Compare supplied fields<br/>against stored managed connection
     %%> What it checks:
     %%> - compares `driver`, `node` (server node name), `port` (server port), `database`, `username`, and `password` with the stored record

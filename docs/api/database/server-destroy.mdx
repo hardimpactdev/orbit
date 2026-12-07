@@ -32,6 +32,7 @@ description: "Remove an unused database server and its container while keeping t
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane, interactive `--force` confirmation (`database.confirmation_required`), `Idempotency-Key`, and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and explicit admission refusal codes (`401`, `404`, `409`).
 - Replaced Process-linked container identity inspection (`database.server_container_not_owned`) and executor availability fences (`database.executor_unavailable`) with a single `database_server.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- Kept Orbit's unlinked-Process immediate delete branch (and MySQL/Valkey drivers) in the chart as not built yet.
 - On removal failure, `orbit-gateway` restores the server's previous status instead of marking it `failed`.
 </Accordion>
 

@@ -17,7 +17,7 @@ description: "List the scoped users Orbit created for a database connection, wit
 <div className="flow-at" data-chart="database/user-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
+- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming, and removed the PHP-to-Rust family socket forwarding branch.
 - Omitted `id` and `created_by` (users are keyed by database and username, and requests authenticate with a bearer token rather than a calling node); added `database_connection` and `read_only` alongside `privileges`, `replication`, and `created_at`.
 </Accordion>
 

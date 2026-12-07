@@ -21,8 +21,8 @@ description: "Require a password for a database server's default user."
 <div className="flow-at" data-chart="database/server-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane and WireGuard peer access checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
-- Removed `Idempotency-Key` and the Valkey `database_server.close` executor flow because the `database` role currently runs PostgreSQL only; the endpoint preserves the request contract and `422` refusal codes (`database.require_password_required`, `database.driver_unsupported`).
+- Replaced the CLI lane, `Idempotency-Key`, and WireGuard peer access checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- Kept Orbit's Valkey `database_server.close` flow (default client check, ACL verification, and passwordless `PING` -> `NOAUTH` probe) in the chart as not built yet; PostgreSQL servers preserve the request contract and `422` refusal codes (`database.require_password_required`, `database.driver_unsupported`).
 </Accordion>
 
 ## Error codes

@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/server-create.mmd
   %% command: database:server:create
   %% kind: database_server.create
   autonumber
@@ -6,7 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and whole-action JetStream database_server.create order/receipt replace separate image pull, container create, health, and scrub orders — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
   participant A as Target node<br/>orbit-agent
   participant PG as PostgreSQL<br/>database role
@@ -17,6 +20,7 @@ sequenceDiagram
   %%> - `slug`: 1 to 63 lowercase letters or digits joined by single hyphens
   %%> - `node`: name of an online node with an active `database` role
   %%> - optional `driver` (`pgsql`, default `pgsql`), `tag` (`18`, default `18`), and `port` (1 to 65535, default `5432`)
+  %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard peer access check (403) — bearer auth only
   Note over G: Authenticate, validate and check node<br/>active database role · online · slug
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -30,41 +34,51 @@ sequenceDiagram
   else admitted
     Note over G: Reserve server and start Operation<br/>database_server.create · status: pending
     %%> What it does:
-    %%> - inserts a `pending` row in `database_servers`, or resets a `failed` row with the same `slug` and `node` to `pending` for retry
-    %%> - records a `database_server.create` Operation as `running`
+    %%> - generates and stores the encrypted admin password, inserts a `pending` row in `database_servers` (or resets a `failed` row with the same `slug` and `node` to `pending` for retry), and starts a `database_server.create` Operation
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    %% deviation: binds server on the node's private address and Instance bridge gateway (with container ACL on attach) instead of an Incus proxy device — recorded database design decision
     G->>A: Order database_server.create<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a JetStream order with `driver`, `tag`, and `port` on `orbit.agent.{node}.orders` (30 s timeout)
-    A->>PG: Inspect container and check version<br/>SHOW server_version
-    %%> What it does:
-    %%> - pulls the order from the node consumer and confirms any requested `port` matches the database role's PostgreSQL port
-    %%> - inspects the database role's PostgreSQL container to confirm it is running `postgres:{tag}`
-    %%> - runs `SHOW server_version;` as `postgres` over the container's Unix socket and verifies the major version matches `{tag}`
-    alt server ready and version matches
-      PG-->>A: Running · postgres:{tag}
+    %%> - publishes a JetStream order with `driver`, `tag`, `port`, private `address`, and admin `password` on `orbit.agent.{node}.orders`
+    %% not built yet: Valkey (ACL LOAD, NOAUTH/admin PING) and MySQL server creation drivers on database:server:create
+    alt Valkey (being built)
+      Note over A: Prepare ACL, start, ACL LOAD & probe (being built)
+      %%> Status:
+      %%> - being built: pulling Valkey, applying ACL via `ACL LOAD`, and verifying `NOAUTH` and admin `PING`
+    else PostgreSQL (built; MySQL being built)
+      A->>PG: Pull image & start with tmpfs password<br/>postgres:{tag} · private address · bridge
+      %%> What it does:
+      %%> - pulls `postgres:{tag}`, publishes on the node's private IPv4 address (and Instance bridge gateway when present), and starts the first container with the admin password in a tmpfs file only during initialization
+      A->>PG: Check health & admin login over TCP<br/>SELECT 1 · SHOW server_version
+      A->>PG: Recreate on same volume without password<br/>scrub startup password · recheck login
+      %%> What it does:
+      %%> - recreates the container on the same volume with no startup password in `docker inspect`, then checks health and admin TCP login again
+    end
+    alt server ready and login verified
+      PG-->>A: Running · postgres:{tag} · login verified
       %%> Returns:
-      %%> - confirmed running container and PostgreSQL server version
+      %%> - confirmed running container, published addresses, and PostgreSQL server version
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · container · port · version
       %%> Returns:
-      %%> - container name, published `port`, and `version`
+      %%> - container name, published `port`, addresses, and `version`
       Note over G: Mark server active and finish<br/>status: active · succeeded
       %%> Result:
       %%> - updates the server row to `active` with the reported `port` and marks `database_server.create` as `succeeded`
-    else container missing, mismatch, or timeout
+    else pull, container, login, or timeout fails
       A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
-      %%> - the container is absent or stopped, the image or port does not match, `psql` fails, or the 30 s order times out
+      %%> - image pull, container start, admin login, recreation, or order timeout fails
       Note over G: Mark server failed<br/>status: failed · retryable
       %%> Result:
       %%> - marks the server row `failed` and marks `database_server.create` as `failed`
       %%> Retry:
-      %%> - send the same `slug` and `node` again after fixing the node to reset the row to `pending`
+      %%> - send the same `slug` and `node` again after fixing the node to reset the row to `pending` and reuse the volume and password
     end
+    %% deviation: adds explicit operation:show polling loop — standard async API contract
     loop every 2 s until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:

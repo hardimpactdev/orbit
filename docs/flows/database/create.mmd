@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/create.mmd
   %% command: database:create
   %% kind: database.create
   autonumber
@@ -6,7 +7,9 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane and CLI flag opt blocks — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and whole-action JetStream database.create order/receipt replace per-primitive docker.container.read and sqlx orders — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
   participant A as Target node<br/>orbit-agent
   participant PG as PostgreSQL<br/>database role
@@ -17,6 +20,7 @@ sequenceDiagram
   %%> - `slug`: 1 to 63 lowercase letters or digits joined by single hyphens
   %%> - `server`: slug of an active PostgreSQL database server
   %%> - optional `locale` (`C` or `C.UTF-8`), `instance_id` (returns `404 not_found` while Instance-owned databases are being built), and `test_processes` (requires `instance_id`)
+  %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) and Idempotency-Key — bearer auth only
   Note over G: Authenticate, validate and check server<br/>active server · online node · names
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -27,7 +31,18 @@ sequenceDiagram
     G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and starts no Operation
-  else admitted
+  else register external or SQLite connection (being built)
+    %% not built yet: synchronous external or SQLite database registration (201 Created without server)
+    Note over G: Record external or SQLite connection (being built)<br/>201 Created · no node contact
+    %%> Status:
+    %%> - being built: registering an external MySQL/PostgreSQL/Redis or SQLite connection directly without a managed Database server
+  else managed server admitted
+    %% not built yet: Instance-owned databases (instance_id, test database, test_processes pool, auto-attach under DB) and MySQL/Valkey drivers on database:create
+    opt instance_id supplied (being built)
+      Note over G: Use Instance owner & plan test pool (being built)<br/>test database · test_processes · DB attach
+      %%> Status:
+      %%> - being built: reusing the Instance owner, creating the test database and worker pool, and attaching under `DB`
+    end
     Note over G: Derive names, reserve row and start Operation<br/>database.create · status: pending
     %%> What it does:
     %%> - derives PostgreSQL `database` name (up to 63 chars) and owner `username` (up to 32 chars) from `slug`

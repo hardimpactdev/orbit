@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/user-create.mmd
   %% command: database:user:create
   %% kind: database_user.create
   autonumber
@@ -6,9 +7,12 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=green
   %% lane PG icon=database pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and whole-action JetStream database_user.create order/receipt replace pre-admission Docker inspect and live sqlx role read — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
   participant A as Server node<br/>orbit-agent
+  %% not built yet: MySQL user creation on database:user:create
   participant PG as PostgreSQL<br/>database role
   C->>G: database:user:create<br/>POST /api/v1/database-connections/{database}/users
   %%> Request:
@@ -17,6 +21,7 @@ sequenceDiagram
   %%> - `username`: 1 to 32 ASCII letters, digits, or `_`, not starting with a digit
   %%> - `password`: 1 to 1024 characters without NUL or line breaks
   %%> - optional `read_only` (default `false`) and `replication` (default `false`)
+  %% deviation: bearer token check (401 unauthorized) and built admission codes (401, 404, 409, 422) replace WireGuard node-access check — bearer auth only
   Note over G: Authenticate, validate and check conflicts<br/>active database · unique login
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -64,6 +69,12 @@ sequenceDiagram
       %%> Result:
       %%> - inserts or updates the user in `database_users` and marks `database_user.create` as `succeeded`
     else conflict, WAL check, or login failed
+      %% not built yet: restoring previous SCRAM verifier on rotation when login check fails
+      opt rotation login check failed (being built)
+        A->>PG: Restore old verifier (being built)
+        %%> Status:
+        %%> - being built: restoring the previous password verifier if verification fails during a user rotation
+      end
       A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
       %%> - an unmanaged role collides (`database.name_conflict`), `wal_level` is not `logical` (`database.wal_level`), the login check fails, or the 30 s order times out
@@ -71,6 +82,7 @@ sequenceDiagram
       %%> Result:
       %%> - leaves `database_users` unchanged and marks `database_user.create` as `failed`
     end
+    %% deviation: adds explicit operation:show polling loop — standard async API contract
     loop every 2 s until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
