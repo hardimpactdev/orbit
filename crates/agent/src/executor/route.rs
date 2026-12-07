@@ -5,6 +5,11 @@
 //! `sites/route-<domain>.caddy`; other files in `sites/` (such as the websocket registry site)
 //! are kept and validated with the candidate. A failed validation leaves the live files as they
 //! were.
+//!
+//! A development Instance's Route may carry a wake handler (`site.wake`), as Orbit's Gateway renders it
+//! (`route_publication/caddy/routes.rs`: `container_wake`): while the Instance's asleep marker exists, a visit first
+//! goes to the Gateway's activation endpoint (`forward_auth`), which wakes the Instance and answers once it runs; then
+//! the proxy serves the visit. Every other visit is written to the Instance's access log, which dates its last visit.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,6 +33,49 @@ pub struct Site {
     pub domain: String,
     pub public: bool,
     pub upstream: String,
+    /// The wake handler of a development Instance's Route.
+    pub wake: Option<Wake>,
+}
+
+/// Where a visit to a sleeping Instance goes first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wake {
+    pub instance_id: u64,
+    /// The Gateway's origin, such as `http://10.0.0.1:8080`.
+    pub origin: String,
+    /// The `Host` the Gateway expects, when it is not the origin's.
+    pub host: Option<String>,
+}
+
+/// A value Caddy reads as one token.
+fn token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:/*[]_".contains(&b))
+}
+
+fn parse_wake(v: &Value) -> Result<Option<Wake>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let instance_id = v["instance_id"]
+        .as_u64()
+        .filter(|id| *id > 0)
+        .ok_or("site.wake.instance_id must be a positive integer")?;
+    let origin = v["activation_origin"]
+        .as_str()
+        .filter(|o| (o.starts_with("http://") || o.starts_with("https://")) && token(o))
+        .ok_or("site.wake.activation_origin must be an http or https origin")?;
+    let host = match &v["activation_host"] {
+        Value::Null => None,
+        Value::String(h) if token(h) && !h.contains('/') => Some(h.clone()),
+        _ => return Err("site.wake.activation_host must be a host name".into()),
+    };
+    Ok(Some(Wake {
+        instance_id,
+        origin: origin.into(),
+        host,
+    }))
 }
 
 fn parse(params: &Value) -> Result<Vec<Site>, String> {
@@ -46,11 +94,6 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
             };
             // The Gateway validated both; the agent still refuses anything Caddy would read as
             // more than one token.
-            let token = |s: &str| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-:/*[]_".contains(&b))
-            };
             if !token(domain) || !token(upstream) {
                 return Err(format!("site {domain:?} has an invalid domain or upstream"));
             }
@@ -59,6 +102,7 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
                 domain: domain.into(),
                 public,
                 upstream: upstream.into(),
+                wake: parse_wake(&v["wake"])?,
             })
         })
         .collect()
@@ -76,18 +120,64 @@ pub fn file_name(domain: &str) -> String {
 /// `ordinary` and `service_proxy`). A private Route gets a certificate from Caddy's internal
 /// authority (Orbit uses its own); a public one listens on the bare domain with
 /// `tls force_automate`. The proxy streams (`flush_interval -1`) and allows long requests.
-pub fn render(site: &Site) -> String {
+/// `hibernation` is the folder of the asleep markers and access logs.
+pub fn render(site: &Site, hibernation: &str) -> String {
     let (address, tls) = if site.public {
         (site.domain.clone(), "tls force_automate")
     } else {
         (format!("https://{}", site.domain), "tls internal")
     };
+    let proxy = format!(
+        "reverse_proxy {upstream} {{\n        flush_interval -1\n        \
+         transport http {{\n            read_timeout 1h\n            response_header_timeout 1h\n        }}\n    }}",
+        upstream = site.upstream,
+    );
+    let handlers = match &site.wake {
+        None => proxy,
+        Some(wake) => container_wake(wake, hibernation, &proxy),
+    };
     format!(
         "# Managed by Orbit: route {id}. route.caddy_converge rewrites this file.\n\
-         {address} {{\n    {tls}\n    reverse_proxy {upstream} {{\n        flush_interval -1\n        \
-         transport http {{\n            read_timeout 1h\n            response_header_timeout 1h\n        }}\n    }}\n}}\n",
+         {address} {{\n    {tls}\n    {handlers}\n}}\n",
         id = site.id,
-        upstream = site.upstream,
+    )
+}
+
+/// The wake handler around `proxy` (Orbit's `container_wake` and `activation`). Probes (`X-Orbit-Probe: 1`) and visits
+/// that find the Instance asleep are not logged; every other visit is, in a log Caddy keeps to 1 MiB.
+fn container_wake(wake: &Wake, hibernation: &str, proxy: &str) -> String {
+    let id = wake.instance_id;
+    let host = wake
+        .host
+        .as_ref()
+        .map(|h| format!("\n            header_up Host {h}"))
+        .unwrap_or_default();
+    format!(
+        r#"@orbit_probe header X-Orbit-Probe 1
+    log_skip @orbit_probe
+    log_skip @orbit_asleep
+    log {{
+        output file {hibernation}/app-instance-{id}.log {{
+            roll_size 1MiB
+            roll_keep 1
+        }}
+    }}
+    @orbit_asleep {{
+        not header X-Orbit-Probe 1
+        file {{
+            root {hibernation}
+            try_files /app-instance-{id}.asleep
+        }}
+    }}
+    route {{
+        forward_auth @orbit_asleep {origin} {{
+            uri {path}/{id}{host}
+        }}
+        {proxy}
+    }}"#,
+        origin = wake.origin,
+        path = orbit_power::ACTIVATION_PATH,
+        proxy = proxy.replace("\n", "\n    "),
     )
 }
 
@@ -111,9 +201,10 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let gid = group_id(&group)?;
 
     let mut desired = BTreeMap::new();
+    let hibernation = caddy::hibernation(s);
     for site in &sites {
         if desired
-            .insert(file_name(&site.domain), render(site))
+            .insert(file_name(&site.domain), render(site, &hibernation))
             .is_some()
         {
             return Err(format!("domain {} is sent twice", site.domain));
@@ -257,21 +348,68 @@ mod tests {
             domain: "docs.orbit".into(),
             public: false,
             upstream: "http://127.0.0.1:9000".into(),
+            wake: None,
         };
         assert_eq!(
-            render(&site),
+            render(&site, "/var/lib/orbit/caddy/hibernation"),
             "# Managed by Orbit: route 3. route.caddy_converge rewrites this file.\n\
              https://docs.orbit {\n    tls internal\n    reverse_proxy http://127.0.0.1:9000 {\n        \
              flush_interval -1\n        transport http {\n            read_timeout 1h\n            \
              response_header_timeout 1h\n        }\n    }\n}\n"
         );
-        let public = render(&Site {
-            public: true,
-            ..site
-        });
+        let public = render(
+            &Site {
+                public: true,
+                ..site
+            },
+            "/var/lib/orbit/caddy/hibernation",
+        );
         assert!(public.contains("\ndocs.orbit {\n    tls force_automate\n"));
         assert_eq!(file_name("docs.orbit"), "route-docs.orbit.caddy");
         assert_eq!(file_name("*.a.orbit"), "route-_wildcard_.a.orbit.caddy");
+    }
+
+    #[test]
+    fn a_wake_route_sends_marked_visits_to_the_gateway_first() {
+        let site = Site {
+            id: 4,
+            domain: "shop.orbit".into(),
+            public: false,
+            upstream: "http://10.0.3.7:8080".into(),
+            wake: Some(Wake {
+                instance_id: 7,
+                origin: "http://10.0.0.1:8080".into(),
+                host: Some("gateway.orbit".into()),
+            }),
+        };
+        let text = render(&site, "/var/lib/orbit/caddy/hibernation");
+        assert_eq!(
+            text,
+            "# Managed by Orbit: route 4. route.caddy_converge rewrites this file.\n\
+             https://shop.orbit {\n    tls internal\n    @orbit_probe header X-Orbit-Probe 1\n    \
+             log_skip @orbit_probe\n    log_skip @orbit_asleep\n    log {\n        \
+             output file /var/lib/orbit/caddy/hibernation/app-instance-7.log {\n            roll_size 1MiB\n            \
+             roll_keep 1\n        }\n    }\n    @orbit_asleep {\n        not header X-Orbit-Probe 1\n        file {\n            \
+             root /var/lib/orbit/caddy/hibernation\n            try_files /app-instance-7.asleep\n        }\n    }\n    \
+             route {\n        forward_auth @orbit_asleep http://10.0.0.1:8080 {\n            \
+             uri /api/v1/runtime-activations/app-instance/7\n            header_up Host gateway.orbit\n        }\n        \
+             reverse_proxy http://10.0.3.7:8080 {\n            flush_interval -1\n            transport http {\n                \
+             read_timeout 1h\n                response_header_timeout 1h\n            }\n        }\n    }\n}\n"
+        );
+        let parsed = parse(&json!({"sites": [{"id": 4, "domain": "shop.orbit", "publication": "private",
+            "upstream": "http://10.0.3.7:8080",
+            "wake": {"instance_id": 7, "activation_origin": "http://10.0.0.1:8080", "activation_host": "gateway.orbit"}}]}))
+        .unwrap();
+        assert_eq!(parsed[0], site);
+        for bad in [
+            json!({"instance_id": 0, "activation_origin": "http://x"}),
+            json!({"instance_id": 7, "activation_origin": "ftp://x"}),
+            json!({"instance_id": 7, "activation_origin": "http://x {"}),
+            json!({"instance_id": 7, "activation_origin": "http://x", "activation_host": "a/b"}),
+        ] {
+            let sites = json!({"sites": [{"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "http://x", "wake": bad}]});
+            assert!(parse(&sites).is_err(), "{sites}");
+        }
     }
 
     #[test]

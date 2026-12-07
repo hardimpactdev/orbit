@@ -114,6 +114,12 @@ async fn main() -> anyhow::Result<()> {
         config.node.clone(),
         started_at,
     ));
+    let logs = {
+        let (prefix, node) = (config.subject_prefix.clone(), config.node.clone());
+        executor::logs::Hub::start(client.clone(), move |stream| {
+            subject::log_stream(&prefix, &node, stream)
+        })
+    };
     // Reverb's boots and reports reach the node through its Caddy; the listener waits for the websocket role.
     {
         let (settings, client, subject, runtime) = (
@@ -135,10 +141,12 @@ async fn main() -> anyhow::Result<()> {
             client: client.clone(),
             runtime: tokio::runtime::Handle::current(),
         }),
+        subject_prefix: config.subject_prefix.clone(),
+        logs,
     };
     executor::firewall::restore(&ctx);
     let executor = tokio::spawn(executor::run(
-        client,
+        client.clone(),
         subject::action(&config.subject_prefix, &config.node),
         ctx,
     ));

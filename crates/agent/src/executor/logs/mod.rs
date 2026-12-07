@@ -1,0 +1,219 @@
+//! Instance and Process logs: the one-shot `instance.logs` read and live streams (`log.streams_apply`).
+//!
+//! Ported from the old Orbit agent's `apps/agent/src/logs/` (ADR 0153). One rule cuts and redacts every line, for the
+//! one-shot read and for live streams alike:
+//!
+//! - an Instance's application log is read by [`laravel::LaravelTail`] (the one-shot read is the first lines of a
+//!   stream);
+//! - a Process's journal is followed by [`journal`], which cuts entries as `process.logs` does.
+//!
+//! Orbit's agent fetched the Gateway's stream list over HTTPS after a prompt on its Reverb channel. Here the Gateway
+//! sends the whole list as one `log.streams_apply` action over NATS (at least every 15 seconds while a viewer
+//! watches), and the agent publishes each stream's events on `<prefix>.logs.<node>.<stream>`. Without a list for 60
+//! seconds, every stream ends (`list_unavailable`).
+
+pub mod controller;
+pub mod events;
+pub mod journal;
+pub mod laravel;
+pub mod limits;
+
+use std::collections::BTreeSet;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::Context;
+use laravel::{LaravelTail, Unavailable};
+use orbit_redact::Redactor;
+
+pub use controller::Hub;
+
+/// The most streams one node runs at once.
+pub const MAX_STREAMS: usize = 16;
+/// The most first lines a stream or a one-shot read asks for.
+pub const MAX_LINES: u64 = 1_000;
+
+/// What one stream reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// An Instance's application log, inside its container's root folder on this node.
+    Laravel {
+        root: String,
+        application: String,
+        forbidden: Vec<u32>,
+    },
+    /// A Process's journal unit on this node.
+    Journal { unit: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSpec {
+    pub id: String,
+    pub lines: usize,
+    pub source: Source,
+}
+
+/// Exactly 32 lowercase hexadecimal characters.
+pub fn valid_stream_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A stream's source as the Gateway names it. The agent resolves it to what it reads; the Gateway never names a path
+/// on the node.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Named {
+    /// A development Instance's application log.
+    Instance {
+        instance_id: u64,
+        application: String,
+    },
+    /// A Process's journal.
+    Process { process_id: u64, name: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    id: String,
+    lines: u64,
+    source: Named,
+}
+
+fn resolve(ctx: &Context, named: Named) -> Result<Source, String> {
+    match named {
+        Named::Instance {
+            instance_id,
+            application,
+        } => {
+            let (root, forbidden) =
+                super::instance::container_root(ctx, instance_id, &application)?;
+            Ok(Source::Laravel {
+                root,
+                application,
+                forbidden,
+            })
+        }
+        Named::Process { process_id, name } => Ok(Source::Journal {
+            unit: super::processes::owned_unit(ctx, process_id, &name)?,
+        }),
+    }
+}
+
+/// Parses the stream list. Invalid entries are skipped one by one, with their reason in `refused`; a repeated ID keeps
+/// its first entry; at most 16 streams are kept.
+fn parse_list(ctx: &Context, params: &Value) -> Result<(Vec<StreamSpec>, Vec<Value>), String> {
+    let entries = params["streams"]
+        .as_array()
+        .ok_or("params.streams must be a list")?;
+    let mut seen = BTreeSet::new();
+    let mut streams = Vec::new();
+    let mut refused = Vec::new();
+    for value in entries {
+        let id = value["id"].as_str().filter(|id| valid_stream_id(id));
+        let Some(id) = id else {
+            refused.push(json!({"id": null, "reason": "the stream id is 32 lowercase hexadecimal characters"}));
+            continue;
+        };
+        let spec = Entry::deserialize(value)
+            .map_err(|e| format!("invalid stream: {e}"))
+            .and_then(|entry| {
+                if !(1..=MAX_LINES).contains(&entry.lines) {
+                    return Err("lines is 1 to 1,000".into());
+                }
+                let lines = usize::try_from(entry.lines).map_err(|e| e.to_string())?;
+                Ok(StreamSpec {
+                    id: entry.id,
+                    lines,
+                    source: resolve(ctx, entry.source)?,
+                })
+            });
+        match spec {
+            Ok(spec) if seen.insert(spec.id.clone()) => streams.push(spec),
+            Ok(_) => {}
+            Err(reason) => refused.push(json!({"id": id, "reason": reason})),
+        }
+    }
+    streams.truncate(MAX_STREAMS);
+    Ok((streams, refused))
+}
+
+/// `log.streams_apply`: params `{streams: [{id, lines, source}]}`, the whole list of streams this node serves.
+/// Answers `{streams: [{id, state, reason?}], refused: [{id, reason}]}`.
+pub fn streams_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let (specs, refused) = parse_list(ctx, params)?;
+    let states = ctx.logs.apply(specs)?;
+    Ok(json!({"streams": states, "refused": refused}))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstanceLogsParams {
+    instance_id: u64,
+    application: String,
+    lines: u64,
+}
+
+/// `instance.logs`: the newest `lines` lines of the Instance's application log, from at most its last 256 KiB, each
+/// line cut to 8 KiB and redacted, as a stream's first lines are. Answers `{lines, logs}`; an Instance without a log
+/// answers an empty `logs`.
+pub fn instance_logs(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: InstanceLogsParams =
+        serde_json::from_value(params.clone()).map_err(|e| format!("invalid params: {e}"))?;
+    if !(1..=MAX_LINES).contains(&p.lines) {
+        return Err("params.lines is 1 to 1,000".into());
+    }
+    let lines = usize::try_from(p.lines).map_err(|e| e.to_string())?;
+    let (root, forbidden) = super::instance::container_root(ctx, p.instance_id, &p.application)?;
+    let raw = LaravelTail::new(&root, &p.application, forbidden)
+        .start(lines)
+        .map_err(|Unavailable(what)| format!("instance.log_unreadable: {what}"))?;
+    Ok(json!({"lines": p.lines, "logs": redacted_text(raw)}))
+}
+
+/// Lines as one text, each cut to 8 KiB and redacted with the stream rule, ending with a newline when not empty.
+fn redacted_text(raw: Vec<String>) -> String {
+    let mut redactor = Redactor::default();
+    let mut text = String::new();
+    for line in raw {
+        if let Some(line) = redactor.line(&line) {
+            text.push_str(&limits::cut_line(&line, limits::MAX_LINE_BYTES));
+            text.push('\n');
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_ids_are_32_lowercase_hex() {
+        let id = "3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c";
+        assert!(valid_stream_id(id));
+        assert!(!valid_stream_id(&id.to_uppercase()));
+        assert!(!valid_stream_id(&id[1..]));
+        assert!(!valid_stream_id("3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1g"));
+    }
+
+    #[test]
+    fn the_one_shot_text_is_redacted_and_cut_like_a_stream() {
+        let text = redacted_text(vec![
+            "plain".into(),
+            "DB_PASSWORD=hunter2hunter2".into(),
+            "x".repeat(9000),
+        ]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "plain");
+        assert!(!lines[1].contains("hunter2"), "{}", lines[1]);
+        assert!(lines[1].contains(orbit_redact::REDACTED));
+        assert!(lines[2].ends_with(limits::TRUNCATED));
+        assert!(lines[2].len() <= limits::MAX_LINE_BYTES);
+        assert_eq!(redacted_text(vec![]), "");
+    }
+}

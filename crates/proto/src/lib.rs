@@ -85,6 +85,28 @@ pub mod action {
     /// Params `{"process_id", "name", "command", "start", ...}`. Renders, verifies and installs
     /// a Process's systemd unit, then starts it or leaves it stopped.
     pub const PROCESS_CREATE: &str = "process.create";
+    /// Params `{"instance_id"}`. Puts a running development Instance to sleep: its asleep marker first (Caddy then sends
+    /// a visit to the Gateway's activation endpoint), then an Incus freeze with memory pushed to swap; a container whose
+    /// memory does not fit in swap is stopped instead. Refuses while Caddy's loaded Route lacks the wake handler.
+    pub const INSTANCE_SLEEP: &str = "instance.sleep";
+    /// Params `{"instance_id", "web"?, "ready_seconds"?}`. Wakes a sleeping Instance: prefetches its swapped memory,
+    /// unfreezes it (or boots a container that sleep stopped), waits for its web port, then removes the asleep marker.
+    pub const INSTANCE_WAKE: &str = "instance.wake";
+    /// Params `{"instance_ids"}`. The time of each Instance's last visit: its access log's modification time.
+    pub const INSTANCE_ACTIVITY: &str = "instance.activity";
+    /// Params `{"instance_id", "application", "lines"}`. The newest lines of the Instance's application log, redacted.
+    pub const INSTANCE_LOGS: &str = "instance.logs";
+    /// Params `{"instance_id", "transfer"}`. Stops the Instance's container and sends its export to the transfer object
+    /// store as object `transfer`. The container stays, stopped, until `instance.destroy` or `instance.transfer_restore`.
+    pub const INSTANCE_TRANSFER_EXPORT: &str = "instance.transfer_export";
+    /// Params `{"instance_id", "transfer", "sha256", "bytes"}`. Receives object `transfer`, checks it, imports the
+    /// container, starts it and deletes the object.
+    pub const INSTANCE_TRANSFER_IMPORT: &str = "instance.transfer_import";
+    /// Params `{"instance_id", "transfer"}`. Starts the exported source container again and deletes the object.
+    pub const INSTANCE_TRANSFER_RESTORE: &str = "instance.transfer_restore";
+    /// Params `{"streams"}`. The whole list of live log streams this node serves; the agent starts and stops streams to
+    /// match it and publishes their events on [`super::subject::log_stream`].
+    pub const LOG_STREAMS_APPLY: &str = "log.streams_apply";
     /// Params `{"process_id", "name"}`. Starts and enables the Process's unit.
     pub const PROCESS_START: &str = "process.start";
     /// Params `{"process_id", "name"}`. Stops and disables the Process's unit.
@@ -180,6 +202,16 @@ pub mod subject {
     pub fn websocket_runtime_all(prefix: &str) -> String {
         format!("{prefix}.agent.*.websocket_runtime")
     }
+
+    /// `<prefix>.logs.<node>.<stream>`: the `log.lines` and `log.ended` events of one live log stream.
+    pub fn log_stream(prefix: &str, node: &str, stream: &str) -> String {
+        format!("{prefix}.logs.{node}.{stream}")
+    }
+
+    /// `<prefix>-transfers`: the JetStream object store bucket that carries Instance exports between nodes.
+    pub fn transfer_bucket(prefix: &str) -> String {
+        format!("{prefix}-transfers")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -251,6 +283,11 @@ mod tests {
             subject::websocket_runtime_all(p),
             "orbit.agent.*.websocket_runtime"
         );
+        assert_eq!(
+            subject::log_stream("omega", "beast", "3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"),
+            "omega.logs.beast.3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"
+        );
+        assert_eq!(subject::transfer_bucket("omega"), "omega-transfers");
     }
 
     #[test]

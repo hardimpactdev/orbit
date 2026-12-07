@@ -2,21 +2,21 @@
 //! each entry cut by one rule, and the whole read stopped after a byte limit.
 //!
 //! Ported from the old Orbit agent, `apps/agent/src/logs/journalctl.rs` (`read_newest`,
-//! `newest_cut`, `next_line`, `EntryCut`). The live follow stays behind until live tails land;
-//! it will share [`EntryCut`].
+//! `newest_cut`, `next_line`, `EntryCut`). The live follow in `executor/logs/journal.rs` shares
+//! [`EntryCut`].
 
 use std::{io::BufRead, path::Path, process::Stdio};
 
 /// systemd's `journalctl`, present on every supported Ubuntu node.
 pub const JOURNALCTL: &str = "/usr/bin/journalctl";
 /// One text format for bounded journal reads.
-const TEXT_FORMAT: [&str; 2] = ["--output=short-iso", "--utc"];
+pub const TEXT_FORMAT: [&str; 2] = ["--output=short-iso", "--utc"];
 /// The most bytes of lines one entry makes, indent included.
 pub const MAX_ENTRY_TEXT_BYTES: usize = 256 * 1024;
 pub const MESSAGE_CUT: &str = "[orbit] message cut at 256 KiB";
 /// The most bytes of one printed line the agent keeps. The rest of a longer line is counted but
 /// not kept, so a huge message cannot exhaust memory.
-const MAX_LINE_READ: usize = 2 * MAX_ENTRY_TEXT_BYTES;
+pub const MAX_LINE_READ: usize = 2 * MAX_ENTRY_TEXT_BYTES;
 const READ_BUFFER: usize = 64 * 1024;
 
 /// The unit's newest `lines` entries, newest first, each cut by [`EntryCut`], and stopped after
@@ -88,15 +88,15 @@ fn newest_cut<R: BufRead>(mut reader: R, max_bytes: usize) -> std::io::Result<Ve
 }
 
 /// One printed line: at most [`MAX_LINE_READ`] bytes kept, and its full length.
-struct Line {
-    kept: Vec<u8>,
-    len: usize,
+pub struct Line {
+    pub kept: Vec<u8>,
+    pub len: usize,
 }
 
 impl Line {
     /// journalctl indents each further line of a message, so only an entry's first line starts
     /// with something other than a space.
-    fn continues(&self) -> bool {
+    pub fn continues(&self) -> bool {
         self.kept.first() == Some(&b' ')
     }
 }
@@ -131,15 +131,15 @@ fn next_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Line>> {
 /// longer than 256 KiB is cut there, before a character rather than inside one. A cut entry
 /// ends with [`MESSAGE_CUT`], indented to the message column.
 #[derive(Debug, Default)]
-struct EntryCut {
+pub struct EntryCut {
     used: usize,
     indent: usize,
     /// The current entry was cut, so it takes no more lines.
-    cut: bool,
+    pub cut: bool,
 }
 
 impl EntryCut {
-    fn push(&mut self, line: &Line, out: &mut Vec<String>) {
+    pub fn push(&mut self, line: &Line, out: &mut Vec<String>) {
         if line.continues() {
             if self.cut {
                 return;

@@ -7,9 +7,12 @@
 //! - `instance.run_steps`: the Project's setup steps in the application folder, as `agent`.
 //! - `instance.start`: FrankenPHP and the development Project processes as units in the container, started.
 //! - `instance.seed`: the default's `seed-<commit>` snapshot, taken with its units stopped; older seeds go.
-//! - `instance.destroy`: the container and the node's mirror of its repository.
+//! - `instance.destroy`: the container, the node's mirror of its repository and its sleep state.
 //! - `instance.connection_environment`: an attached database's or websocket app's keys in `.env` and the container's
 //!   path to its server ([`attach`]).
+//! - `instance.sleep`, `instance.wake`, `instance.activity`: hibernation (see [`power`]).
+//! - `instance.transfer_export`, `instance.transfer_import`, `instance.transfer_restore`: moving the container to
+//!   another node (see [`transfer`]).
 //!
 //! The Gateway sends every value; the agent checks each one's shape and builds every command itself.
 
@@ -32,6 +35,12 @@ use incus::{query, run};
 use render::{Names, Process, Web};
 
 pub use attach::connection_environment;
+mod power;
+mod rootfs;
+mod transfer;
+pub use power::{activity, power_discard, sleep, wake};
+pub use rootfs::container_root;
+pub use transfer::{transfer_export, transfer_import, transfer_restore};
 
 /// The workspace inside the container.
 const WORKSPACE: &str = instances::WORKSPACE;
@@ -1119,6 +1128,8 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("remove mirror: {e}")),
     }
+    // A slept Instance's plan, limits record and asleep marker go with its container.
+    power_discard(ctx, p.instance_id)?;
     Ok(json!({"container": name, "removed": existed}))
 }
 

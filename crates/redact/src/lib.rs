@@ -1,0 +1,303 @@
+//! Secret redaction for logs, step output and Activity: a port of the old Orbit agent's
+//! `crates/contract/src/redact.rs` (itself a port of the PHP Gateway's `CommandActivityInputSanitizer::redactText`).
+//!
+//! PHP runs these patterns without `/u`, so `\b`, `\s`, `\S`, and `/i` use ASCII byte semantics. The
+//! patterns below use `(?-u)` on bytes for the same result. `tests/redaction_cases.json` holds the
+//! shared golden corpus, including multiline and repeated pathological inputs. PHP needs possessive
+//! repeats and `(*SKIP)` guards, which Rust's regex engine does not support; the corpus is the contract.
+use regex::bytes::Regex;
+use std::sync::OnceLock;
+
+pub const REDACTED: &str = "[REDACTED]";
+
+const PREFIX: &str = r"(?:[A-Za-z][A-Za-z0-9]*[_-])";
+const SUFFIX: &str = r"(?:[_-](?:HASH|BASE))?";
+
+struct Patterns {
+    pem: Regex,
+    pem_text: Regex,
+    url: Regex,
+    authorization: Regex,
+    authorization_value: Regex,
+    bearer: Regex,
+    env: Regex,
+    json: Regex,
+    colon: Regex,
+    begin: Regex,
+    end: Regex,
+}
+
+fn patterns() -> &'static Patterns {
+    static PATTERNS: OnceLock<Patterns> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let keys = format!(
+            "(?:{PREFIX}*(?:TOKENS?|SECRETS?|PASSWORDS?|PASSWD|PASSPHRASE|CREDENTIALS?|BEARER|APIKEY|APPKEY|AUTHTOKEN|ACCESSTOKEN|PRIVATEKEY)|{PREFIX}+KEYS?){SUFFIX}"
+        );
+        let compile = |pattern: &str| Regex::new(pattern).expect("redaction pattern compiles");
+        Patterns {
+            pem: compile(r"(?-u)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----"),
+            pem_text: compile(r"(?-u)-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|\z)"),
+            url: compile(r"(?i-u)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@"),
+            // Check PHP's negative lookahead before scanning the potentially long value.
+            authorization: compile(r"(?i-u)\b((?:Proxy-)?Authorization)\s*:\s*"),
+            authorization_value: compile(r#"(?-u)\A[^\s'"]+(?:\s+[^\s'"]+)?"#),
+            bearer: compile(
+                r#"(?i-u)\bBearer\s+(?:"[^"]*"|'[^']*'|[A-Za-z0-9][A-Za-z0-9._\-+/=]{7,})"#,
+            ),
+            env: compile(&format!(
+                r#"(?i-u)\b({keys})\s*=\s*(?:"[^"]*"|'[^']*'|[^\s&#]+)"#
+            )),
+            json: compile(&format!(
+                r#"(?i-u)("(?:{keys})"\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,}}\s]+)"#
+            )),
+            colon: compile(&format!(
+                r#"(?i-u)\b({keys})\s*:\s*(?:"[^"]*"|'[^']*'|\S+)"#
+            )),
+            begin: compile(r"(?-u)-----BEGIN [A-Z0-9 ]+-----"),
+            end: compile(r"(?-u)-----END [A-Z0-9 ]+-----"),
+        }
+    })
+}
+
+/// Redacts one text exactly as the Gateway's `redactText` does.
+pub fn redact_text(text: &str) -> String {
+    let p = patterns();
+    let pem = p.pem_text.replace_all(text.as_bytes(), REDACTED.as_bytes());
+    into_string(redact_after_pem(&pem))
+}
+
+fn redact_after_pem(text: &[u8]) -> Vec<u8> {
+    let p = patterns();
+    let text = p.url.replace_all(text, b"${1}[REDACTED]@".as_slice());
+    let text = replace_authorization(p, &text);
+    let text = p.bearer.replace_all(&text, b"Bearer [REDACTED]".as_slice());
+    let text = p.env.replace_all(&text, b"${1}=[REDACTED]".as_slice());
+    let text = p.json.replace_all(&text, b"${1}\"[REDACTED]\"".as_slice());
+    p.colon
+        .replace_all(&text, b"${1}: [REDACTED]".as_slice())
+        .into_owned()
+}
+
+/// PCRE rejects a start position whose value begins with `[REDACTED]` (ASCII case-insensitive) and
+/// then tries the next position, so this searches again from one byte after a rejected start.
+fn replace_authorization(patterns: &Patterns, text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at <= text.len() {
+        let Some(captures) = patterns.authorization.captures_at(text, at) else {
+            break;
+        };
+        let whole = captures.get(0).expect("group 0 always matches");
+        let name = captures.get(1).expect("header name always matches");
+        let value = &text[whole.end()..];
+        if value.len() >= REDACTED.len()
+            && value[..REDACTED.len()].eq_ignore_ascii_case(REDACTED.as_bytes())
+        {
+            at = whole.start() + 1;
+            continue;
+        }
+        let Some(value_match) = patterns.authorization_value.find(value) else {
+            at = whole.start() + 1;
+            continue;
+        };
+        out.extend_from_slice(&text[copied..whole.start()]);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": [REDACTED]");
+        copied = whole.end() + value_match.end();
+        at = copied;
+    }
+    out.extend_from_slice(&text[copied..]);
+    out
+}
+
+fn into_string(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into())
+}
+
+/// Redacts a stream line by line. It carries the state of a PEM block that spans lines.
+#[derive(Debug, Default)]
+pub struct Redactor {
+    pem_open: bool,
+}
+
+impl Redactor {
+    /// Returns the redacted line, or `None` when the line is part of a PEM block.
+    pub fn line(&mut self, line: &str) -> Option<String> {
+        self.process(line, true)
+    }
+
+    /// Updates the PEM state for a line that is dropped without being sent.
+    pub fn observe(&mut self, line: &str) {
+        if self.pem_open || line.contains("-----") {
+            self.process(line, false);
+        }
+    }
+
+    fn process(&mut self, line: &str, render: bool) -> Option<String> {
+        let p = patterns();
+        if self.pem_open {
+            if let Some(end) = p.end.find(line.as_bytes()) {
+                self.pem_open = false;
+                let rest = &line[end.end()..];
+                return if rest.is_empty() {
+                    None
+                } else {
+                    self.process(rest, render)
+                };
+            }
+            return None;
+        }
+        if !render && !line.contains("-----") {
+            return None;
+        }
+        let pem = p.pem.replace_all(line.as_bytes(), REDACTED.as_bytes());
+        // Complete blocks are gone, so a remaining BEGIN opens a block that continues on later lines.
+        if let Some(begin) = p.begin.find(&pem) {
+            self.pem_open = true;
+            if !render {
+                return None;
+            }
+            let mut out = redact_after_pem(&pem[..begin.start()]);
+            out.extend_from_slice(REDACTED.as_bytes());
+            return Some(into_string(out));
+        }
+        render.then(|| into_string(redact_after_pem(&pem)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        input: Text,
+        expected: Text,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Text {
+        Literal(String),
+        Parts(Vec<Part>),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Part {
+        Literal(String),
+        Repeat { text: String, repeat: usize },
+    }
+
+    impl Text {
+        fn expand(self) -> String {
+            match self {
+                Self::Literal(text) => text,
+                Self::Parts(parts) => parts
+                    .into_iter()
+                    .map(|part| match part {
+                        Part::Literal(text) => text,
+                        Part::Repeat { text, repeat } => text.repeat(repeat),
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    #[test]
+    fn shared_cases_match_the_gateway_implementation() {
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../tests/redaction_cases.json")).unwrap();
+        assert!(cases.len() >= 50);
+        for case in cases {
+            let input = case.input.expand();
+            let expected = case.expected.expand();
+            assert_eq!(redact_text(&input), expected, "case {}", case.name);
+            let mut redactor = Redactor::default();
+            if !input.contains('\n') {
+                assert_eq!(
+                    redactor.line(&input).as_deref(),
+                    Some(expected.as_str()),
+                    "case {} through the line redactor",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn authorization_lookahead_skips_every_start_of_an_already_redacted_value() {
+        assert_eq!(
+            redact_text("Proxy-Authorization: [REDACTED] then Authorization: abc"),
+            "Proxy-Authorization: [REDACTED] then Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            redact_text("Authorization: [REDACTEDX] y"),
+            "Authorization: [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn pem_block_across_lines_is_one_redacted_line() {
+        let mut r = Redactor::default();
+        let lines = [
+            "key follows: -----BEGIN OPENSSH PRIVATE KEY-----",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIGQ",
+            "-----END OPENSSH PRIVATE KEY----- password=hunter2",
+            "next line",
+        ];
+        let out: Vec<_> = lines.iter().filter_map(|l| r.line(l)).collect();
+        assert_eq!(
+            out,
+            [
+                "key follows: [REDACTED]",
+                " password=[REDACTED]",
+                "next line"
+            ]
+        );
+    }
+
+    #[test]
+    fn pem_block_without_end_stays_hidden_beyond_200_lines() {
+        let mut r = Redactor::default();
+        assert_eq!(
+            r.line("-----BEGIN CERTIFICATE-----").as_deref(),
+            Some("[REDACTED]")
+        );
+        for _ in 0..1000 {
+            assert_eq!(r.line("MIIBszCCAVmgAwIBAgIU"), None);
+        }
+        r.observe("still private");
+        assert_eq!(r.line("still hidden"), None);
+        assert_eq!(r.line("-----END CERTIFICATE-----"), None);
+        assert_eq!(r.line("after").as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn observed_lines_keep_the_pem_state() {
+        let mut r = Redactor::default();
+        r.observe("-----BEGIN RSA PRIVATE KEY-----");
+        assert_eq!(r.line("MIIEpAIBAAKCAQEA"), None);
+        r.observe("-----END RSA PRIVATE KEY-----");
+        assert_eq!(r.line("plain").as_deref(), Some("plain"));
+        r.observe("no marker here");
+        assert_eq!(r.line("plain").as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn single_line_block_then_open_block_on_the_same_line() {
+        let mut r = Redactor::default();
+        assert_eq!(
+            r.line("a -----BEGIN X-----y-----END X----- b -----BEGIN Y----- z")
+                .as_deref(),
+            Some("a [REDACTED] b [REDACTED]")
+        );
+        assert_eq!(r.line("-----END Y-----"), None);
+        assert_eq!(r.line("c").as_deref(), Some("c"));
+    }
+}

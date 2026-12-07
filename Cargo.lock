@@ -2749,9 +2749,12 @@ dependencies = [
  "libc",
  "orbit-firewall",
  "orbit-host",
+ "orbit-power",
  "orbit-proto",
+ "orbit-redact",
  "pbkdf2",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2804,6 +2807,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-power"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "orbit-proto"
 version = "0.1.0"
 dependencies = [
@@ -2811,6 +2824,15 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "orbit-redact"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

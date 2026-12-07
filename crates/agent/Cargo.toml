@@ -8,6 +8,8 @@ license.workspace = true
 orbit-proto = { path = "../proto" }
 orbit-firewall = { path = "../firewall" }
 orbit-host = { path = "../host" }
+orbit-power = { path = "../power" }
+orbit-redact = { path = "../redact" }
 anyhow.workspace = true
 async-nats.workspace = true
 chrono.workspace = true
@@ -18,7 +20,8 @@ base64 = "0.22"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["process", "io-util", "sync", "fs"] }
+rustix = { version = "1", features = ["fs"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

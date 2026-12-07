@@ -18,6 +18,17 @@ pub fn unit(s: &Settings) -> String {
     format!("{}-caddy.service", s.prefix)
 }
 
+/// The folder of the Instances' asleep markers and access logs: Caddy's wake handler checks a marker, writes each
+/// Instance's access log here, and the agent dates an Instance's last visit by that log.
+pub fn hibernation(s: &Settings) -> String {
+    format!("{}/caddy/hibernation", s.lib())
+}
+
+/// Caddy's admin socket.
+pub fn admin_socket(s: &Settings) -> String {
+    format!("/run/{}-caddy/admin.sock", s.prefix)
+}
+
 pub fn binary(s: &Settings) -> String {
     format!("{}/caddy/{}/caddy", s.opt(), pins::CADDY_VERSION)
 }
@@ -66,6 +77,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
             &user,
             0o750,
         )),
+        Step::Dir(Owned::new(hibernation(s), &user, &user, 0o750)),
         Step::File {
             owned: Owned::new(caddyfile_path.clone(), "root", &user, 0o640),
             content: caddyfile(s),
@@ -149,5 +161,12 @@ mod tests {
             restart_when: vec!["/etc/orbit/caddy/Caddyfile".into()],
             reload: true,
         }));
+        // Caddy writes the Instances' access logs beside the asleep markers.
+        assert!(steps.contains(&Step::Dir(Owned::new(
+            "/var/lib/orbit/caddy/hibernation",
+            "orbit-caddy",
+            "orbit-caddy",
+            0o750
+        ))));
     }
 }

@@ -6,6 +6,7 @@
 mod database;
 pub mod firewall;
 mod instance;
+pub mod logs;
 mod node_remove;
 mod ping;
 mod process;
@@ -40,6 +41,10 @@ pub struct Context {
     /// Names, ports and folders the role steps use.
     pub roles: roles::Settings,
     pub nats: Option<Nats>,
+    /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names the transfer bucket.
+    pub subject_prefix: String,
+    /// The node's live log streams.
+    pub logs: logs::Hub,
 }
 
 /// Runs one action by its kind.
@@ -67,6 +72,14 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_START => instance::start(ctx, &req.params),
         action::INSTANCE_SEED => instance::seed(ctx, &req.params),
         action::INSTANCE_DESTROY => instance::destroy(ctx, &req.params),
+        action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
+        action::INSTANCE_WAKE => instance::wake(ctx, &req.params),
+        action::INSTANCE_ACTIVITY => instance::activity(ctx, &req.params),
+        action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params),
+        action::INSTANCE_TRANSFER_EXPORT => instance::transfer_export(ctx, &req.params),
+        action::INSTANCE_TRANSFER_IMPORT => instance::transfer_import(ctx, &req.params),
+        action::INSTANCE_TRANSFER_RESTORE => instance::transfer_restore(ctx, &req.params),
+        action::LOG_STREAMS_APPLY => logs::streams_apply(ctx, &req.params),
         action::PROCESS_CREATE => processes::create_action(ctx, &req.params),
         action::PROCESS_START => processes::start_action(ctx, &req.params),
         action::PROCESS_STOP => processes::stop_action(ctx, &req.params),
@@ -174,6 +187,8 @@ pub(crate) mod tests {
                 instance_proxy: None,
             },
             nats: None,
+            subject_prefix: "orbit".into(),
+            logs: logs::Hub::detached(),
         }
     }
 

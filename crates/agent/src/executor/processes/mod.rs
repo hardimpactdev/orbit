@@ -220,6 +220,23 @@ fn logs<P: Programs>(
     Ok(json!({"unit": unit, "output": String::from_utf8_lossy(&bytes)}))
 }
 
+/// The journal unit of Process `process_id` named `name`, when this node has it and it carries the Process's marker:
+/// the one unit a live stream of the Process may follow.
+pub fn owned_unit(ctx: &Context, process_id: u64, name: &str) -> Result<String, String> {
+    let node = system(ctx);
+    let unit = unit_name(&node.prefix, process_id, name).map_err(|e| e.to_string())?;
+    if !node
+        .owns_unit(process_id, &unit, "logs", logs_failed)
+        .map_err(|e| e.to_string())?
+    {
+        return Err(ProcessError::NotFound {
+            step: "logs".into(),
+        }
+        .to_string());
+    }
+    Ok(unit)
+}
+
 fn remove_if_present(path: &str) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
