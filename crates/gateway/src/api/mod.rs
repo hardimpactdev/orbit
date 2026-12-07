@@ -1,11 +1,18 @@
 //! HTTP API. Each resource family lives in its own module and adds its routes in `router`.
 
+mod gateway;
 mod nodes;
 mod operations;
 
+#[cfg(test)]
+mod tests;
+
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{
+        Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -17,6 +24,7 @@ use crate::AppState;
 
 pub fn router(state: AppState) -> Router {
     let v1 = Router::new()
+        .merge(gateway::routes())
         .merge(nodes::routes())
         .merge(operations::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
@@ -55,6 +63,48 @@ pub fn data<T: serde::Serialize>(value: T) -> Json<serde_json::Value> {
     Json(json!({ "data": value }))
 }
 
+/// Wraps a page as `{"data": [...], "meta": {"next_cursor": ...}}`.
+pub fn page<T: serde::Serialize>(items: T, next_cursor: Option<String>) -> Json<serde_json::Value> {
+    Json(json!({ "data": items, "meta": {"next_cursor": next_cursor} }))
+}
+
+/// The answer to a start: 202 with the Operation.
+pub fn accepted(op: crate::db::Operation) -> Response {
+    (StatusCode::ACCEPTED, data(operations::view(op))).into_response()
+}
+
+/// Default and largest page size.
+pub const PAGE_DEFAULT: usize = 50;
+pub const PAGE_MAX: usize = 200;
+
+pub fn page_limit(limit: Option<usize>) -> ApiResult<usize> {
+    match limit.unwrap_or(PAGE_DEFAULT) {
+        n @ 1..=PAGE_MAX => Ok(n),
+        _ => Err(ApiError::validation(format!(
+            "limit must be between 1 and {PAGE_MAX}"
+        ))),
+    }
+}
+
+/// Cursors are opaque to callers; inside they are a hex-encoded position.
+pub fn encode_cursor(position: &str) -> String {
+    position.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn decode_cursor(cursor: &str) -> ApiResult<String> {
+    let invalid = || ApiError::validation("invalid cursor");
+    if !cursor.len().is_multiple_of(2) {
+        return Err(invalid());
+    }
+    let bytes = (0..cursor.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(cursor.get(i..i + 2).ok_or_else(invalid)?, 16).map_err(|_| invalid())
+        })
+        .collect::<ApiResult<Vec<u8>>>()?;
+    String::from_utf8(bytes).map_err(|_| invalid())
+}
+
 /// Error responses look like `{"error": {"code": ..., "message": ...}}`.
 #[derive(Debug)]
 pub struct ApiError {
@@ -74,6 +124,30 @@ impl ApiError {
 
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            message,
+        )
+    }
+
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(err: JsonRejection) -> Self {
+        Self::validation(err.body_text())
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(err: QueryRejection) -> Self {
+        Self::validation(err.body_text())
     }
 }
 

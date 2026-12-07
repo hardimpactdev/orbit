@@ -14,6 +14,7 @@ pub struct Config {
     pub db_path: String,
     pub listen: String,
     pub token: String,
+    pub node_add_timeout_secs: i64,
 }
 
 impl Config {
@@ -27,6 +28,9 @@ impl Config {
             db_path: var("OMEGA_DB", "orbit-omega.db"),
             listen: var("OMEGA_LISTEN", "127.0.0.1:8080"),
             token,
+            node_add_timeout_secs: var("OMEGA_NODE_ADD_TIMEOUT_SECS", "600")
+                .parse()
+                .context("OMEGA_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
         })
     }
 }
@@ -37,6 +41,9 @@ pub struct AppState {
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub nats: async_nats::Client,
     pub token: Arc<str>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// How long node.add waits for the node's first heartbeat.
+    pub node_add_timeout: chrono::TimeDelta,
 }
 
 #[tokio::main]
@@ -57,7 +64,10 @@ async fn main() -> anyhow::Result<()> {
         db: Arc::new(Mutex::new(conn)),
         nats,
         token: config.token.into(),
+        started_at: chrono::Utc::now(),
+        node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
     };
+    operations::resume(&state).context("resume operations")?;
 
     let heartbeats = tokio::spawn(heartbeats::run(state.clone()));
 

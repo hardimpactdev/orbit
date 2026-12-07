@@ -1,4 +1,4 @@
-//! Records agent heartbeats in the `nodes` table.
+//! Records agent heartbeats for known nodes in the `nodes` table.
 
 use chrono::Utc;
 use futures::StreamExt;
@@ -22,9 +22,13 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
             continue;
         }
         // last_seen uses the Gateway's clock so node clock skew cannot mark a node online.
-        let res = db::upsert_node(&state.db.lock().unwrap(), &hb.node, &hb.version, Utc::now());
-        if let Err(err) = res {
-            tracing::error!(%err, node = %hb.node, "store heartbeat");
+        // Nodes join through node:add only; a heartbeat from an unknown name is ignored.
+        let res =
+            db::record_heartbeat(&state.db.lock().unwrap(), &hb.node, &hb.version, Utc::now());
+        match res {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!(node = %hb.node, "heartbeat from unknown node ignored"),
+            Err(err) => tracing::error!(%err, node = %hb.node, "store heartbeat"),
         }
     }
     anyhow::bail!("heartbeat subscription ended")

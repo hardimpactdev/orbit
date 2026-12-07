@@ -3,11 +3,13 @@
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
 
+mod node_remove;
 mod ping;
+mod role;
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use orbit_omega_proto::{ActionRequest, ActionResult, subject};
+use orbit_omega_proto::{ActionRequest, ActionResult, action, subject};
 use uuid::Uuid;
 
 /// What an action may need to know about the agent.
@@ -18,7 +20,10 @@ pub struct Context {
 /// Runs one action by its kind.
 pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let result = match req.kind.as_str() {
-        "ping" => ping::ping(ctx, &req.params),
+        action::PING => ping::ping(ctx, &req.params),
+        action::ROLE_ADD => role::add(ctx, &req.params),
+        action::ROLE_REMOVE => role::remove(ctx, &req.params),
+        action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
         other => Err(format!("unknown action kind: {other}")),
     };
     match result {
@@ -43,9 +48,11 @@ pub async fn run(
         let client = client.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
+            let mut kind = String::new();
             let result = match serde_json::from_slice::<ActionRequest>(&msg.payload) {
                 Ok(req) => {
                     tracing::info!(id = %req.id, kind = %req.kind, "action");
+                    kind = req.kind.clone();
                     // Actions may block (commands, files); keep them off the async workers.
                     tokio::task::spawn_blocking(move || dispatch(&ctx, &req))
                         .await
@@ -64,6 +71,11 @@ pub async fn run(
                     }
                 }
                 Err(err) => tracing::warn!(%err, "action reply encode failed"),
+            }
+            // Work that must happen after the Gateway has the answer.
+            if kind == action::NODE_REMOVE && result.ok {
+                let _ = client.flush().await;
+                let _ = tokio::task::spawn_blocking(node_remove::stop_self).await;
             }
         });
     }
@@ -99,6 +111,49 @@ mod tests {
         );
         assert!(res.output["agent_uptime_secs"].is_number());
         assert!(res.error.is_none());
+    }
+
+    fn req_with(kind: &str, params: serde_json::Value) -> ActionRequest {
+        ActionRequest {
+            id: Uuid::new_v4(),
+            kind: kind.into(),
+            params,
+        }
+    }
+
+    #[test]
+    fn role_add_and_remove_acknowledge() {
+        let ctx = Context {
+            started_at: Utc::now(),
+        };
+        let res = dispatch(&ctx, &req_with("role.add", json!({"role": "database"})));
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.output["role"], "database");
+        let res = dispatch(&ctx, &req_with("role.remove", json!({"role": "websocket"})));
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.output["role"], "websocket");
+    }
+
+    #[test]
+    fn role_add_rejects_unknown_or_missing_role() {
+        let ctx = Context {
+            started_at: Utc::now(),
+        };
+        let res = dispatch(&ctx, &req_with("role.add", json!({"role": "vpn"})));
+        assert_eq!(res.error.as_deref(), Some("unknown role: vpn"));
+        let res = dispatch(&ctx, &req_with("role.remove", json!({})));
+        assert_eq!(res.error.as_deref(), Some("params.role is required"));
+    }
+
+    #[test]
+    fn node_remove_answers_with_systemd_state() {
+        let ctx = Context {
+            started_at: Utc::now(),
+        };
+        let res = dispatch(&ctx, &req("node.remove"));
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.output["unit"], "orbit-omega-agent.service");
+        assert_eq!(res.output["systemd"], node_remove::under_systemd());
     }
 
     #[test]

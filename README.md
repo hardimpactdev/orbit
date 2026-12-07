@@ -18,23 +18,38 @@ The stage plan lives in the Orbit Omega panel (hardimpactdev/orbit-omega-panel).
 
 ## Run it locally
 
-Start a NATS server (any recent `nats-server`; the official release binary works), then the Gateway and an agent:
+Put a `nats-server` binary (any recent release) in the git-ignored `.local/` folder. Start it and the Gateway:
 
 ```sh
-nats-server -a 127.0.0.1 -p 4222 &
+.local/nats-server -a 127.0.0.1 -p 4222 &
 cargo build
 OMEGA_TOKEN=devtoken OMEGA_DB=.local/omega.db OMEGA_LISTEN=127.0.0.1:8080 ./target/debug/orbit-omega-gateway &
+```
+
+Both binaries read `OMEGA_NATS_URL` (default `nats://127.0.0.1:4222`). The Gateway also reads `OMEGA_NODE_ADD_TIMEOUT_SECS` (default 600).
+
+Add the node first. The Gateway ignores heartbeats from node names it does not know. Then start its agent:
+
+```sh
+A='Authorization: Bearer devtoken'; J='Content-Type: application/json'; B=localhost:8080/api/v1
+curl -H "$A" -H "$J" -d '{"name":"local","host":"127.0.0.1","roles":["app-dev"]}' $B/nodes
 OMEGA_NODE=local ./target/debug/orbit-omega-agent &
 ```
 
-Both read `OMEGA_NATS_URL` (default `nats://127.0.0.1:4222`). The node shows up after its first heartbeat (every 5 s):
+Calls that start work answer 202 with an Operation. Poll it with `GET $B/operations/<id>` until `poll_after_seconds` is null. `node.add` succeeds on the node's first heartbeat (every 5 s). Then:
 
 ```sh
-curl localhost:8080/health
-curl -H 'Authorization: Bearer devtoken' localhost:8080/api/v1/nodes
-curl -H 'Authorization: Bearer devtoken' -H 'Content-Type: application/json' \
-  -d '{"kind":"ping"}' localhost:8080/api/v1/nodes/local/actions
-curl -H 'Authorization: Bearer devtoken' localhost:8080/api/v1/operations/<id>
+curl -H "$A" $B/gateway/status
+curl -H "$A" $B/nodes                      # ?limit=&cursor= (meta.next_cursor)
+curl -H "$A" $B/nodes/local
+curl -H "$A" -H "$J" -d '{"role":"database"}' $B/nodes/local/roles
+curl -H "$A" $B/nodes/local/roles
+curl -X DELETE -H "$A" $B/nodes/local/roles/database
+curl -H "$A" $B/operations                 # ?node=&kind=&status=&limit=&cursor=
+curl -H "$A" -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
+curl -X DELETE -H "$A" $B/nodes/local
 ```
 
-To add an agent action, write one function in `crates/agent/src/executor/` and add one arm to `executor::dispatch`.
+Roles are gateway, app-dev, app-prod, database and websocket. In slice 1, the agent only acknowledges `role.add` and `role.remove`. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables `orbit-omega-agent.service`, and outside systemd it keeps running.
+
+To add an agent action, write one function in `crates/agent/src/executor/` and add one arm to `executor::dispatch`. Role installs go in `crates/agent/src/executor/role.rs`.

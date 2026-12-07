@@ -13,6 +13,29 @@ pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 /// A node counts as online when its last heartbeat is younger than this.
 pub const ONLINE_WINDOW_SECS: i64 = 15;
 
+/// Roles a node can hold.
+pub const ROLES: &[&str] = &["gateway", "app-dev", "app-prod", "database", "websocket"];
+
+/// Whether `role` is one of [`ROLES`].
+pub fn is_role(role: &str) -> bool {
+    ROLES.contains(&role)
+}
+
+/// Action kinds the Gateway sends to an agent.
+pub mod action {
+    /// Answers with the hostname and uptimes.
+    pub const PING: &str = "ping";
+    /// Params `{"role": ...}`. Applies a role to the node.
+    pub const ROLE_ADD: &str = "role.add";
+    /// Params `{"role": ...}`. Takes a role off the node.
+    pub const ROLE_REMOVE: &str = "role.remove";
+    /// The node leaves the fleet: the agent answers, then stops and disables its own systemd unit.
+    pub const NODE_REMOVE: &str = "node.remove";
+}
+
+/// The systemd unit the agent runs as on a node.
+pub const AGENT_UNIT: &str = "orbit-omega-agent.service";
+
 pub mod subject {
     use super::SUBJECT_PREFIX;
 
@@ -88,6 +111,12 @@ mod tests {
         assert_eq!(subject::heartbeat("local"), "omega.agent.local.heartbeat");
         assert_eq!(subject::action("local"), "omega.agent.local.action");
         assert_eq!(subject::heartbeat_all(), "omega.agent.*.heartbeat");
+    }
+
+    #[test]
+    fn roles() {
+        assert!(is_role("app-dev"));
+        assert!(!is_role("vpn"));
     }
 
     #[test]

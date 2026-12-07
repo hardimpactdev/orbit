@@ -6,7 +6,8 @@ use serde::Serialize;
 use uuid::Uuid;
 
 /// Migrations run in order; `PRAGMA user_version` records how many have run. Only append.
-const MIGRATIONS: &[&str] = &["CREATE TABLE nodes (
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE nodes (
         name      TEXT PRIMARY KEY,
         version   TEXT NOT NULL,
         last_seen TEXT NOT NULL
@@ -22,7 +23,26 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE nodes (
         created_at  TEXT NOT NULL,
         finished_at TEXT
     );
-    CREATE INDEX operations_node ON operations (node, created_at);"];
+    CREATE INDEX operations_node ON operations (node, created_at);",
+    // Nodes join through node:add (host, created_at); version and last_seen stay null until
+    // the first heartbeat. Skeleton nodes joined by heartbeat alone, so they are dropped.
+    "DROP TABLE nodes;
+    CREATE TABLE nodes (
+        name       TEXT PRIMARY KEY,
+        host       TEXT NOT NULL,
+        version    TEXT,
+        last_seen  TEXT,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE node_roles (
+        node       TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,
+        role       TEXT NOT NULL,
+        status     TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (node, role)
+    );
+    CREATE INDEX operations_status ON operations (status);",
+];
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -46,44 +66,187 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
-pub struct Node {
-    pub name: String,
-    pub version: String,
-    pub last_seen: DateTime<Utc>,
+pub fn ping(conn: &Connection) -> rusqlite::Result<()> {
+    conn.query_row("SELECT 1", [], |_| Ok(()))
 }
 
-pub fn upsert_node(
+// ---- nodes ----
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Node {
+    pub name: String,
+    pub host: String,
+    pub version: Option<String>,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub roles: Vec<Role>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Role {
+    pub role: String,
+    /// `pending` (being added), `active`, `removing` or `failed`.
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Records a new node with its roles as `pending`. Returns false when the name is taken.
+pub fn insert_node(
+    conn: &Connection,
+    name: &str,
+    host: &str,
+    roles: &[String],
+    now: DateTime<Utc>,
+) -> rusqlite::Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let added = tx.execute(
+        "INSERT INTO nodes (name, host, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+        params![name, host, now],
+    )?;
+    if added == 0 {
+        return Ok(false);
+    }
+    for role in roles {
+        tx.execute(
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES (?1, ?2, 'pending', ?3)",
+            params![name, role, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Stores a heartbeat for a known node. Returns false when the Gateway does not know the node.
+pub fn record_heartbeat(
     conn: &Connection,
     name: &str,
     version: &str,
     seen: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO nodes (name, version, last_seen) VALUES (?1, ?2, ?3)
-         ON CONFLICT (name) DO UPDATE SET version = excluded.version, last_seen = excluded.last_seen",
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE nodes SET version = ?2, last_seen = ?3 WHERE name = ?1",
         params![name, version, seen],
     )?;
-    Ok(())
+    Ok(n > 0)
 }
 
-pub fn list_nodes(conn: &Connection) -> rusqlite::Result<Vec<Node>> {
-    let mut stmt = conn.prepare("SELECT name, version, last_seen FROM nodes ORDER BY name")?;
-    stmt.query_map([], |r| {
-        Ok(Node {
-            name: r.get(0)?,
-            version: r.get(1)?,
-            last_seen: r.get(2)?,
+fn node_row(r: &rusqlite::Row) -> rusqlite::Result<Node> {
+    Ok(Node {
+        name: r.get(0)?,
+        host: r.get(1)?,
+        version: r.get(2)?,
+        last_seen: r.get(3)?,
+        created_at: r.get(4)?,
+        roles: Vec::new(),
+    })
+}
+
+pub fn get_node(conn: &Connection, name: &str) -> rusqlite::Result<Option<Node>> {
+    let node = conn
+        .query_row(
+            "SELECT name, host, version, last_seen, created_at FROM nodes WHERE name = ?1",
+            [name],
+            node_row,
+        )
+        .optional()?;
+    match node {
+        Some(mut n) => {
+            n.roles = list_roles(conn, name)?;
+            Ok(Some(n))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Nodes ordered by name, starting after `after`.
+pub fn list_nodes(
+    conn: &Connection,
+    after: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<Node>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, host, version, last_seen, created_at FROM nodes
+         WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
+    )?;
+    let mut nodes = stmt
+        .query_map(params![after, limit as i64], node_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for n in &mut nodes {
+        n.roles = list_roles(conn, &n.name)?;
+    }
+    Ok(nodes)
+}
+
+/// (total, seen since `online_since`).
+pub fn node_counts(conn: &Connection, online_since: DateTime<Utc>) -> rusqlite::Result<(i64, i64)> {
+    conn.query_row(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE last_seen >= ?1) FROM nodes",
+        [online_since],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// Deletes a node and (by cascade) its roles.
+pub fn delete_node(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM nodes WHERE name = ?1", [name])? > 0)
+}
+
+// ---- roles ----
+
+pub fn list_roles(conn: &Connection, node: &str) -> rusqlite::Result<Vec<Role>> {
+    let mut stmt = conn
+        .prepare("SELECT role, status, created_at FROM node_roles WHERE node = ?1 ORDER BY role")?;
+    stmt.query_map([node], |r| {
+        Ok(Role {
+            role: r.get(0)?,
+            status: r.get(1)?,
+            created_at: r.get(2)?,
         })
     })?
     .collect()
 }
 
-pub fn node_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT 1 FROM nodes WHERE name = ?1", [name], |_| Ok(()))
-        .optional()
-        .map(|r| r.is_some())
+pub fn get_role(conn: &Connection, node: &str, role: &str) -> rusqlite::Result<Option<Role>> {
+    conn.query_row(
+        "SELECT role, status, created_at FROM node_roles WHERE node = ?1 AND role = ?2",
+        [node, role],
+        |r| {
+            Ok(Role {
+                role: r.get(0)?,
+                status: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        },
+    )
+    .optional()
 }
+
+/// Inserts the role or updates its status. A no-op when the node is gone.
+pub fn set_role(
+    conn: &Connection,
+    node: &str,
+    role: &str,
+    status: &str,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO node_roles (node, role, status, created_at)
+         SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
+         ON CONFLICT (node, role) DO UPDATE SET status = excluded.status",
+        params![node, role, status, now],
+    )?;
+    Ok(())
+}
+
+pub fn delete_role(conn: &Connection, node: &str, role: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM node_roles WHERE node = ?1 AND role = ?2",
+        [node, role],
+    )?;
+    Ok(())
+}
+
+// ---- operations ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -94,7 +257,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Status::Running => "running",
             Status::Succeeded => "succeeded",
@@ -102,21 +265,22 @@ impl Status {
         }
     }
 
-    fn parse(s: &str) -> Self {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "succeeded" => Status::Succeeded,
-            "failed" => Status::Failed,
-            _ => Status::Running,
+            "running" => Some(Status::Running),
+            "succeeded" => Some(Status::Succeeded),
+            "failed" => Some(Status::Failed),
+            _ => None,
         }
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Operation {
     pub id: Uuid,
     pub node: String,
     pub kind: String,
-    pub params: serde_json::Value,
+    pub input: serde_json::Value,
     pub status: Status,
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
@@ -132,7 +296,7 @@ pub fn insert_operation(conn: &Connection, op: &Operation) -> rusqlite::Result<(
             op.id.to_string(),
             op.node,
             op.kind,
-            op.params.to_string(),
+            op.input.to_string(),
             op.status.as_str(),
             op.result.as_ref().map(|v| v.to_string()),
             op.error,
@@ -157,25 +321,116 @@ pub fn finish_operation(conn: &Connection, op: &Operation) -> rusqlite::Result<(
     Ok(())
 }
 
+const OPERATION_COLUMNS: &str =
+    "rowid, id, node, kind, params, status, result, error, created_at, finished_at";
+
+/// Returns (rowid, operation); the rowid orders operations and backs list cursors.
+fn operation_row(r: &rusqlite::Row) -> rusqlite::Result<(i64, Operation)> {
+    let json = |s: String| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s));
+    let id: String = r.get(1)?;
+    Ok((
+        r.get(0)?,
+        Operation {
+            id: id.parse().unwrap_or_default(),
+            node: r.get(2)?,
+            kind: r.get(3)?,
+            input: json(r.get(4)?),
+            status: Status::parse(&r.get::<_, String>(5)?).unwrap_or(Status::Failed),
+            result: r.get::<_, Option<String>>(6)?.map(json),
+            error: r.get(7)?,
+            created_at: r.get(8)?,
+            finished_at: r.get(9)?,
+        },
+    ))
+}
+
 pub fn get_operation(conn: &Connection, id: Uuid) -> rusqlite::Result<Option<Operation>> {
     conn.query_row(
-        "SELECT id, node, kind, params, status, result, error, created_at, finished_at
-         FROM operations WHERE id = ?1",
+        &format!("SELECT {OPERATION_COLUMNS} FROM operations WHERE id = ?1"),
         [id.to_string()],
-        |r| {
-            let json = |s: String| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s));
-            Ok(Operation {
-                id,
-                node: r.get(1)?,
-                kind: r.get(2)?,
-                params: json(r.get(3)?),
-                status: Status::parse(&r.get::<_, String>(4)?),
-                result: r.get::<_, Option<String>>(5)?.map(json),
-                error: r.get(6)?,
-                created_at: r.get(7)?,
-                finished_at: r.get(8)?,
-            })
-        },
+        operation_row,
     )
     .optional()
+    .map(|o| o.map(|(_, op)| op))
+}
+
+#[derive(Debug, Default)]
+pub struct OperationFilter<'a> {
+    pub node: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub status: Option<Status>,
+    /// Only operations older than this rowid (the list cursor).
+    pub before: Option<i64>,
+}
+
+/// Newest first.
+pub fn list_operations(
+    conn: &Connection,
+    f: &OperationFilter,
+    limit: usize,
+) -> rusqlite::Result<Vec<(i64, Operation)>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {OPERATION_COLUMNS} FROM operations
+         WHERE (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR kind = ?2)
+           AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR rowid < ?4)
+         ORDER BY rowid DESC LIMIT ?5"
+    ))?;
+    stmt.query_map(
+        params![
+            f.node,
+            f.kind,
+            f.status.map(Status::as_str),
+            f.before,
+            limit as i64
+        ],
+        operation_row,
+    )?
+    .collect()
+}
+
+pub fn running_operations(conn: &Connection) -> rusqlite::Result<Vec<Operation>> {
+    list_operations(
+        conn,
+        &OperationFilter {
+            status: Some(Status::Running),
+            ..Default::default()
+        },
+        10_000,
+    )
+    .map(|ops| ops.into_iter().map(|(_, op)| op).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_skeleton_database() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO nodes VALUES ('old', '0.1.0', ?1)",
+            [Utc::now()],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert!(get_node(&conn, "old").unwrap().is_none());
+        assert!(insert_node(&conn, "new", "h", &[], Utc::now()).unwrap());
+    }
+
+    #[test]
+    fn heartbeat_only_updates_known_nodes() {
+        let conn = open(":memory:").unwrap();
+        assert!(!record_heartbeat(&conn, "ghost", "0.1.0", Utc::now()).unwrap());
+        assert!(get_node(&conn, "ghost").unwrap().is_none());
+        assert!(insert_node(&conn, "a", "h", &["database".into()], Utc::now()).unwrap());
+        assert!(!insert_node(&conn, "a", "h", &[], Utc::now()).unwrap());
+        assert!(record_heartbeat(&conn, "a", "0.1.0", Utc::now()).unwrap());
+        let n = get_node(&conn, "a").unwrap().unwrap();
+        assert!(n.last_seen.is_some());
+        assert_eq!(n.roles[0].status, "pending");
+        assert!(delete_node(&conn, "a").unwrap());
+        assert!(list_roles(&conn, "a").unwrap().is_empty());
+    }
 }
