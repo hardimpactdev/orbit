@@ -351,5 +351,4 @@ mod tests {
             vec!["other".to_string(), "rex".to_string()]
         );
     }
-
 }

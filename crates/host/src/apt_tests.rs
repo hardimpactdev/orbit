@@ -340,8 +340,13 @@ fn apt_candidate_parses_policy_and_madison_edge_cases() {
         "apt.plan_failed"
     );
     assert_eq!(
-        apt_candidate(&system, "jq", Some("1.7.1-3build1"), AptCandidateSource::All)
-            .expect("madison listed"),
+        apt_candidate(
+            &system,
+            "jq",
+            Some("1.7.1-3build1"),
+            AptCandidateSource::All
+        )
+        .expect("madison listed"),
         Some("1.7.1-3build1".to_owned())
     );
     assert_eq!(
