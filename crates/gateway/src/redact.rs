@@ -66,6 +66,101 @@ pub fn log_text(text: &str, values: &[String]) -> String {
     orbit_redact::redact_text(&redact(text, values))
 }
 
+/// Sanitizes a JSON value for Activity properties and other safe views: replaces values of sensitive keys (while
+/// preserving allowlisted public keys and numeric/bool/null metrics), redacts every value inside `environment` maps
+/// (flagging invalid environment names), flags invalid property names, and redacts secret patterns in all strings.
+///
+/// Ported from Orbit's `sanitizer.rs` (`CommandActivityInputSanitizer`).
+pub fn sanitize(value: &Value) -> Value {
+    sanitize_at(value, None, "")
+}
+
+fn is_numeric_metric(key: &str, value: &Value) -> bool {
+    match value {
+        Value::Bool(_) | Value::Null => true,
+        Value::Number(_) => orbit_redact::is_numeric_metric_key(key),
+        _ => false,
+    }
+}
+
+fn is_public_child_key(path: &str, value: &Value) -> bool {
+    path == "child_phases.*.key"
+        && value.as_str().is_some_and(|s| {
+            let b = s.as_bytes();
+            !b.is_empty()
+                && b[0].is_ascii_alphanumeric()
+                && b.iter()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b':' | b'-'))
+        })
+}
+
+fn sanitize_at(value: &Value, key: Option<&str>, path: &str) -> Value {
+    if !is_public_child_key(path, value)
+        && key.is_some_and(|k| orbit_redact::is_sensitive_key(k) && !is_numeric_metric(k, value))
+    {
+        return Value::String(REDACTED.to_owned());
+    }
+    match value {
+        Value::Object(map) => {
+            if key.is_some_and(orbit_redact::is_environment_key) {
+                let mut out = Map::with_capacity(map.len());
+                for name in map.keys() {
+                    let safe = if orbit_redact::is_valid_environment_name(name) {
+                        name.clone()
+                    } else {
+                        orbit_redact::INVALID_ENVIRONMENT_NAME.to_owned()
+                    };
+                    out.insert(safe, Value::String(REDACTED.to_owned()));
+                }
+                return Value::Object(out);
+            }
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if !orbit_redact::is_valid_property_name(k) {
+                    out.insert(
+                        orbit_redact::INVALID_PROPERTY_NAME.to_owned(),
+                        Value::String(REDACTED.to_owned()),
+                    );
+                    continue;
+                }
+                let nested = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                out.insert(k.clone(), sanitize_at(v, Some(k), &nested));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            if key.is_some_and(orbit_redact::is_environment_key) {
+                if items.is_empty() {
+                    return Value::Array(Vec::new());
+                }
+                let mut out = Map::new();
+                out.insert(
+                    orbit_redact::INVALID_ENVIRONMENT_NAME.to_owned(),
+                    Value::String(REDACTED.to_owned()),
+                );
+                return Value::Object(out);
+            }
+            let nested = if path.is_empty() {
+                "*".to_owned()
+            } else {
+                format!("{path}.*")
+            };
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| sanitize_at(item, None, &nested))
+                    .collect(),
+            )
+        }
+        Value::String(s) => Value::String(orbit_redact::redact_text(s)),
+        other => other.clone(),
+    }
+}
+
 /// Replaces the union of every occurrence of every value with one marker per covered range.
 /// Replacing value by value would leave the rest of an overlapping value, and could match a
 /// value inside an inserted marker.
@@ -150,5 +245,57 @@ mod tests {
     fn multibyte_text_around_values_stays_whole() {
         let values = vec!["sécret-value".to_owned()];
         assert_eq!(redact("é sécret-value é", &values), "é [REDACTED] é");
+    }
+
+    #[test]
+    fn sanitize_redacts_sensitive_keys_and_preserves_allowlisted_keys_and_metrics() {
+        let input = json!({
+            "event": "x",
+            "apiKey": "abc",
+            "HTTPToken": "xyz",
+            "content_text": "raw secret body",
+            "content_base64": "c2VjcmV0",
+            "public_key": "ssh-ed25519 AAA",
+            "wireguard_public_key": "wg-pub",
+            "ssh_public_key": "ssh-pub",
+            "host_key_fingerprint": "SHA256:abc",
+            "idempotency_key": "req-1",
+            "token_expires_at": "2026-12-08T00:00:00Z",
+            "token_count": 3,
+            "prompt_tokens": 42,
+            "enabled_token": true,
+            "nullable_secret": null,
+            "child_phases": [{"key": "build:assets"}],
+            "nested": {"password": "p", "url": "https://user:pw@host/x"},
+            "note": "Bearer abcdefgh12345",
+            "environment": {"A": "1", "9x": "2"},
+            "bad\nkey": "leaked",
+        });
+        let out = sanitize(&input);
+        assert_eq!(out["apiKey"], "[REDACTED]");
+        assert_eq!(out["HTTPToken"], "[REDACTED]");
+        assert_eq!(out["content_text"], "[REDACTED]");
+        assert_eq!(out["content_base64"], "[REDACTED]");
+        assert_eq!(out["public_key"], "ssh-ed25519 AAA");
+        assert_eq!(out["wireguard_public_key"], "wg-pub");
+        assert_eq!(out["ssh_public_key"], "ssh-pub");
+        assert_eq!(out["host_key_fingerprint"], "SHA256:abc");
+        assert_eq!(out["idempotency_key"], "req-1");
+        assert_eq!(out["token_expires_at"], "2026-12-08T00:00:00Z");
+        assert_eq!(out["token_count"], 3);
+        assert_eq!(out["prompt_tokens"], 42);
+        assert_eq!(out["enabled_token"], true);
+        assert_eq!(out["nullable_secret"], Value::Null);
+        assert_eq!(out["child_phases"][0]["key"], "build:assets");
+        assert_eq!(out["nested"]["password"], "[REDACTED]");
+        assert_eq!(out["nested"]["url"], "https://[REDACTED]@host/x");
+        assert_eq!(out["note"], "Bearer [REDACTED]");
+        assert_eq!(out["environment"]["A"], "[REDACTED]");
+        assert_eq!(
+            out["environment"]["[INVALID_ENVIRONMENT_NAME]"],
+            "[REDACTED]"
+        );
+        assert_eq!(out["[INVALID_PROPERTY_NAME]"], "[REDACTED]");
+        assert!(out.get("bad\nkey").is_none());
     }
 }

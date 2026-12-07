@@ -84,46 +84,9 @@ fn request_id(sent: Option<&str>) -> String {
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), |u| u.to_string())
 }
 
-/// Whether a key's value is a secret or may hold one. Such values never reach a row.
-fn secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    [
-        "password",
-        "secret",
-        "token",
-        "key",
-        "credential",
-        "env",
-        "seed",
-        "private",
-        "auth",
-        "value",
-        "cookie",
-    ]
-    .iter()
-    .any(|word| key.contains(word))
-}
-
-/// The input with secret keys' values replaced and secret-looking text redacted.
-pub fn sanitize(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    let v = if secret_key(k) {
-                        json!(orbit_redact::REDACTED)
-                    } else {
-                        sanitize(v)
-                    };
-                    (k.clone(), v)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(sanitize).collect()),
-        Value::String(s) => Value::String(orbit_redact::redact_text(s)),
-        other => other.clone(),
-    }
-}
+/// The input with secret keys' values replaced and secret-looking text redacted, using the shared
+/// key sanitizer ([`crate::redact::sanitize`]).
+pub use crate::redact::sanitize;
 
 fn query_map(query: Option<&str>) -> Value {
     let map: Map<String, Value> = query
@@ -295,15 +258,19 @@ mod tests {
     fn sanitize_drops_secret_values_and_redacts_text() {
         let input = json!({
             "name": "web",
+            "public_key": "ssh-ed25519 AAAA",
             "environment": {"API_KEY": "hunter2"},
             "password": "hunter2",
-            "value": "hunter2",
+            "apiKey": "hunter2",
             "command": ["sh", "-c", "curl -H 'Authorization: Bearer abcdefgh12345678' x"],
         });
-        let out = sanitize(&input).to_string();
-        assert!(!out.contains("hunter2"), "{out}");
-        assert!(!out.contains("abcdefgh12345678"), "{out}");
-        assert!(out.contains("\"name\":\"web\""));
+        let out = sanitize(&input);
+        let text = out.to_string();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("abcdefgh12345678"), "{text}");
+        assert_eq!(out["name"], "web");
+        assert_eq!(out["public_key"], "ssh-ed25519 AAAA");
+        assert_eq!(out["apiKey"], "[REDACTED]");
     }
 
     #[test]

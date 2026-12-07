@@ -9,6 +9,163 @@ use regex::bytes::Regex;
 use std::sync::OnceLock;
 
 pub const REDACTED: &str = "[REDACTED]";
+pub const INVALID_ENVIRONMENT_NAME: &str = "[INVALID_ENVIRONMENT_NAME]";
+pub const INVALID_PROPERTY_NAME: &str = "[INVALID_PROPERTY_NAME]";
+
+const SECRET_WORDS: &[&str] = &[
+    "key",
+    "keys",
+    "token",
+    "tokens",
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passwd",
+    "passphrase",
+    "credential",
+    "credentials",
+    "bearer",
+    "pem",
+    "apikey",
+    "appkey",
+    "authtoken",
+    "accesstoken",
+    "privatekey",
+    "authorization",
+    "cookie",
+    "cookies",
+    "session",
+    "sessionid",
+    "phpsessid",
+];
+
+const NON_SECRET_KEYS: &[&str] = &[
+    "public_key",
+    "wireguard_public_key",
+    "ssh_public_key",
+    "public_pem",
+    "host_key_fingerprint",
+    "runtime_key",
+    "env_key",
+    "idempotency_key",
+    "token_expires_at",
+];
+
+const NUMERIC_METRIC_SUFFIXES: &[&str] = &["tokens", "count"];
+
+/// Splits camelCase and acronyms, collapses non-alphanumerics to `_`, lowercases and trims `_`.
+pub fn normalize_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let mut separated = String::with_capacity(key.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower)
+            {
+                separated.push('_');
+            }
+        }
+        separated.push(c);
+    }
+    let mut out = String::with_capacity(separated.len());
+    let mut in_run = false;
+    for c in separated.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            in_run = false;
+        } else if !in_run {
+            out.push('_');
+            in_run = true;
+        }
+    }
+    out.to_lowercase().trim_matches('_').to_owned()
+}
+
+/// Whether any normalized word in `name` is a secret word.
+pub fn has_secret_word(name: &str) -> bool {
+    normalize_key(name)
+        .split('_')
+        .any(|s| SECRET_WORDS.contains(&s))
+}
+
+/// Whether `key` names a sensitive value that must be redacted unless it is a numeric metric.
+pub fn is_sensitive_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    if normalized == "content_text" || normalized == "content_base64" {
+        return true;
+    }
+    if NON_SECRET_KEYS.contains(&normalized.as_str()) {
+        return false;
+    }
+    normalized.split('_').any(|s| SECRET_WORDS.contains(&s))
+}
+
+/// Whether `key` ends with a numeric metric suffix (`_tokens`, `_count`).
+pub fn is_numeric_metric_key(key: &str) -> bool {
+    normalize_key(key)
+        .rsplit('_')
+        .next()
+        .is_some_and(|s| NUMERIC_METRIC_SUFFIXES.contains(&s))
+}
+
+/// Whether `key` is `environment` in snake_case (matching Orbit's `Str::snake($key) === 'environment'`).
+pub fn is_environment_key(key: &str) -> bool {
+    if key.chars().all(char::is_lowercase) {
+        return key == "environment";
+    }
+    let mut words = String::with_capacity(key.len());
+    let mut start = true;
+    for c in key.chars() {
+        if c.is_whitespace() {
+            start = true;
+            continue;
+        }
+        if start {
+            words.extend(c.to_uppercase());
+        } else {
+            words.push(c);
+        }
+        start = false;
+    }
+    let mut snake = String::with_capacity(words.len() + 4);
+    for (i, c) in words.chars().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            snake.push('_');
+        }
+        snake.extend(c.to_lowercase());
+    }
+    snake == "environment"
+}
+
+/// Whether `name` is a valid shell environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn is_valid_environment_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether `name` contains no control, line/paragraph separator, or invisible format characters.
+pub fn is_valid_property_name(name: &str) -> bool {
+    !name.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+    })
+}
 
 const PREFIX: &str = r"(?:[A-Za-z][A-Za-z0-9]*[_-])";
 const SUFFIX: &str = r"(?:[_-](?:HASH|BASE))?";
@@ -432,5 +589,55 @@ mod tests {
         );
         assert_eq!(r.line("-----END Y-----"), None);
         assert_eq!(r.line("c").as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn key_normalization_and_sensitivity_match_orbit() {
+        assert_eq!(normalize_key("apiKey"), "api_key");
+        assert_eq!(normalize_key("HTTPToken"), "http_token");
+        assert_eq!(normalize_key("--Session ID--"), "session_id");
+        assert_eq!(normalize_key("v2Secret"), "v2_secret");
+
+        for sensitive in [
+            "api_token",
+            "apiKey",
+            "HTTPToken",
+            "password",
+            "content_text",
+            "contentBase64",
+            "privateKey",
+            "cookie",
+            "session_id",
+            "bearer",
+        ] {
+            assert!(is_sensitive_key(sensitive), "should be sensitive: {sensitive}");
+        }
+        for safe in [
+            "public_key",
+            "wireguardPublicKey",
+            "ssh_public_key",
+            "public_pem",
+            "host_key_fingerprint",
+            "runtime_key",
+            "env_key",
+            "idempotency_key",
+            "token_expires_at",
+            "name",
+            "monkey",
+            "keyboard",
+        ] {
+            assert!(!is_sensitive_key(safe), "should not be sensitive: {safe}");
+        }
+        assert!(is_numeric_metric_key("token_count"));
+        assert!(is_numeric_metric_key("promptTokens"));
+        assert!(!is_numeric_metric_key("api_token"));
+        assert!(is_environment_key("environment"));
+        assert!(is_environment_key("Environment"));
+        assert!(!is_environment_key("env"));
+        assert!(is_valid_environment_name("APP_KEY"));
+        assert!(!is_valid_environment_name("9BAD"));
+        assert!(is_valid_property_name("normal_key"));
+        assert!(!is_valid_property_name("bad\nkey"));
+        assert!(!is_valid_property_name("bad\u{2028}key"));
     }
 }
