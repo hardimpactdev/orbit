@@ -24,9 +24,9 @@ sequenceDiagram
   %%> - refuses while any Instance remains (`409 project.has_instances`); refusing while task groups remain is being built
   D-->>G: Project row and Instance count
   alt allowed
-    G->>D: Delete the record<br/>projects · processes · setup steps
+    G->>D: Delete the record<br/>projects · processes · schedules · steps
     %%> What it does:
-    %%> - deletes the Project and, by cascade, its Project processes and setup steps in one transaction
+    %%> - deletes the Project and, by cascade, its Project processes, Project schedules, setup steps, and development deploy steps in one transaction
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
     D-->>G: Deleted

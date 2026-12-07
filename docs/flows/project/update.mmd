@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/project/update.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/project/update.mmd
   %% command: project:update
   %% kind: project.update
   autonumber
@@ -55,6 +55,6 @@ sequenceDiagram
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
     %%> - `401 unauthorized`, `404 not_found`
-    %%> - `409 project.slug_conflict`, `project.code_conflict`, or `project.repository_identity_conflict`
+    %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, or `project.root_in_use`
     %%> - `422 project.update_required`, `project.code_update_separate`, or `validation.failed`
   end

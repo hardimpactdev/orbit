@@ -8,7 +8,7 @@ description: "Create a Project process template."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Stores a Project process in the Gateway database (with `spec` encrypted at rest) and returns HTTP `201 Created` with the saved record (including `spec.command`). Updates Project configuration only; makes no node contact and starts no Operation. [`instance:create`](/api/instance/create) and [`instance:deploy`](/api/instance/deploy) install matching development templates as [Processes](/api/process/create#processinstall_instance_definitions) inside each Instance's container.
+- **Execution**: Stores a Project process in the Gateway database (with `spec` encrypted at rest) and returns HTTP `201 Created` with the saved record (including `spec.command`). Updates Project configuration only; makes no node contact and starts no Operation. [`instance:create`](/api/instance/create) and [`instance:deploy`](/api/instance/deploy) install matching templates (`development` or `production`) as [Processes](/api/process/create#processinstall_instance_definitions) inside each Instance's container (or live release container for production).
 - **Validation**:
   - Rejects duplicate JSON object keys and unsupported keys anywhere in the top-level body, `spec`, or `spec.volumes` items.
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens (`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`), unique within the Project.

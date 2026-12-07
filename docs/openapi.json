@@ -1357,7 +1357,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, or `project.repository_identity_conflict`).",
+            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, or `project.root_in_use`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -13253,7 +13253,7 @@
               "null"
             ],
             "maxLength": 4096,
-            "description": "Absolute working directory path without `..` segments, line breaks, or NUL bytes."
+            "description": "Canonical absolute path (no empty, `.`, or `..` segments, no trailing slash, no control characters, at most 4096 bytes)."
           },
           "environment": {
             "type": "object",
@@ -13320,7 +13320,7 @@
               "null"
             ],
             "maxLength": 4096,
-            "description": "Absolute path to an environment file without `..` segments (development-only `systemd`)."
+            "description": "Canonical absolute path to an environment file (no empty, `.`, or `..` segments, no trailing slash, no control characters, at most 4096 bytes; development-only `systemd`)."
           },
           "required_mount_paths": {
             "type": "array",
@@ -13337,7 +13337,7 @@
               "vite",
               "vp-dev"
             ],
-            "description": "Optional development preset (`vite` on create, with canonical command `[\"vite\", \"--host=0.0.0.0\", \"--port=5173\", \"--strictPort\"]`)."
+            "description": "Optional development preset (`vite` on create, keeping an existing `vite` or `vp-dev` preset on update with its canonical command and `preset_version`)."
           },
           "preset_version": {
             "type": "integer",

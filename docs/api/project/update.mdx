@@ -36,7 +36,7 @@ description: "Update one or more fields on a Project."
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
 - Dropped the `engine_composed` rollout switch (all Operations run natively without Swamp). The remote default-branch read and Instance source reconciliation are not built yet: a change that running Instances would have to follow is refused while they exist (task settings are also not built yet).
 - Added `instructions` as a nullable Project field (`null` clears it), replacing Project Documents `agent/AGENTS.md`.
-- Added the built refusal branch (`401`, `404`, `409`, `422`, `500`) including `project.update_required` and `project.code_update_separate`.
+- Added the built refusal branch (`401`, `404`, `409`, `422`, `500`) including uniqueness conflicts, the eight Instance-held source-change conflicts (`route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`), `project.update_required`, and `project.code_update_separate`.
 </Accordion>
 
 ## Error codes

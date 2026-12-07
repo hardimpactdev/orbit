@@ -11,7 +11,7 @@ description: "Delete a Project that has no Instances."
 - **Execution**:
   1. Looks up the Project by `slug` (`404` if missing).
   2. Refuses with `409` (`project.has_instances`) if the Project still has Instances.
-  3. Deletes the Project and (by cascade) its Project processes and setup steps from the Gateway database, and returns HTTP `200 OK` with the deleted Project record.
+  3. Deletes the Project and (by cascade) its Project processes, Project schedules, setup steps, and development deploy steps from the Gateway database, and returns HTTP `200 OK` with the deleted Project record.
 - Makes no node contact and starts no Operation.
 
 ## Flow
