@@ -13,8 +13,15 @@ Beast ── zfs send over the LAN (192.168.6.x, never wg) ──> Shark omega-b
 ```
 
 A base or clone is a container in Incus project `orbit-instances-nested` with Omega's inner fleet: `gateway` (10.232.2.11,
-NATS and the Rust Gateway on :8080), `app-dev` (.12) and `app-prod` (.13), the runtime folder `/srv/omega-runtime`, and the
-orbit-omega checkout `/srv/workspace` (main at origin/main, remote `origin` = the public GitHub URL). None of them is an Orbit
+NATS and the Rust Gateway on :8080), `app-dev` (.12) and `app-prod` (.13), the runtime folder `/srv/omega-runtime` (Gateway and
+NATS, at `/opt/orbit-runtime` in `gateway`), the agent folder `/srv/omega-agent` (at `/opt/orbit-agent` in `gateway`, where
+node:add copies the agent from), and the orbit-omega checkout `/srv/workspace` (main at origin/main, remote `origin` = the public
+GitHub URL).
+
+The inner fleet is joined: `app-dev` and `app-prod` came in through node:add, run the Gateway's agent from their own
+`/opt/orbit-agent`, and have their roles active (`app-dev`: app-dev, database, websocket; `app-prod`: app-prod). Their agents
+pass `instance_proxy` (the node's own proxy), so Instance containers and the Instance image build reach apt and GitHub through
+it. Every clone starts that way. None of them is an Orbit
 Instance: Orbit does not know them, and T3 (the Conn server) and the GitHub token timer are fenced off because `/etc/orbit` still
 names 4401.
 
@@ -24,7 +31,10 @@ Install on a host: `rsync -a dev/fanout/ <host>:omega-fanout/` (omega-host-copy.
 
 | Script | Weekend source | What it does |
 | --- | --- | --- |
-| `omega-base.sh seed\|refresh\|snapshot\|status\|prune` | `migration-base.sh` | Beast: seed `omega-base` from 4401 once; refresh = main's head, runtime build, health, inner `base` snapshots, snapshot |
+| `omega-base.sh seed\|refresh\|snapshot\|status\|prune` | `migration-base.sh` | Beast: seed `omega-base` from 4401 once; refresh = main's head, runtime build, health, fleet join, inner `base` snapshots, snapshot |
+| `fanout-fleet.py join\|check` | (new) | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): keep the inner fleet joined (node:add only for a node the inner Gateway does not know or one that stays offline, the Gateway's agent on each node, node:role:add for every role not active); `check` prints one line per node |
+| `omega-runtime-refresh` | (was only in 4401) | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/omega-runtime` and `/srv/omega-agent`, switch `current`, restart NATS and the Gateway |
+| `inner-setup.sh` | (was only in 4401) | In a base (`/root/inner-setup.sh`): create the inner guests that are missing, as fresh 26.04 servers (dev/dev-instance.md, "Inner fleet") |
 | `omega-host-copy.sh <shark\|sabre>` | `migration-host-copy.sh` | From the Mac: copy or refresh the base on Shark or Sabre with `zfs send` to the LAN address, incremental |
 | `omega-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | (new mode, same LAN rules) | Relay a built runtime to a clone on a host that never builds (Sabre) |
 | `omega-clone.sh create\|refresh\|runtime\|reset\|check\|destroy\|list\|capacity` | `migration-clone.sh` | Clones of the newest base snapshot, on the host |
@@ -104,6 +114,10 @@ Gateway token is in `gateway:/etc/orbit/gateway.env` (read it into a variable, n
   keeps a snapshot of 4401's datasets alive, and the project blocks exports (restricted backups). Incus takes and removes a
   temporary snapshot for each copy. The base has no ZFS origin, as `mig-base` had none in 4321. The MAC and ID map keys are
   unset, so the base gets its own.
+- **Fleet join (new):** after the runtime step, `fanout-fleet.py join` keeps `app-dev` and `app-prod` joined and their roles
+  active, so the inner `base` snapshots and every clone hold a joined fleet. A refresh whose fleet is joined changes nothing
+  there; a new agent goes to each node as a new version in its `/opt/orbit-agent` with `current` flipped and the unit
+  restarted (dev plumbing; a real node gets it through the agent Tool). `omega-clone.sh check` adds the `fleet-check` lines.
 - **Refresh:** main at origin/main replaces the Orbit and omega branch sync. The runtime build (`cargo build --release -p
   orbit-gateway -p orbit-agent` as agent, under a cargo slot) and `omega-runtime-refresh` replace the PHP migrate, converge,
   firewall repair, fixture probe, Rust install and Doctor. Health is the inner Gateway's `/health` and authenticated status.

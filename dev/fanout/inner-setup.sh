@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# The inner fleet of a base: the containers gateway, app-dev and app-prod on network oe-nested (dev/dev-instance.md,
+# "Inner fleet"). Runs as root in the base (omega-base.sh installs it as /root/inner-setup.sh). Idempotent: it skips a
+# container that exists, so to recreate app-dev or app-prod delete it (and its pool volume) first. The app nodes are
+# fresh servers with root login by key: node:add (fanout-fleet.py join) does the rest.
+set -euo pipefail
+KEY=/home/agent/.ssh/omega-fleet
+if [ ! -f $KEY ]; then
+  install -d -m 700 -o agent -g agent /home/agent/.ssh
+  su - agent -c "ssh-keygen -q -t ed25519 -N '' -C omega-fleet@instance-4401 -f $KEY"
+fi
+PUB=$(cat $KEY.pub)
+incus network show oe-nested >/dev/null 2>&1 || incus network create oe-nested ipv4.address=10.232.2.1/24 ipv4.nat=true ipv6.address=none raw.dnsmasq=no-resolv
+install -d -m 755 /srv/omega-runtime /srv/omega-agent
+PROXY=http://10.253.0.1:3128
+NOPROXY=localhost,127.0.0.1,::1,10.232.2.0/24
+mk() { # name ip cpu mem app
+  n=$1
+  incus info $n >/dev/null 2>&1 && { echo "$n exists"; return; }
+  cat > /tmp/ci-$n.yaml <<CI
+#cloud-config
+bootcmd:
+- mkdir -p /etc/apparmor.d/disable
+- ln -sf /etc/apparmor.d/wg /etc/apparmor.d/disable/wg
+- ln -sf /etc/apparmor.d/wg-quick /etc/apparmor.d/disable/wg-quick
+users: []
+disable_root: false
+apt:
+  http_proxy: $PROXY
+  https_proxy: $PROXY
+# write_files lands after networkd started: load the proxy route.
+runcmd:
+- [networkctl, reload]
+package_update: true
+packages:
+- openssh-server
+write_files:
+# As a stock Ubuntu cloud image: password login off in a drop-in, so the packaged sshd_config (with its Include) stays.
+- path: /etc/ssh/sshd_config.d/60-cloudimg-settings.conf
+  content: |
+    PasswordAuthentication no
+# Services get the proxy too (systemd does not pass the container environment on).
+- path: /etc/systemd/system.conf.d/90-fleet-proxy.conf
+  content: |
+    [Manager]
+    DefaultEnvironment="HTTP_PROXY=$PROXY" "HTTPS_PROXY=$PROXY" "NO_PROXY=$NOPROXY" "http_proxy=$PROXY" "https_proxy=$PROXY" "no_proxy=$NOPROXY"
+# Nested Incus cannot load AppArmor profiles: run it without them, as Orbit's instance-fleet-node.yml does.
+- path: /etc/systemd/system/incus.service.d/50-orbit-nested.conf
+  content: |
+    [Service]
+    Environment=INCUS_SECURITY_APPARMOR=false
+# The proxy (10.253.0.1) sits in the range a nested Instance host picks its bridge from: a host route keeps it reachable
+# and marks 10.253.0.0/24 as used.
+- path: /etc/systemd/network/10-netplan-eth0.network.d/proxy-route.conf
+  content: |
+    [Route]
+    Destination=10.253.0.1/32
+    Gateway=10.232.2.1
+- path: /root/.ssh/authorized_keys
+  permissions: '0600'
+  content: |
+    $PUB
+CI
+  incus init images:ubuntu/26.04/cloud $n -s inner --no-profiles \
+    -c boot.autostart=true -c security.nesting=true \
+    -c limits.cpu=$3 -c limits.memory=$4 -c limits.memory.swap=$4 \
+    -c environment.HTTP_PROXY=$PROXY -c environment.HTTPS_PROXY=$PROXY -c environment.NO_PROXY=$NOPROXY \
+    -c environment.http_proxy=$PROXY -c environment.https_proxy=$PROXY -c environment.no_proxy=$NOPROXY \
+    -c user.omega.role=$n
+  incus config set $n cloud-init.user-data - < /tmp/ci-$n.yaml
+  incus config device add $n eth0 nic network=oe-nested name=eth0 ipv4.address=$2
+  if [ "$5" = app ]; then
+    incus config set $n security.syscalls.intercept.mknod=true security.syscalls.intercept.setxattr=true
+    incus config device add $n apparmor-off disk source=/etc/orbit/apparmor-off path=/sys/module/apparmor/parameters/enabled readonly=true
+    # A nested node's Instance host needs a btrfs mount for its Incus pool (crates/agent roles/instances.rs).
+    pool=$([ $n = app-prod ] && echo release-pool || echo instance-pool)
+    incus storage volume create inner $n-$pool 2>/dev/null || true
+    incus config device add $n $pool disk pool=inner source=$n-$pool path=/var/lib/orbit/$pool
+  fi
+  # Only the gateway runs from the base's folders: the runtime (Gateway and NATS) and the agent folder node:add copies
+  # the agent from. App nodes fill their own /opt/orbit-agent and /opt/orbit-runtime, as real nodes do.
+  if [ "$5" != app ]; then
+    incus config device add $n runtime disk source=/srv/omega-runtime path=/opt/orbit-runtime readonly=true shift=false
+    incus config device add $n agent disk source=/srv/omega-agent path=/opt/orbit-agent readonly=true shift=false
+  fi
+  incus start $n
+}
+mk gateway 10.232.2.11 2 4GiB gw
+mk app-dev 10.232.2.12 2 5GiB app
+mk app-prod 10.232.2.13 2 5GiB app
+incus list -c ns4 -f csv

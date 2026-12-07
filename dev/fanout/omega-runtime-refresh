@@ -1,0 +1,63 @@
+#!/bin/bash
+# omega-runtime-refresh: publish the release build in /srv/workspace/target/release to the base's folders and switch them.
+# Runs as root in a base or clone (fanout-common.sh installs it as /usr/local/sbin/omega-runtime-refresh). Build first:
+#   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-gateway -p orbit-agent'
+#
+#   /srv/omega-runtime/<id>/{VERSION,bin/orbit-gateway,bin/nats-server}, current   mounted at /opt/orbit-runtime in gateway
+#   /srv/omega-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in gateway
+#
+# Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. The Gateway's node:add copies the agent from
+# /opt/orbit-agent to each node's own agent folder; fanout-fleet.py join brings a new agent to joined nodes.
+set -euo pipefail
+RT=/srv/omega-runtime
+AG=/srv/omega-agent
+NATS_VERSION=2.15.2
+SRC=/srv/workspace/target/release
+install -d -m 755 "$RT" "$RT/cache" "$AG"
+NATS="$RT/cache/nats-server-v$NATS_VERSION"
+if [ ! -x "$NATS" ]; then
+  tmp=$(mktemp -d); cd "$tmp"
+  base=https://github.com/nats-io/nats-server/releases/download/v$NATS_VERSION
+  curl -fsSLO "$base/nats-server-v$NATS_VERSION-linux-amd64.tar.gz"
+  curl -fsSLO "$base/SHA256SUMS"
+  grep " nats-server-v$NATS_VERSION-linux-amd64.tar.gz\$" SHA256SUMS | sha256sum -c -
+  tar xzf nats-server-v$NATS_VERSION-linux-amd64.tar.gz
+  install -m 755 nats-server-v$NATS_VERSION-linux-amd64/nats-server "$NATS"
+  cd /; rm -rf "$tmp"
+fi
+commit=$(git -C /srv/workspace -c safe.directory='*' rev-parse HEAD 2>/dev/null || echo unknown)
+
+# publish <folder> <stage>: moves the stage to <folder>/<id> (or drops it when that version exists), flips current, and
+# prints the id. Inner root is uid 1000000 in the base's Incus, so this owner shows as root:root in the inner guests.
+publish() {
+  local folder=$1 stage=$2 id
+  id=$(cd "$stage" && sha256sum bin/* | sha256sum | cut -c1-12)
+  chmod 755 "$stage"
+  if [ -d "$folder/$id" ]; then rm -rf "$stage"; else mv "$stage" "$folder/$id"; fi
+  ln -sfn "$id" "$folder/.current.new"
+  chown -hR 1000000:1000000 "$folder"
+  mv -T "$folder/.current.new" "$folder/current"
+  # Keep the 3 newest versions.
+  (cd "$folder" && ls -1t | grep -E '^[0-9a-f]{12}$' | tail -n +4 | grep -v "^$id\$" | xargs -r rm -rf) || true
+  echo "$id"
+}
+
+stage=$(mktemp -d "$RT/.stage-XXXXXX")
+install -d -m 755 "$stage/bin"
+install -m 755 "$SRC/orbit-gateway" "$stage/bin/"
+install -m 755 "$NATS" "$stage/bin/nats-server"
+printf 'commit=%s\nbuilt=%s\nnats=%s\n' "$commit" "$(date -u +%FT%TZ)" "$NATS_VERSION" > "$stage/VERSION"
+rt=$(publish "$RT" "$stage")
+
+stage=$(mktemp -d "$AG/.stage-XXXXXX")
+install -d -m 755 "$stage/bin"
+install -m 755 "$SRC/orbit-agent" "$stage/bin/"
+printf 'commit=%s\n' "$commit" > "$stage/VERSION"
+ag=$(publish "$AG" "$stage")
+echo "runtime current -> $rt, agent current -> $ag ($commit)"
+
+# The gateway guest mounts both folders (inner-setup.sh); an older base gets the agent folder here.
+incus config device get gateway agent source >/dev/null 2>&1 \
+  || incus config device add gateway agent disk source="$AG" path=/opt/orbit-agent readonly=true shift=false </dev/null
+# Restart the services that run from the runtime folder, where they exist. The app nodes run their own agent folder.
+incus exec gateway -- sh -c 'for u in nats-server orbit-gateway; do systemctl is-enabled -q $u 2>/dev/null && systemctl restart $u; done; true' </dev/null

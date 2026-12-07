@@ -203,7 +203,8 @@ at once and follows the Operations (token read from `gateway.env`, never printed
 - The first heartbeat comes 1 s after the SSH step: node.add polls once a second.
 
 Roles (`/root/proof-roles.py`): `role.add app-dev` and `app-prod` fail at the Instance image: `the image build container has
-no network`. `node/scripts/instance-image.sh` waits for `getent hosts archive.ubuntu.com` inside a third-level container, and
+no network`. Fixed on main (the image build reads the package index through the proxy, node:add's `instance_proxy`); 4401
+keeps this state, and the joined fleet with active roles lives in `omega-base` (dev/fanout/README.md). `node/scripts/instance-image.sh` waits for `getent hosts archive.ubuntu.com` inside a third-level container, and
 this fleet has no DNS at any level (4401 itself cannot resolve; egress is the proxy only, `raw.dnsmasq: no-resolv` as in
 2454). Open: DNS for the inner fleet, or an image step that needs only the proxy. Earlier failures, fixed in the fleet above:
 the proxy route, nested AppArmor and the btrfs pool mounts.

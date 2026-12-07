@@ -15,7 +15,8 @@
 #              snapshots, a runtime and a healthy Gateway. Otherwise: start the base (capacity rule and guard), wait for the
 #              inner Gateway (lifting the inner orbit-gateway unit's start limit), bring /srv/workspace to main at origin/main, build the runtime (gateway and agent, release, under
 #              the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it (omega-runtime-refresh), check
-#              the inner Gateway, retake the inner guests' `base` snapshots, stop cleanly, snapshot the container and its inner
+#              the inner Gateway, keep the inner fleet joined (fanout-fleet.py join: app-dev and app-prod online through
+#              node:add, re-joined only when needed, with the Gateway's agent and every role active), retake the inner guests' `base` snapshots, stop cleanly, snapshot the container and its inner
 #              volume as base-<YYYYMMDD-HHMM>-<omega sha12>, record it and prune.
 #   snapshot   stop the base cleanly and snapshot it as it is (no update).
 #   status     the manifest, the base's snapshots and whether the newest is behind main.
@@ -178,6 +179,7 @@ bring_current() {
   RUNTIME_ID=$(runtime_id "$BASE") RUNTIME_COMMIT=$(runtime_commit "$BASE")
   wait_fleet "$BASE" 120
   HEALTH=ok
+  t=$SECONDS; fleet_join "$BASE"; timings+=("fleet $((SECONDS - t))s")
   t=$SECONDS; inner_retake_base "$BASE"; timings+=("inner base $((SECONDS - t))s")
   TIMINGS="${timings[*]}"
 }
@@ -203,7 +205,8 @@ cmd_refresh() {
   1. start $BASE (capacity rule and guard); wait for the inner Gateway's health
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files)
   3. cargo build --locked --release -p orbit-gateway -p orbit-agent as agent, when the runtime does not fit HEAD; omega-runtime-refresh
-  4. the inner Gateway's health; stop ${INNER_GUESTS[*]} and retake their base snapshots
+  4. the inner Gateway's health; the inner fleet joined (fanout-fleet.py join: node:add only when needed, the agent, every role active)
+     stop ${INNER_GUESTS[*]} and retake their base snapshots
   5. stop $BASE; snapshot it and its inner volume as base-<YYYYMMDD-HHMM>-${head:0:12}; record; prune to $KEEP
 EOF
     return

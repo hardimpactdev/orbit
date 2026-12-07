@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""The inner fleet's nodes and roles, through the inner Gateway's API. Runs as root in a base or clone (the container that
+holds the inner fleet), where `incus` reaches the inner guests. The bearer token is read from the inner gateway's
+gateway.env and never printed.
+
+  fanout-fleet.py join    brings every app node to the joined state: node:add when the Gateway does not know it (or when
+                          it stays offline: node:remove, then node:add again), the Gateway's agent on the node, and each of
+                          its roles active (node:role:add for every role that is not). Idempotent: a joined fleet changes
+                          nothing.
+  fanout-fleet.py check   one line per node: online, agent, roles. Exits 1 when a node is offline or a role is not active.
+
+The nodes, addresses and roles are the inner fleet's (dev/fanout/README.md): app-dev with app-dev, database and websocket;
+app-prod with app-prod. Their Instance containers use the node's own proxy (its HTTP_PROXY) as `instance_proxy`.
+"""
+import hashlib
+import json
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API = "http://10.232.2.11:8080/api/v1"
+GATEWAY = "gateway"
+AGENT = "/opt/orbit-agent"
+NODES = {
+    "app-dev": {"host": "10.232.2.12", "roles": ["app-dev", "database", "websocket"]},
+    "app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]},
+}
+ONLINE_WAIT = 90
+ROLE_WAIT = 45 * 60
+
+# The fleet is local: never send these calls through the proxy in the environment.
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+
+
+def say(text):
+    print(f"[fanout-fleet] {text}", flush=True)
+
+
+def guest(name, *argv, check=True):
+    return subprocess.run(["incus", "exec", name, "--", *argv], capture_output=True, text=True, check=check,
+                          stdin=subprocess.DEVNULL)
+
+
+TOKEN = guest(GATEWAY, "sed", "-n", "s/^ORBIT_TOKEN=//p", "/etc/orbit/gateway.env").stdout.strip()
+if not TOKEN:
+    sys.exit("no ORBIT_TOKEN in the inner gateway's gateway.env")
+
+
+def api(method, path, body=None):
+    req = urllib.request.Request(API + path, method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+
+
+def follow(op, bound, what):
+    started = time.monotonic()
+    while time.monotonic() - started < bound:
+        _, body = api("GET", f"/operations/{op}")
+        data = body["data"]
+        if data["status"] not in ("running", "pending"):
+            secs = time.monotonic() - started
+            if data["status"] != "succeeded":
+                sys.exit(f"{what}: {data['kind']} {data['status']} after {secs:.0f}s: {data.get('error_code')} {data.get('error')}")
+            say(f"{what}: {data['kind']} succeeded in {secs:.0f}s")
+            return data
+        time.sleep(2)
+    sys.exit(f"{what}: Operation {op} still running after {bound}s")
+
+
+def node(name):
+    status, body = api("GET", f"/nodes/{name}")
+    if status == 404:
+        return None
+    if status != 200:
+        sys.exit(f"GET /nodes/{name}: {status} {body}")
+    return body["data"]
+
+
+def wait_online(name, bound):
+    started = time.monotonic()
+    while True:
+        n = node(name)
+        if n and n.get("online"):
+            return n
+        if time.monotonic() - started >= bound:
+            return n
+        time.sleep(2)
+
+
+def has_user(name, user):
+    return guest(name, "id", "-u", user, check=False).returncode == 0
+
+
+def add(name):
+    spec = NODES[name]
+    fingerprint = guest(name, "ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub").stdout.split()[1]
+    proxy = guest(name, "sh", "-c", "printf %s \"$HTTP_PROXY\"").stdout.strip()
+    # A node that was joined before closed root login: the bootstrap logs in as the login user and uses sudo.
+    user = "orbit" if has_user(name, "orbit") else "root"
+    body = {"name": name, "host": spec["host"], "ssh_host_fingerprint": fingerprint, "ssh_user": user}
+    if proxy:
+        body["instance_proxy"] = proxy
+    status, res = api("POST", "/nodes", body)
+    if status != 202:
+        sys.exit(f"{name}: node:add answered {status}: {res}")
+    say(f"{name}: node:add as {user}, instance_proxy {proxy or 'none'}")
+    follow(res["data"]["id"], 15 * 60, f"{name} node:add")
+
+
+def remove(name):
+    status, res = api("DELETE", f"/nodes/{name}")
+    if status == 202:
+        follow(res["data"]["id"], 5 * 60, f"{name} node:remove")
+    elif status not in (200, 204, 404):
+        sys.exit(f"{name}: node:remove answered {status}: {res}")
+
+
+def sha256(text):
+    return hashlib.sha256(text).hexdigest()
+
+
+def agent_of(name):
+    """The version and SHA-256 of `<agent folder>/current/bin/orbit-agent` in a guest, or (None, None)."""
+    r = guest(name, "sh", "-c", f"readlink {AGENT}/current && sha256sum {AGENT}/current/bin/orbit-agent", check=False)
+    if r.returncode != 0:
+        return None, None
+    version, digest = r.stdout.split()[:2]
+    return version, digest
+
+
+def agent_current(name):
+    """Puts the Gateway's agent on the node: a new version next to the old one, `current` flipped, the unit restarted."""
+    version, digest = agent_of(GATEWAY)
+    if not version:
+        sys.exit(f"the inner gateway has no {AGENT}/current/bin/orbit-agent (omega-runtime-refresh makes it)")
+    have, have_digest = agent_of(name)
+    if have_digest == digest:
+        return False
+    binary = subprocess.run(["incus", "file", "pull", f"{GATEWAY}{AGENT}/current/bin/orbit-agent", "-"],
+                            capture_output=True, check=True).stdout
+    if sha256(binary) != digest:
+        sys.exit("the agent changed while it was read")
+    subprocess.run(["incus", "file", "push", "--create-dirs", "--uid", "0", "--gid", "0", "--mode", "0755", "-",
+                    f"{name}{AGENT}/{version}/bin/orbit-agent"], input=binary, check=True)
+    guest(name, "sh", "-c", f"cd {AGENT} && ln -sfn {version} .current.new && mv -T .current.new current && "
+                            "systemctl restart orbit-agent.service")
+    say(f"{name}: agent {have or 'none'} -> {version}")
+    return True
+
+
+def join():
+    for name, spec in NODES.items():
+        n = node(name)
+        if n is None:
+            add(name)
+        elif not wait_online(name, ONLINE_WAIT).get("online"):
+            say(f"{name}: offline for {ONLINE_WAIT}s; joining it again")
+            remove(name)
+            add(name)
+        if agent_current(name):
+            time.sleep(3)
+        n = wait_online(name, ONLINE_WAIT)
+        if not n or not n.get("online"):
+            sys.exit(f"{name}: not online after the join")
+        states = {r["role"]: r["status"] for r in n.get("roles", [])}
+        for role in spec["roles"]:
+            if states.get(role) == "active":
+                continue
+            status, res = api("POST", f"/nodes/{name}/roles", {"role": role})
+            if status != 202:
+                sys.exit(f"{name}: node:role:add {role} answered {status}: {res}")
+            say(f"{name}: node:role:add {role} (was {states.get(role, 'absent')})")
+            follow(res["data"]["id"], ROLE_WAIT, f"{name} role {role}")
+    return check()
+
+
+def check():
+    failed = False
+    gw_version, gw_digest = agent_of(GATEWAY)
+    for name, spec in NODES.items():
+        n = wait_online(name, ONLINE_WAIT)
+        version, digest = agent_of(name)
+        states = {r["role"]: r["status"] for r in (n or {}).get("roles", [])}
+        wanted = {role: states.get(role, "absent") for role in spec["roles"]}
+        ok = bool(n and n.get("online")) and all(s == "active" for s in wanted.values())
+        failed |= not ok
+        agent = version or "none"
+        if digest != gw_digest:
+            agent += f" (the Gateway has {gw_version})"
+        roles = " ".join(f"{role}={state}" for role, state in wanted.items())
+        online = "online" if n and n.get("online") else ("offline" if n else "unknown to the Gateway")
+        print(f"{'ok  ' if ok else 'FAIL'}  {name:<9} {online}, agent {agent}, roles {roles}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "join":
+        sys.exit(join())
+    if mode == "check":
+        sys.exit(check())
+    sys.exit("usage: fanout-fleet.py join|check")

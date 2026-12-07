@@ -332,6 +332,7 @@ cmd_check() {
   say "checks in $name ($FANOUT_HOST)"
   cx "$name" bash -lc "$CHECK_SH" || rc=1
   if out=$(gateway_health "$name" 2>&1); then printf 'ok    %-14s %s\n' gateway "$out"; else printf 'FAIL  %-14s %s\n' gateway "$out"; rc=1; fi
+  fleet_check "$name" || rc=1
   printf '%-20s %s\n' "runtime" "$(runtime_id "$name") (build of $(runtime_commit "$name" | cut -c1-12))"
   return $rc
 }

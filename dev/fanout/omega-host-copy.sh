@@ -96,7 +96,7 @@ if [ -n "$RUNTIME_FROM" ]; then
   say "relaying the runtime of ${commit:0:12} from $src_host:$src_ct to $dst_host:$dst_ct ($dst_lan)"
   started=$(date +%s)
   # The two release binaries, as tar, from the source clone through the source host straight to the destination's LAN address.
-  bytes=$(on "$src_host" "set -o pipefail; incus exec --project $PROJECT $src_ct -- tar -C /srv/omega-runtime/current/bin -cf - orbit-gateway orbit-agent </dev/null \
+  bytes=$(on "$src_host" "set -o pipefail; incus exec --project $PROJECT $src_ct -- tar -cf - -C /srv/omega-runtime/current/bin orbit-gateway -C /srv/omega-agent/current/bin orbit-agent </dev/null \
     | ssh -o BatchMode=yes $dst_lan 'cat > /tmp/fanout-runtime-$dst_ct.tar && wc -c < /tmp/fanout-runtime-$dst_ct.tar'") \
     || die "the relay to $dst_host failed"
   secs=$(( $(date +%s) - started ))
@@ -104,7 +104,7 @@ if [ -n "$RUNTIME_FROM" ]; then
   on "$dst_host" "set -e; incus exec --project $PROJECT $dst_ct -- runuser -u agent -- mkdir -p /srv/workspace/target/release </dev/null
     incus exec --project $PROJECT $dst_ct -- runuser -u agent -- tar -C /srv/workspace/target/release -xf - < /tmp/fanout-runtime-$dst_ct.tar
     rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
-  on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; nats_auth_ensure $dst_ct; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120'"
+  on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; nats_auth_ensure $dst_ct; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120; fleet_join $dst_ct'"
   say "$dst_host:$dst_ct runs the runtime of ${commit:0:12}"
   exit 0
 fi

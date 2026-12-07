@@ -47,7 +47,9 @@ OMEGA_REPO="${FANOUT_OMEGA_REPO:-https://github.com/hardimpactdev/orbit-omega.gi
 OMEGA_BRANCH="${FANOUT_OMEGA_BRANCH:-main}"
 WORKSPACE=/srv/workspace
 RUNTIME_DIR=/srv/omega-runtime
+AGENT_DIR=/srv/omega-agent
 RUNTIME_REFRESH=/usr/local/sbin/omega-runtime-refresh
+FLEET_TOOL=/usr/local/sbin/fanout-fleet
 INNER_GUESTS=(gateway app-dev app-prod)
 INNER_GATEWAY=gateway
 GATEWAY_URL="${FANOUT_GATEWAY_URL:-http://10.232.2.11:8080}"
@@ -278,6 +280,7 @@ runtime_install() { # runtime_install <ct> [force]
     cargo build --locked --release -p orbit-gateway -p orbit-agent || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
   gateway_env_ensure "$ct"
+  tooling_push "$ct"
   cx "$ct" "$RUNTIME_REFRESH" || die "omega-runtime-refresh failed in $ct"
   nats_auth_ensure "$ct"
   gateway_db_ready "$ct"
@@ -336,6 +339,28 @@ chown -R orbit-gateway:orbit-gateway "$aside"
 systemctl reset-failed orbit-gateway 2>/dev/null || true; systemctl start orbit-gateway
 echo "rusqlite gateway.db moved aside to $aside (dev/dev-instance.md one-time step)"'
 gateway_db_ready() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_DB_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+
+# The container's copies of the fan-out tools it runs itself: the runtime refresh, the fleet tool and the inner setup.
+tooling_push() { # tooling_push <ct>
+  run inc file push "$FANOUT_HERE/omega-runtime-refresh" "$1$RUNTIME_REFRESH" --mode 0755 --uid 0 --gid 0
+  run inc file push "$FANOUT_HERE/fanout-fleet.py" "$1$FLEET_TOOL" --mode 0755 --uid 0 --gid 0
+  run inc file push "$FANOUT_HERE/inner-setup.sh" "$1/root/inner-setup.sh" --mode 0755 --uid 0 --gid 0
+}
+
+# The inner fleet joined (fanout-fleet.py join): app-dev and app-prod known to the inner Gateway and online with the
+# Gateway's agent, app-dev with roles app-dev, database and websocket, app-prod with app-prod. A joined fleet changes
+# nothing; a node the Gateway does not know, or one that stays offline, joins again through node:add.
+fleet_join() { # fleet_join <ct>
+  local ct=$1
+  tooling_push "$ct"
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would run fanout-fleet join in $ct"; return 0; fi
+  ig "$ct" "$INNER_GATEWAY" test -x /opt/orbit-agent/current/bin/orbit-agent \
+    || die "the inner gateway in $ct has no /opt/orbit-agent/current/bin/orbit-agent: build the runtime (--force)"
+  cx "$ct" "$FLEET_TOOL" join || die "the inner fleet in $ct did not reach its joined state"
+}
+
+# One line per inner node: online, agent, roles. Fails when a node is offline or a role is not active.
+fleet_check() { cx "$1" "$FLEET_TOOL" check; }
 
 # The inner guests' `base` snapshots: what a proof's --reset restores. Taken with the guests stopped.
 inner_retake_base() { # inner_retake_base <ct>
@@ -468,5 +493,5 @@ push_fence() { # push_fence <ct> <marker-file> <comment> <from>
 }
 
 # The files of the fan-out tooling, for the idle check.
-TOOLING_FILES=(omega-base.sh omega-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh)
+TOOLING_FILES=(omega-base.sh omega-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh fanout-fleet.py omega-runtime-refresh inner-setup.sh)
 tooling_digest() { (cd "$FANOUT_HERE" && cat "${TOOLING_FILES[@]}" | sha256sum | cut -c1-64); }
