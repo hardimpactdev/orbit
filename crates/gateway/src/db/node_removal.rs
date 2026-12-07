@@ -111,6 +111,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
     if CADDY_ROLES.contains(&role) {
         let others = sql(
             "SELECT EXISTS (SELECT 1 FROM node_roles WHERE node = ?1 AND role <> ?2
+                AND status = 'active'
                 AND role IN ('app-dev', 'app-prod', 'websocket', 'ingress'))",
         )?
         .bind(node)

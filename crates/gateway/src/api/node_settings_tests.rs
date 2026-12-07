@@ -415,3 +415,47 @@ async fn relocate_enforces_convergence_claim_and_source_active_status(app: Appli
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     finished(&state, res["data"]["id"].as_str().unwrap()).await;
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn relocate_refuses_non_linux_source_or_target_with_kind_unavailable(app: Application) {
+    let state = state(&app).await;
+    node("linux-src", &["gateway"]).await;
+    node("linux-dst", &[]).await;
+
+    for platform in ["macos", "ipados"] {
+        let target = format!("target-{platform}");
+        node(&target, &[]).await;
+        db::node_settings::set_platform(&target, platform)
+            .await
+            .unwrap();
+
+        let (status, res) = relocate(&state, &target, "gateway", json!({"force": true})).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "target {platform}: {res}"
+        );
+        assert_eq!(res["error"]["code"], "operation.kind_unavailable");
+        assert!(db::list_roles(&target).await.unwrap().is_empty());
+    }
+
+    for platform in ["macos", "ipados"] {
+        db::node_settings::set_platform("linux-src", platform)
+            .await
+            .unwrap();
+        let (status, res) = relocate(&state, "linux-dst", "gateway", json!({"force": true})).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "source {platform}: {res}"
+        );
+        assert_eq!(res["error"]["code"], "operation.kind_unavailable");
+        assert!(db::list_roles("linux-dst").await.unwrap().is_empty());
+    }
+    assert!(
+        db::list_operations(&db::OperationFilter::default(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

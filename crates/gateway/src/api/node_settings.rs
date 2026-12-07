@@ -18,8 +18,8 @@ use serde_json::{Map, Value, json};
 use super::{
     ApiError, ApiResult, accepted,
     nodes::{
-        assigned_role_conflict, check_role, check_role_mutable, claim, claim_role_operation,
-        ensure_no_running_role_operation, find_node, valid_name, view,
+        assigned_role_conflict, check_managed_node_eligible, check_role, check_role_mutable, claim,
+        claim_role_operation, ensure_no_running_role_operation, find_node, valid_name, view,
     },
 };
 use crate::{
@@ -192,6 +192,15 @@ async fn update(
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
         if let Some(p) = platform {
+            let fresh = find_node(&current.name).await?;
+            if fresh.seal_key.is_some() || !fresh.roles.is_empty() {
+                return Err(ApiError::conflict(
+                    "node.platform_managed",
+                    format!(
+                        "only an unmanaged node, whose agent never connected and that holds no role, takes a platform; node {node} is managed"
+                    ),
+                ));
+            }
             sdb::set_platform(&current.name, p).await?;
         }
         if let Some(k) = key {
@@ -295,6 +304,12 @@ async fn relocate(
             format!("Role [{role}] conflicts with assigned role [{other}]."),
         ));
     }
+    let source_node = find_node(&source).await?;
+    check_managed_node_eligible(
+        &source_node,
+        "Role relocation requires two managed Linux Nodes.",
+    )?;
+    check_managed_node_eligible(&target, "Role relocation requires two managed Linux Nodes.")?;
     let status = holders
         .iter()
         .find(|(n, _)| *n == source)
@@ -318,38 +333,44 @@ async fn relocate(
             format!("Orbit does not serve node {source}'s public sites; adopt its Caddy first"),
         ));
     }
-    let source_node = find_node(&source).await?;
-    if target.platform != "linux" || source_node.platform != "linux" {
-        return Err(ApiError::validation(
-            "node",
-            "Role relocation requires two Linux nodes.",
-        ));
-    }
     let claim = claim_role_operation(&state, &[source.clone(), node.clone()])?;
     let op = super::transaction(async || {
         ensure_no_running_role_operation(&source).await?;
         ensure_no_running_role_operation(&node).await?;
-        let current = db::list_roles(&node).await?;
-        if current.iter().any(|r| r.role == role) {
+        let current_source = find_node(&source).await?;
+        let current_target = find_node(&node).await?;
+        check_managed_node_eligible(
+            &current_source,
+            "Role relocation requires two managed Linux Nodes.",
+        )?;
+        check_managed_node_eligible(
+            &current_target,
+            "Role relocation requires two managed Linux Nodes.",
+        )?;
+        if current_target.roles.iter().any(|r| r.role == role) {
             return Err(ApiError::conflict(
                 "role.exists",
                 format!("node {node} already has role {role}"),
             ));
         }
-        if let Some(other) = assigned_role_conflict(&role, &current) {
+        if let Some(other) = assigned_role_conflict(&role, &current_target.roles) {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "node.role_conflict",
                 format!("Role [{role}] conflicts with assigned role [{other}]."),
             ));
         }
-        let source_status = db::get_role(&source, &role).await?.map(|r| r.status);
-        if source_status.as_deref() != Some("active") {
+        let source_status = current_source
+            .roles
+            .iter()
+            .find(|r| r.role == role)
+            .map(|r| r.status.as_str());
+        if source_status != Some("active") {
             return Err(ApiError::validation(
                 "role",
                 format!(
                     "Role [{role}] cannot relocate from status [{}].",
-                    source_status.as_deref().unwrap_or("none")
+                    source_status.unwrap_or("none")
                 ),
             ));
         }

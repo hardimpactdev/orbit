@@ -345,6 +345,17 @@ impl ApiError {
         .with_details(json!({ field: [message.into()] }))
     }
 
+    /// Orbit's `NodeRoleValidationException` / `node_tool/roles.rs::validation`: 422
+    /// `validation.failed` with an explicit top-level `message` and structured `details`.
+    pub fn validation_with_details(message: impl Into<String>, details: serde_json::Value) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            message,
+        )
+        .with_details(details)
+    }
+
     /// Multiple field validation errors grouped by field name into `details`.
     pub fn validation_errors<I, F, M>(errors: I) -> Self
     where

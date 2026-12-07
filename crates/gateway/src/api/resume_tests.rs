@@ -724,7 +724,7 @@ fn role_remove_resumes_and_deletes_the_role() {
             (
                 Method::DELETE,
                 "/api/v1/nodes/db2/roles/database".into(),
-                None,
+                Some(json!({"force": true})),
             )
         },
         async |_, runs| {
@@ -775,7 +775,7 @@ fn role_remove_resumed_after_a_long_gap_waits_for_the_next_heartbeat() {
             (
                 Method::DELETE,
                 "/api/v1/nodes/lone/roles/app-prod".into(),
-                None,
+                Some(json!({"force": true})),
             )
         },
         async |_, runs| {

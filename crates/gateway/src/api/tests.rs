@@ -531,7 +531,7 @@ async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: App
         &state,
         Method::DELETE,
         "/api/v1/nodes/n/roles/database",
-        None,
+        Some(json!({"force": true})),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
@@ -955,7 +955,7 @@ async fn role_add_and_remove_refuse_conflicts(app: Application) {
         &state,
         Method::DELETE,
         "/api/v1/nodes/n/roles/websocket",
-        None,
+        Some(json!({"force": true})),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -965,7 +965,7 @@ async fn role_add_and_remove_refuse_conflicts(app: Application) {
         &state,
         Method::DELETE,
         "/api/v1/nodes/n/roles/database",
-        None,
+        Some(json!({"force": true})),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -1025,13 +1025,14 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
     );
     finished(&state, body["data"]["id"].as_str().unwrap()).await;
 
-    let (_, body) = call(
+    let (status, body) = call(
         &state,
         Method::DELETE,
         "/api/v1/nodes/n/roles/database",
-        None,
+        Some(json!({"force": true})),
     )
     .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(
         body["data"]["input"],
         json!({"role": "database", "purge_data": false, "previous": "active"})
@@ -2211,7 +2212,7 @@ async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: A
         &state,
         Method::DELETE,
         "/api/v1/nodes/busy/roles/database",
-        None,
+        Some(json!({"force": true})),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
@@ -2277,7 +2278,7 @@ async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: A
             &state,
             Method::DELETE,
             "/api/v1/nodes/busy/roles/database",
-            None,
+            Some(json!({"force": true})),
         )
         .await;
         assert_eq!(
@@ -2339,7 +2340,7 @@ async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: A
             &state,
             Method::DELETE,
             "/api/v1/nodes/busy/roles/websocket",
-            None,
+            Some(json!({"force": true})),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "remove {changing}: {res}");
@@ -2347,4 +2348,214 @@ async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: A
         assert_eq!(res["error"]["details"]["reason"], "claim_active");
         assert_eq!(res["error"]["details"]["status"], changing);
     }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_remove_requires_force_consent_for_every_mutable_role(app: Application) {
+    let state = state(&app).await;
+    db::insert_node("n", "10.0.0.40", &[], Utc::now())
+        .await
+        .unwrap();
+
+    for role in [
+        "gateway",
+        "app-dev",
+        "app-prod",
+        "database",
+        "websocket",
+        "ingress",
+    ] {
+        db::set_role("n", role, "active", Utc::now()).await.unwrap();
+        for body in [None, Some(json!({})), Some(json!({"force": false}))] {
+            let (status, res) = call(
+                &state,
+                Method::DELETE,
+                &format!("/api/v1/nodes/n/roles/{role}"),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{role} {body:?}: {res}"
+            );
+            assert_eq!(res["error"]["code"], "validation.failed");
+            assert_eq!(
+                res["error"]["message"],
+                "Use --force to remove this node role."
+            );
+            assert_eq!(
+                res["error"]["details"],
+                json!({
+                    "field": "force",
+                    "reason": "destructive_consent_required",
+                    "role": role,
+                })
+            );
+            assert_eq!(
+                db::get_role("n", role).await.unwrap().unwrap().status,
+                "active"
+            );
+        }
+        db::delete_role("n", role).await.unwrap();
+    }
+    assert_eq!(
+        count("SELECT COUNT(*) FROM operations WHERE kind = 'node.role_remove'").await,
+        0
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_remove_non_active_caddy_sibling_does_not_bypass_has_routes(app: Application) {
+    let state = state(&app).await;
+    db::insert_node("n", "10.0.0.41", &[], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("n", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    exec(
+        "INSERT INTO routes (domain, publication, node, status, created_at, updated_at)
+          VALUES ('site.test', 'public', 'n', 'active', 't', 't')",
+    )
+    .await;
+
+    for sibling in ["websocket", "ingress"] {
+        for status in ["failed", "pending", "removing"] {
+            db::set_role("n", sibling, status, Utc::now())
+                .await
+                .unwrap();
+            let refused = db::node_removal::role_refusal("n", "app-dev")
+                .await
+                .unwrap();
+            assert_eq!(
+                refused.map(|r| r.code),
+                Some("node.has_routes"),
+                "{sibling} ({status}) must not satisfy Caddy requirement"
+            );
+
+            let (http_status, body) = call(
+                &state,
+                Method::DELETE,
+                "/api/v1/nodes/n/roles/app-dev",
+                Some(json!({"force": true})),
+            )
+            .await;
+            assert_eq!(
+                http_status,
+                StatusCode::CONFLICT,
+                "{sibling} ({status}): {body}"
+            );
+            assert_eq!(body["error"]["code"], "node.has_routes");
+            assert_eq!(
+                db::get_role("n", "app-dev").await.unwrap().unwrap().status,
+                "active"
+            );
+        }
+        db::delete_role("n", sibling).await.unwrap();
+    }
+    assert_eq!(
+        count("SELECT COUNT(*) FROM operations WHERE kind = 'node.role_remove'").await,
+        0
+    );
+
+    // An active sibling Caddy role keeps Caddy on the node, so app-dev may be removed.
+    db::set_role("n", "websocket", "active", Utc::now())
+        .await
+        .unwrap();
+    let (http_status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n/roles/app-dev",
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(http_status, StatusCode::ACCEPTED, "{body}");
+    finished(&state, body["data"]["id"].as_str().unwrap()).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_add_and_remove_refuse_non_linux_operator_devices(app: Application) {
+    let state = state(&app).await;
+    db::insert_node("linux-box", "10.0.0.42", &[], Utc::now())
+        .await
+        .unwrap();
+
+    for platform in ["macos", "ipados"] {
+        let name = format!("dev-{platform}");
+        db::insert_node(&name, "10.0.0.43", &[], Utc::now())
+            .await
+            .unwrap();
+        db::node_settings::set_platform(&name, platform)
+            .await
+            .unwrap();
+
+        for role in ["websocket", "gateway", "app-dev"] {
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                &format!("/api/v1/nodes/{name}/roles"),
+                Some(json!({"role": role})),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{platform} add {role}: {res}"
+            );
+            assert_eq!(res["error"]["code"], "operation.kind_unavailable");
+        }
+        assert!(db::list_roles(&name).await.unwrap().is_empty());
+
+        // Even if a role row already exists on an operator device, role:remove refuses with
+        // operation.kind_unavailable instead of trying to contact a Linux agent.
+        db::set_role(&name, "database", "failed", Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/nodes/{name}/roles/database"),
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{platform} remove: {res}"
+        );
+        assert_eq!(res["error"]["code"], "operation.kind_unavailable");
+        db::delete_role(&name, "database").await.unwrap();
+    }
+
+    // Because refused role adds on macOS/iPadOS left no failed rows, a Linux node can still
+    // claim the singleton websocket role.
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes/linux-box/roles",
+        Some(json!({"role": "websocket"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+
+    // node:add only enrolls Linux nodes: passing a non-Linux platform with roles is refused
+    // before any node, role, or Operation is recorded.
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": "mac-add",
+            "host": "10.0.0.44",
+            "ssh_host_fingerprint": FP,
+            "platform": "macos",
+            "roles": ["websocket"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert!(db::get_node("mac-add").await.unwrap().is_none());
 }

@@ -126,6 +126,20 @@ pub(super) fn check_role_mutable(role: &str) -> ApiResult<()> {
     }
 }
 
+/// Refuses role work on non-Linux operator devices (`macos`, `ipados`), matching Orbit's
+/// `ManagedNodeEligibility::allows` (`422 operation.kind_unavailable`).
+pub(super) fn check_managed_node_eligible(node: &db::Node, message: &str) -> ApiResult<()> {
+    if node.platform == "linux" {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "operation.kind_unavailable",
+            message,
+        ))
+    }
+}
+
 /// Refuses a `node:role:add` for a singleton role already held by another node (in any status).
 /// Matches Orbit's `AssignRoleAction::preflight` wrapped by `NodeRolesController::store`
 /// (`NodeRoleValidationException`, HTTP 422 `validation.failed`).
@@ -555,6 +569,7 @@ async fn role_add(
     let n = find_node(&node).await?;
     let role = body.role;
     check_role_mutable(&role)?;
+    check_managed_node_eligible(&n, "Role work requires its exact managed Node worker.")?;
     check_role_add_singleton(&node, &role).await?;
     check_role_add_conflict(&role, &n.roles)?;
     if n.roles
@@ -567,13 +582,17 @@ async fn role_add(
         ));
     }
     let claim = claim_role_operation(&state, std::slice::from_ref(&node))?;
-    // Re-check under the node lock and transaction so concurrent role Operations or cross-node
-    // singleton claims cannot race past admission.
+    // Re-check under the node lock and transaction so concurrent role Operations, platform edits,
+    // or cross-node singleton claims cannot race past admission.
     let op = super::transaction(async || {
         ensure_no_running_role_operation(&node).await?;
+        let current_node = find_node(&node).await?;
+        check_managed_node_eligible(
+            &current_node,
+            "Role work requires its exact managed Node worker.",
+        )?;
         check_role_add_singleton(&node, &role).await?;
-        let current = db::list_roles(&node).await?;
-        check_role_add_state(&node, &role, &current)?;
+        check_role_add_state(&node, &role, &current_node.roles)?;
         db::set_role(&node, &role, "pending", Utc::now()).await?;
         Ok(operations::record(&node, kind::ROLE_ADD, json!({"role": role})).await?)
     })
@@ -587,20 +606,27 @@ async fn role_add(
     Ok(accepted(op))
 }
 
-/// The optional body of a role removal, as Orbit's `RemoveNodeRoleRequest` reads it: `purge_data` also deletes the
-/// data the role keeps (the database role's volume and password), and needs `force: true` as consent. Only those keys,
-/// each a JSON boolean.
-fn purge_data(body: &[u8]) -> Result<bool, ApiError> {
-    let [force, purge] = bool_flags(body, &["force", "purge_data"])?[..] else {
+/// The optional body of a role removal, as Orbit's `RemoveNodeRoleRequest` reads it: `force`
+/// consents to removing the role (required for every role removal), and `purge_data` also deletes
+/// the data the role keeps (the database role's volume and password) and needs `force: true`.
+/// Only those keys, each a JSON boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RoleRemoval {
+    force: bool,
+    purge_data: bool,
+}
+
+fn role_removal(body: &[u8]) -> Result<RoleRemoval, ApiError> {
+    let [force, purge_data] = bool_flags(body, &["force", "purge_data"])?[..] else {
         unreachable!("two keys give two flags");
     };
-    if purge && !force {
+    if purge_data && !force {
         return Err(ApiError::validation(
             "force",
             "The force field must be true when purge data is requested.",
         ));
     }
-    Ok(purge)
+    Ok(RoleRemoval { force, purge_data })
 }
 
 /// An optional JSON object body of boolean flags: each of `keys`, false when absent. Any other key is refused.
@@ -633,10 +659,24 @@ async fn role_remove(
     Path((node, role)): Path<(String, String)>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let purge = purge_data(&body)?;
-    find_node(&node).await?;
+    let RoleRemoval {
+        force,
+        purge_data: purge,
+    } = role_removal(&body)?;
+    let n = find_node(&node).await?;
     check_role(&role)?;
     check_role_mutable(&role)?;
+    if !force {
+        return Err(ApiError::validation_with_details(
+            "Use --force to remove this node role.",
+            json!({
+                "field": "force",
+                "reason": "destructive_consent_required",
+                "role": role,
+            }),
+        ));
+    }
+    check_managed_node_eligible(&n, "Role removal requires a managed Linux Node.")?;
     let current = db::get_role(&node, &role)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} has no role {role}")))?;
@@ -649,8 +689,12 @@ async fn role_remove(
     let claim = claim_role_operation(&state, std::slice::from_ref(&node))?;
     let (op, previous) = super::transaction(async || {
         ensure_no_running_role_operation(&node).await?;
-        let current = db::get_role(&node, &role)
-            .await?
+        let current_node = find_node(&node).await?;
+        check_managed_node_eligible(&current_node, "Role removal requires a managed Linux Node.")?;
+        let current = current_node
+            .roles
+            .into_iter()
+            .find(|r| r.role == role)
             .ok_or_else(|| ApiError::not_found(format!("node {node} has no role {role}")))?;
         if matches!(current.status.as_str(), "pending" | "removing") {
             return Err(claim_busy(&role, &current.status, true));
