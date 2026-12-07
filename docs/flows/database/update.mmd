@@ -8,21 +8,33 @@ sequenceDiagram
   participant G as Gateway<br/>orbit-gateway
   C->>G: database:update<br/>PATCH /api/v1/database-connections/{database}
   %%> Request:
-  %%> - JSON object with at least one of `driver`, `node`, `port`, `database`, `username`, `password`
-  Note over G: Authenticate and validate<br/>known fields · types · not busy
+  %%> - `PATCH /api/v1/database-connections/{database}` with a bearer token in `Authorization`
+  %%> Input:
+  %%> - JSON object with at least one of `driver`, `node`, `port`, `database`, `username`, or `password`
+  Note over G: Authenticate, validate and check guards<br/>fields · types · settled
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - only known fields, at least one, each of the right type (`422 validation_failed`)
-  %%> - database exists (`404 not_found`) and is not `pending`, `removing` or importing (`409 operation.target_busy`)
-  alt a field differs from the stored value
-    G--xC: 409 database.server_connection_managed
+  %%> - non-empty JSON object with only known fields of valid types (`422 validation_failed`)
+  %%> - database connection and its server exist (`404 not_found`)
+  %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`)
+  alt invalid request, missing, or busy
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
-    %%> - a managed connection keeps its identity and credentials; create a new connection and move its consumers instead
-  else every field matches
-    Note over G: Record succeeded Operation<br/>database.update · no run
-    %%> What it does:
-    %%> - records a finished `database.update` with the field names (never the password) and result `{"backend": "active"}`
-    G-->>C: 202 Accepted<br/>succeeded Operation
-    %%> Returns:
-    %%> - the Operation, already `succeeded`
+    %%> - records nothing and starts no Operation
+  else admitted
+    Note over G: Compare supplied fields<br/>against stored managed connection
+    %%> What it checks:
+    %%> - compares `driver`, `node` (server node name), `port` (server port), `database`, `username`, and `password` with the stored record
+    alt any field differs
+      G--xC: 409 database.server_connection_managed<br/>identity and credentials immutable
+      %%> Failure:
+      %%> - managed connections keep their identity and credentials; create a new connection and move its consumers instead
+    else every field matches
+      Note over G: Record succeeded Operation<br/>database.update · no node contact
+      %%> What it does:
+      %%> - inserts a `database.update` Operation already marked `succeeded`, recording `slug` and field names (never passwords) in `input` and `{"backend": "active"}` in `result`
+      G-->>C: 202 Accepted<br/>succeeded Operation
+      %%> Returns:
+      %%> - HTTP `202 Accepted` with the completed Operation; no node is contacted and no polling is needed
+    end
   end

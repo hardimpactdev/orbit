@@ -1,12 +1,12 @@
 ---
 title: "Databases"
-description: "How Orbit runs managed database servers on database nodes, creates databases and scoped users, and attaches them to Instances."
+description: "How Orbit runs managed database servers on database nodes, creates databases and scoped users, inspects and imports data, and attaches databases to Instances."
 ---
 
 Orbit manages your application databases on your own hardware without putting admin credentials into scripts, chat logs, or repositories. It splits database management into four parts: **database servers**, **databases**, **database users**, and **Instance attachments**.
 
 <Note>
-  **What is built vs. being built:** `database:server:create/list/show/update/destroy`, `database:create/list/show/update/destroy`, `database:user:create/list`, `database:tables`, `database:query`, `database:import` and `instance:database:add/remove` are built for PostgreSQL. Per-node sealed credentials in orders are being built.
+  **What is built vs. being built:** `database:server:create/list/show/update/destroy`, `database:create/list/show/update/destroy`, `database:user:create/list`, `database:tables`, `database:query`, `database:import`, and `instance:database:add/remove` are built for PostgreSQL. Per-node sealed credentials in orders are being built.
 </Note>
 
 ## Database servers
@@ -16,12 +16,15 @@ A **database server** is a managed PostgreSQL server running in an isolated cont
 - **Private by default.** Managed database servers never bind to public internet addresses. A server publishes on its node's private address and, when the node hosts Instances, on the Instance bridge's address. Every Instance container's network ACL rejects the node's server ports until the Instance attaches a database on that server; the attachment adds one `allow` rule for it.
 - **Gateway-held credentials.** Passwords are generated and stored encrypted in the Gateway and never appear in API responses, error messages, or Operation logs.
 - **One server, many databases.** A single database server on a `database` node hosts separate logical databases for multiple Projects and Instances.
+- **Safe removal.** [`database:server:destroy`](/api/database/server-destroy) refuses removal while any managed database still lives on the server (`409 database.server_in_use`), removes the container once unused, and leaves the data volume on the node.
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
 | [`database:server:create`](/api/database/server-create) | `database_server.create` | Register and verify a managed PostgreSQL server on a `database` node. |
 | [`database:server:list`](/api/database/server-list) | — | List registered database servers and their status. |
 | [`database:server:show`](/api/database/server-show) | — | Show one database server, its node, port, and hosted databases. |
+| [`database:server:update`](/api/database/server-update) | — | Require a password on a server's default user (refused for PostgreSQL servers, whose logins always require passwords). |
+| [`database:server:destroy`](/api/database/server-destroy) | `database_server.destroy` | Remove an unused database server container while keeping its data volume. |
 
 ## Databases
 
@@ -29,21 +32,33 @@ A **database** is an individual logical database hosted on a managed database se
 
 - Creating a database provisions the database and its owner credentials on the target server, revokes `PUBLIC`, and verifies login before marking the connection active.
 - Development Instances and production Instances get separate databases so experiments and automated test runs never touch live data.
+- Managed connections keep their identity and credentials; [`database:update`](/api/database/update) refuses changes (`409 database.server_connection_managed`) and settles matching checks with no node contact.
+- **Inspection and SQL:** [`database:tables`](/api/database/tables) lists tables (or tables with column definitions via `include=columns`) in a `READ ONLY` transaction, and [`database:query`](/api/database/query) runs one bounded read or—with `write` enabled—one write as the owner login. The Gateway never reads or stores submitted SQL; `orbit-agent` enforces every SQL rule on the server's node.
+- **Dump imports:** [`database:import`](/api/database/import) streams a plain or gzipped `pg_dump` body (up to 4 GiB) into an empty database in a single transaction as the owner login, without buffering the dump in Gateway memory or disk.
 - Destroying a database drops it from the server and deletes its record. Orbit refuses [`database:destroy`](/api/database/destroy) (`409 database.connection_attached`) while any Instance still attaches it.
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
 | [`database:create`](/api/database/create) | `database.create` | Create a logical database and scoped owner on a database server. |
 | [`database:list`](/api/database/list) | — | List managed databases across your fleet. |
-| [`database:show`](/api/database/show) | — | Inspect one database's server, host, port, and attachment count without exposing passwords. |
+| [`database:show`](/api/database/show) | — | Inspect one database's server, node, port, and users without exposing passwords. |
+| [`database:update`](/api/database/update) | `database.update` | Check fields against a managed database connection. |
 | [`database:destroy`](/api/database/destroy) | `database.destroy` | Drop a managed database once no Instance attaches it. |
+| [`database:tables`](/api/database/tables) | `database.read` | List a database's tables, or include each table's columns with `include=columns`. |
+| [`database:query`](/api/database/query) | `database.read` · `database.write` | Run one bounded read or write SQL statement as the database owner. |
+| [`database:import`](/api/database/import) | `database.import` | Stream a plain or gzipped PostgreSQL dump into an empty database. |
 
 ## Database users
 
-Beyond the default owner created with each database, you can create additional scoped logins with [`database:user:create`](/api/database/user-create) (`database_user.create` Operation).
+Beyond the default owner created with each database, you can create and list additional scoped logins:
 
-- Use extra users to grant read-only access for reporting, enable logical replication when supported, or isolate credentials between services sharing one database.
+- Use extra users to grant read-only access for reporting, enable logical replication when `wal_level=logical`, or isolate credentials between services sharing one database.
 - Orbit enforces least-privilege grants scoped strictly to that database, verifies login, and stores the password encrypted in the Gateway without returning it on later reads.
+
+| Endpoint | Operation kind | Purpose |
+| --- | --- | --- |
+| [`database:user:create`](/api/database/user-create) | `database_user.create` | Create or update a scoped login on a managed database. |
+| [`database:user:list`](/api/database/user-list) | — | List scoped users created for a database with their privileges and no passwords. |
 
 ## Attaching a database to an Instance
 

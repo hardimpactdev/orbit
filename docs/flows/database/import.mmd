@@ -14,29 +14,64 @@ sequenceDiagram
   participant PG as PostgreSQL<br/>database role
   C->>G: database:import<br/>POST /api/v1/database-connections/{database}/import
   %%> Request:
-  %%> - the request body is the dump: `pg_dump` plain format, as `.sql` or gzipped
-  Note over G: Authenticate and check guards<br/>active database · one import at a time
+  %%> - `POST /api/v1/database-connections/{database}/import` with a bearer token in `Authorization`
+  %%> Body:
+  %%> - raw PostgreSQL `pg_dump` plain-format dump (`.sql` or gzipped), 1 byte to 4 GiB, up to 1 hour upload timeout
+  Note over G: Authenticate, check guards and take hold<br/>active · one import at a time
   %%> Requirements:
-  %%> - database exists (`404 not_found`), is not changing (`409 operation.target_busy`) and is on an active server (`422 database.import_unsupported`)
-  %%> - no other import holds the database (`409 operation.target_busy`)
-  G->>O: Stream the body as {import}.sql[.gz]
-  %%> What it does:
-  %%> - sniffs gzip from the first bytes, counts the size and computes the SHA-256 while it streams; nothing is held whole or written to disk
-  %%> Failure:
-  %%> - empty or over 4 GiB (`413 database.import_too_large`), body cut short (`400 database.import_upload_failed`), store down (`503 database.import_store_unavailable`); the partial object is deleted
-  G-->>C: 202 Accepted<br/>database.import · import key · size · sha256
-  G->>A: Order database.import<br/>import · owner login · dump object
-  A->>PG: Check login, identity and emptiness
-  A-->>G: loading, or finished with a refusal
-  loop every 2 s until finished or lost
-    G->>A: Order database.import_read
-    A->>O: Stream the object through the splitter
-    A->>PG: Load in one transaction as the owner
-    A-->>G: running · finished · lost
+  %%> - valid bearer token (`401 unauthorized`); database, server, and node exist (`404 not_found`)
+  %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`)
+  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
+  %%> - database and server are `active` (`422 database.import_unsupported`); server has a private address (`409 database.server_inactive`)
+  alt refused before upload
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - stores nothing and starts no Operation
+  else admitted
+    G->>O: Stream body as {import}.sql[.gz]<br/>sniff gzip · count bytes · SHA-256
+    %%> What it does:
+    %%> - streams chunks straight into JetStream object store `<prefix>-database-dumps` without buffering whole in memory or writing to disk
+    alt upload or store fails
+      G->>O: Delete partial object
+      G--xC: Error reply<br/>400 · 413 · 503
+      %%> Failure:
+      %%> - truncated upload (`400 database.import_upload_failed`), empty or over 4 GiB (`413 database.import_too_large`), or store unavailable (`503 database.import_store_unavailable`); releases database hold
+    else dump stored
+      Note over G: Start Operation<br/>database.import · import key · size · sha256
+      G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+      %%> Returns:
+      %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
+      G->>A: Order database.import<br/>orbit.agent.{node}.orders
+      %%> What it does:
+      %%> - publishes a JetStream order with `import`, server private address, owner login, and `dump` metadata (`bucket`, `name`, `size`, `sha256`) (30 s timeout)
+      A->>PG: Verify login, identity and emptiness<br/>private address · owner role
+      %%> Checks:
+      %%> - proves unprivileged database ownership, zero tables outside system schemas (`database.not_empty`), and matching dump object size (`database.import_file_refused`)
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>loading · or finished refusal
+      loop every 2 s until finished or lost
+        G->>A: Order database.import_read<br/>orbit.agent.{node}.orders
+        A->>O: Stream dump through statement splitter<br/>gunzip · verify size and SHA-256
+        A->>PG: Load in one transaction<br/>3,600 s limit · recheck binding before commit
+        %%> Rules:
+        %%> - accepts `COPY ... FROM stdin` and `pg_dump` `\restrict`/`\unrestrict`; refuses other meta-commands and transaction control; rolls back and recounts on error
+        A-->>G: Receipt on orbit.agent.{node}.receipts<br/>running · finished · lost
+      end
+      G->>O: Delete dump object and release hold
+      alt outcome is ok
+        Note over G: Record result and finish<br/>succeeded · exit_code 0 · bytes_read · tables
+      else refused, SQL error, or lost
+        Note over G: Record failure<br/>code and database_state
+        %%> Failure codes:
+        %%> - `database.not_empty`, `database.import_login_failed`, `database.import_file_refused` (`database_state: unchanged`)
+        %%> - `database.import_failed` (`database_state`: `empty`, `partial`, or `unknown`) with error code and line only
+      end
+      loop every 2 s until terminal
+        C->>G: operation:show<br/>GET /api/v1/operations/{id}
+        %%> What it does:
+        %%> - polls `operation:show` after `poll_after_seconds` while `running`
+        G-->>C: 200 OK<br/>running · succeeded · failed
+        %%> Returns:
+        %%> - the Operation status and final `result` or `error`
+      end
+    end
   end
-  G->>O: Delete the object
-  Note over G: Operation outcome<br/>Orbit's DatabaseImport codes
-  %%> Result:
-  %%> - `ok`: succeeded with `{"exit_code": 0, "bytes_read", "tables"}`
-  %%> - `database.not_empty`, `database.import_login_failed`, `database.import_file_refused` (database_state unchanged)
-  %%> - `database.import_failed` (database_state empty, partial or unknown; a lost load is unknown)

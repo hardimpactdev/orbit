@@ -2,21 +2,23 @@
 title: "database:user:list"
 sidebarTitle: "database:user:list"
 openapi: "/openapi.json GET /api/v1/database-connections/{database_connection}/users"
-description: "List the users Orbit created for a database, with their privileges."
+description: "List the scoped users Orbit created for a database connection, with their privileges."
 ---
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: reads the Gateway's `database_users` rows for the database, by username, as Orbit's `ListDatabaseUsersAction`. No node is contacted.
-- **Response**: `{"data": [...]}`; each user has `username`, `database_connection`, `privileges` (`read_only` or `read_write`), `read_only`, `replication` and `created_at`. Passwords are never shown.
+- **Execution**: Looks up the database connection by `slug` (`404 not_found` if unknown) and reads its recorded `database_users` rows ordered by `username`. Makes no node contact and starts no Operation.
+- **Response**: Returns `{"data": [...]}`. Each user includes `username`, `database_connection`, `privileges` (`read_only` or `read_write`), `read_only`, `replication`, and `created_at`.
+- **Redaction**: Stored user passwords are never returned.
 
 ## Flow
 
 <div className="flow-at" data-chart="database/user-list"></div>
 
 <Accordion title="Changes from Orbit">
-- No `id` or `created_by`: users are keyed by database and username, and the Gateway authenticates a bearer token, not a node.
+- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
+- Omitted `id` and `created_by` (users are keyed by database and username, and requests authenticate with a bearer token rather than a calling node); added `database_connection` and `read_only` alongside `privileges`, `replication`, and `created_at`.
 </Accordion>
 
 ## Error codes
@@ -25,3 +27,4 @@ description: "List the users Orbit created for a database, with their privileges
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No database connection has this slug. |
+| `500` | `internal` | Internal database error. |

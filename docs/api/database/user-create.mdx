@@ -42,7 +42,7 @@ description: "Create or update a scoped user login on a managed PostgreSQL datab
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
-| `409` | `operation.target_busy` | The database is not `active`. |
+| `409` | `operation.target_busy` | The database is not `active`, or an import is running on it. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
 | `409` | `database.name_conflict` | This login belongs to another database or is this database's owner. |

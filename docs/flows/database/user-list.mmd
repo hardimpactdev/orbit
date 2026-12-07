@@ -4,12 +4,29 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
   C->>G: database:user:list<br/>GET /api/v1/database-connections/{database}/users
-  Note over G: Authenticate and read rows<br/>database_users by username
-  %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`); database exists (`404 not_found`)
-  G-->>C: 200 OK<br/>username · privileges · replication · created_at
-  %%> Returns:
-  %%> - the users Orbit created for the database; no password and no node contact
+  %%> Request:
+  %%> - `GET /api/v1/database-connections/{database}/users` with a bearer token in `Authorization`
+  Note over G: Authenticate and resolve database<br/>slug lookup
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - resolves the database connection by slug (`404 not_found`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404
+    %%> Failure:
+    %%> - returns `401` (`unauthorized`) or `404` (`not_found`)
+  else found
+    G->>D: Read database users<br/>database_users ordered by username
+    %%> What it does:
+    %%> - loads every recorded user for the database ordered by `username`; makes no node contact
+    D-->>G: User rows<br/>privileges · replication · no passwords
+    %%> Returns:
+    %%> - `username`, `database_connection`, `privileges` (`read_only` or `read_write`), `read_only`, `replication`, and `created_at`
+    G-->>C: 200 OK<br/>data array
+    %%> Returns:
+    %%> - HTTP `200 OK` with `{"data": [...]}`; passwords are never returned
+  end

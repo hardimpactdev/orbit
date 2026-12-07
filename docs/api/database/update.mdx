@@ -2,23 +2,32 @@
 title: "database:update"
 sidebarTitle: "database:update"
 openapi: "/openapi.json PATCH /api/v1/database-connections/{database_connection}"
-description: "Check fields of a managed database connection. A managed connection keeps its identity and credentials."
+description: "Check fields on a managed database connection. Managed connections keep their identity and credentials."
 ---
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Body**: a JSON object with at least one of `driver`, `node`, `port`, `database`, `username` and `password`. Any other field, an empty object or a value of the wrong type answers `422` (`validation_failed`).
-- **Guards**: the database exists and is not `pending`, `removing` or importing (`409` `operation.target_busy`).
-- **Execution**: every Omega database lives on a managed PostgreSQL server. As in Orbit (`ManagedSqlConnectionUpdateHook`), a field whose value differs from the stored one answers `409` `database.server_connection_managed`: create a new connection and move its consumers instead. When every field matches, the Gateway records a `database.update` Operation that has already succeeded, with the field names (never the password) in `input` and `{"backend": "active"}` as its result. No node is contacted.
+- **Request body**:
+  - A JSON object with at least one of: `driver` (`mysql`, `pgsql`, `sqlite`, or `redis`), `node` (string or `null`), `port` (integer `1` to `65535` or `null`), `database` (string or `null`), `username` (string or `null`), or `password` (string or `null`).
+  - An empty object, any unknown field, or a value of the wrong type returns `422` (`validation_failed`).
+- **Guards**:
+  - The database connection and its backing server must exist (`404 not_found`).
+  - The database must not be `pending`, `removing`, or importing (`409 operation.target_busy`).
+- **Execution**:
+  1. Compares each supplied field against the stored managed connection (`node` against the server's node name and `port` against the server's port).
+  2. Managed PostgreSQL connections keep their identity and credentials. If any supplied field differs from the stored value, Orbit refuses with `409` (`database.server_connection_managed`); create a new connection and move its consumers instead.
+  3. When every supplied field matches the stored record, Orbit records a `database.update` Operation that is already `succeeded`—with `slug` and `fields` (field names only, never the password) in `input` and `{"backend": "active"}` in `result`—and returns HTTP `202 Accepted`. No node is contacted.
+- **Redaction**: Submitted passwords are never written to Operation inputs or returned in responses.
 
 ## Flow
 
 <div className="flow-at" data-chart="database/update"></div>
 
 <Accordion title="Changes from Orbit">
-- `node` takes the server's node name instead of `node_id`. `host` and `path` are not accepted: Omega has no external or SQLite connections.
-- No Valkey index change, so no update ever runs on a node.
+- Replaced the CLI lane, `database.update_required` client check, `Idempotency-Key`, and WireGuard peer access checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- `node` takes the server's node name instead of a numeric node ID, and `host` and `path` are omitted because only managed PostgreSQL connections are supported (no external or SQLite connections).
+- Removed the Valkey database-index live check (Swamp / SSH lane); every matching update settles immediately in the Gateway with no node contact.
 </Accordion>
 
 ## Error codes
@@ -26,7 +35,8 @@ description: "Check fields of a managed database connection. A managed connectio
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No database connection has this slug. |
-| `409` | `database.server_connection_managed` | A field differs from the stored value. |
-| `409` | `operation.target_busy` | The database is `pending`, `removing` or importing. |
-| `422` | `validation_failed` | No field, an unknown field, or a value of the wrong type. |
+| `404` | `not_found` | No database connection has this slug, or its backing server is missing. |
+| `409` | `database.server_connection_managed` | One or more supplied fields differ from the managed connection's stored values. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing. |
+| `422` | `validation_failed` | The body is not a JSON object, supplies no fields, includes an unknown field, or has an invalid field value. |
+| `500` | `internal` | Internal database error. |

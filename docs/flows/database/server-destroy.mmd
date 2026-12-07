@@ -10,28 +10,53 @@ sequenceDiagram
   participant A as Server node<br/>orbit-agent
   C->>G: database:server:destroy<br/>DELETE /api/v1/database-servers/{server}
   %%> Request:
-  %%> - `DELETE` with a bearer token
+  %%> - `DELETE /api/v1/database-servers/{server}` with a bearer token in `Authorization`
   Note over G: Authenticate and check guards<br/>online node · unused · settled
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - server exists (`404 not_found`); its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
-  %%> - no database lives on the server (`409 database.server_in_use`)
-  %%> - the server is not `pending` or `removing` (`409 database.server_busy`)
+  %%> - server and node exist (`404 not_found`)
+  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
+  %%> - no managed databases remain on the server (`409 database.server_in_use`)
+  %%> - server is not `pending` or `removing` (`409 database.server_busy`)
   alt refused
     G--xC: Error reply<br/>401 · 404 · 409
+    %%> Failure:
+    %%> - keeps the server record and starts no Operation
   else admitted
-    Note over G: Mark removing and start Operation<br/>database_server.destroy
+    Note over G: Mark removing and start Operation<br/>database_server.destroy · save previous status
     %%> What it does:
-    %%> - in one transaction checks the guards and marks the server `removing`, keeping its previous status
+    %%> - rechecks guards and marks the server `removing` in one transaction, keeping its previous status for rollback on failure
+    %%> - starts a `database_server.destroy` Operation with `slug`, `node`, `driver`, and `previous` in `input`
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database_server.destroy<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends `{"driver": "pgsql"}`; the agent removes the server container; the data volume stays, as in Orbit
-    alt removed
-      A-->>G: Receipt<br/>container · removed · volume · backend absent
-      Note over G: Delete server record<br/>succeeded
-    else refused or timed out
-      A--xG: database.server_remove_failed · incomplete
-      Note over G: Restore previous status<br/>failed
+    %%> - publishes a JetStream order with `{"driver": "pgsql"}` on `orbit.agent.{node}.orders` (30 s timeout)
+    %%> - `orbit-agent` removes the PostgreSQL container (`docker rm --force`) if present, confirms it is absent, and keeps the data volume on disk
+    alt container absent confirmed
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · backend: absent
+      %%> Returns:
+      %%> - `container`, `removed`, `volume`, and `backend: "absent"`
+      Note over G: Delete server record and finish<br/>succeeded
+      %%> Result:
+      %%> - deletes the `database_servers` row and marks `database_server.destroy` as `succeeded`
+    else removal fails or times out
+      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+      %%> When:
+      %%> - container removal fails (`database.server_remove_failed`), container remains (`database.server_remove_incomplete`), or the 30 s order times out
+      Note over G: Restore previous status and fail<br/>record kept
+      %%> Result:
+      %%> - restores the server's previous status and marks `database_server.destroy` as `failed`
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
     end
   end

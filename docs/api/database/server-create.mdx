@@ -33,7 +33,7 @@ description: "Run the PostgreSQL database server on a database node, published o
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, added bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and an admission refusal branch (`401`, `404`, `409`, `422`).
-- Runs Orbit's pull, first start, login check and restart without the password as one `database_server.create` action. PostgreSQL only; no Valkey or MySQL.
+- Runs Orbit's pull, first start, login check, and recreation without the password as one `database_server.create` action. PostgreSQL only; no Valkey or MySQL.
 - The admin password travels in the order in plain text until Orbit's per-node sealing is ported; on the node it lives only in a tmpfs file during the first create.
 - Kept the `failed` server retry path and added `operation:show` polling.
 </Accordion>

@@ -2,21 +2,27 @@
 title: "database:server:update"
 sidebarTitle: "database:server:update"
 openapi: "/openapi.json PATCH /api/v1/database-servers/{database_server}"
-description: "Require a password for a server's default user. Only an adopted Valkey server has one to close."
+description: "Require a password for a database server's default user."
 ---
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Body**: exactly `{"require_password": true}`. A missing or false value answers `422` `database.require_password_required`; another field answers `422` `validation_failed`.
-- **Execution**: Orbit closes the passwordless `default` user of an adopted Valkey server. The database role runs PostgreSQL only, and every PostgreSQL login needs a password, so every server answers `422` `database.driver_unsupported`, as Orbit answers for a server that is not Valkey. No Operation starts.
+- **Request body**:
+  - `require_password`: required boolean, must be `true`. Missing or `false` returns `422` (`database.require_password_required`).
+  - Any other field returns `422` (`validation_failed`).
+- **Execution**:
+  1. Validates the JSON body before looking up the server.
+  2. Resolves the database server by `slug` (`404 not_found` if unknown).
+  3. Closing a passwordless default user applies only to Valkey (`redis`) servers. Because the `database` role runs PostgreSQL only—whose logins always require a password—every managed server returns `422` (`database.driver_unsupported`) and starts no Operation.
 
 ## Flow
 
 <div className="flow-at" data-chart="database/server-update"></div>
 
 <Accordion title="Changes from Orbit">
-- `database_server.close` is gone with Valkey. The endpoint keeps Orbit's request and refusals, so it works unchanged when a Valkey role comes.
+- Replaced the CLI lane and WireGuard peer access checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- Removed `Idempotency-Key` and the Valkey `database_server.close` executor flow because the `database` role currently runs PostgreSQL only; the endpoint preserves the request contract and `422` refusal codes (`database.require_password_required`, `database.driver_unsupported`).
 </Accordion>
 
 ## Error codes
@@ -26,5 +32,6 @@ description: "Require a password for a server's default user. Only an adopted Va
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No database server has this slug. |
 | `422` | `database.require_password_required` | `require_password` is missing or not `true`. |
-| `422` | `validation_failed` | The body holds another field. |
-| `422` | `database.driver_unsupported` | The server is not a Valkey server. |
+| `422` | `validation_failed` | The body is not a JSON object or contains an unknown field. |
+| `422` | `database.driver_unsupported` | The server driver does not support closing a passwordless default user. |
+| `500` | `internal` | Internal database error. |

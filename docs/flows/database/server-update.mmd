@@ -8,12 +8,21 @@ sequenceDiagram
   participant G as Gateway<br/>orbit-gateway
   C->>G: database:server:update<br/>PATCH /api/v1/database-servers/{server}
   %%> Request:
-  %%> - JSON `{"require_password": true}`
-  Note over G: Authenticate and validate<br/>require_password must be true
+  %%> - `PATCH /api/v1/database-servers/{server}` with a bearer token in `Authorization`
+  %%> Input:
+  %%> - JSON body `{"require_password": true}`
+  Note over G: Authenticate, validate and look up server<br/>require_password · slug
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - no other field (`422 validation_failed`); `require_password` is `true` (`422 database.require_password_required`)
+  %%> - body is a JSON object with no unknown fields (`422 validation_failed`)
+  %%> - `require_password` is `true` (`422 database.require_password_required`)
   %%> - server exists (`404 not_found`)
-  G--xC: 422 database.driver_unsupported
-  %%> Result:
-  %%> - only an adopted Valkey server can close its passwordless default user; the database role runs PostgreSQL, whose logins always need a password, so no Operation starts
+  alt invalid request or missing server
+    G--xC: Error reply<br/>401 · 404 · 422
+    %%> Failure:
+    %%> - returns `401` (`unauthorized`), `404` (`not_found`), `422` (`validation_failed`), or `422` (`database.require_password_required`)
+  else server found
+    G--xC: 422 database.driver_unsupported<br/>PostgreSQL server · no Operation
+    %%> Result:
+    %%> - only Valkey (`redis`) servers have a passwordless default user to close; the `database` role runs PostgreSQL only, so no Operation starts
+  end

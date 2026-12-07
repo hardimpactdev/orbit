@@ -10,7 +10,7 @@ description: "List registered database servers ordered by slug with cursor pagin
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads database server records from SQLite ordered by `slug` and counts hosted databases for each server. Makes no node contact and starts no Operation.
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
-- **Response**: Returns each server's `id`, `slug`, `driver`, `node`, `tag`, `port`, `status`, `databases_count`, `created_at`, and `updated_at`.
+- **Response**: Returns each server's `id`, `slug`, `driver`, `node`, `tag`, `port`, `status`, `address`, `bridge_address`, `databases_count`, `created_at`, and `updated_at`.
 
 ## Flow
 

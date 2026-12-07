@@ -2,28 +2,37 @@
 title: "database:server:destroy"
 sidebarTitle: "database:server:destroy"
 openapi: "/openapi.json DELETE /api/v1/database-servers/{database_server}"
-description: "Remove an unused database server's container. The data volume stays on the node."
+description: "Remove an unused database server and its container while keeping the data volume on the node."
 ---
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Guards**:
-  - The server's node holds an active `database` role (`409` `database.node_role_missing`) and is online (`409` `database.node_offline`).
-  - No database lives on the server (`409` `database.server_in_use`). Destroy them with [`database:destroy`](/api/database/destroy) first.
-  - The server is not `pending` or `removing` (`409` `database.server_busy`).
+  - The server must exist (`404 not_found`).
+  - The server's node must exist (`404 not_found`), hold an active `database` role (`409 database.node_role_missing`), and be online with a heartbeat within 15 seconds (`409 database.node_offline`).
+  - No managed databases may remain on the server (`409 database.server_in_use`). Destroy them with [`database:destroy`](/api/database/destroy) first.
+  - The server must not be `pending` or `removing` (`409 database.server_busy`).
 - **Execution**:
-  1. In one transaction, checks the guards and marks the server `removing`, keeping its previous status. Starts a `database_server.destroy` Operation and returns `202 Accepted`.
-  2. Sends `database_server.destroy` with `{"driver": "pgsql"}` to the node. The agent removes the server container and answers `{"container", "removed", "volume", "backend": "absent"}`. The data volume stays, as in Orbit.
-  3. On success, deletes the server record. On failure (`database.server_remove_failed`, `database.server_remove_incomplete`, or a timeout), restores the previous status.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `failed`.
+  1. Checks the guards and marks the server `removing` in one transaction, recording its previous status so it can be restored on failure. Starts a `database_server.destroy` Operation with `slug`, `node`, `driver`, and `previous` in `input` and returns HTTP `202 Accepted`.
+  2. Publishes a `database_server.destroy` order (`{"driver": "pgsql"}`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
+  3. On the node, `orbit-agent` removes the PostgreSQL container (`docker rm --force`) if present, confirms it is absent, and leaves the data volume on disk. It returns `{"container", "removed", "volume", "backend": "absent"}`.
+  4. On success, deletes the `database_servers` row and marks the Operation `succeeded`. On failure (`database.server_remove_failed`, `database.server_remove_incomplete`, or a timeout), restores the server's previous status and marks the Operation `failed`.
+- **Recovery**: If `orbit-gateway` stops while `database_server.destroy` is running, it resumes automatically when the Gateway starts again using the same deterministic order IDs.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+<Note>
+  NATS authentication and sealed credentials for agent orders are being built.
+</Note>
 
 ## Flow
 
 <div className="flow-at" data-chart="database/server-destroy"></div>
 
 <Accordion title="Changes from Orbit">
-- The removal runs as one `database_server.destroy` order over NATS JetStream instead of the executor intent and its Process fence. No `--force` confirmation: the API has no prompt.
+- Replaced the CLI lane, interactive `--force` confirmation (`database.confirmation_required`), `Idempotency-Key`, and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and explicit admission refusal codes (`401`, `404`, `409`).
+- Replaced Process-linked container identity inspection (`database.server_container_not_owned`) and executor availability fences (`database.executor_unavailable`) with a single `database_server.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- On removal failure, `orbit-gateway` restores the server's previous status instead of marking it `failed`.
 </Accordion>
 
 ## Error codes
@@ -31,8 +40,9 @@ description: "Remove an unused database server's container. The data volume stay
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No database server has this slug, or its node is gone. |
-| `409` | `database.server_in_use` | A database still lives on the server. |
+| `404` | `not_found` | No database server has this slug, or its node does not exist. |
+| `409` | `database.server_in_use` | One or more managed databases still live on the server. |
 | `409` | `database.server_busy` | The server is `pending` or `removing`. |
-| `409` | `database.node_role_missing` | The node has no active `database` role. |
-| `409` | `database.node_offline` | The node is offline. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
+| `500` | `internal` | Internal database error. |

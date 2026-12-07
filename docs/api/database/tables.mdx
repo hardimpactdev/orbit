@@ -2,24 +2,41 @@
 title: "database:tables"
 sidebarTitle: "database:tables"
 openapi: "/openapi.json GET /api/v1/database-connections/{database_connection}/tables"
-description: "List a database's tables, and with include=columns each table's columns."
+description: "List a database's tables, or include each table's column definitions."
 ---
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Query**: `include=columns` adds each table's columns. It replaces Orbit's `database:describe` and `database:schema`. Any other value answers `422`.
-- **Guards**: the database is not changing (`409` `operation.target_busy`) and is `active` (`409` `database.connection_inactive`); its node is online with an active `database` role.
-- **Execution**: starts a `database.read` Operation (`202`) whose input holds `mode` (`tables`, or `schema` with columns). The node's agent reads the catalog as the database's owner login in a `READ ONLY` transaction that it rolls back.
-- **Result**: `{"tables": ["..."]}`, or with columns `{"tables": [{"name", "columns": [{"name", "type", "nullable", "default", "primary"}]}]}`. Values are text or null, and the result is bounded as every `database.read` is (500 rows, 15,000 bytes of JSON).
+- **Query parameters**:
+  - `include`: optional. Pass `columns` to return each table together with its column definitions. Any other value or unknown query parameter returns `422` (`validation_failed`).
+- **Guards**:
+  - The database connection, its server, and its hosting node must exist (`404 not_found`).
+  - The database must not be `pending`, `removing`, or importing (`409 operation.target_busy`) and must be `active` (`409 database.connection_inactive`).
+  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds (`409 database.node_offline`).
+  - The database server must have a recorded private address (`409 database.server_inactive`).
+- **Execution**:
+  1. Starts a `database.read` Operation with `slug`, `database`, and `mode` (`tables`, or `schema` when `include=columns`) in `input` (never the password) and returns HTTP `202 Accepted`.
+  2. Publishes a `database.read` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) with the server's private address, owner login, and `mode`, and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
+  3. On the node, `orbit-agent` connects to PostgreSQL on the server's private address as the database's owner login and runs a fixed catalog query inside a `READ ONLY` transaction with a 25-second statement timeout, then rolls back.
+- **Result**:
+  - Without `include`: `{"tables": ["orders", "users"]}`.
+  - With `include=columns`: `{"tables": [{"name": "orders", "columns": [{"name", "type", "nullable", "default", "primary"}]}]}`.
+  - Results follow read limits (at most 500 rows, 64 KiB of values, and 15,000 bytes of JSON). The owner password is redacted from any result string.
+- **Recovery**: `database.read` Operations do not resume after a Gateway stop; run the read again if interrupted.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+<Note>
+  NATS authentication and sealed credentials for agent orders are being built.
+</Note>
 
 ## Flow
 
 <div className="flow-at" data-chart="database/tables"></div>
 
 <Accordion title="Changes from Orbit">
-- `database:describe` and `database:schema` are folded into `include=columns` (decided 2026-12-03).
-- The read runs as one `database.read` order over NATS JetStream.
+- Folded `database:describe` and `database:schema` into `include=columns` on `database:tables`.
+- Replaced the CLI lane, WireGuard peer access checks, container run inspection (`docker.container.read`), and external/SQLite paths with bearer token authentication (`401 unauthorized`) and a single `database.read` order over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 </Accordion>
 
 ## Error codes
@@ -27,10 +44,13 @@ description: "List a database's tables, and with include=columns each table's co
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No database connection has this slug. |
-| `409` | `operation.target_busy` | The database is `pending`, `removing` or importing. |
+| `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing. |
 | `409` | `database.connection_inactive` | The database is not `active`. |
-| `409` | `database.node_role_missing` · `database.node_offline` | The node cannot run the read. |
-| `422` | `validation_failed` | `include` is not `columns`. |
+| `409` | `database.server_inactive` | The database server has no recorded private address yet. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
+| `422` | `validation_failed` | `include` is not `columns` or an unknown query parameter was supplied. |
+| `500` | `internal` | Internal database error. |
 
-The Operation fails with the agent's code: `database.connect_failed`, `database.query_failed`.
+When the Operation itself fails, its `error` carries the agent's code: `database.connect_failed` or `database.query_failed`.

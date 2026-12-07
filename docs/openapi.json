@@ -3626,7 +3626,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Orbit closes an adopted Valkey server's passwordless default user. The database role runs PostgreSQL only, so every server answers `422 database.driver_unsupported`.",
+        "description": "Requires `{\"require_password\": true}`. Closing a passwordless default user applies only to Valkey servers; because the `database` role runs PostgreSQL only, every managed server returns `422 database.driver_unsupported`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseServerSlug"
@@ -4161,7 +4161,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "The users Orbit created for the database, by username. No password is returned.",
+        "description": "Returns the scoped users created for this database connection, ordered by username. Passwords are never returned.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -4203,10 +4203,21 @@
                             "type": "string",
                             "format": "date-time"
                           }
-                        }
+                        },
+                        "required": [
+                          "username",
+                          "database_connection",
+                          "privileges",
+                          "read_only",
+                          "replication",
+                          "created_at"
+                        ]
                       }
                     }
-                  }
+                  },
+                  "required": [
+                    "data"
+                  ]
                 }
               }
             }
@@ -6194,7 +6205,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database.read` Operation. With `include=columns` each table comes with its columns (replaces `database:describe` and `database:schema`).",
+        "description": "Starts a `database.read` Operation to list a database's tables. Pass `include=columns` to include each table's column definitions.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -6229,7 +6240,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`operation.target_busy`, `database.connection_inactive`, `database.node_role_missing` or `database.node_offline`.",
+            "description": "`operation.target_busy`, `database.connection_inactive`, `database.server_inactive`, `database.node_role_missing`, or `database.node_offline`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6251,7 +6262,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database.read` (or with `write` a `database.write`) Operation. The agent holds every SQL rule; the SQL is never stored.",
+        "description": "Starts a `database.read` (or with `write` enabled, `database.write`) Operation. The Gateway checks only JSON shape and never stores the SQL; `orbit-agent` enforces all SQL rules.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -6290,6 +6301,9 @@
                           "0",
                           "1"
                         ]
+                      },
+                      {
+                        "type": "null"
                       }
                     ],
                     "default": false
@@ -6301,7 +6315,7 @@
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the `database.read` Operation.` or `database.write",
+            "description": "Accepted. Returns the `database.read` or `database.write` Operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6317,7 +6331,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`operation.target_busy`, `database.connection_inactive`, `database.node_role_missing` or `database.node_offline`.",
+            "description": "`operation.target_busy`, `database.connection_inactive`, `database.server_inactive`, `database.node_role_missing`, or `database.node_offline`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6339,7 +6353,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "The body is a `pg_dump` plain-format dump, as SQL or gzipped (1 byte to 4 GiB). The Gateway streams it into the `<prefix>-database-dumps` object store with its SHA-256, starts a `database.import` Operation and deletes the object when the load ends.",
+        "description": "Streams a plain or gzipped PostgreSQL `pg_dump` body (1 byte to 4 GiB, up to 1 hour upload timeout) into the `<prefix>-database-dumps` JetStream object store with its SHA-256, starts a `database.import` Operation, and deletes the object when the load ends.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -6396,7 +6410,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`operation.target_busy`, `database.node_role_missing` or `database.node_offline`.",
+            "description": "`operation.target_busy`, `database.server_inactive`, `database.node_role_missing`, or `database.node_offline`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10209,6 +10223,8 @@
           "tag",
           "port",
           "status",
+          "address",
+          "bridge_address",
           "databases_count",
           "created_at",
           "updated_at"
@@ -10246,6 +10262,7 @@
             "enum": [
               "pending",
               "active",
+              "removing",
               "failed"
             ],
             "description": "Server lifecycle status."
@@ -10263,6 +10280,20 @@
             "type": "string",
             "format": "date-time",
             "description": "ISO 8601 UTC last update timestamp."
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Node private IPv4 address the server publishes on once active, or null."
+          },
+          "bridge_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Instance bridge address the server also publishes on when the node hosts the bridge, or null."
           }
         }
       },

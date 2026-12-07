@@ -12,16 +12,53 @@ sequenceDiagram
   participant PG as PostgreSQL<br/>database role
   C->>G: database:tables<br/>GET /api/v1/database-connections/{database}/tables
   %%> Request:
-  %%> - optional `include=columns` for each table's columns
-  Note over G: Authenticate and check guards<br/>active · settled · online node
+  %%> - `GET /api/v1/database-connections/{database}/tables` with a bearer token in `Authorization`
+  %%> Query:
+  %%> - optional `include=columns` to return each table's columns
+  Note over G: Authenticate, validate and check guards<br/>active · settled · online node
   %%> Requirements:
-  %%> - `include` is `columns` when given (`422 validation_failed`)
-  %%> - database exists (`404 not_found`), is not changing (`409 operation.target_busy`) and is `active` (`409 database.connection_inactive`)
-  %%> - its node holds an active `database` role and is online (`409`)
-  G-->>C: 202 Accepted<br/>database.read Operation
-  G->>A: Order database.read<br/>mode tables or schema
-  A->>PG: Read catalog as the owner login<br/>READ ONLY · rolled back
-  A-->>G: Receipt<br/>tables or tables with columns
-  %%> Returns:
-  %%> - `{"tables": [...]}`, or with `include=columns` `{"tables": [{"name", "columns": [{"name", "type", "nullable", "default", "primary"}]}]}`
-  Note over G: Operation result<br/>succeeded or failed with the agent's code
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - `include` is `columns` when supplied, with no unknown query parameters (`422 validation_failed`)
+  %%> - database, server, and node exist (`404 not_found`)
+  %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`) and is `active` (`409 database.connection_inactive`)
+  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has a recorded private address (`409 database.server_inactive`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - starts no Operation
+  else admitted
+    Note over G: Start Operation<br/>database.read · mode tables or schema
+    %%> What it does:
+    %%> - records `database.read` with `slug`, `database`, and `mode` (`tables` or `schema`) in `input` (never the password)
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
+    G->>A: Order database.read<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - publishes a JetStream order with the server's private address, owner login, and `mode` on `orbit.agent.{node}.orders` (30 s timeout)
+    A->>PG: Read catalog as owner login<br/>private address · READ ONLY · 25 s
+    %%> What it does:
+    %%> - connects to PostgreSQL on the server's private address as the database owner, runs the fixed catalog query in a `READ ONLY` transaction (25 s timeout), and rolls back
+    alt catalog read succeeds
+      PG-->>A: Table names or column definitions
+      %%> Limits:
+      %%> - capped at 500 rows, 64 KiB of values, and 15,000 bytes of JSON; owner password redacted
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · tables result
+      %%> Returns:
+      %%> - `{"tables": [...]}` or `{"tables": [{"name", "columns": [...]}]}`
+      Note over G: Record result and finish<br/>succeeded
+    else connect or query fails
+      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+      %%> When:
+      %%> - login fails (`database.connect_failed`), query or result size limit fails (`database.query_failed`), or the 30 s order times out
+      Note over G: Record failure<br/>failed
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
+  end
