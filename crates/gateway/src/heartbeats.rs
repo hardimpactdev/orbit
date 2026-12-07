@@ -2,12 +2,15 @@
 
 use chrono::Utc;
 use futures::StreamExt;
-use orbit_omega_proto::{Heartbeat, subject};
+use orbit_proto::{Heartbeat, subject};
 
 use crate::{AppState, db};
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
-    let mut sub = state.nats.subscribe(subject::heartbeat_all()).await?;
+    let mut sub = state
+        .nats
+        .subscribe(subject::heartbeat_all(&state.subject_prefix))
+        .await?;
     while let Some(msg) = sub.next().await {
         let hb: Heartbeat = match serde_json::from_slice(&msg.payload) {
             Ok(hb) => hb,
@@ -17,7 +20,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
             }
         };
         // The subject names the node; never trust a payload that claims another one.
-        if msg.subject.as_str() != subject::heartbeat(&hb.node) {
+        if msg.subject.as_str() != subject::heartbeat(&state.subject_prefix, &hb.node) {
             tracing::warn!(subject = %msg.subject, node = %hb.node, "heartbeat node does not match subject");
             continue;
         }

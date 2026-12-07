@@ -1,6 +1,6 @@
 //! `role.add` and `role.remove`: the node takes on or drops a role.
 
-use orbit_omega_proto::is_role;
+use orbit_proto::is_role;
 use serde_json::{Value, json};
 
 use super::Context;

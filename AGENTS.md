@@ -1,8 +1,8 @@
-# Orbit Omega
+# Orbit
 
 - Speed first. Work directly on machines and sync with `dev/`; do not wait on Git pushes, auto-deploys or CI. Proofs follow once things settle.
-- Name everything on a node `orbit-omega` (user, units, paths, Incus project, Caddy folder) and use NATS subjects under `omega.>`. Never touch the old Orbit's files, units or Instances.
-- The Gateway uses SQLite in WAL mode. Omega Instances use `<name>.omega`.
+- Code and docs use Orbit names. Omega prefixes or suffixes exist only as config values for nodes shared with the running Orbit (see "Running next to the current Orbit" in README.md). Never touch the running Orbit's files, units or Instances.
+- The Gateway uses SQLite in WAL mode.
 - There is no CLI. Callers use the HTTP API or MCP.
 
 ## Code and boundaries

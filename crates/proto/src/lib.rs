@@ -1,11 +1,17 @@
-//! Message types and NATS subjects shared by the Orbit Omega Gateway and agent.
+//! Message types and NATS subjects shared by the Orbit Gateway and agent.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Every Orbit Omega NATS subject starts with this prefix, so Omega never collides with the old Orbit.
-pub const SUBJECT_PREFIX: &str = "omega";
+/// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Gateway and every agent
+/// must use the same prefix.
+pub const DEFAULT_SUBJECT_PREFIX: &str = "orbit";
+
+/// Whether `token` can stand as one NATS subject token (a node name or the subject prefix).
+pub fn is_subject_token(token: &str) -> bool {
+    !token.is_empty() && !token.contains(['.', '*', '>', ' '])
+}
 
 /// How often the agent publishes a heartbeat.
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
@@ -33,25 +39,24 @@ pub mod action {
     pub const NODE_REMOVE: &str = "node.remove";
 }
 
-/// The systemd unit the agent runs as on a node.
-pub const AGENT_UNIT: &str = "orbit-omega-agent.service";
+/// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.
+pub const DEFAULT_AGENT_UNIT: &str = "orbit-agent.service";
 
+/// NATS subjects. Each takes the configured subject prefix.
 pub mod subject {
-    use super::SUBJECT_PREFIX;
-
-    /// `omega.agent.<node>.heartbeat`
-    pub fn heartbeat(node: &str) -> String {
-        format!("{SUBJECT_PREFIX}.agent.{node}.heartbeat")
+    /// `<prefix>.agent.<node>.heartbeat`
+    pub fn heartbeat(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.heartbeat")
     }
 
     /// Wildcard that matches every node's heartbeat.
-    pub fn heartbeat_all() -> String {
-        format!("{SUBJECT_PREFIX}.agent.*.heartbeat")
+    pub fn heartbeat_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.heartbeat")
     }
 
-    /// `omega.agent.<node>.action` (request/reply).
-    pub fn action(node: &str) -> String {
-        format!("{SUBJECT_PREFIX}.agent.{node}.action")
+    /// `<prefix>.agent.<node>.action` (request/reply).
+    pub fn action(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.action")
     }
 }
 
@@ -108,9 +113,23 @@ mod tests {
 
     #[test]
     fn subjects() {
-        assert_eq!(subject::heartbeat("local"), "omega.agent.local.heartbeat");
-        assert_eq!(subject::action("local"), "omega.agent.local.action");
-        assert_eq!(subject::heartbeat_all(), "omega.agent.*.heartbeat");
+        let p = DEFAULT_SUBJECT_PREFIX;
+        assert_eq!(
+            subject::heartbeat(p, "local"),
+            "orbit.agent.local.heartbeat"
+        );
+        assert_eq!(subject::action(p, "local"), "orbit.agent.local.action");
+        assert_eq!(subject::heartbeat_all(p), "orbit.agent.*.heartbeat");
+        assert_eq!(subject::action("next", "local"), "next.agent.local.action");
+    }
+
+    #[test]
+    fn subject_tokens() {
+        assert!(is_subject_token("orbit"));
+        assert!(is_subject_token("node-1"));
+        for bad in ["", "a.b", "a*", ">", "a b"] {
+            assert!(!is_subject_token(bad), "{bad:?}");
+        }
     }
 
     #[test]

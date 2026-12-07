@@ -1,18 +1,16 @@
-# Orbit Omega
+# Orbit
 
 A fresh start for Orbit: a Rust Gateway and a Rust node agent that talk over NATS. Core families (node, project, instance, process, route) come first; extensions come later.
 
 ```
 crates/gateway   HTTP API, MCP, SQLite (WAL), auth; runs on the gateway node's host
-crates/agent     orbit-omega-agent: observer/ and executor/ in one binary
-crates/proto     NATS subjects (omega.>) and shared message types
+crates/agent     orbit-agent: observer/ and executor/ in one binary
+crates/proto     NATS subjects (<prefix>.agent.<node>.*) and shared message types
 swamp/           node bootstrap over SSH; proofs later
 node/            files the agent installs on a node
 docs/            Mintlify docs site
 dev/             sync, build and restart scripts
 ```
-
-Orbit Omega runs next to the old Orbit on the same nodes. Every name it uses on a node carries `orbit-omega`, and Instances use the `.omega` domain suffix.
 
 The stage plan lives in the Orbit Omega panel (hardimpactdev/orbit-omega-panel).
 
@@ -23,17 +21,30 @@ Put a `nats-server` binary (any recent release) in the git-ignored `.local/` fol
 ```sh
 .local/nats-server -a 127.0.0.1 -p 4222 &
 cargo build
-OMEGA_TOKEN=devtoken OMEGA_DB=.local/omega.db OMEGA_LISTEN=127.0.0.1:8080 ./target/debug/orbit-omega-gateway &
+ORBIT_TOKEN=devtoken ORBIT_DB=.local/orbit.db ORBIT_LISTEN=127.0.0.1:8080 ./target/debug/orbit-gateway &
 ```
 
-Both binaries read `OMEGA_NATS_URL` (default `nats://127.0.0.1:4222`). The Gateway also reads `OMEGA_NODE_ADD_TIMEOUT_SECS` (default 600).
+Configuration comes from environment variables:
+
+| Variable | Read by | Default |
+| --- | --- | --- |
+| `ORBIT_NATS_URL` | Gateway, agent | `nats://127.0.0.1:4222` |
+| `ORBIT_SUBJECT_PREFIX` | Gateway, agent (must match) | `orbit` |
+| `ORBIT_TOKEN` | Gateway | required |
+| `ORBIT_DB` | Gateway | `orbit.db` |
+| `ORBIT_LISTEN` | Gateway | `127.0.0.1:8080` |
+| `ORBIT_NODE_ADD_TIMEOUT_SECS` | Gateway | `600` |
+| `ORBIT_NODE` | agent | required |
+| `ORBIT_AGENT_UNIT` | agent | `orbit-agent.service` |
+
+Agents publish heartbeats on `<prefix>.agent.<node>.heartbeat` and answer actions on `<prefix>.agent.<node>.action`.
 
 Add the node first. The Gateway ignores heartbeats from node names it does not know. Then start its agent:
 
 ```sh
 A='Authorization: Bearer devtoken'; J='Content-Type: application/json'; B=localhost:8080/api/v1
 curl -H "$A" -H "$J" -d '{"name":"local","host":"127.0.0.1","roles":["app-dev"]}' $B/nodes
-OMEGA_NODE=local ./target/debug/orbit-omega-agent &
+ORBIT_NODE=local ./target/debug/orbit-agent &
 ```
 
 Calls that start work answer 202 with an Operation. Poll it with `GET $B/operations/<id>` until `poll_after_seconds` is null. `node.add` succeeds on the node's first heartbeat (every 5 s). Then:
@@ -50,6 +61,16 @@ curl -H "$A" -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
 curl -X DELETE -H "$A" $B/nodes/local
 ```
 
-Roles are gateway, app-dev, app-prod, database and websocket. In slice 1, the agent only acknowledges `role.add` and `role.remove`. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables `orbit-omega-agent.service`, and outside systemd it keeps running.
+Roles are gateway, app-dev, app-prod, database and websocket. In slice 1, the agent only acknowledges `role.add` and `role.remove`. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables its unit (`ORBIT_AGENT_UNIT`), and outside systemd it keeps running.
 
 To add an agent action, write one function in `crates/agent/src/executor/` and add one arm to `executor::dispatch`. Role installs go in `crates/agent/src/executor/role.rs`.
+
+## Running next to the current Orbit
+
+On nodes shared with the running Orbit, this Orbit uses these config values so no name clashes:
+
+- Install prefix, user and unit names: `orbit-omega` (agent unit `orbit-omega-agent.service`, so `ORBIT_AGENT_UNIT=orbit-omega-agent.service`).
+- NATS subjects: `ORBIT_SUBJECT_PREFIX=omega` on the Gateway and every agent.
+- Instance domain suffix: `.omega`.
+
+When this Orbit replaces the current one, only these values change.

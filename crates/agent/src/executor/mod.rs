@@ -1,4 +1,4 @@
-//! Carries out actions the Gateway sends over `omega.agent.<node>.action`.
+//! Carries out actions the Gateway sends over `<prefix>.agent.<node>.action`.
 //!
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
@@ -9,12 +9,14 @@ mod role;
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use orbit_omega_proto::{ActionRequest, ActionResult, action, subject};
+use orbit_proto::{ActionRequest, ActionResult, action};
 use uuid::Uuid;
 
 /// What an action may need to know about the agent.
 pub struct Context {
     pub started_at: DateTime<Utc>,
+    /// The systemd unit the agent runs as (`ORBIT_AGENT_UNIT`).
+    pub agent_unit: String,
 }
 
 /// Runs one action by its kind.
@@ -32,14 +34,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     }
 }
 
-/// Answers action requests until the subscription ends.
-pub async fn run(
-    client: async_nats::Client,
-    node: String,
-    started_at: DateTime<Utc>,
-) -> anyhow::Result<()> {
-    let ctx = std::sync::Arc::new(Context { started_at });
-    let mut sub = client.subscribe(subject::action(&node)).await?;
+/// Answers action requests on `subject` until the subscription ends.
+pub async fn run(client: async_nats::Client, subject: String, ctx: Context) -> anyhow::Result<()> {
+    let ctx = std::sync::Arc::new(ctx);
+    let mut sub = client.subscribe(subject).await?;
     while let Some(msg) = sub.next().await {
         let Some(reply) = msg.reply.clone() else {
             tracing::warn!("action request without reply subject, ignored");
@@ -54,6 +52,7 @@ pub async fn run(
                     tracing::info!(id = %req.id, kind = %req.kind, "action");
                     kind = req.kind.clone();
                     // Actions may block (commands, files); keep them off the async workers.
+                    let ctx = ctx.clone();
                     tokio::task::spawn_blocking(move || dispatch(&ctx, &req))
                         .await
                         .unwrap_or_else(|err| {
@@ -75,7 +74,7 @@ pub async fn run(
             // Work that must happen after the Gateway has the answer.
             if kind == action::NODE_REMOVE && result.ok {
                 let _ = client.flush().await;
-                let _ = tokio::task::spawn_blocking(node_remove::stop_self).await;
+                let _ = tokio::task::spawn_blocking(move || node_remove::stop_self(&ctx)).await;
             }
         });
     }
@@ -87,6 +86,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn ctx() -> Context {
+        Context {
+            started_at: Utc::now(),
+            agent_unit: "next-agent.service".into(),
+        }
+    }
+
     fn req(kind: &str) -> ActionRequest {
         ActionRequest {
             id: Uuid::new_v4(),
@@ -97,9 +103,7 @@ mod tests {
 
     #[test]
     fn ping_succeeds() {
-        let ctx = Context {
-            started_at: Utc::now(),
-        };
+        let ctx = ctx();
         let r = req("ping");
         let res = dispatch(&ctx, &r);
         assert!(res.ok, "{res:?}");
@@ -123,9 +127,7 @@ mod tests {
 
     #[test]
     fn role_add_and_remove_acknowledge() {
-        let ctx = Context {
-            started_at: Utc::now(),
-        };
+        let ctx = ctx();
         let res = dispatch(&ctx, &req_with("role.add", json!({"role": "database"})));
         assert!(res.ok, "{res:?}");
         assert_eq!(res.output["role"], "database");
@@ -136,9 +138,7 @@ mod tests {
 
     #[test]
     fn role_add_rejects_unknown_or_missing_role() {
-        let ctx = Context {
-            started_at: Utc::now(),
-        };
+        let ctx = ctx();
         let res = dispatch(&ctx, &req_with("role.add", json!({"role": "vpn"})));
         assert_eq!(res.error.as_deref(), Some("unknown role: vpn"));
         let res = dispatch(&ctx, &req_with("role.remove", json!({})));
@@ -147,20 +147,16 @@ mod tests {
 
     #[test]
     fn node_remove_answers_with_systemd_state() {
-        let ctx = Context {
-            started_at: Utc::now(),
-        };
+        let ctx = ctx();
         let res = dispatch(&ctx, &req("node.remove"));
         assert!(res.ok, "{res:?}");
-        assert_eq!(res.output["unit"], "orbit-omega-agent.service");
+        assert_eq!(res.output["unit"], "next-agent.service");
         assert_eq!(res.output["systemd"], node_remove::under_systemd());
     }
 
     #[test]
     fn unknown_kind_fails() {
-        let ctx = Context {
-            started_at: Utc::now(),
-        };
+        let ctx = ctx();
         let r = req("nope");
         let res = dispatch(&ctx, &r);
         assert!(!res.ok);

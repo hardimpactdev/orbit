@@ -1,4 +1,4 @@
-//! The Orbit Omega Gateway: HTTP API, MCP, SQLite state and auth. Runs on the gateway node's host.
+//! The Orbit Gateway: HTTP API, MCP, SQLite state and auth. Runs on the gateway node's host.
 
 mod api;
 mod db;
@@ -11,6 +11,7 @@ use anyhow::Context;
 
 pub struct Config {
     pub nats_url: String,
+    pub subject_prefix: String,
     pub db_path: String,
     pub listen: String,
     pub token: String,
@@ -21,17 +22,26 @@ impl Config {
     fn from_env() -> anyhow::Result<Self> {
         let var =
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-        let token = std::env::var("OMEGA_TOKEN").context("OMEGA_TOKEN is required")?;
-        anyhow::ensure!(!token.is_empty(), "OMEGA_TOKEN must not be empty");
+        let token = std::env::var("ORBIT_TOKEN").context("ORBIT_TOKEN is required")?;
+        anyhow::ensure!(!token.is_empty(), "ORBIT_TOKEN must not be empty");
         Ok(Self {
-            nats_url: var("OMEGA_NATS_URL", "nats://127.0.0.1:4222"),
-            db_path: var("OMEGA_DB", "orbit-omega.db"),
-            listen: var("OMEGA_LISTEN", "127.0.0.1:8080"),
+            nats_url: var("ORBIT_NATS_URL", "nats://127.0.0.1:4222"),
+            subject_prefix: var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX),
+            db_path: var("ORBIT_DB", "orbit.db"),
+            listen: var("ORBIT_LISTEN", "127.0.0.1:8080"),
             token,
-            node_add_timeout_secs: var("OMEGA_NODE_ADD_TIMEOUT_SECS", "600")
+            node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
-                .context("OMEGA_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
+                .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
         })
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            orbit_proto::is_subject_token(&self.subject_prefix),
+            "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
+        );
+        Ok(())
     }
 }
 
@@ -40,6 +50,8 @@ impl Config {
 pub struct AppState {
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub nats: async_nats::Client,
+    /// The NATS subject prefix shared with every agent.
+    pub subject_prefix: Arc<str>,
     pub token: Arc<str>,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// How long node.add waits for the node's first heartbeat.
@@ -55,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env()?;
+    config.validate()?;
     let conn =
         db::open(&config.db_path).with_context(|| format!("open database {}", config.db_path))?;
     let nats = async_nats::connect(&config.nats_url)
@@ -63,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         nats,
+        subject_prefix: config.subject_prefix.as_str().into(),
         token: config.token.into(),
         started_at: chrono::Utc::now(),
         node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
@@ -74,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .with_context(|| format!("listen on {}", config.listen))?;
-    tracing::info!(listen = %config.listen, db = %config.db_path, nats = %config.nats_url, "orbit-omega-gateway started");
+    tracing::info!(listen = %config.listen, db = %config.db_path, nats = %config.nats_url, subjects = %config.subject_prefix, "orbit-gateway started");
 
     tokio::select! {
         res = axum::serve(listener, api::router(state)).with_graceful_shutdown(async {

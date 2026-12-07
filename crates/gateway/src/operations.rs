@@ -4,7 +4,7 @@
 use std::{future::Future, time::Duration};
 
 use chrono::{DateTime, Utc};
-use orbit_omega_proto::{ActionRequest, ActionResult, ONLINE_WINDOW_SECS, action, subject};
+use orbit_proto::{ActionRequest, ActionResult, ONLINE_WINDOW_SECS, action, subject};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -215,7 +215,7 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
     let msg = state
         .nats
         .send_request(
-            subject::action(node),
+            subject::action(&state.subject_prefix, node),
             async_nats::Request::new()
                 .payload(payload.into())
                 .timeout(Some(ACTION_TIMEOUT)),

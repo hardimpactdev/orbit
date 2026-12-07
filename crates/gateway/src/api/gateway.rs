@@ -2,7 +2,7 @@
 
 use axum::{Router, extract::State, routing::get};
 use chrono::{TimeDelta, Utc};
-use orbit_omega_proto::ONLINE_WINDOW_SECS;
+use orbit_proto::ONLINE_WINDOW_SECS;
 use serde_json::json;
 
 use super::{ApiResult, data};

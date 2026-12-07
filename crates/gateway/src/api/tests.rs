@@ -24,6 +24,7 @@ async fn state() -> AppState {
     AppState {
         db: Arc::new(Mutex::new(db::open(":memory:").unwrap())),
         nats,
+        subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
         token: "t".into(),
         started_at: Utc::now(),
         node_add_timeout: TimeDelta::seconds(600),

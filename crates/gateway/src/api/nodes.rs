@@ -7,7 +7,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use chrono::Utc;
-use orbit_omega_proto::{ROLES, action, is_role};
+use orbit_proto::{ROLES, action, is_role};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

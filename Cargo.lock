@@ -900,7 +900,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
-name = "orbit-omega-agent"
+name = "orbit-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -908,7 +908,7 @@ dependencies = [
  "chrono",
  "futures",
  "libc",
- "orbit-omega-proto",
+ "orbit-proto",
  "serde_json",
  "tokio",
  "tracing",
@@ -917,7 +917,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "orbit-omega-gateway"
+name = "orbit-gateway"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -925,7 +925,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures",
- "orbit-omega-proto",
+ "orbit-proto",
  "rusqlite",
  "serde",
  "serde_json",
@@ -937,7 +937,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "orbit-omega-proto"
+name = "orbit-proto"
 version = "0.1.0"
 dependencies = [
  "chrono",
