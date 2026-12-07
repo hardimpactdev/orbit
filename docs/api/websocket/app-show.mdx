@@ -5,15 +5,15 @@ openapi: "/openapi.json GET /api/v1/websocket-apps/{websocket_app}"
 description: "Show one WebSocket app by name and the Instances that attach it."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads one WebSocket app from SQLite by `name`, including its `app_id`, public `key`, and attached `instance_ids`. Makes no node contact and starts no Operation.
+- **Execution**: Reads one WebSocket app from SQLite by `name`, including `id`, `app_id`, public `key`, `credential_generation`, `created_at`, and attached `instance_ids`. Makes no node contact and starts no Operation.
 - **Redaction**: The app's private `secret` is never returned.
+
+## Flow
+
+<div className="flow-at" data-chart="websocket/app-show"></div>
 
 ## Error codes
 

@@ -1,55 +1,66 @@
 sequenceDiagram
+  %% command: websocket:app:destroy
   %% kind: websocket.app_destroy
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as WebSocket node<br/>Reverb
-  Caller->>Gateway: DELETE /api/v1/websocket-apps/{app}
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane A icon=server pill=executes tone=green
+  %% lane R icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant R as Reverb<br/>websocket role
+  C->>G: websocket:app:destroy<br/>DELETE /api/v1/websocket-apps/{app}
   %%> Request:
-  %%> - checks bearer authentication and confirms the app exists (`404 not_found`)
-  %%> Guards:
-  %%> - refuses the reserved `gateway` app (`409 websocket.app_reserved`), refuses apps still attached to an Instance (`409 websocket.app_in_use`), and checks an active websocket runtime is available (`409 websocket.runtime_unavailable`)
-  Note over Gateway: Record Operation<br/>websocket.app_destroy · status: running
+  %%> - `DELETE /api/v1/websocket-apps/{app}` with a bearer token in `Authorization`
+  Note over G: Authenticate and check guards<br/>reserved · attachments · runtimes
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - the app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
+  %%> - no Instance attaches the app (`409 websocket.app_in_use`); detach with `instance:websocket:remove` first
+  %%> - at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`)
+  Note over G: Delete app and start Operation<br/>websocket.app_destroy · revision + 1
   %%> What it does:
-  %%> - records a `websocket.app_destroy` Operation as `running` in SQLite
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> - deletes the app row and increments `websocket_registry.revision` in one SQLite transaction
+  %%> - starts a `websocket.app_destroy` Operation as `running` with `name`, `app_id`, and `revision` in `input`
+  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
   %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Publish app removal<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - dispatches the updated app list without the removed app over NATS to `orbit-agent` on `websocket` nodes
-  NATS->>Agent: Deliver app removal
-  %%> What it does:
-  %%> - delivers the removal update to `orbit-agent` on each `websocket` node
-  Agent->>Node: Remove app from Reverb<br/>close only its connections
-  %%> What it does:
-  %%> - updates Reverb so only the removed app's connections are closed while other apps keep running
-  Node-->>Agent: App removed
-  %%> Returns:
-  %%> - confirms the app was removed from Reverb
-  alt removal succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Delete app and finish<br/>status: succeeded
-    %%> Result:
-    %%> - removes the WebSocket app from SQLite and marks `websocket.app_destroy` as `succeeded`
-  else removal fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `websocket.app_destroy` as `failed` with the error message
+  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+  %%> Next:
+  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+  loop every online websocket node
+    G->>A: websocket.registry_apply<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - reads the updated registry snapshot (without the removed app) from SQLite and sends it over NATS with a 30 s timeout
+    %%> - includes `check` credentials with `present: false` so the agent verifies Reverb dropped the app
+    A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
+    %%> What it does:
+    %%> - atomically writes the snapshot file served to Reverb and sends `{epoch, revision}` with the notification token
+    %%> - Reverb closes only the removed app's connections while other apps keep running
+    A->>R: Verify app dropped<br/>GET /apps/{app_id}/channels
+    %%> What it does:
+    %%> - polls Reverb every 500 ms (up to 25 s) with a signed Pusher API request until Reverb stops answering HTTP `200`
+    R-->>A: Non-200 · app dropped
+    %%> Returns:
+    %%> - confirms Reverb no longer serves the removed app
+    A-->>G: ActionResult reply<br/>revision · served: false
+    %%> Returns:
+    %%> - returns `revision`, `app_id`, `served: false`, and the HTTP status, or an error if Reverb still served the app after 25 s
   end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  alt every node applied revision
+    Note over G: Finish Operation<br/>status: succeeded
+    %%> Result:
+    %%> - marks `websocket.app_destroy` as `succeeded` with `revision` and per-node results
+  else a node fails or times out
+    Note over G: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `websocket.app_destroy` as `failed` with the failing node and error message
+  end
+  loop every 2 s until terminal
+    C->>G: operation:show<br/>GET /api/v1/operations/{id}
     %%> What it does:
     %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    G-->>C: 200 OK<br/>running · succeeded · failed
+    %%> Returns:
+    %%> - the Operation status and final `result` or `error`
   end

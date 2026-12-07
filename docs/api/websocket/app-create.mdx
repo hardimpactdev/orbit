@@ -5,20 +5,18 @@ openapi: "/openapi.json POST /api/v1/websocket-apps"
 description: "Create a WebSocket app, generate its credentials, and publish it to websocket nodes."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**:
-  - `name`: required unique app name (1 to 63 lowercase letters, digits, or inner hyphens, matching `^[a-z0-9]+(?:-[a-z0-9]+)*$`). `gateway` is reserved.
+  - `name`: required unique app name (1 to 63 lowercase letters or digits joined by single hyphens). `gateway` is reserved. Unknown fields are rejected.
 - **Execution**:
-  1. Validates `name` and checks that an active websocket runtime is available.
-  2. Generates the app's `app_id`, public `key`, and private `secret`, stores the encrypted secret in the Gateway, starts a `websocket.app_create` Operation, and returns HTTP `202 Accepted`.
-  3. Publishes the updated app list to `websocket` nodes so Reverb serves the new app without dropping existing apps' connections. Secrets are never returned by any endpoint.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+  1. Validates `name` and checks that at least one online node (heartbeat within 15 seconds) has an active `websocket` role.
+  2. Generates `app_id` (20 characters), public `key` (20 characters), and private `secret` (40 characters), checks that the registry holds fewer than 10,000 apps, stores the app, and increments `websocket_registry.revision` in one SQLite transaction.
+  3. Starts a `websocket.app_create` Operation with `name`, `app_id`, and `revision` in `input` (never `secret`) and returns HTTP `202 Accepted`.
+  4. Sends `websocket.registry_apply` over NATS (`orbit.agent.<node>.action`, 30-second timeout) with the full registry snapshot to every online `websocket` node. Each node's `orbit-agent` atomically publishes the snapshot for Reverb, hints Reverb at `/internal/orbit/registry-changed` so existing apps' connections stay open, and verifies over Pusher's HTTP API (up to 25 seconds) that Reverb serves the new app.
+- **Redaction**: App secrets are never returned by any endpoint or written to Operation inputs.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -29,7 +27,7 @@ description: "Create a WebSocket app, generate its credentials, and publish it t
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `409` | `websocket.app_limit` | The Gateway already holds the maximum number of WebSocket apps. |
-| `409` | `websocket.runtime_unavailable` | No active websocket runtime is available to apply the change. |
-| `422` | `validation_failed` | `name` is missing, invalid, reserved (`gateway`), or already taken. |
-| `500` | `internal` | Internal database error. |
+| `409` | `websocket.app_limit` | The Gateway already holds 10,000 WebSocket apps. |
+| `409` | `websocket.runtime_unavailable` | No online node has an active `websocket` role. |
+| `422` | `validation_failed` | `name` is missing, invalid, reserved (`gateway`), or already taken, or the body has unknown fields. |
+| `500` | `internal` | Internal database or credential generation error. |

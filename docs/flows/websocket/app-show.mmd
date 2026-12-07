@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% command: websocket:app:show
+  %% kind: websocket.app_show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: websocket:app:show<br/>GET /api/v1/websocket-apps/{app}
+  %%> Request:
+  %%> - `GET /api/v1/websocket-apps/{app}` with a bearer token in `Authorization`
+  Note over G: Check bearer token
+  %%> Authentication:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  G->>D: Look up app by name<br/>websocket_apps
+  %%> What it does:
+  %%> - queries `websocket_apps` by unique `name`; makes no node contact and starts no Operation
+  alt app found
+    D-->>G: App row and Instance IDs<br/>secret omitted
+    %%> Returns:
+    %%> - `id`, `name`, `app_id`, `key`, `credential_generation`, `created_at`, and `instance_ids`
+    G-->>C: 200 OK<br/>data
+    %%> Returns:
+    %%> - HTTP `200 OK` with the WebSocket app metadata; the private `secret` is never returned
+  else app not found
+    D-->>G: Not found
+    %%> Result:
+    %%> - no WebSocket app has this name
+    G--xC: 404 not_found
+    %%> Result:
+    %%> - HTTP `404 Not Found` (`not_found`)
+  end

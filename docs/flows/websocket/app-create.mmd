@@ -1,55 +1,69 @@
 sequenceDiagram
+  %% command: websocket:app:create
   %% kind: websocket.app_create
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as WebSocket node<br/>Reverb
-  Caller->>Gateway: POST /api/v1/websocket-apps<br/>name
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane A icon=server pill=executes tone=green
+  %% lane R icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant R as Reverb<br/>websocket role
+  C->>G: websocket:app:create<br/>POST /api/v1/websocket-apps
   %%> Request:
-  %%> - checks bearer authentication and validates unique `name` (1–63 lowercase letters, digits, or inner hyphens; `gateway` is reserved, `422`)
-  %%> Guards:
-  %%> - checks the app limit is not reached (`409 websocket.app_limit`) and an active websocket runtime is available (`409 websocket.runtime_unavailable`)
-  Note over Gateway: Generate credentials and start<br/>websocket.app_create · status: running
+  %%> - `POST /api/v1/websocket-apps` with a bearer token in `Authorization` and JSON body `{"name": "..."}`
+  %%> Input:
+  %%> - `name`: 1 to 63 lowercase letters or digits joined by single hyphens; `gateway` is reserved
+  Note over G: Authenticate and check runtimes<br/>validate name · online websocket nodes
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid, non-reserved `name` (`422 validation_failed`); unknown body fields are refused
+  %%> - at least one online node (heartbeat within 15 s) holds an active `websocket` role; otherwise `409 websocket.runtime_unavailable` and nothing is stored
+  Note over G: Issue credentials and start Operation<br/>websocket.app_create · revision + 1
   %%> What it does:
-  %%> - generates `app_id`, public `key`, and private `secret`, stores the encrypted secret in SQLite (never returned by any endpoint), and starts a `websocket.app_create` Operation
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> - generates `app_id` (20 chars), public `key` (20 chars), and private `secret` (40 chars)
+  %%> - checks `name` is free (`422 validation_failed`) and the registry holds fewer than 10,000 apps (`409 websocket.app_limit`)
+  %%> - inserts the app (`credential_generation: 1`) and increments `websocket_registry.revision` in one SQLite transaction
+  %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, and `revision` in `input` (never `secret`)
+  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
   %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Publish app list update<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - dispatches the updated WebSocket app list over NATS to `orbit-agent` on `websocket` nodes
-  NATS->>Agent: Deliver app list update
-  %%> What it does:
-  %%> - delivers the update action to `orbit-agent` on each `websocket` node
-  Agent->>Node: Apply updated app list<br/>keep existing connections
-  %%> What it does:
-  %%> - updates Reverb to serve the new app without dropping existing apps' connections
-  Node-->>Agent: App list active
-  %%> Returns:
-  %%> - confirms Reverb serves the updated app list
-  alt update succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Finish Operation<br/>status: succeeded
-    %%> Result:
-    %%> - marks `websocket.app_create` as `succeeded`
-  else update fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `websocket.app_create` as `failed` with the error message
+  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+  %%> Next:
+  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+  loop every online websocket node
+    G->>A: websocket.registry_apply<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and sends it over NATS with a 30 s timeout
+    %%> - includes `check` credentials with `present: true` so the agent verifies Reverb serves the new app
+    A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
+    %%> What it does:
+    %%> - atomically writes the snapshot file served to Reverb and sends `{epoch, revision}` with the notification token
+    %%> - Reverb loads the new revision without dropping existing apps' connections
+    A->>R: Verify app over Pusher API<br/>GET /apps/{app_id}/channels
+    %%> What it does:
+    %%> - polls Reverb every 500 ms (up to 25 s) with an HMAC-SHA256 signed request until Reverb answers HTTP `200`
+    R-->>A: 200 OK · app served
+    %%> Returns:
+    %%> - confirms Reverb accepts signed requests for the new app
+    A-->>G: ActionResult reply<br/>revision · served: true
+    %%> Returns:
+    %%> - returns `revision`, `app_id`, `served: true`, and `status: 200`, or an error if Reverb did not serve the app within 25 s
   end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  alt every node applied revision
+    Note over G: Finish Operation<br/>status: succeeded
+    %%> Result:
+    %%> - marks `websocket.app_create` as `succeeded` with `revision` and per-node results
+  else a node fails or times out
+    Note over G: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `websocket.app_create` as `failed` with the failing node and error message
+  end
+  loop every 2 s until terminal
+    C->>G: operation:show<br/>GET /api/v1/operations/{id}
     %%> What it does:
     %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    G-->>C: 200 OK<br/>running · succeeded · failed
+    %%> Returns:
+    %%> - the Operation status and final `result` or `error`
   end

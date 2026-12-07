@@ -2,22 +2,24 @@
 title: "websocket:app:list"
 sidebarTitle: "websocket:app:list"
 openapi: "/openapi.json GET /api/v1/websocket-apps"
-description: "List WebSocket apps ordered by name with their public metadata and attached Instances."
+description: "List WebSocket apps ordered by name with cursor pagination."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads WebSocket app records from SQLite ordered by `name`, including each app's attached `instance_ids`. Makes no node contact and starts no Operation.
-- **Redaction**: Returns `id`, `name`, `app_id`, `key`, and `instance_ids`. App secrets are never returned.
+- **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
+- **Redaction**: Returns `id`, `name`, `app_id`, `key`, `credential_generation`, `created_at`, and `instance_ids`. App secrets are never returned.
+
+## Flow
+
+<div className="flow-at" data-chart="websocket/app-list"></div>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
+| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
 | `500` | `internal` | Internal database error. |
