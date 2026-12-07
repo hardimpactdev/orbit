@@ -158,6 +158,45 @@ Without the token, `/api/v1/gateway/status` answers 401.
 `app-dev` and `app-prod` are not bootstrapped and have no agent. The reworked Swamp `node-bootstrap` runs against them next
 (as root by key, then as `orbit`).
 
+## Work Instances
+
+Status on 2026-12-07: **blocked**. No work Instance exists yet.
+
+### How one is created
+
+A work Instance is a ZFS clone of the default's `seed-<commit>` snapshot (4401), made by Orbit:
+
+1. The default needs a current seed. Orbit retakes it at each passed deployment of the default
+   (`instance-deploy 4401`, or `gateway:refresh-nested-fleets` after a release). The new seed is taken as `next-<commit>` beside the
+   old one and renamed only when it is whole, so a failed retake keeps the old seed (release ec57b7b2aa10).
+2. Orbit MCP `instance-create` with `project_id: 97`, `node_id: 9`, `name: <name>`. Follow the Operation with `operation-show`; its
+   completion (`completion_operation_id`, `instance.complete`) makes the clone `active`.
+3. Check `conn-environment-list` for an entry with the new `instance_id`.
+
+### Why it is blocked
+
+- `gateway:instance-idmap-size 4401 2000000` cleared 4401's `seed_commit`, so `instance-create` answers 409
+  `instance.default_missing`. The old snapshot `seed-17c0b4d...` (10:12 UTC, before the inner fleet) still exists on the container and
+  on `inner-4401`, but Orbit no longer offers it.
+- The only Orbit path that retakes the seed is a deployment. Project 97 has `nested_fleet=true`, so a deployment of 4401 carries the
+  `fleet` intent (`NestedFleetIntent::forDeployment`) and runs Orbit's own nested-fleet steps. They expect Orbit's fleet:
+  containers `nested-gateway`, `nested-app-dev`, `nested-app-prod`, the WireGuard hub, the Swamp Club key and an Orbit (PHP) Gateway
+  to converge. Omega's hand-built fleet uses the same network (`oe-nested`) and addresses but other names and its own Rust Gateway.
+  - `fleet_start` in "Prepare the container" would fail on `incus start nested-gateway` (not found), before any seed.
+  - If it got further, a failed `fleet_refresh` runs "Restore the old seed": `incus snapshot restore` of the container and of
+    `inner-4401` to the newest `seed-*`, which is the 10:12 one. That would remove the inner fleet, `/srv/omega-runtime` and the
+    fleet key.
+- A clone of a nested-fleet default also runs `fleet_check` and `fleet_resume` (`instance.fleet`) for Orbit's fleet, so a clone would
+  fail its fleet start the same way even with a seed.
+
+No retake was started. Nothing on Beast or in the Gateway was changed.
+
+### What unblocks it
+
+An Orbit change, decided by Nick: a nested-fleet Project whose inner fleet the Project owns, so Orbit keeps nested Incus and the
+inner volume (deploy, seed, clone) but runs none of its own fleet steps (`InstancePlacement::keepsFleet` false for such a Project).
+Then `instance-deploy 4401` retakes the seed, and `instance-create` clones it with Omega's fleet in `inner-4401`.
+
 ## Project
 
 - Orbit Project **97**, slug `orbit-omega`, name "Orbit Omega", code `AAN`.
