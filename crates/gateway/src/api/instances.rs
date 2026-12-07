@@ -11,9 +11,13 @@ mod deploy_steps;
 mod deployment_source;
 mod deployments;
 mod environment;
+mod logs;
+pub(crate) mod power;
 mod production;
+mod rename;
 pub(crate) mod setup_steps;
 mod teardown_steps;
+mod transfer;
 
 use std::io::Read as _;
 
@@ -59,6 +63,10 @@ pub fn routes(route: &mut Router) {
     setup_steps::routes(route);
     teardown_steps::routes(route);
     attachments::routes(route);
+    power::routes(route);
+    transfer::routes(route);
+    rename::routes(route);
+    logs::routes(route);
 }
 
 /// The Instance as the API shows it. Its `.env` values never show.
@@ -98,6 +106,7 @@ fn view(i: Instance, p: &Project) -> Value {
         "selected_branch": i.branch,
         "shared_paths": i.is_production().then(|| production::shared_paths(&i, p)),
         "auto_deploy": i.is_production().then(|| auto_deploy::view(&i)),
+        "power": i.power,
         "created_at": i.created_at,
         "updated_at": i.updated_at,
     })
@@ -113,6 +122,31 @@ async fn find(id: &str) -> ApiResult<Instance> {
     let not_found = || ApiError::not_found(format!("instance {id} not found"));
     let id: i64 = id.parse().map_err(|_| not_found())?;
     idb::get(id).await?.ok_or_else(not_found)
+}
+
+/// An active development Instance with no lifecycle Operation running (Orbit's `instance.production_refused` and
+/// `instance.lifecycle_busy`); `inactive` is the code for one that is not active.
+async fn settled(id: &str, inactive: &'static str) -> ApiResult<Instance> {
+    let i = find(id).await?;
+    if i.is_production() {
+        return Err(ApiError::conflict(
+            "instance.production_refused",
+            "This accepts only a development Instance.",
+        ));
+    }
+    if idb::busy(i.id, &ops::holding_kinds()).await? {
+        return Err(ApiError::conflict(
+            "instance.lifecycle_busy",
+            "The Instance is busy with another lifecycle operation.",
+        ));
+    }
+    if i.status != status::ACTIVE {
+        return Err(ApiError::conflict(
+            inactive,
+            format!("instance {} is {}, not active", i.id, i.status),
+        ));
+    }
+    Ok(i)
 }
 
 // ---- create ----
@@ -489,7 +523,7 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         let i = find(&id).await?;
         if i.status == status::CREATING
             || i.status == status::DESTROYING
-            || idb::busy(i.id, &busy_kinds()).await?
+            || idb::busy(i.id, &ops::holding_kinds()).await?
         {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -519,10 +553,6 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
 }
 
 /// Every Operation kind that holds an Instance while it runs.
-fn busy_kinds() -> Vec<&'static str> {
-    ops::holding_kinds()
-}
-
 // ---- deploy ----
 
 #[derive(Debug, Default, Deserialize)]
@@ -566,8 +596,7 @@ async fn deploy(
                 "only a Project's default and production Instances deploy; other Instances copy the default's seed",
             ));
         }
-        let kinds = busy_kinds();
-        if i.status != status::ACTIVE || idb::busy(i.id, &kinds).await? {
+        if i.status != status::ACTIVE || idb::busy(i.id, &ops::holding_kinds()).await? {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("instance {} is {} or busy", i.id, i.status),
@@ -595,3 +624,6 @@ async fn deploy(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod lifecycle_tests;

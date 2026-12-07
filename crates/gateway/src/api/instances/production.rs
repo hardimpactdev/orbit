@@ -17,8 +17,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    ApiError, ApiResult, NewInstance, ProjectType, accepted, busy_kinds, find, idb, laravel_key,
-    project_of, rdb, status, valid_domain, valid_name,
+    ApiError, ApiResult, NewInstance, ProjectType, accepted, find, idb, laravel_key, project_of,
+    rdb, status, valid_domain, valid_name,
 };
 use crate::{
     AppState,
@@ -360,7 +360,9 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
                 "only a production Instance rolls back",
             ));
         }
-        if i.status != status::ACTIVE || idb::busy(i.id, &busy_kinds()).await? {
+        if i.status != status::ACTIVE
+            || idb::busy(i.id, &crate::operations::instances::holding_kinds()).await?
+        {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("instance {} is {} or busy", i.id, i.status),

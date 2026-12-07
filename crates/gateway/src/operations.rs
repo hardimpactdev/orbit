@@ -8,11 +8,13 @@ pub mod deployments;
 pub mod firewall;
 pub mod ingress_watch;
 pub mod instances;
+pub mod power;
 pub mod production;
 pub mod progress;
 pub mod relocate;
 pub mod schedules;
 pub mod tools;
+pub mod transfer;
 
 use std::{
     future::Future,
@@ -61,6 +63,10 @@ pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60
 /// for Instances with its local authority.
 pub const REGISTRY_ACTION_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long instance.sleep or instance.wake may take: a sleep reclaims the container's memory, and a wake waits up to
+/// 300 s for the web to answer.
+pub const POWER_ACTION_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
     match kind {
@@ -93,6 +99,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::SCHEDULE_DISABLE
         | action::SCHEDULE_DESTROY
         | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => PROCESS_ACTION_TIMEOUT,
+        action::PROCESS_UPDATE => PROCESS_ACTION_TIMEOUT,
+        action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
         // Restarting the Instance's units may take up to 2 minutes.
         action::INSTANCE_CONNECTION_ENVIRONMENT => ATTACH_ACTION_TIMEOUT,
         action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
@@ -117,6 +125,7 @@ pub mod kind {
     pub const PROCESS_STOP: &str = "process.stop";
     pub const PROCESS_RESTART: &str = "process.restart";
     pub const PROCESS_DESTROY: &str = "process.destroy";
+    pub const PROCESS_UPDATE: &str = "process.update";
 }
 
 pub type JobResult = Result<Value, String>;
@@ -302,6 +311,12 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
         production::CLONE => Box::pin(production::clone(s, int("instance_id")?)),
         production::ROLLBACK => Box::pin(production::rollback(s, int("instance_id")?)),
         production::ENV_SYNC => Box::pin(production::sync_environment(s, int("instance_id")?)),
+        power::SLEEP => Box::pin(power::sleep(s, int("instance_id")?)),
+        power::WAKE => Box::pin(power::wake(s, int("instance_id")?)),
+        transfer::TRANSFER => Box::pin(transfer::transfer(
+            s,
+            transfer::Plan::from_input(&op.input)?,
+        )),
         kind::PROCESS_CREATE => Box::pin(processes::create(
             s,
             int("process")?,
@@ -672,6 +687,12 @@ mod tests {
             PROCESS_ACTION_TIMEOUT
         );
         assert_eq!(action_timeout(action::PROCESS_LOGS), ACTION_TIMEOUT);
+        assert_eq!(
+            action_timeout(action::PROCESS_UPDATE),
+            PROCESS_ACTION_TIMEOUT
+        );
+        assert_eq!(action_timeout(action::INSTANCE_WAKE), POWER_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::INSTANCE_SLEEP), POWER_ACTION_TIMEOUT);
         for kind in [
             action::INSTANCE_TRANSFER_EXPORT,
             action::INSTANCE_TRANSFER_IMPORT,
@@ -800,6 +821,18 @@ mod resume_tests {
                 json!({"route_id": 1, "instance_id": 2, "changed": true}),
             ),
             ("route.caddy_converge", json!({"node": "n1"})),
+            (
+                "route.update",
+                json!({"route_id": 1, "domain": "b.orbit", "publication": "private",
+                       "previous": {"domain": "a.orbit", "publication": "private"}}),
+            ),
+            ("instance.sleep", json!({"instance_id": 4})),
+            ("instance.wake", json!({"instance_id": 4})),
+            (
+                "instance.transfer",
+                json!({"instance_id": 4, "source": "a", "destination": "b",
+                       "transfer": "0123456789abcdef", "container": "instance-4", "address": "10.0.0.4"}),
+            ),
             (
                 "instance.database_add",
                 json!({"instance_id": 4, "slug": "shop", "prefix": "DB"}),

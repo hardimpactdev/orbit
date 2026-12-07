@@ -45,6 +45,7 @@ use crate::AppState;
 /// Registers `/health` and every family's routes under `/api/v1`, behind the bearer token.
 pub fn routes(route: &mut Router) {
     route.get("/health", async || Json(json!({"status": "ok"})));
+    instances::power::activation_routes(route);
     route
         .prefix("/api/v1")
         .middleware(audit::record_activity)

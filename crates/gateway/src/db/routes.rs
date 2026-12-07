@@ -102,6 +102,40 @@ pub async fn set_instance(id: i64, instance_id: i64, now: DateTime<Utc>) -> Resu
     Ok(())
 }
 
+/// Records route:update's new domain, publication and web root. Returns false when another Route serves the domain.
+pub async fn update(
+    id: i64,
+    domain: &str,
+    publication: &str,
+    web_root: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if domain_taken(domain, Some(id)).await? {
+        return Ok(false);
+    }
+    sql("UPDATE routes SET domain = ?2, publication = ?3, web_root = ?4, updated_at = ?5 WHERE id = ?1")?
+        .bind(id)
+        .bind(domain)
+        .bind(publication)
+        .bind(web_root)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(true)
+}
+
+/// Whether any Route other than `except` serves `domain`.
+pub async fn domain_taken(domain: &str, except: Option<i64>) -> Result<bool> {
+    Ok(
+        sql("SELECT EXISTS (SELECT 1 FROM routes WHERE domain = ?1 AND (?2 IS NULL OR id != ?2))")?
+            .bind(domain)
+            .bind(except)
+            .scalar()
+            .await?
+            .unwrap_or(false),
+    )
+}
+
 /// What an app Route needs from the Instance it serves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InstanceTarget {

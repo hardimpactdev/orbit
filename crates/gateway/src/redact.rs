@@ -59,6 +59,13 @@ pub fn values(environment: Option<&Map<String, Value>>) -> Vec<String> {
     values
 }
 
+/// What every log answer goes through before it leaves the Gateway, as Orbit's `LogRedactor` does: the stored values,
+/// then the shared secret patterns (`orbit-redact`: URL credentials, bearer and Authorization values, secret-named
+/// keys, PEM blocks). The node does not redact a one-shot read.
+pub fn log_text(text: &str, values: &[String]) -> String {
+    orbit_redact::redact_text(&redact(text, values))
+}
+
 /// Replaces the union of every occurrence of every value with one marker per covered range.
 /// Replacing value by value would leave the rest of an overlapping value, and could match a
 /// value inside an inserted marker.
@@ -95,6 +102,17 @@ pub fn redact(text: &str, values: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_text_redacts_stored_values_and_secret_patterns() {
+        let values = vec!["stored-secret-1".to_owned()];
+        let text = "a stored-secret-1 b\nAuthorization: Bearer abcdefgh12345678\nDB_PASSWORD=hunter2 https://u:p@host/x";
+        let out = log_text(text, &values);
+        for leaked in ["stored-secret-1", "abcdefgh12345678", "hunter2", "u:p@"] {
+            assert!(!out.contains(leaked), "{leaked}: {out}");
+        }
+        assert!(out.contains("[REDACTED]"));
+    }
     use serde_json::json;
 
     #[test]

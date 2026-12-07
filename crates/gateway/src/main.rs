@@ -10,6 +10,7 @@ mod extensions;
 mod firewall;
 mod heartbeats;
 mod import;
+mod logs;
 mod mcp;
 mod nats_auth;
 mod operations;
@@ -40,6 +41,9 @@ pub struct Config {
     /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
     /// `wss://gateway.omega:4223`. None when unset.
     pub realtime_url: Option<String>,
+    /// The origin nodes reach the Gateway's API on, such as `http://10.6.0.1:8080`: a Route's wake handler sends a
+    /// sleeping Instance's visit there.
+    pub gateway_url: String,
 }
 
 /// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
@@ -58,6 +62,7 @@ impl Config {
         let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
         let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
         let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
+        let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
         Ok(Self {
             bootstrap: bootstrap::Settings {
                 agent_nats_url: var("ORBIT_AGENT_NATS_URL", &nats_url),
@@ -68,7 +73,7 @@ impl Config {
             nats_url,
             subject_prefix,
             db_path: var("ORBIT_DB", "orbit.db"),
-            listen: var("ORBIT_LISTEN", "127.0.0.1:8080"),
+            listen: listen.clone(),
             token,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
@@ -78,6 +83,7 @@ impl Config {
             realtime_url: std::env::var("ORBIT_REALTIME_URL")
                 .ok()
                 .filter(|u| !u.is_empty()),
+            gateway_url: var("ORBIT_GATEWAY_URL", &format!("http://{listen}")),
         })
     }
 
@@ -116,6 +122,10 @@ impl Config {
             self.bootstrap.key_dir.is_absolute(),
             "ORBIT_SSH_KEY_DIR must be an absolute path"
         );
+        anyhow::ensure!(
+            api::routes::valid_upstream(&self.gateway_url),
+            "ORBIT_GATEWAY_URL must be an http:// or https:// origin such as http://10.6.0.1:8080"
+        );
         Ok(())
     }
 }
@@ -146,6 +156,10 @@ pub struct AppState {
     pub agents: heartbeats::Agents,
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
+    /// `ORBIT_GATEWAY_URL`: where a Route's wake handler sends a sleeping Instance's visit.
+    pub gateway_url: Arc<str>,
+    /// Every node's open live log streams.
+    pub log_streams: logs::Streams,
 }
 
 impl AppState {
@@ -175,6 +189,8 @@ impl AppState {
             bootstrap: Arc::new(ssh),
             agents: heartbeats::Agents::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
+            gateway_url: config.gateway_url.trim_end_matches('/').into(),
+            log_streams: logs::Streams::default(),
         })
     }
 }
@@ -212,8 +228,16 @@ impl AppState {
                 chrono::Utc::now() - chrono::TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS),
             ),
             realtime_url: None,
+            gateway_url: "http://10.0.0.1:8080".into(),
+            log_streams: logs::Streams::default(),
         }
     }
+}
+
+/// Whether nodes can reach `url`: its host is not `0.0.0.0` or `[::]`, which only name every local address.
+fn reachable_origin(url: &str) -> bool {
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+    !(host.starts_with("0.0.0.0") || host.starts_with("[::]"))
 }
 
 fn main() -> ExitCode {
@@ -249,6 +273,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if !reachable_origin(&config.gateway_url) {
+        eprintln!(
+            "orbit-gateway: ORBIT_GATEWAY_URL is {}, which nodes cannot reach; a sleeping Instance's visits cannot wake it until it is set",
+            config.gateway_url
+        );
+    }
     app::serve(config).run()
 }
 
@@ -274,4 +304,14 @@ fn import_project_instructions() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string(&report)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod origin_tests {
+    #[test]
+    fn an_unspecified_listen_address_is_no_wake_origin() {
+        assert!(!super::reachable_origin("http://0.0.0.0:8080"));
+        assert!(!super::reachable_origin("http://[::]:8080"));
+        assert!(super::reachable_origin("http://10.6.0.1:8080"));
+    }
 }

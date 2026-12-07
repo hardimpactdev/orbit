@@ -1,0 +1,98 @@
+//! instance:transfer: moves a development Instance to another app-dev node (Orbit's `StartInstanceTransferAction`
+//! admission; the move itself is [`crate::operations::transfer`]).
+
+use axum::{
+    Json,
+    extract::{Path, rejection::JsonRejection},
+    response::Response,
+};
+use laravel::{container::Inject, routing::Router};
+use serde::Deserialize;
+
+use super::settled;
+use crate::api::transaction;
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, accepted},
+    db::{self, instances as idb},
+    operations::{self, transfer},
+};
+
+pub fn routes(route: &mut Router) {
+    route.post("/instances/{instance}/transfer", start);
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    node: String,
+}
+
+/// The node must be an active app-dev node (Orbit's `instance.node_not_app_dev`) and online.
+async fn app_dev(name: &str, side: &str) -> ApiResult<()> {
+    let node = db::get_node(name)
+        .await?
+        .ok_or_else(|| ApiError::validation(format!("node: node {name} not found")))?;
+    if !node
+        .roles
+        .iter()
+        .any(|r| r.role == "app-dev" && r.status == "active")
+    {
+        return Err(ApiError::conflict(
+            "instance.node_not_app_dev",
+            format!("The {side} Node has no active app-dev role."),
+        ));
+    }
+    if !operations::is_online(node.last_seen, chrono::Utc::now()) {
+        return Err(ApiError::conflict(
+            "instance.node_inactive",
+            format!("The {side} Node {name} is offline."),
+        ));
+    }
+    Ok(())
+}
+
+async fn start(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<Body>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    let (plan, op) = transaction(async || {
+        let i = settled(&id, "instance.lifecycle_conflict").await?;
+        if i.node == body.node {
+            return Err(ApiError::conflict(
+                "instance.same_node",
+                "Transfer requires a distinct destination Node.",
+            ));
+        }
+        app_dev(&i.node, "source").await?;
+        app_dev(&body.node, "destination").await?;
+        if i.is_default() && idb::copies(i.id).await? > 0 {
+            return Err(ApiError::conflict(
+                "instance.default_has_copies",
+                "copies of a default run on its node and use its seed; destroy them first",
+            ));
+        }
+        let (Some(container), Some(address)) = (i.container.clone(), i.address.clone()) else {
+            return Err(ApiError::conflict(
+                "instance.lifecycle_conflict",
+                "The Instance has no container to transfer.",
+            ));
+        };
+        let plan = transfer::Plan {
+            instance_id: i.id,
+            source: i.node.clone(),
+            destination: body.node.clone(),
+            // The transfer bucket's object name, recorded with the Operation so a resumed job sends the same one.
+            transfer: uuid::Uuid::new_v4().simple().to_string(),
+            container,
+            address,
+        };
+        let op = operations::record(&i.node, transfer::TRANSFER, plan.input()).await?;
+        Ok((plan, op))
+    })
+    .await?;
+    operations::run(&state, op.clone(), move |s| transfer::transfer(s, plan));
+    Ok(accepted(op))
+}

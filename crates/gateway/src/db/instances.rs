@@ -25,6 +25,12 @@ pub mod status {
     pub const DESTROYING: &str = "destroying";
 }
 
+/// Whether a development Instance's container runs or sleeps.
+pub mod power {
+    pub const AWAKE: &str = "awake";
+    pub const ASLEEP: &str = "asleep";
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Instance {
     pub id: i64,
@@ -69,6 +75,8 @@ pub struct Instance {
     pub shared_paths: Option<Vec<String>>,
     /// A production Instance's automatic deployment.
     pub auto_deploy: AutoDeploy,
+    /// `awake`, or `asleep` after instance:sleep until a wake.
+    pub power: String,
 }
 
 /// Automatic deployment of a production Instance: on or off, the check run that gates a commit, the deployment history
@@ -102,7 +110,7 @@ macro_rules! columns {
         "id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, \
          source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
          release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
-         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state"
+         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power"
     };
 }
 
@@ -147,6 +155,7 @@ fn row(r: &AnyRow) -> Result<Instance> {
                 .transpose()
                 .map_err(|e| laravel::Error::msg(format!("stored auto_deploy_state: {e}")))?,
         },
+        power: r.try_get(27)?,
     })
 }
 
@@ -470,6 +479,71 @@ pub async fn set_environment(
         Ok(())
     })
     .await
+}
+
+pub async fn set_power(id: i64, power: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE instances SET power = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(power)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Records a transfer's move: the Instance, its Processes and its Routes now live on `node` in `container` at `address`,
+/// awake. A default's seed snapshot stays behind on the source, so it is no longer recorded.
+pub async fn move_to(
+    id: i64,
+    node: &str,
+    container: &str,
+    address: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = ts(now);
+    laravel::db::transaction(async |_| {
+        sql("UPDATE instances SET node = ?2, container = ?3, address = ?4, power = 'awake', seed_snapshot = NULL,
+             seed_commit = NULL, updated_at = ?5 WHERE id = ?1")?
+        .bind(id)
+        .bind(node)
+        .bind(container)
+        .bind(address)
+        .bind(&now)
+        .update()
+        .await?;
+        sql("UPDATE processes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1")?
+            .bind(id)
+            .bind(node)
+            .bind(&now)
+            .update()
+            .await?;
+        sql("UPDATE routes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1")?
+            .bind(id)
+            .bind(node)
+            .bind(&now)
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Records instance:rename: the branch the checkout follows and the domain of its own Route.
+pub async fn rename(
+    id: i64,
+    branch: Option<&str>,
+    domain: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE instances SET branch = coalesce(?2, branch), domain = coalesce(?3, domain), updated_at = ?4
+         WHERE id = ?1")?
+    .bind(id)
+    .bind(branch)
+    .bind(domain)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(())
 }
 
 pub async fn delete(id: i64) -> Result<()> {

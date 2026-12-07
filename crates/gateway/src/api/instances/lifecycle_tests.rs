@@ -1,0 +1,356 @@
+//! Sleep, wake, runtime activation, transfer, rename and logs against an in-memory database. NATS is not running, so
+//! node contact is tested through the offline paths; the end-to-end run covers the agent paths.
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::{Application, testing::MakesHttpRequests};
+use serde_json::{Value, json};
+
+use super::tests::instance_on;
+use crate::api::tests::{TestState, call, state};
+use crate::db::{self, instances as idb, routes as rdb};
+use crate::operations;
+
+fn code(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or_default()
+}
+
+/// An app-dev node with an active role, online when `online`, reachable at `host`.
+async fn dev_node(name: &str, host: &str, online: bool) {
+    db::insert_node(name, host, &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role(name, "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    if online {
+        db::record_heartbeat(name, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+    }
+}
+
+async fn post(s: &TestState, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    call(s, Method::POST, uri, body).await
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn sleep_and_wake_start_operations_on_a_settled_instance(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", false).await;
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let (_, shown) = call(&s, Method::GET, &format!("/api/v1/instances/{id}"), None).await;
+    assert_eq!(shown["data"]["power"], "awake");
+
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/sleep"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["kind"], "instance.sleep");
+    assert_eq!(res["data"]["input"], json!({"instance_id": id}));
+    // The node is offline: the sleep fails and the Instance stays awake.
+    super::tests::settle(&s, &res["data"]).await;
+    assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
+
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/wake"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["kind"], "instance.wake");
+    super::tests::settle(&s, &res["data"]).await;
+
+    // Another lifecycle Operation holds the Instance.
+    operations::record("dev", "instance.transfer", json!({"instance_id": id}))
+        .await
+        .unwrap();
+    for verb in ["sleep", "wake"] {
+        let (status, res) = post(&s, &format!("/api/v1/instances/{id}/{verb}"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(code(&res), "instance.lifecycle_busy");
+    }
+    // A transfer holds the Instance against a destroy too.
+    let (status, res) = call(&s, Method::DELETE, &format!("/api/v1/instances/{id}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+
+    let other = instance_on("dev", "blog", "laravel-app", "failed").await;
+    let (status, res) = post(&s, &format!("/api/v1/instances/{other}/sleep"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "instance.lifecycle_conflict");
+    let (status, _) = post(&s, "/api/v1/instances/99/sleep", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn only_the_instances_own_node_activates_it_without_a_token(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", false).await;
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let uri = format!("/api/v1/runtime-activations/app-instance/{id}");
+
+    let res = s
+        .app
+        .request(Method::GET, &uri)
+        .with_ip([10, 9, 0, 6])
+        .await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(res.text().contains("own node"), "{}", res.text());
+    assert_eq!(res.headers()["content-type"], "text/plain; charset=UTF-8");
+
+    // The node itself reaches the wake, which fails here: the node is offline.
+    let res = s
+        .app
+        .request(Method::GET, &uri)
+        .with_ip([10, 9, 0, 5])
+        .await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(res.text().contains("The wake failed"), "{}", res.text());
+
+    let res = s
+        .app
+        .request(Method::GET, "/api/v1/runtime-activations/app-instance/99")
+        .with_ip([10, 9, 0, 5])
+        .await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
+    let s = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    dev_node("off", "10.9.0.7", false).await;
+    db::insert_node("db", "h", &["database".into()], Utc::now())
+        .await
+        .unwrap();
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let uri = format!("/api/v1/instances/{id}/transfer");
+    for (node, status, expected) in [
+        ("a", StatusCode::CONFLICT, "instance.same_node"),
+        ("db", StatusCode::CONFLICT, "instance.node_not_app_dev"),
+        ("off", StatusCode::CONFLICT, "instance.node_inactive"),
+        (
+            "ghost",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+        ),
+    ] {
+        let (got, res) = post(&s, &uri, Some(json!({"node": node}))).await;
+        assert_eq!(got, status, "{node}: {res}");
+        assert_eq!(code(&res), expected, "{node}");
+    }
+    let (status, _) = post(&s, &uri, Some(json!({"node": "b", "name": "x"}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, res) = post(&s, &uri, Some(json!({"node": "b"}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let input = &res["data"]["input"];
+    assert_eq!(res["data"]["kind"], "instance.transfer");
+    assert_eq!(res["data"]["node"], "a");
+    assert_eq!(input["source"], "a");
+    assert_eq!(input["destination"], "b");
+    assert_eq!(input["container"], "instance-1");
+    assert_eq!(input["transfer"].as_str().unwrap().len(), 32);
+    // One transfer at a time.
+    let (status, res) = post(&s, &uri, Some(json!({"node": "b"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "instance.lifecycle_busy");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_default_with_copies_does_not_transfer(app: Application) {
+    let s = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let d = idb::get(id).await.unwrap().unwrap();
+    idb::insert(
+        &idb::NewInstance {
+            project_id: d.project_id,
+            node: "a".into(),
+            name: "feature".into(),
+            branch: Some("feature".into()),
+            root: None,
+            domain: None,
+            source_instance_id: Some(id),
+            environment: serde_json::Map::new(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "instance.default_has_copies");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn move_to_takes_the_processes_and_routes_along(app: Application) {
+    let _ = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    idb::set_seed(id, "seed-abc", "abc", Utc::now())
+        .await
+        .unwrap();
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let route = rdb::insert(
+        &rdb::NewRoute {
+            domain: "shop.orbit".into(),
+            publication: "private".into(),
+            node: "a".into(),
+            instance_id: Some(id),
+            web_root: None,
+            upstream: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let p = db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "a".into(),
+            instance_id: Some(id),
+            project_process_id: None,
+            name: "queue".into(),
+            runtime: "systemd".into(),
+            spec: serde_json::Map::new(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    idb::move_to(id, "b", "instance-9", "10.253.1.9", Utc::now())
+        .await
+        .unwrap();
+    let i = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            i.node.as_str(),
+            i.container.as_deref(),
+            i.address.as_deref()
+        ),
+        ("b", Some("instance-9"), Some("10.253.1.9"))
+    );
+    assert_eq!(i.power, "awake");
+    // The seed snapshot stayed on the source.
+    assert_eq!(i.seed_snapshot, None);
+    assert_eq!(rdb::get(route).await.unwrap().unwrap().node, "b");
+    assert_eq!(
+        db::processes::get_process(p.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .node,
+        "b"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn rename_records_the_branch_and_checks_the_body(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", true).await;
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let uri = format!("/api/v1/instances/{id}/rename");
+    for body in [
+        json!({}),
+        json!({"branch": ""}),
+        json!({"branch": "bad..name"}),
+        json!({"domain": "a b"}),
+        json!({"name": "x"}),
+    ] {
+        let (status, res) = post(&s, &uri, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+    }
+    let (status, res) = post(&s, &uri, Some(json!({"branch": "feature/x"}))).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["branch"], "feature/x");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().branch.as_deref(),
+        Some("feature/x")
+    );
+    // No Route domain to replace.
+    let (status, res) = post(&s, &uri, Some(json!({"domain": "new.orbit"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "instance.rename_unsupported");
+
+    let other = instance_on("dev", "blog", "laravel-app", "creating").await;
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{other}/rename"),
+        Some(json!({"branch": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "instance.rename_inactive");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn rename_moves_the_own_route_to_the_new_domain(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", true).await;
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    db::sql("UPDATE instances SET domain = 'shop.orbit' WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .update()
+        .await
+        .unwrap();
+    let new = |domain: &str| rdb::NewRoute {
+        domain: domain.into(),
+        publication: "private".into(),
+        node: "dev".into(),
+        instance_id: Some(id),
+        web_root: None,
+        upstream: None,
+    };
+    rdb::insert(&new("shop.orbit"), Utc::now()).await.unwrap();
+    rdb::insert(&new("taken.orbit"), Utc::now()).await.unwrap();
+    let uri = format!("/api/v1/instances/{id}/rename");
+    let (status, res) = post(&s, &uri, Some(json!({"domain": "taken.orbit"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "route.target_conflict");
+    let (status, res) = post(&s, &uri, Some(json!({"domain": "Shop2.Orbit"}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["kind"], "route.update");
+    assert_eq!(res["data"]["input"]["domain"], "shop2.orbit");
+    assert_eq!(res["data"]["input"]["previous"]["domain"], "shop.orbit");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn logs_check_lines_and_need_the_node(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", false).await;
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    for q in ["lines=0", "lines=1001", "follow=maybe"] {
+        let (status, _) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/instances/{id}/logs?{q}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{q}");
+    }
+    for q in ["lines=5", "follow=true"] {
+        let (status, res) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/instances/{id}/logs?{q}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{q}");
+        assert_eq!(code(&res), "node.unavailable");
+    }
+    assert_eq!(
+        call(&s, Method::GET, "/api/v1/instances/9/logs", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}

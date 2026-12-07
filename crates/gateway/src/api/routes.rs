@@ -35,7 +35,8 @@ pub mod kind {
     pub const DESTROY: &str = "route.destroy";
     pub const TARGET_SET: &str = "route.target_set";
     pub const CADDY_CONVERGE: &str = "route.caddy_converge";
-    pub const ALL: [&str; 4] = [CREATE, DESTROY, TARGET_SET, CADDY_CONVERGE];
+    pub const UPDATE: &str = "route.update";
+    pub const ALL: [&str; 5] = [CREATE, DESTROY, TARGET_SET, CADDY_CONVERGE, UPDATE];
 }
 
 /// Roles that install Caddy, so a node with one of them can serve Routes.
@@ -46,6 +47,7 @@ pub fn routes(route: &mut Router) {
     route.post("/routes", create);
     route.post("/routes/converge", converge_node);
     route.get("/routes/{route}", show);
+    route.patch("/routes/{route}", update);
     route.delete("/routes/{route}", destroy);
     route.put("/routes/{route}/target", target_set);
 }
@@ -312,6 +314,26 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
             !op.input["changed"].as_bool()?,
         )),
         kind::CADDY_CONVERGE => Box::pin(async move { converge(&s, &node, &[], None).await }),
+        kind::UPDATE => {
+            let (domain, publication) = (
+                op.input["domain"].as_str()?.to_owned(),
+                op.input["publication"].as_str()?.to_owned(),
+            );
+            let previous = (
+                op.input["previous"]["domain"].as_str()?.to_owned(),
+                op.input["previous"]["publication"].as_str()?.to_owned(),
+            );
+            let id = id?;
+            Box::pin(async move {
+                // The record may already hold the new values: the job starts again from the previous ones.
+                let mut route = rdb::get(id)
+                    .await
+                    .map_err(db_err)?
+                    .ok_or(format!("route {id} was removed"))?;
+                (route.domain, route.publication) = previous;
+                update_job(s, route, domain, publication).await
+            })
+        }
         _ => return None,
     })
 }
@@ -434,6 +456,142 @@ async fn destroy_job(
             .map_err(db_err)?,
     }
     res.map(|caddy| json!({"route_id": id, "caddy": caddy}))
+}
+
+// ---- update ----
+
+const UPDATE_KEYS: [&str; 3] = ["domain", "publication", "web_root"];
+
+/// route:update (Orbit's `UpdateRouteRequest`): a new domain or publication, then the node's Caddy renders it again.
+/// `web_root` is accepted only as null: a Route serves its Instance's own root or its upstream, as on create.
+async fn update(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    let Value::Object(body) = body else {
+        return Err(ApiError::validation(
+            "body: the request body must be a JSON object",
+        ));
+    };
+    if let Some(k) = body.keys().find(|k| !UPDATE_KEYS.contains(&k.as_str())) {
+        return Err(ApiError::validation(format!(
+            "{k}: is not a supported member"
+        )));
+    }
+    if body.is_empty() {
+        return Err(ApiError::validation(
+            "body: Provide at least one Route update.",
+        ));
+    }
+    if body.get("web_root").is_some_and(|v| !v.is_null()) {
+        return Err(ApiError::validation(
+            "web_root is not supported: an Instance's FrankenPHP serves the Instance's own root",
+        ));
+    }
+    let route = find(&id).await?;
+    let domain = match body.get("domain") {
+        None => route.domain.clone(),
+        Some(d) => d.as_str().and_then(normalize_domain).ok_or_else(|| {
+            ApiError::validation(
+                "domain must be a hostname of letters, digits, - and ., at most 253",
+            )
+        })?,
+    };
+    let publication = match body.get("publication") {
+        None => route.publication.clone(),
+        Some(p) => p
+            .as_str()
+            .filter(|p| ["private", "public"].contains(p))
+            .ok_or_else(|| ApiError::validation("publication must be private or public"))?
+            .to_owned(),
+    };
+    let op = start_update(&state, route, domain, publication).await?;
+    Ok(accepted(op))
+}
+
+/// Starts route.update of `route` to `domain` and `publication`. instance:rename uses it for its own Route's domain.
+pub(crate) async fn start_update(
+    state: &AppState,
+    route: Route,
+    domain: String,
+    publication: String,
+) -> ApiResult<db::Operation> {
+    if publication == "private" && !domain.ends_with(&format!(".{}", state.domain_suffix)) {
+        return Err(ApiError::validation(format!(
+            "a private domain must end in .{}",
+            state.domain_suffix
+        )));
+    }
+    if route.status == "removing" {
+        return Err(ApiError::conflict(
+            "route.publication_held",
+            format!("route {} is being removed", route.id),
+        ));
+    }
+    serving_node(state, &route.node).await?;
+    if rdb::domain_taken(&domain, Some(route.id)).await? {
+        return Err(domain_conflict(&domain));
+    }
+    let input = json!({"route_id": route.id, "domain": domain, "publication": publication,
+        "previous": {"domain": route.domain, "publication": route.publication}});
+    let node = route.node.clone();
+    let op = operations::start(state, &node, kind::UPDATE, input, move |s| {
+        update_job(s, route, domain, publication)
+    })
+    .await?;
+    Ok(op)
+}
+
+/// Records the new domain and publication (and an Instance's own domain with it), then renders the node's Caddy. A
+/// failed render puts the records back; the agent swaps Caddy's configuration only when the whole of it is valid.
+async fn update_job(
+    state: AppState,
+    route: Route,
+    domain: String,
+    publication: String,
+) -> JobResult {
+    let own = match route.instance_id {
+        Some(i) => crate::db::instances::get(i)
+            .await
+            .map_err(db_err)?
+            // Its own Route: the Instance's domain is the Route's previous one, or already the new one when the job
+            // runs again after a restart.
+            .filter(|i| {
+                i.domain.as_deref() == Some(route.domain.as_str())
+                    || i.domain.as_deref() == Some(domain.as_str())
+            })
+            .map(|i| i.id),
+        None => None,
+    };
+    let record = async |domain: &str, publication: &str| -> Result<(), String> {
+        if !rdb::update(route.id, domain, publication, None, Utc::now())
+            .await
+            .map_err(db_err)?
+        {
+            return Err(format!(
+                "route.target_conflict: another Route already serves {domain}"
+            ));
+        }
+        if let Some(i) = own {
+            crate::db::instances::rename(i, None, Some(domain), Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
+        Ok(())
+    };
+    record(&domain, &publication).await?;
+    match converge(&state, &route.node, &[], None).await {
+        Ok(caddy) => {
+            let route = rdb::get(route.id).await.map_err(db_err)?.map(view);
+            Ok(json!({"route": route, "caddy": caddy}))
+        }
+        Err(e) => {
+            record(&route.domain, &route.publication).await?;
+            Err(e)
+        }
+    }
 }
 
 // ---- target ----
@@ -570,8 +728,13 @@ async fn converge_node(
 
 /// The site the agent renders for one Route: a custom proxy's upstream, or the FrankenPHP port of the Instance an app
 /// Route serves (Orbit's container site: `<address>:8080` on the node's Instance bridge). `None` while that Instance has
-/// no container yet.
-pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Value>, String> {
+/// no container yet. An app Route carries the wake handler (Orbit's `container_wake`): while its development Instance
+/// sleeps, a visit first goes to `activation_origin`'s runtime activation endpoint.
+pub fn site(
+    r: &Route,
+    target: Option<&rdb::InstanceTarget>,
+    activation_origin: &str,
+) -> Result<Option<Value>, String> {
     // A production Instance's site imports its upstream file, which serves 503 until the first release switches it.
     if let (None, Some(t)) = (&r.upstream, target)
         && t.production
@@ -598,9 +761,13 @@ pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Va
         }
         (None, None) => return Err(format!("route {} has no target", r.id)),
     };
-    Ok(Some(json!({
+    let mut site = json!({
         "id": r.id, "domain": r.domain, "publication": r.publication, "upstream": upstream,
-    })))
+    });
+    if let (None, Some(id)) = (&r.upstream, r.instance_id) {
+        site["wake"] = json!({"instance_id": id, "activation_origin": activation_origin});
+    }
+    Ok(Some(site))
 }
 
 /// The Routes a converge publishes: every active Route, and the pending ones the Operation publishes now. Another
@@ -634,7 +801,7 @@ pub async fn converge(
                 Some(id) => rdb::instance_target(id).await.map_err(db_err)?,
                 None => None,
             };
-            sites.extend(site(r, target.as_ref())?);
+            sites.extend(site(r, target.as_ref(), &state.gateway_url)?);
         }
         sites
     };
@@ -1016,6 +1183,68 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn update_checks_the_body_and_starts_a_republish(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
+        let new = |domain: &str| NewRoute {
+            domain: domain.into(),
+            publication: "private".into(),
+            node: "web".into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some("http://127.0.0.1:9000".into()),
+        };
+        let id = rdb::insert(&new("a.orbit"), Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        rdb::insert(&new("b.orbit"), Utc::now()).await.unwrap();
+        let uri = format!("/api/v1/routes/{id}");
+        for body in [
+            json!({}),
+            json!({"target": 1}),
+            json!({"domain": "a b"}),
+            json!({"publication": "open"}),
+            json!({"web_root": "docs"}),
+            json!({"domain": "a.example.com"}),
+        ] {
+            let (status, res) = call(&s, Method::PATCH, &uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+        }
+        let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"domain": "b.orbit"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "route.target_conflict");
+
+        // A public Route may take any domain; web_root null is accepted.
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            &uri,
+            Some(json!({"domain": "A.Example.com", "publication": "public", "web_root": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "route.update");
+        assert_eq!(res["data"]["input"]["domain"], "a.example.com");
+        assert_eq!(res["data"]["input"]["publication"], "public");
+        // The republish holds the node's Routes.
+        let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"domain": "c.orbit"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "route.publication_held");
+        assert_eq!(
+            call(
+                &s,
+                Method::PATCH,
+                "/api/v1/routes/99",
+                Some(json!({"domain": "z.orbit"}))
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
     #[test]
     fn sites_carry_what_the_agent_renders() {
         let mut r = Route {
@@ -1030,8 +1259,9 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
+        let origin = "http://10.0.0.1:8080";
         assert_eq!(
-            site(&r, None).unwrap(),
+            site(&r, None, origin).unwrap(),
             Some(
                 json!({"id": 4, "domain": "a.orbit", "publication": "private", "upstream": "http://127.0.0.1:9000"})
             )
@@ -1049,25 +1279,28 @@ mod tests {
             web_port: Some(rdb::WEB_PORT),
             production: false,
         };
+        let app = site(&r, Some(&t), origin).unwrap().unwrap();
+        assert_eq!(app["upstream"], "http://10.253.0.20:8080");
+        // Its visits wake the sleeping Instance through the Gateway first.
         assert_eq!(
-            site(&r, Some(&t)).unwrap().unwrap()["upstream"],
-            "http://10.253.0.20:8080"
+            app["wake"],
+            json!({"instance_id": 1, "activation_origin": "http://10.0.0.1:8080"})
         );
         // A production Instance's site imports its upstream file, also before its first release has an address.
         let mut prod = t.clone();
         prod.production = true;
         prod.address = None;
         assert_eq!(
-            site(&r, Some(&prod)).unwrap(),
+            site(&r, Some(&prod), origin).unwrap(),
             Some(json!({"id": 4, "domain": "a.orbit", "publication": "private", "release": 1}))
         );
         // Not served before the container exists; refused when the Instance is gone or serves no web.
         t.address = None;
-        assert_eq!(site(&r, Some(&t)).unwrap(), None);
-        assert!(site(&r, None).is_err());
+        assert_eq!(site(&r, Some(&t), origin).unwrap(), None);
+        assert!(site(&r, None, origin).is_err());
         t.address = Some("10.253.0.20".into());
         t.web_port = None;
-        assert!(site(&r, Some(&t)).is_err());
+        assert!(site(&r, Some(&t), origin).is_err());
     }
 
     #[laravel::test(app = crate::app::testing)]

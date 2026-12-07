@@ -12,7 +12,7 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse as _, Response},
 };
 use chrono::Utc;
 use laravel::{container::Inject, routing::Router};
@@ -40,6 +40,9 @@ use crate::{
     redact,
 };
 
+#[path = "processes_docker.rs"]
+pub(crate) mod docker;
+
 const BODY_KEYS: &[&str] = &[
     "target_type",
     "target_id",
@@ -56,9 +59,10 @@ const BODY_KEYS: &[&str] = &[
     "user",
     "start",
     "tool",
+    "health_check",
 ];
 
-const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes"];
+const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes", "health_check"];
 
 /// The most lines one process:logs read returns, and the default.
 const MAX_LOG_LINES: u32 = 1000;
@@ -67,6 +71,7 @@ const DEFAULT_LOG_LINES: u32 = 100;
 pub fn routes(route: &mut Router) {
     route.get("/processes", list);
     route.post("/processes", create);
+    route.patch("/processes/{process}", update);
     route.delete("/processes/{process}", destroy);
     route.post("/processes/{process}/start", start);
     route.post("/processes/{process}/stop", stop);
@@ -78,6 +83,7 @@ pub fn routes(route: &mut Router) {
 /// The Process as the API shows it, with environment values redacted.
 fn view(p: Process) -> Value {
     let mut config = p.spec;
+    config.remove(RETIRED);
     if let Some(Value::Object(env)) = config.get_mut("environment") {
         for v in env.values_mut() {
             *v = json!(redact::REDACTED);
@@ -249,6 +255,8 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
 struct CreateBody {
     owner: Owner,
     name: String,
+    /// `systemd` or `docker`.
+    runtime: &'static str,
     spec: Map<String, Value>,
     start: bool,
 }
@@ -275,13 +283,7 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
     }
     match body.get("runtime").and_then(Value::as_str) {
         Some("systemd") => {}
-        Some("docker") => {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "process.target_unsupported",
-                "docker Processes are not built yet; use runtime systemd",
-            ));
-        }
+        Some("docker") => return validate_docker_create(e, owner, name, &body),
         _ => e.add("runtime", "is required and must be systemd or docker"),
     }
     for key in DOCKER_ONLY {
@@ -329,24 +331,7 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
         );
     }
     if let Some(env) = body.get("environment") {
-        match env.as_object() {
-            Some(env) if env.len() <= 100 => {
-                if !env.keys().all(|k| valid_env_name(k)) {
-                    e.add("environment", "contains an invalid variable name");
-                }
-                if !env.values().all(|v| {
-                    v.as_str()
-                        .is_some_and(|v| v.len() <= 4096 && !has_line_break_or_nul(v))
-                }) {
-                    e.add(
-                        "environment",
-                        "each value must be a string of at most 4096 characters without line breaks",
-                    );
-                }
-            }
-            Some(_) => e.add("environment", "must have at most 100 variables"),
-            None => e.add("environment", "must be an object"),
-        }
+        check_environment(&mut e, env);
     }
     if let Some(p) = body.get("restart_policy").filter(|v| !v.is_null())
         && !p
@@ -374,14 +359,7 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
             "must be an existing non-root account: a lowercase letter or _, then up to 31 lowercase letters, digits, _ or -",
         );
     }
-    let start = match body.get("start") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => {
-            e.add("start", "must be true or false");
-            false
-        }
-    };
+    let start = parse_start(&mut e, &body);
     e.finish()?;
     let spec = jobs::SPEC_KEYS
         .iter()
@@ -394,6 +372,52 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
     Ok(CreateBody {
         owner: owner.expect("validated"),
         name: name.expect("validated").to_owned(),
+        runtime: "systemd",
+        spec,
+        start,
+    })
+}
+
+/// `start`: true when absent.
+fn parse_start(e: &mut Errors, body: &Map<String, Value>) -> bool {
+    match body.get("start") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            e.add("start", "must be true or false");
+            false
+        }
+    }
+}
+
+/// process:create of a docker Process: on a node, with Orbit's docker members.
+fn validate_docker_create(
+    mut e: Errors,
+    owner: Option<Owner>,
+    name: Option<&str>,
+    body: &Map<String, Value>,
+) -> ApiResult<CreateBody> {
+    if matches!(owner, Some(Owner::Instance(_))) {
+        e.add(
+            "target_type",
+            "a docker Process runs on a node, not in an Instance",
+        );
+    }
+    docker::check(&mut e, body);
+    let start = parse_start(&mut e, body);
+    e.finish()?;
+    let spec = docker::SPEC_KEYS
+        .iter()
+        .filter_map(|k| {
+            body.get(*k)
+                .filter(|v| !v.is_null())
+                .map(|v| ((*k).to_owned(), v.clone()))
+        })
+        .collect();
+    Ok(CreateBody {
+        owner: owner.expect("validated"),
+        name: name.expect("validated").to_owned(),
+        runtime: "docker",
         spec,
         start,
     })
@@ -448,7 +472,7 @@ async fn create(
                 instance_id,
                 project_process_id: None,
                 name: body.name,
-                runtime: "systemd".into(),
+                runtime: body.runtime.into(),
                 spec: body.spec,
                 desired_state: if body.start {
                     jobs::RUNNING
@@ -477,6 +501,225 @@ async fn create(
     .await?;
     operations::run(&state, op.clone(), move |s| jobs::create(s, p.id, start));
     Ok(accepted(op))
+}
+
+// ---- update ----
+
+/// The spec member that keeps the environment values an update replaced, so logs written before it stay redacted.
+/// Secret like the environment: never shown, never sent to the agent.
+const RETIRED: &str = "retired_secrets";
+
+/// The most replaced values a Process keeps for redaction.
+const RETIRED_MAX: usize = 100;
+
+/// `new` with the environment values `old` held and `new` no longer does added to its retired values, newest last.
+fn retire_secrets(old: &Map<String, Value>, mut new: Map<String, Value>) -> Map<String, Value> {
+    let strings = |spec: &Map<String, Value>, key: &str| -> Vec<String> {
+        match spec.get(key) {
+            Some(Value::Object(m)) => m
+                .values()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let current = strings(&new, "environment");
+    let mut retired = strings(old, RETIRED);
+    for v in strings(old, "environment") {
+        if !current.contains(&v) && !retired.contains(&v) {
+            retired.push(v);
+        }
+    }
+    retired.retain(|v| !current.contains(v));
+    let skip = retired.len().saturating_sub(RETIRED_MAX);
+    retired.drain(..skip);
+    if retired.is_empty() {
+        new.remove(RETIRED);
+    } else {
+        new.insert(RETIRED.into(), json!(retired));
+    }
+    new
+}
+
+/// The values a Process's logs are redacted against: its environment and the values updates replaced.
+fn log_secrets(p: &Process) -> Vec<String> {
+    let mut values = redact::values(p.spec.get("environment").and_then(Value::as_object));
+    let retired = p
+        .spec
+        .get(RETIRED)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for v in retired.filter_map(Value::as_str) {
+        if v.len() >= 8 && !values.iter().any(|x| x == v) {
+            values.push(v.to_owned());
+        }
+    }
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values
+}
+
+/// The fields that name a Process; process:update cannot change them (Orbit's `UpdateProcessRequest`).
+const IDENTITY: &[&str] = &["target_type", "target_id", "name"];
+
+/// The checked update of a systemd Process: its whole new spec, through process:create's rules.
+fn systemd_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String, Value>> {
+    let mut merged = p.spec.clone();
+    for (k, v) in body {
+        if v.is_null() {
+            merged.remove(k);
+        } else {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    let mut full = merged.clone();
+    full.retain(|k, _| BODY_KEYS.contains(&k.as_str()));
+    full.insert("runtime".into(), json!("systemd"));
+    full.insert("name".into(), json!(p.name));
+    match p.instance_id {
+        Some(i) => {
+            full.insert("target_type".into(), json!("instance"));
+            full.insert("target_id".into(), json!(i));
+        }
+        None => {
+            full.insert("target_type".into(), json!("node"));
+            full.insert("target_id".into(), json!(p.node));
+        }
+    }
+    let checked = validate_create(Value::Object(full))?;
+    let mut spec = checked.spec;
+    // What process:create placed and the API does not take stays: the application's `.env` file.
+    if let Some(file) = p.spec.get("environment_file") {
+        spec.insert("environment_file".into(), file.clone());
+    }
+    Ok(spec)
+}
+
+/// The checked update of a docker Process: the stored spec with the given members replaced, checked whole.
+fn docker_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String, Value>> {
+    let mut spec = p.spec.clone();
+    for (k, v) in body.iter().filter(|(k, _)| *k != "runtime" && *k != "tool") {
+        if v.is_null() {
+            spec.remove(k);
+        } else {
+            spec.insert(k.clone(), v.clone());
+        }
+    }
+    let mut e = Errors::default();
+    for k in body.keys() {
+        if !docker::SPEC_KEYS.contains(&k.as_str())
+            && !docker::SYSTEMD_ONLY.contains(&k.as_str())
+            && k != "runtime"
+            && k != "tool"
+        {
+            e.add(k, "is not supported for a docker Process");
+        }
+    }
+    docker::check(&mut e, &spec);
+    e.finish()?;
+    Ok(spec)
+}
+
+/// process:update. A systemd Process gets its whole new unit (`process.create` converges it); a docker Process its new
+/// container (`process.update`: pull, replace, check, switch back on failure). The desired state stays.
+async fn update(
+    state: Inject<AppState>,
+    Path(raw): Path<String>,
+    body: Result<Json<StrictValue>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(StrictValue(body)) = body?;
+    let Value::Object(body) = body else {
+        return Err(ApiError::validation(
+            "body: the request body must be a JSON object",
+        ));
+    };
+    let mut e = Errors::default();
+    if body.is_empty() {
+        e.add("body", "Provide at least one Process field to change.");
+    }
+    for field in IDENTITY {
+        if body.contains_key(*field) {
+            e.add(*field, "The Process identity cannot be changed.");
+        }
+    }
+    if body.contains_key("start") {
+        e.add(
+            "start",
+            "is not allowed: process:start and process:stop change the state",
+        );
+    }
+    e.finish()?;
+    let (p, previous, op) = crate::api::transaction(async move || {
+        let id = process_id(&raw)?;
+        let p = find(id).await?;
+        if let Some(r) = body.get("runtime")
+            && r.as_str() != Some(p.runtime.as_str())
+        {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "process.target_unsupported",
+                "a Process keeps its runtime; destroy it and create one with the other runtime",
+            ));
+        }
+        // As process:create: the Tool a systemd Process runs; null clears it.
+        if body.contains_key("tool") {
+            let tool = super::tools::process_tool(&p.node, &p.runtime, body.get("tool")).await?;
+            crate::db::tools::set_process_tool(p.id, tool).await?;
+        }
+        let spec = retire_secrets(
+            &p.spec,
+            match p.runtime.as_str() {
+                "docker" => docker_update(&p, &body)?,
+                _ => systemd_update(&p, &body)?,
+            },
+        );
+        if pdb::process_busy(id).await? {
+            return Err(busy());
+        }
+        let previous = p.spec.clone();
+        pdb::set_spec(id, &spec, Utc::now()).await?;
+        let mut fields: Vec<&String> = body.keys().collect();
+        fields.sort();
+        let op = operations::record(
+            &p.node,
+            kind::PROCESS_UPDATE,
+            json!({"process": p.id, "name": p.name, "runtime": p.runtime, "fields": fields}),
+        )
+        .await?;
+        let p = pdb::get_process(id).await?.expect("the Process exists");
+        Ok((p, previous, op))
+    })
+    .await?;
+    operations::run(&state, op.clone(), move |s| jobs::update(s, p.id, previous));
+    Ok(accepted(op))
+}
+
+/// Environment rules shared by create and update: at most 100 valid names with one-line values.
+fn check_environment(e: &mut Errors, env: &Value) {
+    match env.as_object() {
+        Some(env) if env.len() <= 100 => {
+            if !env.keys().all(|k| valid_env_name(k)) {
+                e.add("environment", "contains an invalid variable name");
+            }
+            if !env.values().all(|v| {
+                v.as_str()
+                    .is_some_and(|v| v.len() <= 4096 && !has_line_break_or_nul(v))
+            }) {
+                e.add(
+                    "environment",
+                    "each value must be a string of at most 4096 characters without line breaks",
+                );
+            }
+        }
+        Some(_) => e.add("environment", "must have at most 100 variables"),
+        None => e.add("environment", "must be an object"),
+    }
 }
 
 // ---- start, stop, restart, destroy ----
@@ -576,15 +819,17 @@ async fn destroy(
 #[derive(Deserialize)]
 struct LogsQuery {
     lines: Option<u32>,
+    follow: Option<bool>,
 }
 
-/// The unit's newest journal entries, newest first, with the Process's environment values
-/// redacted. Starts no Operation.
+/// The unit's newest journal entries, newest first, with the Process's environment values redacted. Starts no
+/// Operation. With `follow=true` the response streams the newest lines and then every new one, one JSON frame per line,
+/// until the client closes it.
 async fn logs(
     state: Inject<AppState>,
     Path(raw): Path<String>,
     query: Result<Query<LogsQuery>, QueryRejection>,
-) -> ApiResult {
+) -> ApiResult<Response> {
     let Query(q) = query?;
     let lines = q.lines.unwrap_or(DEFAULT_LOG_LINES);
     if !(1..=MAX_LOG_LINES).contains(&lines) {
@@ -597,6 +842,30 @@ async fn logs(
     operations::require_online(&state, &p.node)
         .await
         .map_err(unavailable)?;
+    let values = log_secrets(&p);
+    if q.follow == Some(true) {
+        if p.instance_id.is_some() {
+            return Err(ApiError::conflict(
+                "process.target_unsupported",
+                "follow reads a unit on the node; an Instance's Process runs in its container",
+            ));
+        }
+        let kind = if p.runtime == "docker" {
+            "docker"
+        } else {
+            "process"
+        };
+        let source = json!({"type": kind, "process_id": p.id, "name": p.name});
+        return crate::logs::follow(
+            &state,
+            &p.node,
+            source,
+            lines,
+            values,
+            "process.logs_failed",
+        )
+        .await;
+    }
     let out = operations::send_action(&state, &p.node, action::PROCESS_LOGS, {
         let mut params = jobs::target(&p);
         params["lines"] = json!(lines);
@@ -604,13 +873,66 @@ async fn logs(
     })
     .await
     .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "process.logs_failed", m))?;
-    let values = redact::values(p.spec.get("environment").and_then(Value::as_object));
-    let text = redact::redact(out["output"].as_str().unwrap_or_default(), &values);
-    Ok(data(
-        json!({"id": p.id, "name": p.name, "lines": lines, "logs": text}),
-    ))
+    let text = redact::log_text(out["output"].as_str().unwrap_or_default(), &values);
+    Ok(data(json!({"id": p.id, "name": p.name, "lines": lines, "logs": text})).into_response())
 }
 
 #[cfg(test)]
 #[path = "processes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod retired_tests {
+    use super::*;
+
+    #[test]
+    fn replaced_values_stay_redacted_until_they_return() {
+        let spec = |env: Value, retired: Option<Value>| {
+            let mut m = Map::from_iter([("environment".to_owned(), env)]);
+            if let Some(r) = retired {
+                m.insert(RETIRED.into(), r);
+            }
+            m
+        };
+        let old = spec(
+            json!({"A": "first-secret", "B": "kept-value"}),
+            Some(json!(["older-secret"])),
+        );
+        let new = retire_secrets(
+            &old,
+            spec(json!({"A": "second-secret", "B": "kept-value"}), None),
+        );
+        assert_eq!(new[RETIRED], json!(["older-secret", "first-secret"]));
+        // A value that comes back is current again, not retired.
+        let back = retire_secrets(&new, spec(json!({"A": "older-secret"}), None));
+        assert_eq!(
+            back[RETIRED],
+            json!(["first-secret", "second-secret", "kept-value"])
+        );
+        let mut p = crate::db::processes::Process {
+            id: 1,
+            node: "n".into(),
+            instance_id: None,
+            project_process_id: None,
+            name: "a".into(),
+            runtime: "systemd".into(),
+            spec: back,
+            desired_state: "running".into(),
+            status: "active".into(),
+            runtime_status: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let values = log_secrets(&p);
+        for v in [
+            "older-secret",
+            "first-secret",
+            "second-secret",
+            "kept-value",
+        ] {
+            assert!(values.iter().any(|x| x == v), "{v}");
+        }
+        p.spec = retire_secrets(&Map::new(), spec(json!({}), None));
+        assert!(!p.spec.contains_key(RETIRED));
+    }
+}

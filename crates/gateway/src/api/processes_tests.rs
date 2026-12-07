@@ -121,9 +121,14 @@ async fn create_validates_the_body_and_target(app: Application) {
     }
     let mut docker = body();
     docker["runtime"] = json!("docker");
+    // A container runs its image's own command, and needs a pinned image.
     let (status, res) = call(&s, Method::POST, P, Some(docker)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(code(&res), "process.target_unsupported");
+    let message = res["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("command") && message.contains("image"),
+        "{res}"
+    );
 
     let mut other = body();
     other["target_id"] = json!("ghost");
@@ -378,4 +383,300 @@ async fn an_instance_process_is_recorded_for_its_container(app: Application) {
     let (status, res) = call(&s, Method::POST, P, Some(b)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
     assert!(res["error"]["message"].as_str().unwrap().contains("user"));
+}
+
+/// Records a Process of `runtime` with `spec` on node n1, as a finished create leaves it.
+async fn recorded(runtime: &str, spec: Value) -> i64 {
+    recorded_named("svc", runtime, spec).await
+}
+
+async fn recorded_named(name: &str, runtime: &str, spec: Value) -> i64 {
+    db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "n1".into(),
+            instance_id: None,
+            project_process_id: None,
+            name: name.into(),
+            runtime: runtime.into(),
+            spec: spec.as_object().unwrap().clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: Application) {
+    let s = with_node(&app).await;
+    let id = recorded(
+        "systemd",
+        json!({"command": ["/usr/bin/sleep", "infinity"], "environment": {"API_KEY": "hunter2hunter2"},
+               "environment_file": "/srv/workspace/.env"}),
+    )
+    .await;
+    let uri = format!("{P}/{id}");
+    for (body, field) in [
+        (json!({}), "body"),
+        (json!({"name": "other"}), "name"),
+        (json!({"target_id": "n2"}), "target_id"),
+        (json!({"start": false}), "start"),
+        (json!({"command": ["relative"]}), "command.0"),
+        (json!({"image": "redis"}), "image"),
+        (json!({"environment": {"1A": "x"}}), "environment"),
+    ] {
+        let (status, res) = call(&s, Method::PATCH, &uri, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+        assert!(
+            res["error"]["message"].as_str().unwrap().contains(field),
+            "{field}: {res}"
+        );
+    }
+    let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"runtime": "docker"}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code(&res), "process.target_unsupported");
+
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &uri,
+        Some(json!({"environment": {"API_KEY": "s3cr3t-rotated"}, "restart_policy": "always"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let op = &res["data"];
+    assert_eq!(op["kind"], "process.update");
+    assert_eq!(
+        op["input"]["fields"],
+        json!(["environment", "restart_policy"])
+    );
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    // Omitted fields stay; the new ones replace theirs; what create placed stays too.
+    assert_eq!(p.spec["command"], json!(["/usr/bin/sleep", "infinity"]));
+    assert_eq!(p.spec["environment"]["API_KEY"], "s3cr3t-rotated");
+    assert_eq!(p.spec["restart_policy"], "always");
+    assert_eq!(p.spec["environment_file"], "/srv/workspace/.env");
+    // The replaced value stays a secret to redact from logs written before the update, and never shows.
+    assert_eq!(p.spec["retired_secrets"], json!(["hunter2hunter2"]));
+    let (_, list) = call(
+        &s,
+        Method::GET,
+        &format!("{P}?target_type=node&target_id=n1"),
+        None,
+    )
+    .await;
+    assert!(!list.to_string().contains("hunter2"), "{list}");
+    assert!(!list.to_string().contains("retired"), "{list}");
+    // The node is offline: the converge fails.
+    let done = wait(&s, op["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed");
+    crate::api::tests::assert_operations_hold_none_of(&["hunter2", "s3cr3t"]).await;
+
+    // null clears an optional member.
+    let (status, _) = call(
+        &s,
+        Method::PATCH,
+        &uri,
+        Some(json!({"restart_policy": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    assert!(!p.spec.contains_key("restart_policy"));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_docker_update_needs_a_pinned_image(app: Application) {
+    let s = with_node(&app).await;
+    let digest = "a".repeat(64);
+    let id = recorded(
+        "docker",
+        json!({"image": format!("redis@sha256:{digest}"), "environment": {"REDIS_PASSWORD": "hunter2hunter2"},
+               "restart_policy": "unless-stopped"}),
+    )
+    .await;
+    let uri = format!("{P}/{id}");
+    for body in [
+        json!({"image": "redis:8"}),
+        json!({"image": "redis@sha256:ABC"}),
+        json!({"command": ["/bin/true"]}),
+        json!({"restart_policy": "on-failure"}),
+        json!({"health_check": {"command": []}}),
+        json!({"ports": "6379"}),
+    ] {
+        let (status, res) = call(&s, Method::PATCH, &uri, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+    }
+    let image = format!("redis@sha256:{}", "b".repeat(64));
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &uri,
+        Some(json!({"image": image, "health_check": {"command": ["redis-cli", "ping"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["input"]["runtime"], "docker");
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    let params = crate::operations::processes::docker_params(&p);
+    assert_eq!(params["image"], image);
+    assert_eq!(params["runtime"], "docker");
+    assert_eq!(params["start"], true);
+    assert_eq!(params["restart_policy"], "unless-stopped");
+    assert_eq!(
+        params["health_check"]["command"],
+        json!(["redis-cli", "ping"])
+    );
+    assert!(params.get("instance_id").is_none());
+    // start, stop, restart, destroy and logs name the container with its runtime.
+    let target = crate::operations::processes::target(&p);
+    assert_eq!(
+        target,
+        json!({"process_id": id, "name": "svc", "runtime": "docker"})
+    );
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    crate::api::tests::assert_operations_hold_none_of(&["hunter2"]).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn logs_follow_reads_node_units_only(app: Application) {
+    let s = with_node(&app).await;
+    db::record_heartbeat("n1", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    with_instance().await;
+    let (_, res) = call(
+        &s,
+        Method::POST,
+        P,
+        Some(
+            json!({"target_type": "instance", "target_id": 5, "name": "queue", "runtime": "systemd",
+                    "command": ["php", "artisan", "queue:work"]}),
+        ),
+    )
+    .await;
+    let id = res["data"]["input"]["process"].as_i64().unwrap();
+    let (status, res) = call(&s, Method::GET, &format!("{P}/{id}/logs?follow=true"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "process.target_unsupported");
+}
+
+fn docker_body() -> Value {
+    json!({
+        "target_type": "node", "target_id": "n1", "name": "redis", "runtime": "docker",
+        "image": format!("redis@sha256:{}", "c".repeat(64)), "environment": {"REDIS_PASSWORD": "hunter2hunter2"},
+        "ports": ["6379:6379"], "volumes": [{"source": "redis-data", "target": "/data"}],
+        "restart_policy": "unless-stopped", "health_check": {"command": ["redis-cli", "ping"]}
+    })
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
+    let s = with_node(&app).await;
+    let (status, res) = call(&s, Method::POST, P, Some(docker_body())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let id = res["data"]["input"]["process"].as_i64().unwrap();
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    assert_eq!(p.runtime, "docker");
+    // What process.create sends the agent: its docker shape, never a command.
+    let params = crate::operations::processes::docker_params(&p);
+    assert_eq!(params["runtime"], "docker");
+    assert_eq!(
+        params["ports"],
+        json!([{"host_ip": "127.0.0.1", "host_port": 6379, "container_port": 6379}])
+    );
+    assert_eq!(params["mounts"][0]["type"], "volume");
+    assert_eq!(params["start"], true);
+    assert!(params.get("command").is_none());
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    crate::api::tests::assert_operations_hold_none_of(&["hunter2"]).await;
+    let (_, list) = call(
+        &s,
+        Method::GET,
+        &format!("{P}?target_type=node&target_id=n1"),
+        None,
+    )
+    .await;
+    assert!(!list.to_string().contains("hunter2"), "{list}");
+
+    for (change, field) in [
+        (json!({"image": "redis:7"}), "image"),
+        (json!({"ports": ["53:53/udp"]}), "ports"),
+        (
+            json!({"volumes": [{"source": "../x", "target": "/d"}]}),
+            "volumes",
+        ),
+        (json!({"restart_policy": "on-failure"}), "restart_policy"),
+        (json!({"user": "nobody"}), "user"),
+        (json!({"health_check": {"command": []}}), "health_check"),
+    ] {
+        let mut b = docker_body();
+        b["name"] = json!("other");
+        for (k, v) in change.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let (status, res) = call(&s, Method::POST, P, Some(b)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {res}");
+        assert!(
+            res["error"]["message"].as_str().unwrap().contains(field),
+            "{field}: {res}"
+        );
+    }
+    // A docker Process runs on a node.
+    with_instance().await;
+    let mut b = docker_body();
+    b["target_type"] = json!("instance");
+    b["target_id"] = json!(5);
+    let (status, res) = call(&s, Method::POST, P, Some(b)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    // A health check belongs to docker only.
+    let mut b = body();
+    b["health_check"] = json!({"command": ["/bin/true"]});
+    let (status, _) = call(&s, Method::POST, P, Some(b)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn update_takes_the_tool_a_systemd_process_runs(app: Application) {
+    let s = with_node(&app).await;
+    let id = recorded(
+        "systemd",
+        json!({"command": ["/usr/bin/sleep", "infinity"]}),
+    )
+    .await;
+    let uri = format!("{P}/{id}");
+    let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"tool": 99}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("tool:"),
+        "{res}"
+    );
+    // null clears it.
+    let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"tool": null}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(db::tools::process_tool(id).await.unwrap(), None);
+    // A docker Process upgrades through its image, never a Tool.
+    let docker = recorded_named(
+        "cache",
+        "docker",
+        json!({"image": format!("redis@sha256:{}", "a".repeat(64))}),
+    )
+    .await;
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/{docker}"),
+        Some(json!({"tool": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert!(
+        res["error"]["message"].as_str().unwrap().contains("docker"),
+        "{res}"
+    );
 }

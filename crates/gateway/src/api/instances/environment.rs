@@ -7,7 +7,7 @@ use axum::{extract::Path, response::Response};
 use laravel::{container::Inject, routing::Router};
 use serde_json::json;
 
-use super::{accepted, busy_kinds, find, idb, status};
+use super::{accepted, find, idb, status};
 use crate::{
     AppState,
     api::{ApiError, ApiResult},
@@ -27,7 +27,9 @@ async fn sync(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Resp
                 format!("instance {} is no production Instance", i.id),
             ));
         }
-        if i.status != status::ACTIVE || idb::busy(i.id, &busy_kinds()).await? {
+        if i.status != status::ACTIVE
+            || idb::busy(i.id, &crate::operations::instances::holding_kinds()).await?
+        {
             return Err(ApiError::conflict(
                 "instance.lifecycle_busy",
                 format!("instance {} is {} or busy", i.id, i.status),

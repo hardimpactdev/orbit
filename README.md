@@ -52,6 +52,7 @@ Configuration comes from environment variables:
 | `ORBIT_DB` | Gateway | `orbit.db` |
 | `ORBIT_LISTEN` | Gateway | `127.0.0.1:8080` |
 | `ORBIT_NODE_ADD_TIMEOUT_SECS` | Gateway | `600` |
+| `ORBIT_GATEWAY_URL` | Gateway | `http://` + `ORBIT_LISTEN`; the origin nodes reach the API on, where a sleeping Instance's Route sends a visit to wake it. Set it when `ORBIT_LISTEN` is `0.0.0.0` |
 | `ORBIT_NAME_PREFIX` | Gateway, agent | `orbit` |
 | `ORBIT_AGENT_NATS_URL` | Gateway (written into each node's agent config) | `ORBIT_NATS_URL` |
 | `ORBIT_SSH_KEY_DIR` | Gateway | `/etc/<ORBIT_NAME_PREFIX>/ssh` |

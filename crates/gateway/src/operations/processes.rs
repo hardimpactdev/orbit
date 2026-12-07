@@ -67,11 +67,15 @@ pub fn create_params(p: &Process, start: bool) -> Value {
     Value::Object(params)
 }
 
-/// The agent's params that name the Process's unit: its id and name, and its Instance.
+/// The agent's params that name the Process's unit or container: its id and name, its Instance, and `runtime: docker`
+/// for a docker Process.
 pub fn target(p: &Process) -> Value {
     let mut t = json!({"process_id": p.id, "name": p.name});
     if let Some(i) = p.instance_id {
         t["instance_id"] = json!(i);
+    }
+    if p.runtime == "docker" {
+        t["runtime"] = json!("docker");
     }
     t
 }
@@ -86,13 +90,12 @@ pub async fn create(state: AppState, id: i64, start: bool) -> JobResult {
 async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
     let res = match require_online(state, &p.node).await {
         Ok(()) => {
-            send_action(
-                state,
-                &p.node,
-                action::PROCESS_CREATE,
-                create_params(p, start),
-            )
-            .await
+            let params = if p.runtime == "docker" {
+                docker_params(p)
+            } else {
+                create_params(p, start)
+            };
+            send_action(state, &p.node, action::PROCESS_CREATE, params).await
         }
         Err(e) => Err(e),
     };
@@ -117,6 +120,47 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
     };
     set_state(id, &p.status, Some(desired), out["state"].as_str()).await?;
     Ok(out)
+}
+
+/// The agent's `process.update` params of a docker Process: its stored spec, its desired state, never `instance_id` (docker
+/// Processes run on the node). They hold environment values: never log them.
+pub fn docker_params(p: &Process) -> Value {
+    let mut params = crate::api::processes::docker::agent_spec(&p.spec);
+    params.insert("process_id".into(), json!(p.id));
+    params.insert("name".into(), json!(p.name));
+    params.insert("start".into(), json!(p.desired_state == RUNNING));
+    Value::Object(params)
+}
+
+/// process.update: the record already holds the new spec. A systemd Process's unit converges to it through
+/// `process.create`; a docker Process's container is replaced through `process.update`. When the agent switched back to
+/// the previous container (`process.upgrade_rolled_back`), the record goes back to `previous` and stays active.
+pub async fn update(state: AppState, id: i64, previous: Map<String, Value>) -> JobResult {
+    let p = load(id).await?;
+    if p.runtime != "docker" {
+        return install(&state, &p, p.desired_state == RUNNING).await;
+    }
+    require_online(&state, &p.node).await?;
+    let res = send_action(&state, &p.node, action::PROCESS_UPDATE, docker_params(&p)).await;
+    let (status, restore) = docker_outcome(&res);
+    if restore {
+        pdb::set_spec(id, &previous, Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
+    let observed = res.as_ref().ok().and_then(|out| out["state"].as_str());
+    set_state(id, status, None, observed).await?;
+    res.map_err(|e| format!("process {}: {e}", p.name))
+}
+
+/// The record after a docker `process.update`: its status, and whether its spec goes back to the previous one because
+/// the agent switched back to the previous container.
+pub fn docker_outcome(res: &JobResult) -> (&'static str, bool) {
+    match res {
+        Ok(_) => ("active", false),
+        Err(e) if e.starts_with("process.upgrade_rolled_back") => ("active", true),
+        Err(_) => ("failed", false),
+    }
 }
 
 /// process.destroy: the agent removes the unit; then the record goes.
@@ -320,6 +364,22 @@ pub async fn finish_removed(removing: &[Process]) -> Result<Vec<String>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rolled_back_docker_update_keeps_the_previous_image_running() {
+        assert_eq!(
+            docker_outcome(&Ok(json!({"outcome": "applied"}))),
+            ("active", false)
+        );
+        assert_eq!(
+            docker_outcome(&Err("process.upgrade_rolled_back: svc exited".into())),
+            ("active", true)
+        );
+        assert_eq!(
+            docker_outcome(&Err("process.rollback_failed: gone".into())),
+            ("failed", false)
+        );
+    }
     use crate::api::tests::state;
     use laravel::Application;
 

@@ -432,6 +432,9 @@ pub fn holding_kinds() -> Vec<&'static str> {
         super::production::CLONE,
         super::production::ROLLBACK,
         super::production::ENV_SYNC,
+        super::power::SLEEP,
+        super::power::WAKE,
+        super::transfer::TRANSFER,
     ];
     kinds.extend(attach::kind::ALL);
     kinds
@@ -619,6 +622,7 @@ mod tests {
             deployment_branch: None,
             shared_paths: None,
             auto_deploy: idb::AutoDeploy::default(),
+            power: idb::power::AWAKE.into(),
         }
     }
 
