@@ -344,21 +344,52 @@ mod tests {
 
     #[laravel::test(app = crate::app::testing)]
     async fn a_moved_server_takes_its_new_port_and_frees_the_old_one() {
-        db::insert_node("a", "10.9.0.5", &[], Utc::now()).await.unwrap();
-        db::insert_node("b", "10.9.0.6", &[], Utc::now()).await.unwrap();
-        let id = crate::api::instances::tests::instance_on("a", "shop", "laravel-app", idb::status::ACTIVE).await;
+        db::insert_node("a", "10.9.0.5", &[], Utc::now())
+            .await
+            .unwrap();
+        db::insert_node("b", "10.9.0.6", &[], Utc::now())
+            .await
+            .unwrap();
+        let id = crate::api::instances::tests::instance_on(
+            "a",
+            "shop",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
         let ports = (4800, 4801);
-        reserve(id, "a", "10.9.0.5", ports, Utc::now()).await.unwrap().unwrap();
+        reserve(id, "a", "10.9.0.5", ports, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(free_port("a", ports).await.unwrap(), Some(4801));
         assert_eq!(free_port("b", ports).await.unwrap(), Some(4800));
-        relocate(id, "b", "10.9.0.6", 4800, Utc::now()).await.unwrap();
+        relocate(id, "b", "10.9.0.6", 4800, Utc::now())
+            .await
+            .unwrap();
         let moved = get(id).await.unwrap().unwrap();
-        assert_eq!((moved.node.as_str(), moved.port, moved.url.as_str()), ("b", 4800, "http://10.9.0.6:4800"));
+        assert_eq!(
+            (moved.node.as_str(), moved.port, moved.url.as_str()),
+            ("b", 4800, "http://10.9.0.6:4800")
+        );
         assert_eq!(free_port("a", ports).await.unwrap(), Some(4800));
         // A port another server holds on the node is refused.
-        let other = crate::api::instances::tests::instance_on("a", "blog", "laravel-app", idb::status::ACTIVE).await;
-        reserve(other, "a", "10.9.0.5", ports, Utc::now()).await.unwrap().unwrap();
-        assert!(relocate(id, "a", "10.9.0.5", 4800, Utc::now()).await.is_err());
+        let other = crate::api::instances::tests::instance_on(
+            "a",
+            "blog",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+        reserve(other, "a", "10.9.0.5", ports, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            relocate(id, "a", "10.9.0.5", 4800, Utc::now())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

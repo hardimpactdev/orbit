@@ -118,7 +118,12 @@ async fn steps(state: &AppState, plan: &Plan, reached: &mut Reached) -> JobResul
     if let Some(port) = plan.conn_to {
         import["conn"] = super::instances::conn_publication(&i, &plan.destination, port).await?;
     }
-    let imported = send_action(state, &plan.destination, action::INSTANCE_TRANSFER_IMPORT, import)
+    let imported = send_action(
+        state,
+        &plan.destination,
+        action::INSTANCE_TRANSFER_IMPORT,
+        import,
+    )
     .await?;
     reached.imported = true;
     let field = |k: &str| {
@@ -150,7 +155,12 @@ async fn steps(state: &AppState, plan: &Plan, reached: &mut Reached) -> JobResul
         let host = host(&plan.destination).await?;
         crate::db::conn::relocate(plan.instance_id, &plan.destination, &host, port, Utc::now())
             .await
-            .map_err(|e| format!("conn.port_unavailable: port {port} on {}: {e}", plan.destination))?;
+            .map_err(|e| {
+                format!(
+                    "conn.port_unavailable: port {port} on {}: {e}",
+                    plan.destination
+                )
+            })?;
     }
     crate::api::routes::converge(state, &plan.destination, &[], None)
         .await
