@@ -277,9 +277,8 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
         listener_site(&listener.hostname, &binds, s.websocket_port),
     )]);
     let published = {
-        let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let gid = route::group_id(&caddy::server(s).group)?;
-        route::publish(s, websocket::LISTENER_FILE, &desired, gid)?
+        let lock = route::lock(s)?;
+        route::publish(s, websocket::LISTENER_FILE, &desired, &lock)?
     };
     // Caddy makes its local authority when it first serves a `tls internal` site.
     let root = caddy::server(s).authority_root()?;

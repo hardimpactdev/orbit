@@ -167,6 +167,8 @@ pub enum Step {
     ReverbRelease(reverb_release::Release),
     /// Mailpit's settings file from the Instance bridge's address, and its ufw rule ([`mailpit::Bind`]).
     MailpitBind(mailpit::Bind),
+    /// A Caddy configuration change or removal carried out under Orbit's Caddy publication lock ([`caddy::Publish`]).
+    Caddy(caddy::Publish),
     /// Waits until `url` answers with any HTTP status.
     WaitHttp {
         url: String,
@@ -419,6 +421,26 @@ pub(crate) mod tests {
                 vec![format!("{}/tools/{package}", s.opt())]
             }
             Step::MailpitBind(b) => vec![b.file.path.clone(), b.database.clone()],
+            Step::Caddy(c) => match c {
+                caddy::Publish::Caddyfile { owned, lock, .. } => {
+                    vec![owned.path.clone(), lock.clone()]
+                }
+                caddy::Publish::Site {
+                    owned,
+                    sites_dir,
+                    lock,
+                    ..
+                } => vec![owned.path.clone(), sites_dir.clone(), lock.clone()],
+                caddy::Publish::Service { lock, .. } => vec![lock.clone()],
+                caddy::Publish::RemoveSites {
+                    sites_dir, lock, ..
+                } => vec![sites_dir.clone(), lock.clone()],
+                caddy::Publish::Uninstall {
+                    unit,
+                    conf_dir,
+                    lock,
+                } => vec![unit.clone(), conf_dir.clone(), lock.clone()],
+            },
         }
     }
 
@@ -460,9 +482,11 @@ pub(crate) mod tests {
     fn removal_keeps_parts_another_role_uses() {
         let s = settings("orbit");
         let alone = uninstall("app-dev", &[], false, &s);
-        assert!(alone.contains(&Step::RemoveUnit {
-            unit: "orbit-caddy.service".into()
-        }));
+        assert!(alone.iter().any(|st| matches!(
+            st,
+            Step::Caddy(caddy::Publish::Uninstall { unit, lock, .. })
+                if unit == "orbit-caddy.service" && lock == "/run/lock/orbit/caddy.lock"
+        )));
         assert!(alone.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
         }));

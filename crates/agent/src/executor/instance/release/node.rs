@@ -1096,8 +1096,8 @@ impl Releases for Node<'_> {
     fn route_switch(&mut self, upstream: &str, live: Option<&str>) -> Result<(), String> {
         let ctx = self.ctx;
         let s = &ctx.roles;
-        // The node-wide routing lock: one Caddy publication at a time, in this agent and across releases.
-        let _publication = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The node-wide Caddy publication lock: one Caddy publication or reload at a time, across roles and releases.
+        let publication = route::lock(s)?;
         let _routing = lock(&Path::new(&route::production(s)).join(".routing.lock"))?;
         let saved =
             fs::read(self.paths.upstream()).map_err(|e| format!("read upstream.caddy: {e}"))?;
@@ -1125,9 +1125,9 @@ impl Releases for Node<'_> {
         let wanted = live.map(|sha| PathBuf::from(self.name(sha)));
         let switched = apply(upstream.as_bytes(), wanted)
             .and_then(|()| route::validate_live(s))
-            .and_then(|()| route::reload(s));
+            .and_then(|()| route::reload(s, &publication));
         if let Err(e) = switched {
-            let restored = apply(&saved, saved_link).and_then(|()| route::reload(s));
+            let restored = apply(&saved, saved_link).and_then(|()| route::reload(s, &publication));
             return Err(match restored {
                 Ok(()) => e,
                 Err(r) => format!("{e}; putting the previous upstream back failed too: {r}"),

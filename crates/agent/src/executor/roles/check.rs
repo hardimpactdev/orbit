@@ -93,7 +93,8 @@ impl Facts {
             .iter()
             .flat_map(|steps| steps.iter())
             .filter_map(|step| match step {
-                Step::Service { unit, .. } => Some(unit.as_str()),
+                Step::Service { unit, .. }
+                | Step::Caddy(super::caddy::Publish::Service { unit, .. }) => Some(unit.as_str()),
                 _ => None,
             })
             .collect();
@@ -200,6 +201,10 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
             Step::Dir(o) | Step::File { owned: o, .. } | Step::SecretFile { owned: o, .. } => {
                 Some(o.path.clone())
             }
+            Step::Caddy(
+                super::caddy::Publish::Caddyfile { owned, .. }
+                | super::caddy::Publish::Site { owned, .. },
+            ) => Some(owned.path.clone()),
             Step::Link { path, .. } => Some(path.clone()),
             Step::ReverbRelease(r) => Some(r.install.clone()),
             _ => None,
@@ -255,6 +260,27 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
         Step::MailpitBind(bind) => owned_as(&bind.file),
         Step::ReverbRelease(r) => super::reverb_release::in_place(r),
+        Step::Caddy(action) => match action {
+            super::caddy::Publish::Caddyfile { owned, content, .. }
+            | super::caddy::Publish::Site { owned, content, .. } => {
+                fs::read(&owned.path).is_ok_and(|have| have == content.as_bytes())
+                    && owned_as(owned)
+            }
+            super::caddy::Publish::Service {
+                unit, restart_when, ..
+            } => facts.units.get(unit).is_some_and(|u| {
+                u.running && !stale(u, &restart_paths(unit, restart_when), &facts.clock)
+            }),
+            super::caddy::Publish::RemoveSites {
+                sites_dir, names, ..
+            } => names
+                .iter()
+                .all(|n| fs::symlink_metadata(format!("{sites_dir}/{n}")).is_err()),
+            super::caddy::Publish::Uninstall { unit, conf_dir, .. } => {
+                !Path::new(&format!("/etc/systemd/system/{unit}")).exists()
+                    && fs::symlink_metadata(conf_dir).is_err()
+            }
+        },
         // Container hosts, the PostgreSQL server's removal, scripts and waits are not read: the
         // plan digest of the last apply covers them.
         Step::Script { .. }

@@ -1,21 +1,22 @@
 //! Gateway-signed certificates for the node's Caddy, and the TLS probe a Cluster Router runs.
 //!
-//! The Gateway holds the Orbit CA and never sends a private key. As in Orbit (`tls.ensure_csr`, the old agent's
-//! `crates/route/src/csr.rs`):
+//! The Gateway holds the Orbit CA and never sends a private key. This module uses `openssl` subprocesses for key
+//! generation, CSR creation, certificate verification, and TLS probing:
 //!
-//! 1. `tls.certificate_request` makes each domain's RSA 2048 key once, in `<etc>/caddy/certificates/<domain>/key.pem`,
-//!    and answers a certificate request for it. A repeat keeps the key, so a certificate the Gateway already signed
-//!    still matches it.
+//! 1. `tls.certificate_request` holds Orbit's root-owned Caddy publication lock (`/run/lock/<prefix>/caddy.lock`),
+//!    creates each domain's RSA 2048 key once in `<etc>/caddy/certificates/<domain>/key.pem`, and answers a CSR for it.
+//!    A repeat keeps the existing key, so a certificate the Gateway already signed still matches it.
 //! 2. The Gateway signs the requests with the Orbit CA.
-//! 3. The publish action that uses a certificate (`route.caddy_converge`, `cluster.router_publish`) carries it. The
-//!    agent installs it as `cert.pem` beside its key only when the certificate holds that key and names the domain
-//!    (the old agent's `caddy.install-certificate`), then validates and reloads Caddy.
+//! 3. The publish action that uses a certificate (`route.caddy_converge`, `cluster.router_publish`) carries it under
+//!    the same Caddy publication lock: [`install`] writes `cert.pem` beside `key.pem` only after verifying that the
+//!    certificate matches that key, names the domain, and has not expired, and the calling publish action then
+//!    validates and reloads Caddy through `orbit_host::caddy_sites_publish_locked`.
 //!
 //! Each folder is root's, Caddy's group reads it (0750), and the key is 0640: Caddy must read it to serve it. A key
-//! never leaves the node and never shows in an answer, an error or a command line.
+//! never leaves the node and never shows in an answer, an error, or a command line.
 //!
-//! [`probe`] is the old agent's `route.verify-certificate` (`tls_check.rs`): one TLS handshake that must present a
-//! certificate the Orbit root accepts for the domain.
+//! [`probe`] runs `openssl s_client` for one TLS handshake that must present a certificate the Orbit root accepts for
+//! the domain.
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
@@ -29,7 +30,7 @@ use super::{Context, process, roles::Settings, route};
 
 /// The most domains one request, publish or probe takes.
 pub const MAX_NAMES: usize = 256;
-/// The largest certificate chain the agent installs, as the old agent's `caddy::PEM_LIMIT`.
+/// The largest certificate chain the agent installs (64 KiB).
 pub const PEM_LIMIT: usize = 64 * 1024;
 const KEY: &str = "key.pem";
 const CERT: &str = "cert.pem";
@@ -160,7 +161,7 @@ fn pem_certificate(pem: &str) -> bool {
 pub fn request(ctx: &Context, params: &Value) -> Result<Value, String> {
     let domains = domains(&params["domains"])?;
     let s = &ctx.roles;
-    let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = route::lock(s)?;
     let owner = Owner::caddy(route::group_id(&super::roles::caddy::server(s).group)?);
     let requests = requests(&certificates(s), &domains, owner)?;
     Ok(json!({"requests": requests}))
@@ -390,11 +391,12 @@ pub fn install_in(
     Ok(changed)
 }
 
-/// [`install_in`] in the node's certificate folder.
+/// [`install_in`] in the node's certificate folder while the caller holds the Caddy publication lock.
 pub fn install(
     s: &Settings,
     certificates: &[Certificate],
     gid: u32,
+    _lock: &orbit_host::FileLock,
 ) -> Result<Vec<String>, String> {
     if certificates.is_empty() {
         return Ok(Vec::new());

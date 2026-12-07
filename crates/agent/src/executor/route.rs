@@ -1,10 +1,11 @@
 //! `route.caddy_converge`: the node's Caddy serves exactly the Routes the Gateway sent.
 //!
-//! As Orbit's Caddy build does: render, write a candidate beside the live configuration,
-//! `caddy validate` it as the Caddy user, then swap it in and reload. Each Route is one file,
-//! `sites/route-<domain>.caddy`; other files in `sites/` (such as the websocket registry site)
-//! are kept and validated with the candidate. A failed validation leaves the live files as they
-//! were.
+//! Renders each Route as `sites/route-<domain>.caddy` and publishes the set through
+//! [`orbit_host::caddy_sites_publish_locked`] under Orbit's root-owned Caddy publication lock
+//! (`/run/lock/<prefix>/caddy.lock`): stages a candidate beside the live configuration, runs `caddy validate` as the
+//! Caddy user, verifies the revision guard before and after validation, swaps changed files atomically, reloads Caddy,
+//! and verifies the installed files after reload. Other files in `sites/` (such as the websocket registry site) are
+//! kept and validated with the candidate. A failed validation or stale revision leaves the live files untouched.
 //!
 //! A development Instance's Route may carry a wake handler (`site.wake`), as Orbit's Gateway renders it
 //! (`route_publication/caddy/routes.rs`: `container_wake`): while the Instance's asleep marker exists, a visit first
@@ -26,14 +27,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::Mutex;
 
+use orbit_host::{CaddyReload, FileLock, NodeSystem};
 use serde_json::{Value, json};
 
 use super::{Context, process, roles::caddy, tls};
 
-/// One Caddy publication at a time (Route and Router sites, their certificates), as Orbit's Caddy publication lock.
-pub(super) static LOCK: Mutex<()> = Mutex::new(());
+/// Holds Orbit's root-owned Caddy publication lock (`/run/lock/<prefix>/caddy.lock`), a 0600 file in a 0700
+/// root-owned directory, until the guard drops. Every writer of Caddy configuration, certificates, or reloads
+/// (Routes, Cluster Router, websocket registry/listener, role install/converge/remove, adoption, production release
+/// switches, and TLS) shares this lock.
+pub(super) fn lock(s: &super::roles::Settings) -> Result<FileLock, String> {
+    caddy::lock(s)
+}
 
 const ROUTE_FILE_PREFIX: &str = "route-";
 
@@ -281,17 +287,20 @@ fn container_wake(wake: &Wake, hibernation: &str, proxy: &str) -> String {
     )
 }
 
-/// The candidate Caddyfile: the live one with its sites import pointing at `staged`.
-pub fn candidate(live: &str, sites: &str, staged: &str) -> Result<String, String> {
-    let import = format!("import {sites}/*.caddy");
-    if !live.contains(&import) {
-        return Err(format!("the Caddyfile does not import {sites}/*.caddy"));
+fn parse_guard(v: &Value) -> Result<Option<String>, String> {
+    if v.is_null() {
+        return Ok(None);
     }
-    Ok(live.replace(&import, &format!("import {staged}/*.caddy")))
+    let sha = v["sha256"]
+        .as_str()
+        .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("route.input_invalid: params.guard.sha256 must be a 64-character hex digest")?;
+    Ok(Some(sha.to_ascii_lowercase()))
 }
 
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let certificates = tls::parse_certificates(&params["certificates"])?;
+    let guard = parse_guard(&params["guard"])?;
     let s = &ctx.roles;
     let hibernation = caddy::hibernation(s);
     let folder = tls::certificates(s);
@@ -309,15 +318,23 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             return Err(format!("domain {} is sent twice", site.domain));
         }
     }
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = lock(s)?;
     let gid = group_id(&caddy::server(s).group)?;
-    let installed = tls::install(s, &certificates, gid)?;
-    let mut out = publish(s, ROUTE_FILE_PREFIX, &desired, gid)?;
+    let installed = tls::install(s, &certificates, gid, &lock)?;
     // Caddy reads certificate files when it loads its configuration.
-    if out["reloaded"] == false && !installed.is_empty() {
-        reload(s)?;
-        out["reloaded"] = json!(true);
-    }
+    let reload = if installed.is_empty() {
+        CaddyReload::IfChanged
+    } else {
+        CaddyReload::Always
+    };
+    let mut out = publish_sites(
+        s,
+        ROUTE_FILE_PREFIX,
+        &desired,
+        guard.as_deref(),
+        reload,
+        &lock,
+    )?;
     out["certificates_changed"] = json!(installed);
     out["skipped"] = json!(skipped);
     Ok(out)
@@ -334,83 +351,107 @@ fn ready(sites: Vec<Site>, production: &str) -> (Vec<Site>, Vec<i64>) {
     (ready, waiting.into_iter().map(|site| site.id).collect())
 }
 
-/// Makes the node's Caddy serve exactly `desired` among the site files that start with `prefix`: stages every site
-/// file with the new ones, validates the candidate as the Caddy user, then swaps the changed files in, drops the
-/// files with `prefix` that are not in `desired`, and reloads. Files with another prefix are kept. A failed validation
-/// leaves the live files as they were. The caller holds [`LOCK`].
+/// Makes the node's Caddy serve exactly `desired` among the site files that start with `prefix`, through
+/// `orbit_host::caddy_sites_publish_locked` under the caller's held Caddy publication lock.
 pub(super) fn publish(
     s: &super::roles::Settings,
     prefix: &str,
     desired: &BTreeMap<String, String>,
-    gid: u32,
+    lock: &FileLock,
 ) -> Result<Value, String> {
-    let conf = format!("{}/caddy", s.etc());
-    let live_sites = format!("{conf}/sites");
+    publish_sites(s, prefix, desired, None, CaddyReload::IfChanged, lock)
+}
+
+/// Like [`publish`], with an optional expected revision guard and explicit reload mode.
+pub(super) fn publish_sites(
+    s: &super::roles::Settings,
+    prefix: &str,
+    desired: &BTreeMap<String, String>,
+    guard: Option<&str>,
+    reload: CaddyReload,
+    lock: &FileLock,
+) -> Result<Value, String> {
+    let mut system = NodeSystem::new();
     let server = caddy::server(s);
-    let caddyfile = server.caddyfile.clone();
-    let existing = list_caddy_files(&live_sites)?;
+    let sites_dir = format!("{}/caddy/sites", s.etc());
+    publish_sites_with(
+        &mut system,
+        &server,
+        &sites_dir,
+        &caddy::lock_path(s),
+        prefix,
+        desired,
+        guard,
+        reload,
+        lock,
+    )
+}
 
-    // Stage every site the new configuration has, then validate it as the Caddy user.
-    let staged = format!("{conf}/.staged-{}", uuid::Uuid::new_v4());
-    let result = (|| {
-        make_dir(&staged, gid)?;
-        for name in existing.iter().filter(|n| !n.starts_with(prefix)) {
-            let content = fs::read(format!("{live_sites}/{name}"))
-                .map_err(|e| format!("read {name}: {e}"))?;
-            write(&format!("{staged}/{name}"), &content, gid)?;
-        }
-        for (name, content) in desired {
-            write(&format!("{staged}/{name}"), content.as_bytes(), gid)?;
-        }
-        let live = fs::read_to_string(&caddyfile).map_err(|e| format!("read Caddyfile: {e}"))?;
-        let candidate_path = format!("{staged}/Caddyfile");
-        write(
-            &candidate_path,
-            candidate(&live, &live_sites, &staged)?.as_bytes(),
-            gid,
-        )?;
-        validate(&server, &candidate_path)
-    })();
-    let _ = fs::remove_dir_all(&staged);
-    result?;
-
-    // Swap: write the changed files, drop the ones that went.
-    let mut changed = Vec::new();
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal publication helper parameterized for scratch-root tests"
+)]
+pub(crate) fn publish_sites_with<S: caddy::PublishSystem>(
+    system: &mut S,
+    server: &caddy::Server,
+    sites_dir: &str,
+    lock_path: &str,
+    prefix: &str,
+    desired: &BTreeMap<String, String>,
+    guard: Option<&str>,
+    reload: CaddyReload,
+    lock: &FileLock,
+) -> Result<Value, String> {
+    let mut blobs = serde_json::Map::new();
     for (name, content) in desired {
-        let path = format!("{live_sites}/{name}");
-        if fs::read(&path).is_ok_and(|old| old == content.as_bytes()) {
-            continue;
-        }
-        let tmp = format!("{live_sites}/.{name}.new");
-        write(&tmp, content.as_bytes(), gid)?;
-        fs::rename(&tmp, &path).map_err(|e| format!("publish {name}: {e}"))?;
-        changed.push(name.clone());
+        blobs.insert(name.clone(), system.put_blob(content.as_bytes().to_vec()));
     }
-    let mut removed = Vec::new();
-    for name in existing
-        .iter()
-        .filter(|n| n.starts_with(prefix) && !desired.contains_key(*n))
-    {
-        fs::remove_file(format!("{live_sites}/{name}"))
-            .map_err(|e| format!("remove {name}: {e}"))?;
-        removed.push(name.clone());
-    }
-    let reloaded = !(changed.is_empty() && removed.is_empty());
-    if reloaded {
-        reload(s)?;
-    }
+    let guard_json = match guard {
+        Some(sha256) => json!({"state": "revision", "sha256": sha256}),
+        None => json!({"state": "current"}),
+    };
+    let out = orbit_host::caddy_sites_publish_locked(
+        system,
+        &json!({
+            "caddyfile": server.caddyfile,
+            "sites_dir": sites_dir,
+            "lock": lock_path,
+            "prefixes": [prefix],
+            "desired": Value::Object(blobs),
+            "guard": guard_json,
+            "owner": {"user": "root", "group": server.group, "mode": "0640"},
+            "validator_user": server.user,
+            "binary": server.binary,
+            "home": server.home,
+            "env": server.env_entries(),
+            "unit": server.unit,
+            "reload": reload.as_str(),
+        }),
+        lock,
+    )
+    .map_err(|f| format!("{}: {}", f.code, f.detail))?;
     Ok(json!({
-        "sites": desired.keys().collect::<Vec<_>>(),
-        "changed": changed,
-        "removed": removed,
-        "reloaded": reloaded,
+        "sites": out.sites,
+        "changed": out.changed,
+        "removed": out.removed,
+        "reloaded": out.reloaded,
+        "revision": out.revision,
     }))
 }
 
-/// Reloads the node's Caddy. Its `ExecReload` forces the reload, so certificate files that changed under an unchanged
-/// configuration are read again.
-pub(super) fn reload(s: &super::roles::Settings) -> Result<(), String> {
-    process::run(&["systemctl", "reload", &caddy::server(s).unit], b"", &[]).map(|_| ())
+/// Reloads the node's Caddy while the caller holds the Caddy publication lock. Its `ExecReload` forces the reload, so
+/// certificate or upstream files that changed under an unchanged configuration are read again.
+pub(super) fn reload(s: &super::roles::Settings, lock: &FileLock) -> Result<(), String> {
+    let system = NodeSystem::new();
+    orbit_host::caddy_reload_locked(
+        &system,
+        &caddy::server(s).unit,
+        &caddy::lock_path(s),
+        CaddyReload::Always,
+        lock,
+    )
+    .map(|_| ())
+    .map_err(|f| format!("{}: {}", f.code, f.detail))
 }
 
 /// Every site file name in the node's sites folder.
@@ -674,12 +715,360 @@ mod tests {
     }
 
     #[test]
-    fn the_candidate_imports_the_staged_sites() {
-        let live = "{\n\tadmin off\n}\n\nimport /etc/orbit/caddy/sites/*.caddy\n";
+    fn guard_param_accepts_null_or_64_hex_sha256() {
+        assert_eq!(parse_guard(&Value::Null).unwrap(), None);
+        let hex = "a".repeat(64);
         assert_eq!(
-            candidate(live, "/etc/orbit/caddy/sites", "/etc/orbit/caddy/.staged-1").unwrap(),
-            "{\n\tadmin off\n}\n\nimport /etc/orbit/caddy/.staged-1/*.caddy\n"
+            parse_guard(&json!({"sha256": hex})).unwrap(),
+            Some("a".repeat(64))
         );
-        assert!(candidate("{}", "/etc/orbit/caddy/sites", "/x").is_err());
+        assert!(parse_guard(&json!({"sha256": "short"})).is_err());
+        assert!(parse_guard(&json!("nope")).is_err());
+    }
+
+    mod lock_tests {
+        use super::*;
+        use std::collections::{HashMap, HashSet};
+        use std::os::unix::fs::MetadataExt as _;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::time::Duration;
+
+        use orbit_host::{LOCK_WAIT, System, caddy_sites_revision, lock_private};
+        use sha2::{Digest as _, Sha256};
+
+        use crate::executor::roles::Owned;
+
+        fn sha256_hex(bytes: &[u8]) -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        struct SharedHost {
+            root: PathBuf,
+            blobs: Mutex<HashMap<String, Vec<u8>>>,
+            in_critical: AtomicUsize,
+            interleaved: AtomicBool,
+            reloads: AtomicUsize,
+            uid: u32,
+            gid: u32,
+        }
+
+        impl SharedHost {
+            fn new(root: PathBuf) -> Arc<Self> {
+                fs::create_dir_all(root.join("etc/orbit/caddy/sites")).unwrap();
+                fs::create_dir_all(root.join("run/lock")).unwrap();
+                fs::set_permissions(
+                    root.join("etc/orbit/caddy"),
+                    fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+                fs::set_permissions(
+                    root.join("etc/orbit/caddy/sites"),
+                    fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+                let meta = fs::metadata(&root).unwrap();
+                Arc::new(Self {
+                    root,
+                    blobs: Mutex::new(HashMap::new()),
+                    in_critical: AtomicUsize::new(0),
+                    interleaved: AtomicBool::new(false),
+                    reloads: AtomicUsize::new(0),
+                    uid: meta.uid(),
+                    gid: meta.gid(),
+                })
+            }
+        }
+
+        #[derive(Clone)]
+        struct HostHandle(Arc<SharedHost>);
+
+        impl System for HostHandle {
+            fn root(&self) -> &Path {
+                &self.0.root
+            }
+            fn root_ids(&self) -> (u32, u32) {
+                (self.0.uid, self.0.gid)
+            }
+            fn change(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+                if argv.iter().any(|a| a == "validate" || a == "reload") {
+                    if self.0.in_critical.fetch_add(1, Ordering::SeqCst) > 0 {
+                        self.0.interleaved.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(6));
+                    self.0.in_critical.fetch_sub(1, Ordering::SeqCst);
+                }
+                if argv.first().map(String::as_str) == Some("systemctl")
+                    && argv.get(1).map(String::as_str) == Some("reload")
+                {
+                    self.0.reloads.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(String::new())
+            }
+            fn run_clean(&self, _limit: Duration, _argv: &[String]) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+                self.0
+                    .blobs
+                    .lock()
+                    .unwrap()
+                    .get(sha256)
+                    .cloned()
+                    .ok_or_else(|| "missing".into())
+            }
+            fn user(&self, _name: &str) -> Result<u32, String> {
+                Ok(self.0.uid)
+            }
+            fn group(&self, _name: &str) -> Result<u32, String> {
+                Ok(self.0.gid)
+            }
+        }
+
+        impl caddy::PublishSystem for HostHandle {
+            fn put_blob(&mut self, bytes: Vec<u8>) -> Value {
+                let digest = sha256_hex(&bytes);
+                self.0.blobs.lock().unwrap().insert(digest.clone(), bytes);
+                json!({"blob": {"sha256": digest}})
+            }
+        }
+
+        fn test_server() -> caddy::Server {
+            caddy::Server {
+                unit: "orbit-caddy.service".into(),
+                caddyfile: "/etc/orbit/caddy/Caddyfile".into(),
+                user: "orbit-caddy".into(),
+                group: "orbit-caddy".into(),
+                binary: "/opt/orbit/caddy/2.11.7/caddy".into(),
+                home: "/var/lib/orbit/caddy".into(),
+                adopted: false,
+            }
+        }
+
+        #[test]
+        fn role_converge_and_route_converge_in_parallel_never_interleave() {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = SharedHost::new(dir.path().to_path_buf());
+            let initial_cf = "{\n\thttp_port 80\n}\nimport /etc/orbit/caddy/sites/*.caddy\n";
+            fs::write(dir.path().join("etc/orbit/caddy/Caddyfile"), initial_cf).unwrap();
+            fs::set_permissions(
+                dir.path().join("etc/orbit/caddy/Caddyfile"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+
+            let lock_path = "/run/lock/orbit/caddy.lock";
+            let server = test_server();
+            let barrier = Arc::new(Barrier::new(3));
+
+            let h1 = HostHandle(Arc::clone(&shared));
+            let s1 = server.clone();
+            let b1 = Arc::clone(&barrier);
+            let role_caddyfile = std::thread::spawn(move || {
+                let mut h = h1;
+                b1.wait();
+                for i in 0..8 {
+                    let action = caddy::Publish::Caddyfile {
+                        owned: Owned::new(
+                            "/etc/orbit/caddy/Caddyfile",
+                            "root",
+                            "orbit-caddy",
+                            0o640,
+                        ),
+                        content: format!(
+                            "{{\n\thttp_port {}\n}}\nimport /etc/orbit/caddy/sites/*.caddy\n",
+                            8080 + i
+                        ),
+                        server: s1.clone(),
+                        lock: lock_path.into(),
+                        reload: CaddyReload::IfChangedAndActive,
+                    };
+                    assert!(caddy::run_publish_with(&mut h, &action, &HashSet::new()).unwrap());
+                }
+            });
+
+            let h2 = HostHandle(Arc::clone(&shared));
+            let s2 = server.clone();
+            let b2 = Arc::clone(&barrier);
+            let route_converge = std::thread::spawn(move || {
+                let mut h = h2;
+                b2.wait();
+                for i in 0..8 {
+                    let (uid, gid) = h.root_ids();
+                    let held = lock_private(&h, lock_path, uid, gid, LOCK_WAIT).unwrap();
+                    let desired = BTreeMap::from([(
+                        format!("route-app-{i}.orbit.caddy"),
+                        format!("https://app-{i}.orbit {{\n\trespond \"ok\"\n}}\n"),
+                    )]);
+                    let out = publish_sites_with(
+                        &mut h,
+                        &s2,
+                        "/etc/orbit/caddy/sites",
+                        lock_path,
+                        ROUTE_FILE_PREFIX,
+                        &desired,
+                        None,
+                        CaddyReload::IfChanged,
+                        &held,
+                    )
+                    .unwrap();
+                    assert_eq!(out["reloaded"], true);
+                }
+            });
+
+            let h3 = HostHandle(Arc::clone(&shared));
+            let s3 = server;
+            let b3 = Arc::clone(&barrier);
+            let ws_role = std::thread::spawn(move || {
+                let mut h = h3;
+                b3.wait();
+                for i in 0..4 {
+                    let install = caddy::Publish::Site {
+                        owned: Owned::new(
+                            "/etc/orbit/caddy/sites/websocket-registry.caddy",
+                            "root",
+                            "orbit-caddy",
+                            0o640,
+                        ),
+                        sites_dir: "/etc/orbit/caddy/sites".into(),
+                        name: "websocket-registry.caddy".into(),
+                        content: format!("https://127.0.0.1:8792 {{\n\trespond \"v{i}\"\n}}\n"),
+                        server: s3.clone(),
+                        lock: lock_path.into(),
+                        reload: CaddyReload::IfChangedAndActive,
+                    };
+                    caddy::run_publish_with(&mut h, &install, &HashSet::new()).unwrap();
+                    let remove = caddy::Publish::RemoveSites {
+                        sites_dir: "/etc/orbit/caddy/sites".into(),
+                        names: vec![
+                            "websocket-registry.caddy".into(),
+                            "websocket-instances.caddy".into(),
+                        ],
+                        server: s3.clone(),
+                        lock: lock_path.into(),
+                        reload_when: vec![],
+                    };
+                    caddy::run_publish_with(&mut h, &remove, &HashSet::new()).unwrap();
+                }
+            });
+
+            role_caddyfile.join().unwrap();
+            route_converge.join().unwrap();
+            ws_role.join().unwrap();
+
+            assert!(
+                !shared.interleaved.load(Ordering::SeqCst),
+                "role converge and route converge interleaved inside Caddy publication"
+            );
+            assert_eq!(
+                fs::metadata(dir.path().join("run/lock/orbit"))
+                    .unwrap()
+                    .mode()
+                    & 0o7777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(dir.path().join("run/lock/orbit/caddy.lock"))
+                    .unwrap()
+                    .mode()
+                    & 0o7777,
+                0o600
+            );
+            assert!(
+                dir.path()
+                    .join("etc/orbit/caddy/sites/route-app-7.orbit.caddy")
+                    .is_file()
+            );
+            assert!(
+                !dir.path()
+                    .join("etc/orbit/caddy/sites/websocket-registry.caddy")
+                    .exists()
+            );
+            assert!(
+                fs::read_to_string(dir.path().join("etc/orbit/caddy/Caddyfile"))
+                    .unwrap()
+                    .contains("http_port 8087")
+            );
+        }
+
+        #[test]
+        fn stale_revision_is_refused_for_route_publish() {
+            let dir = tempfile::tempdir().unwrap();
+            let shared = SharedHost::new(dir.path().to_path_buf());
+            let mut h = HostHandle(Arc::clone(&shared));
+            let server = test_server();
+            let lock_path = "/run/lock/orbit/caddy.lock";
+            fs::write(
+                dir.path().join("etc/orbit/caddy/Caddyfile"),
+                "{\n}\nimport /etc/orbit/caddy/sites/*.caddy\n",
+            )
+            .unwrap();
+            fs::set_permissions(
+                dir.path().join("etc/orbit/caddy/Caddyfile"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+
+            let rev1 =
+                caddy_sites_revision(&h, "/etc/orbit/caddy/Caddyfile", "/etc/orbit/caddy/sites")
+                    .unwrap();
+            let (uid, gid) = h.root_ids();
+            let held = lock_private(&h, lock_path, uid, gid, LOCK_WAIT).unwrap();
+            let first = BTreeMap::from([(
+                "route-one.orbit.caddy".into(),
+                "https://one.orbit {}\n".into(),
+            )]);
+            let out = publish_sites_with(
+                &mut h,
+                &server,
+                "/etc/orbit/caddy/sites",
+                lock_path,
+                ROUTE_FILE_PREFIX,
+                &first,
+                Some(&rev1),
+                CaddyReload::IfChanged,
+                &held,
+            )
+            .unwrap();
+            assert_eq!(out["reloaded"], true);
+            let reloads_after_first = shared.reloads.load(Ordering::SeqCst);
+
+            // Publishing another set with the stale rev1 guard is refused and performs no write or reload.
+            let second = BTreeMap::from([(
+                "route-two.orbit.caddy".into(),
+                "https://two.orbit {}\n".into(),
+            )]);
+            let err = publish_sites_with(
+                &mut h,
+                &server,
+                "/etc/orbit/caddy/sites",
+                lock_path,
+                ROUTE_FILE_PREFIX,
+                &second,
+                Some(&rev1),
+                CaddyReload::IfChanged,
+                &held,
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("owned_revision_conflict:"),
+                "expected owned_revision_conflict, got: {err}"
+            );
+            assert_eq!(shared.reloads.load(Ordering::SeqCst), reloads_after_first);
+            assert!(
+                dir.path()
+                    .join("etc/orbit/caddy/sites/route-one.orbit.caddy")
+                    .is_file()
+            );
+            assert!(
+                !dir.path()
+                    .join("etc/orbit/caddy/sites/route-two.orbit.caddy")
+                    .exists()
+            );
+        }
     }
 }

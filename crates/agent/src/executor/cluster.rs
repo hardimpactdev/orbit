@@ -231,11 +231,11 @@ pub fn publish(ctx: &Context, params: &Value) -> Result<Value, String> {
             render(site, &folder, &root, &p.sources),
         );
     }
-    let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = route::lock(s)?;
     let gid = caddy_gid(s)?;
     let owner = tls::Owner::caddy(gid);
     let root_changed = tls::write_root_ca(&root, &p.root_ca, owner)?;
-    let installed = tls::install(s, &p.certificates, gid)?;
+    let installed = tls::install(s, &p.certificates, gid, &lock)?;
     for site in &p.sites {
         let cert = format!(
             "{folder}/{}/cert.pem",
@@ -248,13 +248,14 @@ pub fn publish(ctx: &Context, params: &Value) -> Result<Value, String> {
             ));
         }
     }
-    let mut out = route::publish(s, ROUTER_FILE_PREFIX, &desired, gid)
-        .map_err(|e| format!("route.publish_failed: {e}"))?;
     // Caddy reads certificate and trust files when it loads its configuration.
-    if out["reloaded"] == false && (root_changed || !installed.is_empty()) && !desired.is_empty() {
-        route::reload(s).map_err(|e| format!("route.publish_failed: {e}"))?;
-        out["reloaded"] = json!(true);
-    }
+    let reload = if (root_changed || !installed.is_empty()) && !desired.is_empty() {
+        orbit_host::CaddyReload::Always
+    } else {
+        orbit_host::CaddyReload::IfChanged
+    };
+    let mut out = route::publish_sites(s, ROUTER_FILE_PREFIX, &desired, None, reload, &lock)
+        .map_err(|e| format!("route.publish_failed: {e}"))?;
     out["certificates_changed"] = json!(installed);
     out["root_ca_changed"] = json!(root_changed);
     Ok(out)
@@ -312,9 +313,8 @@ pub fn withdraw(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err("route.input_invalid: cluster.router_withdraw takes no params".into());
     }
     let s = &ctx.roles;
-    let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let gid = caddy_gid(s)?;
-    let out = route::publish(s, ROUTER_FILE_PREFIX, &BTreeMap::new(), gid)
+    let lock = route::lock(s)?;
+    let out = route::publish(s, ROUTER_FILE_PREFIX, &BTreeMap::new(), &lock)
         .map_err(|e| format!("route.withdraw_failed: {e}"))?;
     let left = route::site_files(s)?;
     let folder = tls::certificates(s);

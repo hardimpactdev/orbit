@@ -14,7 +14,6 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `scripts/caddy-binary.sh` | Caddy | `/opt/<prefix>/caddy/<version>/caddy`, from Caddy's pinned `.deb` |
 | `scripts/runtime-build.sh` | app-dev, app-prod, websocket | `/opt/<prefix>-runtime` and `/opt/<prefix>-production-runtime` |
 | `scripts/registry-cert.sh` | websocket | the registry endpoint's self-signed certificate in `/etc/<prefix>/websocket-registry/`; the key's group follows the serving Caddy |
-| `scripts/caddy-reload.sh` | websocket removal | reloads a running Caddy after the registry and listener sites went |
 | `scripts/incus-install.sh` | app-dev, app-prod | Incus 7.0.2 (`incus-base`, `incus-client`) from Orbit's pinned packages, once |
 | `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project; the build container reads the package index through `ORBIT_INSTANCE_PROXY` |
 | `scripts/instance-host-check.sh` | app-dev, app-prod removal | refuses (`instance.host_busy`) before any part goes: a container in the project, or a user outside it of the role's pool |
@@ -54,7 +53,7 @@ The agent's whole actions call the executor crates ported from the old Orbit age
 | Crate | Used for |
 | --- | --- |
 | `crates/incus` | Containers, snapshots, devices, commands in a container, the pool, bridge, project and default profile, through the Incus REST API on its socket |
-| `crates/host` | Files, folders, links and units on the node and files inside containers (`incus file`), and the role lock `/var/lib/<prefix>/agent/roles.lock` |
+| `crates/host` | Files, folders, links and units on the node and files inside containers (`incus file`), guarded Caddy publication under `/run/lock/<prefix>/caddy.lock`, and the role lock `/var/lib/<prefix>/agent/roles.lock` |
 | `crates/git` | The node's mirror of an Instance's repository, its bundle, and the fetch and checkout in the workspace as `agent` |
 | `crates/docker` | The PostgreSQL container, image and volume, through the Docker Engine API |
 

@@ -20,7 +20,7 @@ mod tests {
         let s = settings("orbit");
         let steps = install(&s);
         assert!(steps.iter().any(|st| matches!(st,
-            Step::Service { unit, .. } if unit == "orbit-caddy.service")));
+            Step::Caddy(caddy::Publish::Service { unit, .. }) if unit == "orbit-caddy.service")));
         assert!(steps.iter().any(|st| matches!(st,
             Step::Link { path, .. } if path == "/opt/orbit-production-runtime/current")));
     }

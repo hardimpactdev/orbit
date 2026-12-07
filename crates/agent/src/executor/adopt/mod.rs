@@ -527,24 +527,28 @@ fn backup(
     Ok(id)
 }
 
-/// Publishes `content` as the Caddyfile over the revision `guard` (one validated reload), through `caddy_publish`.
-fn publish_caddyfile(server: &caddy::Server, content: &str, guard: &str) -> Result<u32, String> {
+/// Publishes `content` as the Caddyfile over the revision `guard` (one validated reload), through
+/// `caddy_publish_locked` under the caller's held `/run/lock/<prefix>/caddy.lock`.
+fn publish_caddyfile(
+    s: &Settings,
+    server: &caddy::Server,
+    content: &str,
+    guard: &str,
+    lock: &orbit_host::FileLock,
+) -> Result<u32, String> {
     let mut system = orbit_host::NodeSystem::new();
     let blob = system.blob(content.as_bytes().to_vec());
-    let folder = Path::new(&server.caddyfile)
-        .parent()
-        .ok_or("the Caddyfile has no folder")?
-        .to_string_lossy()
-        .into_owned();
-    orbit_host::caddy_publish(
+    orbit_host::caddy_publish_locked(
         &system,
         &json!({
-            "path": server.caddyfile, "lock": format!("{folder}/.orbit-publish.lock"),
+            "path": server.caddyfile, "lock": caddy::lock_path(s),
             "content": blob, "guard": {"state": "present", "sha256": guard},
             "owner": {"user": "root", "group": server.group, "mode": "0640"},
             "validator_user": server.user, "binary": server.binary, "home": server.home,
+            "env": server.env_entries(),
             "unit": server.unit, "replace": "if_different",
         }),
+        lock,
     )
     .map_err(|f| format!("{}: {}", f.code, f.detail))
 }
@@ -584,7 +588,7 @@ pub fn adopt(ctx: &Context, params: &Value) -> Result<Value, String> {
         .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("caddy.input_invalid: params.sha256 must be the inspected Caddyfile digest")?;
     let s = &ctx.roles;
-    let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = route::lock(s)?;
     if caddy::adopted(s) {
         return Err("caddy.already_adopted: this node's Caddy is adopted; restore it first".into());
     }
@@ -659,11 +663,11 @@ pub fn adopt(ctx: &Context, params: &Value) -> Result<Value, String> {
             let _ = fs::remove_file(format!("{}/{name}", sites_folder(s)));
         }
     };
-    if let Err(e) = publish_caddyfile(&server, &managed, expect) {
+    if let Err(e) = publish_caddyfile(s, &server, &managed, expect, &lock) {
         // The live Caddyfile is the old one unless the reload failed after the swap; put the backup back either way.
         let live = fs::read(&server.caddyfile).unwrap_or_default();
         if live != text.as_bytes() {
-            let _ = publish_caddyfile(&server, &text, &sha256_hex(&live));
+            let _ = publish_caddyfile(s, &server, &text, &sha256_hex(&live), &lock);
         }
         undo_sites(s);
         return Err(format!(
@@ -677,7 +681,7 @@ pub fn adopt(ctx: &Context, params: &Value) -> Result<Value, String> {
         .collect();
     if !changed.is_empty() {
         let live = fs::read(&server.caddyfile).unwrap_or_default();
-        let _ = publish_caddyfile(&server, &text, &sha256_hex(&live));
+        let _ = publish_caddyfile(s, &server, &text, &sha256_hex(&live), &lock);
         undo_sites(s);
         return Err(format!(
             "caddy.certificate_changed: {} served another certificate after the reload; the backup {backup_id} is in place again",
@@ -745,9 +749,9 @@ pub fn publish(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     }
     let s = &ctx.roles;
-    let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let gid = route::group_id(&caddy::server(s).group)?;
-    route::publish(s, SITE_PREFIX, &desired, gid).map_err(|e| format!("caddy.publish_failed: {e}"))
+    let lock = route::lock(s)?;
+    route::publish(s, SITE_PREFIX, &desired, &lock)
+        .map_err(|e| format!("caddy.publish_failed: {e}"))
 }
 
 /// `caddy.adopt_restore`: params `{"backup"}`. The backed-up Caddyfile goes back in one validated reload; then Orbit's
@@ -773,10 +777,10 @@ pub fn restore(ctx: &Context, params: &Value) -> Result<Value, String> {
             "caddy.backup_missing: {id}: the backed-up Caddyfile does not match its digest"
         ));
     }
-    let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = route::lock(s)?;
     let live =
         fs::read(&server.caddyfile).map_err(|e| format!("read {}: {e}", server.caddyfile))?;
-    let promoted = publish_caddyfile(&server, &text, &sha256_hex(&live))
+    let promoted = publish_caddyfile(s, &server, &text, &sha256_hex(&live), &lock)
         .map_err(|e| format!("caddy.restore_failed: {e}"))?;
     let mut removed = Vec::new();
     for name in route::site_files(s)?

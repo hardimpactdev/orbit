@@ -4,6 +4,13 @@
 //! takes the binary out of that same package and runs it as `<prefix>-caddy.service`, with an
 //! admin socket instead of port 2019, so it never touches a node's own Caddy.
 
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use orbit_host::{CaddyReload, FileLock, LOCK_WAIT, NodeSystem, Read, System};
+use serde_json::{Value, json};
+
 use super::{Owned, Settings, Step, fetch, pins, render, script};
 
 const CADDYFILE: &str = include_str!("../../../../../node/caddy/Caddyfile");
@@ -16,6 +23,310 @@ pub fn user(s: &Settings) -> String {
 
 pub fn unit(s: &Settings) -> String {
     format!("{}-caddy.service", s.prefix)
+}
+
+/// Orbit's root-owned Caddy publication lock: `/run/lock/<prefix>/caddy.lock` (a `0600` file in a `0700` root-owned
+/// directory, ported from `apps/agent/src/commands/caddy.rs`).
+pub fn lock_path(s: &Settings) -> String {
+    format!("/run/lock/{}/caddy.lock", s.prefix)
+}
+
+/// Holds Orbit's root-owned Caddy publication lock (`/run/lock/<prefix>/caddy.lock`) until the returned guard drops.
+pub fn lock(s: &Settings) -> Result<FileLock, String> {
+    let system = NodeSystem::new();
+    let (uid, gid) = system.root_ids();
+    orbit_host::lock_private(&system, &lock_path(s), uid, gid, LOCK_WAIT)
+        .map_err(|f| format!("caddy.publication_lock_failed: {f}"))
+}
+
+/// A Caddy configuration or unit step executed under Orbit's root-owned Caddy publication lock
+/// (`/run/lock/<prefix>/caddy.lock`), through `orbit_host::caddy_publish` / `caddy_sites_publish`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Publish {
+    /// Publishes the main `Caddyfile` with a revision guard, validating as the Caddy user before swapping. With
+    /// [`CaddyReload::None`], the role's [`Publish::Service`] step decides restart vs. reload from marked changes.
+    Caddyfile {
+        owned: Owned,
+        content: String,
+        server: Server,
+        lock: String,
+        reload: CaddyReload,
+    },
+    /// Publishes one site file in `sites/` through `caddy_sites_publish`, validating against the live Caddyfile before
+    /// swapping.
+    Site {
+        owned: Owned,
+        sites_dir: String,
+        name: String,
+        content: String,
+        server: Server,
+        lock: String,
+        reload: CaddyReload,
+    },
+    /// Enables, starts, restarts, or reloads the serving Caddy unit under `lock`, following the same
+    /// `restart_when`/`reload_when`/staleness rules as `Step::Service`.
+    Service {
+        unit: String,
+        restart_when: Vec<String>,
+        reload_when: Vec<String>,
+        lock: String,
+    },
+    /// Removes named site files from `sites/` under `lock`, runs `daemon-reload` if any path in `reload_when`
+    /// changed (such as a removed drop-in), validates the remaining config, and reloads the serving Caddy if active.
+    RemoveSites {
+        sites_dir: String,
+        names: Vec<String>,
+        server: Server,
+        lock: String,
+        reload_when: Vec<String>,
+    },
+    /// Stops and removes the managed Caddy unit and `<etc>/caddy` under `lock` so uninstall never races with a Route
+    /// or TLS publish.
+    Uninstall {
+        unit: String,
+        conf_dir: String,
+        lock: String,
+    },
+}
+
+impl Publish {
+    /// Short secret-free description for role step logs and drift reports.
+    pub(super) fn describe(&self) -> String {
+        match self {
+            Self::Caddyfile { owned, .. } | Self::Site { owned, .. } => {
+                format!("file {}", owned.path)
+            }
+            Self::Service { unit, .. } => format!("service {unit}"),
+            Self::RemoveSites { names, .. } => format!("remove caddy sites {}", names.join(" ")),
+            Self::Uninstall { unit, .. } => format!("remove caddy {unit}"),
+        }
+    }
+
+    /// Path marked changed in the role runner when this step mutates a file.
+    pub(super) fn changed_path(&self) -> Option<&str> {
+        match self {
+            Self::Caddyfile { owned, .. } | Self::Site { owned, .. } => Some(&owned.path),
+            Self::Service { .. } | Self::RemoveSites { .. } | Self::Uninstall { .. } => None,
+        }
+    }
+}
+
+/// `orbit_host::System` with in-memory blob storage for Caddy publication.
+pub(crate) trait PublishSystem: System {
+    fn put_blob(&mut self, bytes: Vec<u8>) -> Value;
+}
+
+impl PublishSystem for NodeSystem {
+    fn put_blob(&mut self, bytes: Vec<u8>) -> Value {
+        self.blob(bytes)
+    }
+}
+
+fn host_error(failure: orbit_host::Failure) -> String {
+    format!("{}: {}", failure.code, failure.detail)
+}
+
+fn owner_json(o: &Owned) -> Value {
+    json!({"user": o.owner, "group": o.group, "mode": format!("{:04o}", o.mode)})
+}
+
+/// Executes a non-service [`Publish`] role step on the real host (`Publish::Service` is handled by `Run` so it shares
+/// `units_dirty` and `restart_when`/`reload_when` checks).
+pub(super) fn run_publish(action: &Publish, changed: &HashSet<String>) -> Result<bool, String> {
+    let mut system = NodeSystem::new();
+    run_publish_with(&mut system, action, changed)
+}
+
+/// Executes a non-service [`Publish`] role step against `system` (used by tests with a scratch root).
+pub(crate) fn run_publish_with<S: PublishSystem>(
+    system: &mut S,
+    action: &Publish,
+    changed: &HashSet<String>,
+) -> Result<bool, String> {
+    match action {
+        Publish::Caddyfile {
+            owned,
+            content,
+            server,
+            lock,
+            reload,
+        } => {
+            let guard = match orbit_host::file_read(system, &json!({"path": owned.path}))
+                .map_err(host_error)?
+            {
+                Read::Absent => json!({"state": "absent"}),
+                Read::Present {
+                    kind: "file",
+                    sha256: Some(sha256),
+                    ..
+                } => json!({"state": "present", "sha256": sha256}),
+                _ => return Err(format!("{} is not a regular file", owned.path)),
+            };
+            let blob = system.put_blob(content.as_bytes().to_vec());
+            let promoted = orbit_host::caddy_publish(
+                system,
+                &json!({
+                    "path": owned.path,
+                    "lock": lock,
+                    "content": blob,
+                    "guard": guard,
+                    "owner": owner_json(owned),
+                    "validator_user": server.user,
+                    "binary": server.binary,
+                    "home": server.home,
+                    "env": server.env_entries(),
+                    "unit": server.unit,
+                    "replace": "if_different",
+                    "reload": reload.as_str(),
+                }),
+            )
+            .map_err(host_error)?;
+            Ok(promoted > 0)
+        }
+        Publish::Site {
+            owned,
+            sites_dir,
+            name,
+            content,
+            server,
+            lock,
+            reload,
+        } => {
+            let blob = system.put_blob(content.as_bytes().to_vec());
+            let mut desired = serde_json::Map::new();
+            desired.insert(name.clone(), blob);
+            let out = orbit_host::caddy_sites_publish(
+                system,
+                &json!({
+                    "caddyfile": server.caddyfile,
+                    "sites_dir": sites_dir,
+                    "lock": lock,
+                    "prefixes": [name],
+                    "desired": Value::Object(desired),
+                    "owner": owner_json(owned),
+                    "validator_user": server.user,
+                    "binary": server.binary,
+                    "home": server.home,
+                    "env": server.env_entries(),
+                    "unit": server.unit,
+                    "reload": reload.as_str(),
+                }),
+            )
+            .map_err(host_error)?;
+            Ok(!out.changed.is_empty() || out.reloaded)
+        }
+        Publish::Service { .. } => {
+            unreachable!("Publish::Service runs inside roles::runner::Run")
+        }
+        Publish::RemoveSites {
+            sites_dir,
+            names,
+            server,
+            lock,
+            reload_when,
+        } => {
+            let (uid, gid) = system.root_ids();
+            let held =
+                orbit_host::lock_private(system, lock, uid, gid, LOCK_WAIT).map_err(host_error)?;
+            let reload_triggered = reload_when.iter().any(|p| changed.contains(p));
+            if reload_triggered
+                && reload_when
+                    .iter()
+                    .any(|p| p.starts_with("/etc/systemd/system/"))
+            {
+                orbit_host::manager_ensure(system, &json!({"reloaded": true, "budget_ms": 60_000}))
+                    .map_err(host_error)?;
+            }
+            let sites_local = system.path(sites_dir);
+            let existing: Vec<&String> = names
+                .iter()
+                .filter(|name| fs::symlink_metadata(sites_local.join(name)).is_ok())
+                .collect();
+            if existing.is_empty() {
+                if reload_triggered {
+                    return orbit_host::caddy_reload_locked(
+                        system,
+                        &server.unit,
+                        lock,
+                        CaddyReload::IfActive,
+                        &held,
+                    )
+                    .map_err(host_error);
+                }
+                return Ok(false);
+            }
+            if system.path(&server.caddyfile).is_file() && sites_local.is_dir() {
+                let reload = if reload_triggered {
+                    CaddyReload::IfActive
+                } else {
+                    CaddyReload::IfChangedAndActive
+                };
+                let out = orbit_host::caddy_sites_publish_locked(
+                    system,
+                    &json!({
+                        "caddyfile": server.caddyfile,
+                        "sites_dir": sites_dir,
+                        "lock": lock,
+                        "prefixes": names,
+                        "desired": {},
+                        "owner": {"user": "root", "group": server.group, "mode": "0640"},
+                        "validator_user": server.user,
+                        "binary": server.binary,
+                        "home": server.home,
+                        "env": server.env_entries(),
+                        "unit": server.unit,
+                        "reload": reload.as_str(),
+                    }),
+                    &held,
+                )
+                .map_err(host_error)?;
+                Ok(!out.removed.is_empty() || out.reloaded)
+            } else {
+                for name in existing {
+                    let path = sites_local.join(name);
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("remove {}: {e}", path.display())),
+                    }
+                }
+                Ok(true)
+            }
+        }
+        Publish::Uninstall {
+            unit,
+            conf_dir,
+            lock,
+        } => {
+            let (uid, gid) = system.root_ids();
+            let _held =
+                orbit_host::lock_private(system, lock, uid, gid, LOCK_WAIT).map_err(host_error)?;
+            let unit_path = format!("/etc/systemd/system/{unit}");
+            let mut mutated = false;
+            if system.path(&unit_path).exists() {
+                orbit_host::unit_ensure(
+                    system,
+                    &json!({"unit": unit, "enabled": false, "state": "stopped", "budget_ms": 60_000}),
+                )
+                .map_err(host_error)?;
+                orbit_host::file_ensure(system, &json!({"state": "absent", "path": unit_path}))
+                    .map_err(host_error)?;
+                orbit_host::manager_ensure(system, &json!({"reloaded": true, "budget_ms": 60_000}))
+                    .map_err(host_error)?;
+                mutated = true;
+            }
+            if Path::new(&system.path(conf_dir)).exists() {
+                let removed = orbit_host::file_ensure(
+                    system,
+                    &json!({"state": "absent", "path": conf_dir, "recursive": true}),
+                )
+                .map_err(host_error)?
+                    > 0;
+                mutated |= removed;
+            }
+            Ok(mutated)
+        }
+    }
 }
 
 /// The folder of the Instances' asleep markers and access logs: Caddy's wake handler checks a marker, writes each
@@ -96,6 +407,26 @@ impl Server {
             ]
         }
     }
+
+    /// Validation environment entries formatted as `KEY=VALUE` for `orbit_host::caddy_publish`.
+    pub fn env_entries(&self) -> Vec<String> {
+        self.env()
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect()
+    }
+}
+
+fn managed_server(s: &Settings) -> Server {
+    Server {
+        unit: unit(s),
+        caddyfile: format!("{}/caddy/Caddyfile", s.etc()),
+        user: user(s),
+        group: user(s),
+        binary: binary(s),
+        home: format!("{}/caddy", s.lib()),
+        adopted: false,
+    }
 }
 
 /// The adoption record: which of the node's own Caddy Orbit took over (`caddy.adopt` writes it).
@@ -109,15 +440,7 @@ pub fn server(s: &Settings) -> Server {
         .ok()
         .and_then(|b| serde_json::from_slice::<Server>(&b).ok())
         .filter(|a| a.adopted)
-        .unwrap_or_else(|| Server {
-            unit: unit(s),
-            caddyfile: format!("{}/caddy/Caddyfile", s.etc()),
-            user: user(s),
-            group: user(s),
-            binary: binary(s),
-            home: format!("{}/caddy", s.lib()),
-            adopted: false,
-        })
+        .unwrap_or_else(|| managed_server(s))
 }
 
 /// Whether the node serves its sites with an adopted Caddy. Its Caddy role then installs nothing that would run a
@@ -179,29 +502,26 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
             0o750,
         )),
         Step::Dir(Owned::new(hibernation(s), &user, &user, 0o750)),
-        Step::File {
+        Step::Caddy(Publish::Caddyfile {
             owned: Owned::new(caddyfile_path.clone(), "root", &user, 0o640),
             content: caddyfile(s),
-            check: Some(vec![
-                bin.clone(),
-                "validate".into(),
-                "--config".into(),
-                "{}".into(),
-                "--adapter".into(),
-                "caddyfile".into(),
-            ]),
-        },
+            server: managed_server(s),
+            lock: lock_path(s),
+            reload: CaddyReload::None,
+        }),
         Step::File {
             owned: Owned::root(unit_path, 0o644),
             content: render(UNIT, &[("prefix", &s.prefix), ("caddy", &bin)]),
             check: None,
         },
         // A new pin or unit runs a new binary, which only a restart starts; a new Caddyfile reloads.
-        Step::Service {
+        // Both run under Orbit's root-owned Caddy publication lock.
+        Step::Caddy(Publish::Service {
             unit: unit(s),
             restart_when: vec![bin],
             reload_when: vec![caddyfile_path],
-        },
+            lock: lock_path(s),
+        }),
     ]
 }
 
@@ -235,10 +555,11 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
         return Vec::new();
     }
     vec![
-        Step::RemoveUnit { unit: unit(s) },
-        Step::Remove {
-            path: format!("{}/caddy", s.etc()),
-        },
+        Step::Caddy(Publish::Uninstall {
+            unit: unit(s),
+            conf_dir: format!("{}/caddy", s.etc()),
+            lock: lock_path(s),
+        }),
         Step::Remove {
             path: format!("{}/caddy", s.opt()),
         },
@@ -324,14 +645,21 @@ mod tests {
             .expect("unit file");
         assert!(unit.contains("User=orbit-caddy"));
         assert!(unit.contains("ExecStart=/opt/orbit/caddy/2.11.7/caddy run"));
-        // The binary (and the unit file, always) restarts Caddy; the Caddyfile only reloads it.
         // A role's settings for Caddy come in drop-ins, the same for an adopted Caddy.
         assert!(!unit.contains("EnvironmentFile"));
-        assert!(steps.contains(&Step::Service {
+        assert!(steps.iter().any(|st| matches!(
+            st,
+            Step::Caddy(Publish::Caddyfile { owned, lock, reload: CaddyReload::None, .. })
+                if owned.path == "/etc/orbit/caddy/Caddyfile"
+                    && lock == "/run/lock/orbit/caddy.lock"
+        )));
+        // The binary (and the unit file, always) restarts Caddy; the Caddyfile only reloads it, under the lock.
+        assert!(steps.contains(&Step::Caddy(Publish::Service {
             unit: "orbit-caddy.service".into(),
             restart_when: vec!["/opt/orbit/caddy/2.11.7/caddy".into()],
             reload_when: vec!["/etc/orbit/caddy/Caddyfile".into()],
-        }));
+            lock: "/run/lock/orbit/caddy.lock".into(),
+        })));
         // Caddy writes the Instances' access logs beside the asleep markers.
         assert!(steps.contains(&Step::Dir(Owned::new(
             "/var/lib/orbit/caddy/hibernation",
