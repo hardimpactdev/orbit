@@ -47,6 +47,16 @@ On the `app-prod` node, Orbit stores per-Instance release state under `/var/lib/
 
 After every deploy or rollback—whether it succeeds or fails—the Gateway reads the node's state back (`instance.release_read`) and stores `container`, `address`, and `release` (`live`, `old`, and `artifact`) on the Instance record.
 
+## Releases pool
+
+On a non-nested `app-prod` node, the operator creates the `orbit-releases` Incus storage pool on its own ZFS dataset before assigning the `app-prod` role. If the pool is missing, role installation refuses with `instance.host_unavailable` and prints the exact command:
+
+```bash
+incus storage create orbit-releases zfs source=<zpool>/orbit-releases
+```
+
+On a nested container node, the `app-prod` role creates a btrfs pool in `/var/lib/orbit/release-pool` automatically and marks it as role-owned so removing `app-prod` removes only that pool. An operator-created ZFS pool is never deleted when the role is removed.
+
 ## Creating a production Instance
 
 A production Instance starts from an active development candidate through [`instance:clone`](/api/instance/clone) on an active `app-prod` node (at most one production Instance per Project and node):

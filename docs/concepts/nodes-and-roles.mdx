@@ -1,6 +1,6 @@
 ---
 title: "Nodes and roles"
-description: "How Orbit enrolls Linux machines into a fleet, runs the node agent, assigns the six roles, handles failed roles, tracks drift, and converges a node fast."
+description: "How Orbit enrolls Linux machines into a fleet, runs the node agent, assigns the seven roles, handles failed roles, tracks drift, and converges a node fast."
 ---
 
 Orbit manages the Linux machines you own as one **fleet** through a single control plane, the **Gateway**. Humans steer and review; coding agents operate the fleet directly through Orbit's HTTP API and MCP server.
@@ -72,22 +72,24 @@ Each order's params travel sealed to the node's seal key: an X25519 key pair the
 
 ## Roles
 
-A **role** is a named responsibility assigned to a node. A single machine can hold one role or combine several roles depending on your hardware layout. Orbit defines six roles:
+A **role** is a named responsibility assigned to a node. A single machine can hold one role or combine several roles depending on your hardware layout. Orbit defines seven roles:
 
 | Role | What it provides |
 | --- | --- |
 | `gateway` | Marks the node running the Orbit Gateway control plane. Installs no extra node software. |
 | `app-dev` | Hosts isolated development [Instances](/concepts/projects-and-instances). Prepares the container host (storage pool, bridge, restricted project, profile, stock image), the web proxy, and the shared development runtime (FrankenPHP, static PHP, and Composer). |
-| `app-prod` | Hosts production [Instances](/concepts/projects-and-instances). Prepares the release container host, the web proxy, and the shared production PHP runtime. |
+| `app-prod` | Hosts production [Instances](/concepts/production-instances). Prepares the release container host (using the operator-created `orbit-releases` ZFS pool on non-nested nodes), the web proxy, and the shared production PHP runtime. |
 | `database` | Runs managed [database servers](/concepts/databases) on the node. |
 | `websocket` | Runs the realtime [websocket](/concepts/websockets) server (one Reverb server per `websocket` node) and the web proxy. |
 | `vpn` | Runs the fleet's [WireGuard hub and private DNS](/concepts/vpn). Installs `wireguard-tools`; hub and peer convergence are carried out by the node agent (Gateway VPN endpoints are being built). |
+| `ingress` | Runs the public edge web proxy for [Routes](/concepts/routes#adopting-a-nodes-caddy-and-relocating-ingress). On a node whose existing Caddy Orbit adopted with [`node:caddy:adopt`](/api/node/caddy-adopt), `ingress` installs no second Caddy beside it. |
 
 Manage roles on an existing node with:
 
 - [`node:role:list`](/api/node/role-list) (`GET /api/v1/nodes/{node}/roles`) — list every role assigned to the node and its status.
 - [`node:role:add`](/api/node/role-add) (`POST /api/v1/nodes/{node}/roles`) — install a role's software on the node (`node.role_add` Operation), or retry a `failed` role.
 - [`node:role:remove`](/api/node/role-remove) (`DELETE /api/v1/nodes/{node}/roles/{role}`) — stop and remove an `active` role's software, or clear a `failed` role (`node.role_remove` Operation).
+- [`node:role:relocate`](/api/node/role-relocate) (`POST /api/v1/nodes/{node}/roles/{role}/relocate`) — move `gateway`, `websocket`, or `ingress` to another Linux node with one active holder throughout. For adopting an existing Caddy and moving `ingress` with a public DNS watch, see [Adopting a node's Caddy and relocating ingress](/concepts/routes#adopting-a-nodes-caddy-and-relocating-ingress).
 
 Role installation and removal run as idempotent steps on the node and wait up to 30 minutes. If a step fails, the run stops at that error with no automatic rollback, and you can safely repeat the Operation to skip completed steps.
 
@@ -141,7 +143,7 @@ In addition to roles, the node agent already carries out four node-level capabil
 - **Firewall rules.** Operator allow and deny rules are kept in one agent-owned `nftables` table, applied atomically and restored on boot. Manage them with [`firewall-rule:create`](/api/firewall-rule/create), [`firewall-rule:destroy`](/api/firewall-rule/destroy) and [`firewall-rule:list`](/api/firewall-rule/list).
 - **Tools.** Optional host packages, signed apt repositories, release binaries, and the self-updating `orbit-agent` core Tool. See [Tools](/concepts/tools).
 - **VPN and private DNS.** WireGuard hub, per-node tunnels, split DNS, and private DNS zones for the `vpn` role. See [VPN and private DNS](/concepts/vpn); Gateway VPN endpoints are being built.
-- **Cluster Routers.** Member TLS certificate requests and Cluster Router forwarding for [Routes](/concepts/routes#serving-a-cluster-through-its-router). Gateway Cluster endpoints are being built.
+- **Cluster Routers and adopted Caddy.** Member TLS certificate requests and Cluster Router forwarding for [Routes](/concepts/routes#serving-a-cluster-through-its-router) (Gateway Cluster endpoints, the production cluster's Router on `ingress`, and private production Routes are being built), plus in-place [Caddy adoption and ingress relocation](/concepts/routes#adopting-a-nodes-caddy-and-relocating-ingress).
 
 ## Next steps
 

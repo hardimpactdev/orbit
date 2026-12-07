@@ -46,7 +46,7 @@ If rendering or validation fails, the live proxy keeps serving its previous vali
 ## Serving a Cluster through its Router
 
 <Note>
-  **Being built:** The node agent carries out Cluster Router actions today. Gateway Cluster endpoints are under active development.
+  **Being built:** The node agent carries out Cluster Router actions today. Gateway Cluster endpoints, the production cluster's Router on `ingress`, and private production Routes are being built.
 </Note>
 
 A Cluster can have one **Router**: a member node whose web proxy serves the Cluster's Routes for every member. Private DNS answers the Cluster's names with the Router's address, and the Router forwards each request over HTTPS to the member node that hosts the Instance.
@@ -57,9 +57,39 @@ A Cluster can have one **Router**: a member node whose web proxy serves the Clus
 - **Activate and deactivate.** Activating a Cluster publishes all its Routes on the Router; deactivating it withdraws them, and members serve their Routes directly again.
 - **Unset.** Clearing the Router lets members serve directly again, moves DNS back, and removes the Router's sites and certificates while keeping the web proxy installed.
 
+## Adopting a node's Caddy and relocating ingress
+
+When a node already runs Caddy with live public or private sites and certificates, Orbit can adopt that Caddy in place instead of installing a second web proxy beside it.
+
+### Adopting an existing Caddy
+
+Call [`node:caddy:adopt`](/api/node/caddy-adopt) (`POST /api/v1/nodes/{node}/caddy/adopt`) to take over a node's existing Caddy without reissuing certificates or disrupting live traffic:
+
+1. **Inspect and back up.** The agent reads the node's Caddy systemd unit (`caddy.service` by default), splits the Caddyfile into its preamble and site blocks unchanged, probes the SHA-256 fingerprint of every served TLS certificate, and writes a full backup of `/etc/caddy` and Caddy's certificate storage under `/var/lib/orbit/adopted-caddy/backups/<UTC stamp>/` (`config/`, `storage/`, `Caddyfile`, and `manifest.json`).
+2. **Prove identical configuration.** Each site block moves unchanged into its own numbered file in `/etc/orbit/caddy/sites/` (`adopted-000-<name>.caddy`, `adopted-001-<name>.caddy`, ...) so Caddy keeps the original Caddyfile order. Before touching live files, the agent runs `caddy adapt` as the Caddy user on both the old and new configurations and refuses with `caddy.adopt_changes_config` unless their JSON is identical.
+3. **One guarded reload and certificate check.** The agent publishes the managed Caddyfile with one validated reload and re-probes every served certificate fingerprint. If publishing fails or any hostname serves a different certificate (`caddy.certificate_changed`), Orbit restores the backup in one validated reload and removes the written site files.
+
+After adoption, Orbit's Routes, Cluster Router sites, and certificates publish to the adopted Caddy, and assigning the [`ingress`](/concepts/nodes-and-roles#roles) role installs no second Caddy beside it. Inspect recorded adoption state, sites, certificates, and backups with [`node:caddy:show`](/api/node/caddy-show). Only one Caddy or role-relocation Operation runs on a node at a time (`operation.target_busy`).
+
+- **Switch one site's upstreams.** Call [`node:caddy:site:update`](/api/node/caddy-site-update) (`PUT /api/v1/nodes/{node}/caddy/sites/{site}`) to repoint one adopted site's `reverse_proxy` upstreams in one validated reload while keeping every other site byte-for-byte unchanged—used for per-Project production cutovers.
+- **Restore a backup.** Call [`node:caddy:restore`](/api/node/caddy-restore) (`POST /api/v1/nodes/{node}/caddy/restore`) to put the backed-up Caddyfile back in one validated reload and end the adoption while leaving Caddy's certificate storage untouched.
+
+<Note>
+  **Being built:** The production cluster's Router on `ingress` and private production Routes are being built.
+</Note>
+
+### Relocating ingress
+
+Move the `ingress` role from an adopted source node to another Linux node with [`node:role:relocate`](/api/node/role-relocate) (`POST /api/v1/nodes/{node}/roles/ingress/relocate` with `{"force": true}`):
+
+1. **Require an adopted source.** The source must hold an active Caddy adoption (`ingress.sites_unknown` otherwise).
+2. **Prepare and mark the target.** Orbit applies `ingress` on the target and publishes every site the source serves with an `Orbit-Ingress: <target>` response header in one validated reload. The target must already hold any files (such as the Orbit root CA) and global Caddyfile options referenced by those sites, or validation stops the move before DNS is watched.
+3. **Watch public DNS.** Public DNS is managed outside Orbit. The Gateway resolves each public hostname on public resolvers (`ORBIT_PUBLIC_DNS`, default `1.1.1.1:53,8.8.8.8:53`), sends a direct HTTPS request to every answered IP address until all carry the target's `Orbit-Ingress` header (so it works behind a proxying CDN), and waits one more TTL (at most `300` seconds). If DNS never moves within `ORBIT_INGRESS_DNS_WATCH_SECS` (default `3600` seconds), the Operation fails with `ingress.dns_unchanged` and the source keeps serving.
+4. **Finalize and withdraw.** Once DNS and the TTL wait pass, Orbit republishes the target's sites without the `Orbit-Ingress` header, withdraws the sites from the source, and removes `ingress` from the source.
+
 ## Route endpoints
 
-All mutating Route endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations).
+All mutating Route and adopted Caddy endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations).
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
@@ -69,10 +99,15 @@ All mutating Route endpoints return HTTP `202 Accepted` with an [Operation](/con
 | [`route:target:set`](/api/route/target-set) | `route.target_set` | Change the target behind an existing Route and converge the web proxy. |
 | [`route:destroy`](/api/route/destroy) | `route.destroy` | Remove a Route and withdraw it from the node's web proxy. |
 | [`route:converge`](/api/route/converge) | `route.caddy_converge` | Re-render and converge every Route served by a node. |
-| `POST /api/v1/routes/converge` | `route.caddy_converge` | Re-render and converge every Route on a node. |
+| [`node:caddy:show`](/api/node/caddy-show) | — | Inspect a node's adopted Caddy sites, certificates, and backups. |
+| [`node:caddy:adopt`](/api/node/caddy-adopt) | `caddy.adopt` | Adopt a node's existing Caddy in place with a backup and identical adapted config. |
+| [`node:caddy:site:update`](/api/node/caddy-site-update) | `caddy.site_update` | Point one adopted site at other upstreams in one validated reload. |
+| [`node:caddy:restore`](/api/node/caddy-restore) | `caddy.restore` | Restore a backed-up Caddyfile in one validated reload and end the adoption. |
+| [`node:role:relocate`](/api/node/role-relocate) | `node.role_relocate` | Move `ingress` (or `gateway` or `websocket`) to another node with a public DNS watch. |
 
 ## Next steps
 
+- Learn how nodes and the `ingress` role work in [Nodes and roles](/concepts/nodes-and-roles#roles).
 - Learn how Instances are placed on `app-dev` and `app-prod` nodes in [Projects and instances](/concepts/projects-and-instances).
 - See how the services behind a Route are run in [Processes](/concepts/processes).
 - Track Route creation and proxy convergence in [Operations](/concepts/operations).
