@@ -185,7 +185,8 @@ rebind_inner() {
   # No service restarts in place: restarting nftables in the container flushes the ruleset, Incus's NAT for the inner bridge
   # with it. The inner base is retaken with the guests stopped, then the container reboots and comes up as a clone would.
   on_fanout "inner_retake_base $NAME"
-  inc_on "$HOST" stop "$NAME" --timeout 90
+  # A loaded host can miss the clean shutdown window; the guests are already stopped, so a forced stop loses nothing.
+  inc_on "$HOST" stop "$NAME" --timeout 90 || inc_on "$HOST" stop "$NAME" --force || die "$HOST's $NAME did not stop"
   start_destination_base
   on_fanout "wait_fleet $NAME"
   # shellcheck disable=SC2016
