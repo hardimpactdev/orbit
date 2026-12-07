@@ -164,14 +164,14 @@ fn prepare(
             &r.repository,
             candidate,
         ],
-        &env,
+        env,
     )
     .map_err(|e| step("clone", e))?;
     host.run(
         &r.user,
         "git",
         &["-C", candidate, "fetch", "--quiet", "origin", &r.reference],
-        &env,
+        env,
     )
     .map_err(|e| step("fetch", e))?;
     host.run(
@@ -185,7 +185,7 @@ fn prepare(
             "--detach",
             "FETCH_HEAD",
         ],
-        &env,
+        env,
     )
     .map_err(|e| step("checkout", e))?;
     let working_dir = format!("--working-dir={candidate}");
@@ -202,7 +202,7 @@ fn prepare(
             "--quiet",
             &working_dir,
         ],
-        &env,
+        env,
     )
     .map_err(|e| step("composer", e))?;
     let artisan = format!("{candidate}/artisan");
@@ -210,7 +210,7 @@ fn prepare(
         &r.user,
         &r.php,
         &[&artisan, "orbit:reverb:start", "--help"],
-        &env,
+        env,
     )
     .map_err(|e| step("check", e))
 }
@@ -394,10 +394,10 @@ mod tests {
         let mut sb = Sandbox::new();
         let r = sb.release(0);
         converge(&mut sb.host, &r, Some("http://127.0.0.1:3128")).unwrap();
-        // clone, fetch, composer install and the load check.
+        // clone, fetch, checkout, composer install and the load check.
         assert_eq!(
             sb.host.proxies,
-            vec![Some("http://127.0.0.1:3128".to_owned()); 4]
+            vec![Some("http://127.0.0.1:3128".to_owned()); 5]
         );
     }
 
@@ -434,7 +434,7 @@ mod tests {
             // An error stops the role run before Reverb's Service step, so Reverb keeps the running release.
             assert!(sb.converge(1).is_err(), "{fail}");
             assert_eq!(sb.current(), running, "{fail}");
-            assert_eq!(sb.releases(), [running.clone()], "{fail}");
+            assert_eq!(sb.releases(), std::slice::from_ref(&running), "{fail}");
         }
     }
 

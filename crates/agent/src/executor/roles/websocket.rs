@@ -15,8 +15,7 @@ const UNIT: &str = include_str!("../../../../../node/systemd/websocket.service")
 const REGISTRY_SITE: &str = include_str!("../../../../../node/caddy/websocket-registry.caddy");
 const REGISTRY_CERT: &str = include_str!("../../../../../node/scripts/registry-cert.sh");
 const CADDY_RELOAD: &str = include_str!("../../../../../node/scripts/caddy-reload.sh");
-const CADDY_DROPIN: &str =
-    include_str!("../../../../../node/systemd/caddy-websocket-registry.conf");
+const CADDY_DROPIN: &str = include_str!("../../../../../node/systemd/caddy-websocket.conf");
 
 /// The snapshot Reverb starts from before the Gateway sends its registry.
 const EMPTY_SNAPSHOT: &str =
@@ -87,7 +86,7 @@ fn registry_site(s: &Settings) -> String {
 
 /// The drop-in that gives the Caddy serving the node's sites the registry token: `<prefix>-caddy` or an adopted Caddy.
 fn caddy_dropin(s: &Settings, server: &caddy::Server) -> String {
-    server.dropin(&format!("{}-websocket-registry", s.prefix))
+    server.dropin(&format!("{}-websocket", s.prefix))
 }
 
 pub fn health_url(s: &Settings) -> String {
@@ -387,8 +386,7 @@ mod tests {
         let own = caddy::server(&s);
         assert!(!own.adopted);
         let steps = install_for(&s, &own);
-        let dropin =
-            "/etc/systemd/system/orbit-omega-caddy.service.d/orbit-omega-websocket-registry.conf";
+        let dropin = "/etc/systemd/system/orbit-omega-caddy.service.d/orbit-omega-websocket.conf";
         assert!(
             file(&steps, dropin)
                 .contains("EnvironmentFile=-/etc/orbit-omega/websocket/registry.env\n")
@@ -401,6 +399,18 @@ mod tests {
     }
 
     #[test]
+    fn caddy_starts_after_incus_and_restarts_until_the_bridge_address_exists() {
+        // Reverb's listener for Instances binds the bridge's address; at boot Incus brings it up after Caddy would start.
+        for server in [caddy::server(&settings("orbit-omega")), adopted()] {
+            let steps = install_for(&settings("orbit-omega"), &server);
+            let dropin = file(&steps, &server.dropin("orbit-omega-websocket"));
+            assert!(dropin.contains("\nAfter=incus.service\n"), "{dropin}");
+            assert!(dropin.contains("\nRestart=on-failure\n"), "{dropin}");
+            assert!(dropin.contains("\nRestartSec=2\n"), "{dropin}");
+        }
+    }
+
+    #[test]
     fn install_on_an_adopted_caddy_uses_its_unit_group_and_a_dropin() {
         let s = settings("orbit-omega");
         let steps = install_for(&s, &adopted());
@@ -408,7 +418,7 @@ mod tests {
         let plan = format!("{steps:?}");
         assert!(!plan.contains("orbit-omega-caddy"), "{plan}");
         // The adopted unit reads the registry token from a drop-in and reloads with it.
-        let dropin = "/etc/systemd/system/caddy.service.d/orbit-omega-websocket-registry.conf";
+        let dropin = "/etc/systemd/system/caddy.service.d/orbit-omega-websocket.conf";
         // An adopted unit has no drop-in folder yet: the role makes it before the drop-in.
         let dir = steps
             .iter()
@@ -416,11 +426,11 @@ mod tests {
                 *st == Step::Dir(Owned::root("/etc/systemd/system/caddy.service.d", 0o755))
             })
             .expect("drop-in folder");
-        let file = steps
+        let written = steps
             .iter()
             .position(|st| matches!(st, Step::File { owned, .. } if owned.path == dropin))
             .unwrap();
-        assert!(dir < file);
+        assert!(dir < written);
         assert!(
             file(&steps, dropin)
                 .contains("EnvironmentFile=-/etc/orbit-omega/websocket/registry.env\n")
@@ -468,8 +478,7 @@ mod tests {
             .iter()
             .position(|st| {
                 *st == Step::Remove {
-                    path: "/etc/systemd/system/caddy.service.d/orbit-omega-websocket-registry.conf"
-                        .into(),
+                    path: "/etc/systemd/system/caddy.service.d/orbit-omega-websocket.conf".into(),
                 }
             })
             .expect("drop-in removed");

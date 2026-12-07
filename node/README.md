@@ -7,7 +7,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `caddy/Caddyfile` | app-dev, app-prod, websocket | `/etc/<prefix>/caddy/Caddyfile`; sites go in `/etc/<prefix>/caddy/sites/*.caddy` |
 | `caddy/websocket-registry.caddy` | websocket | `sites/websocket-registry.caddy`: Reverb's registry endpoint on `127.0.0.1:<ORBIT_WEBSOCKET_PORT + 1>` |
 | `systemd/caddy.service` | app-dev, app-prod, websocket | `<prefix>-caddy.service` |
-| `systemd/caddy-websocket-registry.conf` | websocket | the drop-in `<unit>.d/<prefix>-websocket-registry.conf` of the Caddy unit that serves the node's sites (`<prefix>-caddy.service` or an adopted Caddy's unit): the registry token |
+| `systemd/caddy-websocket.conf` | websocket | the drop-in `<unit>.d/<prefix>-websocket.conf` of the Caddy unit that serves the node's sites (`<prefix>-caddy.service` or an adopted Caddy's unit): the registry token, and a start after `incus.service` with restarts until the Instance bridge's address exists |
 | `systemd/mailpit.service` | app-dev | `<prefix>-mailpit.service` |
 | `systemd/websocket.service` | websocket | `<prefix>-websocket.service` |
 | `scripts/fetch.sh` | all downloads | a pinned file in `/var/cache/<prefix>/`, checked by SHA-256 |
