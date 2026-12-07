@@ -1029,3 +1029,129 @@ fn target_set_rolls_back_when_app_url_write_fails() {
         );
     }));
 }
+
+async fn dev_instance_without_route(agent: &Agent) -> i64 {
+    let now = Utc::now();
+    db::insert_node("prod", "10.0.0.7", &[], now).await.unwrap();
+    db::set_role("prod", "app-dev", "active", now)
+        .await
+        .unwrap();
+    db::record_seal_key("prod", &agent.seal_key("prod"))
+        .await
+        .unwrap();
+    db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+    let i =
+        crate::api::instances::tests::instance_on("prod", "shop", "laravel-app", "active").await;
+    idb::set_power(i, idb::power::AWAKE, now).await.unwrap();
+    i
+}
+
+/// Creating a Route for an Instance without a domain sets instances.domain and APP_URL and writes
+/// `.env`, so instance:show and instance:rename work afterwards.
+#[test]
+fn route_create_records_instance_domain_and_writes_app_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let i = dev_instance_without_route(&agent).await;
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "shop.orbit", "instance_id": i})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let route_id = res["data"]["input"]["route_id"].as_i64().unwrap();
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["app_url_written"], true, "{done}");
+
+        assert_eq!(rdb::get(route_id).await.unwrap().unwrap().status, "active");
+        let inst = idb::get(i).await.unwrap().unwrap();
+        assert_eq!(inst.domain.as_deref(), Some("shop.orbit"));
+        assert_eq!(app_url(&inst), "https://shop.orbit");
+
+        let (status, shown) = call(&s, Method::GET, &format!("/api/v1/instances/{i}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        assert_eq!(shown["data"]["domain"], "shop.orbit");
+        assert_eq!(shown["data"]["url"], "https://shop.orbit");
+
+        let kinds: Vec<_> = agent.runs().iter().map(|run| run.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT
+            ]
+        );
+        assert_eq!(
+            agent.runs()[1].params["set"],
+            json!([{"key": "APP_URL", "value": "https://shop.orbit"}])
+        );
+
+        // instance:rename now sees the Route domain instead of 409 instance.rename_unsupported.
+        let (status, rename_res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{i}/rename"),
+            Some(json!({"domain": "store.orbit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{rename_res}");
+        let rename_done = finished(&s, rename_res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(rename_done["status"], "succeeded", "{rename_done}");
+        assert_eq!(
+            idb::get(i).await.unwrap().unwrap().domain.as_deref(),
+            Some("store.orbit")
+        );
+    }));
+}
+
+/// If writing APP_URL fails during route:create, the Route is marked failed and withdrawn from
+/// Caddy, and the Instance's domain and APP_URL are restored.
+#[test]
+fn route_create_rolls_back_when_app_url_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(failing_env_write);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let i = dev_instance_without_route(&agent).await;
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "shop.orbit", "instance_id": i})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let route_id = res["data"]["input"]["route_id"].as_i64().unwrap();
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(done.to_string().contains("route.app_url_failed"), "{done}");
+
+        assert_eq!(rdb::get(route_id).await.unwrap().unwrap().status, "failed");
+        let inst = idb::get(i).await.unwrap().unwrap();
+        assert_eq!(inst.domain, None);
+        assert_eq!(inst.environment.get("APP_URL"), None);
+
+        let kinds: Vec<_> = agent.runs().iter().map(|run| run.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT,
+                action::ROUTE_CADDY_CONVERGE,
+            ]
+        );
+    }));
+}

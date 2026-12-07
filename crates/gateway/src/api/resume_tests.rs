@@ -552,6 +552,44 @@ fn route_create_resumes_and_activates_the_route() {
 }
 
 #[test]
+fn route_create_for_instance_resumes_and_records_domain_and_app_url() {
+    for held in [
+        action::ROUTE_CADDY_CONVERGE,
+        action::INSTANCE_SYNC_ENVIRONMENT,
+    ] {
+        restart(
+            false,
+            Some(held),
+            async |agent, _| {
+                let i = fleet(agent).await;
+                let body = json!({"domain": "shop.orbit", "instance_id": i});
+                (Method::POST, "/api/v1/routes".into(), Some(body))
+            },
+            async |_| {},
+            async |done, runs| {
+                let route_id = done["input"]["route_id"].as_i64().unwrap();
+                let inst_id = done["input"]["instance_id"].as_i64().unwrap();
+                assert_eq!(rdb::get(route_id).await.unwrap().unwrap().status, "active");
+                let inst = idb::get(inst_id).await.unwrap().unwrap();
+                assert_eq!(inst.domain.as_deref(), Some("shop.orbit"), "held={held}");
+                assert_eq!(
+                    inst.environment.get("APP_URL"),
+                    Some(&json!("https://shop.orbit")),
+                    "held={held}"
+                );
+                let syncs = of(&runs, action::INSTANCE_SYNC_ENVIRONMENT);
+                assert_eq!(syncs.len(), 1, "held={held}");
+                assert_eq!(
+                    syncs[0]["set"],
+                    json!([{"key": "APP_URL", "value": "https://shop.orbit"}]),
+                    "held={held}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn route_destroy_resumes_and_removes_the_route() {
     restart_during(
         async |agent| {

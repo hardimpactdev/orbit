@@ -511,13 +511,100 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
 }
 
 async fn create_job(state: AppState, node: String, id: i64) -> JobResult {
-    let res = converge(&state, &node, &[id], None).await;
-    let status = if res.is_ok() { "active" } else { "failed" };
-    rdb::set_status(id, status, Utc::now())
+    let route = rdb::get(id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("route {id} was removed"))?;
+    if let Some(rollback) = operations::load_step(STEP_ROLLBACK_START).await? {
+        return finish_create_rollback(&state, &route, &rollback).await;
+    }
+    let caddy = match operations::load_step(STEP_CONVERGE).await? {
+        Some(done) => done,
+        None => match converge_step(&state, &node, &[id], None, "forward").await {
+            Ok(caddy) => {
+                operations::record_step(STEP_CONVERGE, &caddy).await?;
+                caddy
+            }
+            Err(e) => {
+                rdb::set_status(id, "failed", Utc::now())
+                    .await
+                    .map_err(db_err)?;
+                return Err(e);
+            }
+        },
+    };
+    let written = match route.instance_id {
+        Some(instance_id) => {
+            if operations::load_step(STEP_RECORD).await?.is_none() {
+                let domain = route.domain.clone();
+                laravel::db::transaction(async |_| {
+                    let now = Utc::now();
+                    let snapshot = capture_instance_url(instance_id).await?;
+                    apply_instance_url(instance_id, &domain, now).await?;
+                    record_step_in_tx(STEP_RECORD, &json!({"snapshot": snapshot}), now).await
+                })
+                .await
+                .map_err(db_err)?;
+            }
+            match operations::load_step(STEP_APP_URL).await? {
+                Some(done) => done["written"].as_bool(),
+                None => match write_app_url(&state, instance_id).await {
+                    Ok(written) => {
+                        operations::record_step(STEP_APP_URL, &json!({"written": written})).await?;
+                        Some(written)
+                    }
+                    Err(e) => {
+                        let rollback = json!({"error": format!("route.app_url_failed: {e}")});
+                        operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
+                        return finish_create_rollback(&state, &route, &rollback).await;
+                    }
+                },
+            }
+        }
+        None => None,
+    };
+    rdb::set_status(id, "active", Utc::now())
         .await
         .map_err(db_err)?;
     let route = rdb::get(id).await.map_err(db_err)?.map(view);
-    res.map(|caddy| json!({"route": route, "caddy": caddy}))
+    Ok(json!({"route": route, "caddy": caddy, "app_url_written": written}))
+}
+
+async fn finish_create_rollback(state: &AppState, route: &Route, rollback: &Value) -> JobResult {
+    let error = rollback["error"]
+        .as_str()
+        .unwrap_or("route.create failed")
+        .to_owned();
+    if operations::load_step(STEP_ROLLBACK_RECORD).await?.is_none() {
+        let snapshot: InstanceUrlSnapshot = operations::load_step(STEP_RECORD)
+            .await?
+            .and_then(|v| serde_json::from_value(v["snapshot"].clone()).ok())
+            .unwrap_or_default();
+        laravel::db::transaction(async |_| {
+            let now = Utc::now();
+            rdb::set_status(route.id, "failed", now).await?;
+            if let Some(instance_id) = route.instance_id {
+                restore_instance_url(instance_id, &snapshot, now).await?;
+            }
+            record_step_in_tx(STEP_ROLLBACK_RECORD, &json!({}), now).await
+        })
+        .await
+        .map_err(db_err)?;
+    }
+    if operations::load_step(STEP_ROLLBACK_CONVERGE)
+        .await?
+        .is_none()
+    {
+        if let Err(again) = converge_step(state, &route.node, &[], None, "rollback").await {
+            tracing::warn!(
+                route = route.id,
+                error = %again,
+                "withdrawing the failed Route after APP_URL error failed"
+            );
+        }
+        operations::record_step(STEP_ROLLBACK_CONVERGE, &json!({})).await?;
+    }
+    Err(error)
 }
 
 // ---- list and show ----
