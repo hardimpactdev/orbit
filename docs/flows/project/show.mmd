@@ -1,0 +1,31 @@
+sequenceDiagram
+  %% kind: project.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Show a Project<br/>GET /api/v1/projects/{project}
+  %%> Request:
+  %%> - `GET /api/v1/projects/{project}` with a bearer token and Project `slug`
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  G->>D: Read Project by slug<br/>projects
+  %%> What it does:
+  %%> - looks up the Project record by `slug` in the Gateway database
+  %%> Not included:
+  %%> - makes no node contact and starts no Operation
+  D-->>G: Project row or missing
+  alt found
+    G-->>C: 200 OK<br/>data
+    %%> Returns:
+    %%> - HTTP `200 OK` with the Project record in `data`
+  else missing or unauthorized
+    G--xC: Error reply<br/>401 · 404
+    %%> Errors:
+    %%> - `401 unauthorized` on missing or invalid bearer token
+    %%> - `404 not_found` when no Project has this slug
+  end

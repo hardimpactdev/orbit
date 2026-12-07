@@ -25,6 +25,10 @@ description: "Create a Project record in the Gateway."
     - `repository_url`, `source_access`, `default_branch`, and `root` are not allowed.
 - **Idempotent retries**: Repeating `POST /api/v1/projects` with the same `slug` and matching creation fields returns HTTP `200 OK` with the existing Project. An omitted `code` matches the stored code, and an omitted `default_branch` matches whatever is stored. Sending different fields for an existing `slug` returns `409` (`project.identity_conflict`).
 
+## Flow
+
+<div className="flow-at" data-chart="project/create"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

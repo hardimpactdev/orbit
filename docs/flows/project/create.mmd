@@ -1,0 +1,53 @@
+sequenceDiagram
+  %% kind: project.create
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Create a Project<br/>POST /api/v1/projects
+  %%> Request:
+  %%> - `POST /api/v1/projects` with a bearer token
+  %%> - body: `slug`, `type`, optional `name`, `code`, and either repository fields (`repository_url`, `root`, optional `source_access`, `default_branch`) or `node` for `generic`
+  Note over G: Authenticate and validate<br/>bearer token · fields
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - rejects unknown JSON fields and invalid or disallowed fields (`422 validation_failed`)
+  %%> - enforces repository rules for repository types and `node`-only rules for `generic` Projects
+  alt valid request
+    G->>D: Check slug and conflicts<br/>projects · nodes
+    %%> What it does:
+    %%> - looks up an existing Project with the same `slug`
+    %%> - if the Project exists with matching creation fields (omitted `code` or `default_branch` matches stored values), treats the call as an idempotent retry
+    %%> - for new Projects: verifies `node` exists (`422 validation_failed`), and checks uniqueness of `node`, `repository_identity`, and `code`
+    %%> - when `code` is omitted, derives a unique three-letter code from `slug` or the first free code from `AAA` to `ZZZ`
+    D-->>G: Lookup result
+    alt new Project
+      G->>D: Insert Project row<br/>projects
+      %%> What it does:
+      %%> - inserts the new Project record into the Gateway database
+      %%> Not included:
+      %%> - makes no node contact and starts no Operation
+      D-->>G: Saved Project
+      G-->>C: 201 Created<br/>data
+      %%> Returns:
+      %%> - HTTP `201 Created` with the created Project record in `data`
+    else idempotent retry
+      G-->>C: 200 OK<br/>data
+      %%> Returns:
+      %%> - HTTP `200 OK` with the existing Project record in `data`
+    else conflict or missing node
+      G--xC: Error reply<br/>409 · 422
+      %%> Errors:
+      %%> - `409 project.identity_conflict` when `slug` exists with different creation fields
+      %%> - `409 project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, or `project.codes_exhausted`
+      %%> - `422 validation_failed` when `node` does not exist
+    end
+  else unauthorized or invalid input
+    G--xC: Error reply<br/>401 · 422
+    %%> Errors:
+    %%> - `401 unauthorized` on missing or invalid bearer token
+    %%> - `422 validation_failed` on missing, invalid, or unknown fields
+  end

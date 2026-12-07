@@ -1,0 +1,43 @@
+sequenceDiagram
+  %% kind: project.update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Update a Project<br/>PATCH /api/v1/projects/{project}
+  %%> Request:
+  %%> - `PATCH /api/v1/projects/{project}` with a bearer token and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`)
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`) and parses the JSON body (rejecting unknown fields with `422 validation_failed`)
+  G->>D: Load Project by slug<br/>projects
+  %%> What it does:
+  %%> - fetches the stored Project by `slug` (`404 not_found` if missing)
+  D-->>G: Project row
+  Note over G: Validate update rules<br/>fields · type · code separation
+  %%> Checks:
+  %%> - refuses an empty body with `422 project.update_required`
+  %%> - refuses switching between `generic` and a repository type, `null` values, or disallowed fields (`422 validation_failed`)
+  %%> - refuses combining `code` with source fields (`type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`) with `422 project.code_update_separate`
+  %%> - verifies web `root` when changing away from a package type and `github.com` URL when `source_access` is `gh_cli`
+  alt valid and unique
+    G->>D: Check conflicts and update row<br/>projects
+    %%> What it does:
+    %%> - checks uniqueness of changed `slug`, `code`, and `repository_identity`
+    %%> - updates the Project record in the Gateway database
+    %%> Not included:
+    %%> - makes no node contact and starts no Operation
+    D-->>G: Updated Project
+    G-->>C: 200 OK<br/>data
+    %%> Returns:
+    %%> - HTTP `200 OK` with the updated Project record in `data`
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`
+    %%> - `409 project.slug_conflict`, `project.code_conflict`, or `project.repository_identity_conflict`
+    %%> - `422 project.update_required`, `project.code_update_separate`, or `validation_failed`
+  end
