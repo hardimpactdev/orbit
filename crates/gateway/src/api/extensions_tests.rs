@@ -215,9 +215,11 @@ async fn a_disabled_extensions_tools_leave_the_list_and_refuse(app: Application)
 #[laravel::test(app = crate::app::testing)]
 async fn the_extension_tools_return_the_apis_answers(app: Application) {
     let s = state(&app).await;
+    let (_, api) = call(&s, Method::GET, E, None).await;
     let (body, is_error) = tool(&s, "extension-list", json!({})).await;
     assert!(!is_error);
-    assert_eq!(body["data"][0]["name"], "probe");
+    assert_eq!(body["data"], api["data"]);
+    assert_eq!(switch_of(&body, "probe"), false);
     let (body, is_error) = tool(
         &s,
         "extension-enable",
