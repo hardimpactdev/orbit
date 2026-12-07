@@ -13,19 +13,21 @@ sequenceDiagram
   C->>GW: node:role:remove<br/>DELETE /api/v1/nodes/{node}/roles/{role}
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
+  %%> - optional body `{"purge_data": true}` also deletes the data the role keeps (the database role's volume and password)
   Note over GW: Validate<br/>token · node · role · status
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
   %%> - checks that the node exists and holds the role (`404 not_found`), and that the role is not `pending` or `removing` (`409 role.busy`)
+  %%> - a body holds only `purge_data`, as a JSON boolean (`422 validation_failed`)
   %%> - both `active` and `failed` roles can be removed; database errors return `500` (`internal`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `404` (`not_found`), or `409` (`role.busy`); no Operation starts
+    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy`), or `422` (`validation_failed`); no Operation starts
   else admitted
     Note over GW: Mark removing<br/>save previous status · node.role_remove
     %%> Result:
-    %%> - saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>"}`
+    %%> - saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>}`
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (2 seconds)
@@ -37,14 +39,14 @@ sequenceDiagram
     else node is online
       GW->>B: Request role.remove<br/>orbit.agent.{node}.action
       %%> What it does:
-      %%> - sends `ActionRequest` (`role.remove`, 30-minute timeout) over NATS
+      %%> - sends `ActionRequest` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; 30-minute timeout) over NATS
       B->>N: Deliver role.remove
       Note over N: Remove the role<br/>keep shared parts · clear record
       %%> What it does:
       %%> - checks which other roles remain on the node and keeps shared software (Caddy and shared runtimes) still used by another role
       %%> - stops and removes the role's services and software in idempotent steps, then clears the node's record of the role
       %%> Retained:
-      %%> - database data and credentials stay by default; system packages and the agent user stay on the node
+      %%> - database data and credentials stay unless `purge_data`; system packages and the agent user stay on the node
       alt every step passes
         N-->>B: ActionResult reply<br/>removed: true · kept_for
         B-->>GW: Deliver ActionResult

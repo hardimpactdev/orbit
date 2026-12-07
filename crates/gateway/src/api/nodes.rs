@@ -2,6 +2,7 @@
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     response::Response,
 };
@@ -217,10 +218,33 @@ async fn role_add(
     Ok(accepted(op))
 }
 
+/// The optional body of a role removal: `{"purge_data": true}` also deletes the data the role keeps (the database role's
+/// volume and password), as Orbit's `RemoveNodeRoleRequest` does. Only that key, as a JSON boolean.
+fn purge_data(body: &[u8]) -> Result<bool, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(false);
+    }
+    let v: Value =
+        serde_json::from_slice(body).map_err(|e| ApiError::validation(format!("body: {e}")))?;
+    let Value::Object(v) = v else {
+        return Err(ApiError::validation("body: must be a JSON object"));
+    };
+    if v.keys().any(|k| k != "purge_data") {
+        return Err(ApiError::validation("body: only purge_data is supported"));
+    }
+    match v.get("purge_data") {
+        None => Ok(false),
+        Some(Value::Bool(purge)) => Ok(*purge),
+        Some(_) => Err(ApiError::validation("purge_data: must be true or false")),
+    }
+}
+
 async fn role_remove(
     state: Inject<AppState>,
     Path((node, role)): Path<(String, String)>,
+    body: Bytes,
 ) -> ApiResult<Response> {
+    let purge = purge_data(&body)?;
     find_node(&node).await?;
     let current = db::get_role(&node, &role)
         .await?
@@ -237,8 +261,8 @@ async fn role_remove(
         &state,
         &node,
         kind::ROLE_REMOVE,
-        json!({"role": role}),
-        move |s| operations::role_remove(s, n2, r2, current.status),
+        json!({"role": role, "purge_data": purge}),
+        move |s| operations::role_remove(s, n2, r2, purge, current.status),
     )
     .await?;
     Ok(accepted(op))

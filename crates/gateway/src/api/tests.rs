@@ -388,6 +388,66 @@ async fn role_add_and_remove_refuse_conflicts(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
+    let state = state(&app).await;
+    call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "n", "host": "h"})),
+    )
+    .await;
+    db::set_role("n", "database", "active", Utc::now())
+        .await
+        .unwrap();
+    for bad in [
+        json!({"purge_data": "yes"}),
+        json!({"purge_data": 1}),
+        json!({"purge": true}),
+        json!([true]),
+    ] {
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/n/roles/database",
+            Some(bad.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert_eq!(res["error"]["code"], "validation_failed");
+    }
+    let role = db::get_role("n", "database").await.unwrap().unwrap();
+    assert_eq!(role.status, "active");
+
+    let (status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n/roles/database",
+        Some(json!({"purge_data": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body["data"]["input"],
+        json!({"role": "database", "purge_data": true})
+    );
+    finished(&state, body["data"]["id"].as_str().unwrap()).await;
+
+    let (_, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n/roles/database",
+        None,
+    )
+    .await;
+    assert_eq!(
+        body["data"]["input"],
+        json!({"role": "database", "purge_data": false})
+    );
+    finished(&state, body["data"]["id"].as_str().unwrap()).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn debug_action_refuses_kinds_with_own_endpoint(app: Application) {
     let state = state(&app).await;
     call(

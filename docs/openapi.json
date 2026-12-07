@@ -449,7 +449,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Marks a role as `removing` and starts a `node.role_remove` Operation to remove it from the node.",
+        "description": "Marks a role as `removing` and starts a `node.role_remove` Operation to remove it from the node. Data the role keeps (the database role's volume and password) stays unless `purge_data` is `true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -465,6 +465,24 @@
             "example": "database"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "purge_data": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Also delete the data the role keeps: the database role's volume and password."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "Accepted. Returns the running `node.role_remove` Operation.",
@@ -481,6 +499,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           },
           "409": {
             "description": "The role is already changing (`role.busy`).",

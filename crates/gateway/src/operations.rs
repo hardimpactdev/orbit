@@ -291,16 +291,25 @@ async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
     res.map_err(|e| format!("role {role}: {e}"))
 }
 
+/// The `role.remove` params: with `purge`, the agent also deletes the data the role keeps.
+pub(crate) fn role_remove_params(role: &str, purge: bool) -> Value {
+    json!({"role": role, "purge": purge})
+}
+
 /// node.role_remove: the agent acknowledges `role.remove`; then the role is deleted. On
 /// failure the role keeps the status it had before.
 pub async fn role_remove(
     state: AppState,
     node: String,
     role: String,
+    purge: bool,
     previous: String,
 ) -> JobResult {
     let res = match require_online(&node).await {
-        Ok(()) => send_action(&state, &node, action::ROLE_REMOVE, json!({"role": role})).await,
+        Ok(()) => {
+            let params = role_remove_params(&role, purge);
+            send_action(&state, &node, action::ROLE_REMOVE, params).await
+        }
         Err(e) => Err(e),
     };
     match &res {
@@ -360,6 +369,18 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_remove_sends_purge_to_the_agent() {
+        assert_eq!(
+            role_remove_params("database", true),
+            json!({"role": "database", "purge": true})
+        );
+        assert_eq!(
+            role_remove_params("database", false),
+            json!({"role": "database", "purge": false})
+        );
+    }
 
     #[test]
     fn role_actions_wait_longer() {

@@ -18,7 +18,6 @@
 //! The Gateway sends every value; the agent checks each one's shape and builds every command itself.
 
 mod attach;
-mod dotenv;
 mod env;
 pub(super) mod incus;
 pub mod render;

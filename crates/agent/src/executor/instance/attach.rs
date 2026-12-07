@@ -4,17 +4,17 @@
 //! 1. The container's paths to the servers it uses. Orbit adds an ACL egress rule to the server's address; Omega's
 //!    PostgreSQL listens on its node's loopback only, so the path is an Incus proxy device that listens on the
 //!    container's `127.0.0.1:<port>` and connects to the node's `127.0.0.1:<port>`.
-//! 2. The keys in `.env`, changed in place by Orbit's `.env` editor ([`super::dotenv`]); the lines Orbit wrote for keys
+//! 2. The keys in `.env`, changed in place by Orbit's `.env` editor ([`orbit_host::dotenv_edit`]); the lines Orbit wrote for keys
 //!    that left go. The file keeps its owner and mode; a link or any other entry that is not a regular file is refused.
 //! 3. When `.env` changed: Laravel's cached configuration goes and the Instance's running units restart.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::dotenv::{self, Pair, Written};
 use super::incus;
 use super::incus::{exec, push_file};
 use super::{Context, container_name, in_workspace, parse, project};
+use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dotenv_edit};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +71,7 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
-    dotenv::check(&p.environment.set, &p.environment.remove)?;
+    dotenv_check(&p.environment.set, &p.environment.remove)?;
     if let Some(bad) = p
         .paths
         .iter()
@@ -97,7 +97,7 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     let (bytes, owner) = incus::pull_file(&project, &name, &file)
         .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?
         .ok_or_else(|| format!("env.configuration_invalid: {file} is missing"))?;
-    let (changed, report) = dotenv::apply(&bytes, &p.environment.set, &p.environment.remove)
+    let (changed, report) = dotenv_edit(&bytes, &p.environment.set, &p.environment.remove)
         .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?;
     let mut restarted = Vec::new();
     if let Some(content) = &changed {

@@ -37,11 +37,39 @@ struct Input {
     values: Vec<Pair>,
 }
 
-#[derive(Debug, Deserialize)]
+/// One key and its line text after `=`, as written (quoted where phpdotenv needs quotes). The value may be a secret.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pair {
-    key: String,
-    value: String,
+pub struct Pair {
+    /// The key name.
+    pub key: String,
+    /// The text after `=`.
+    pub value: String,
+}
+
+/// A line Orbit wrote that must go: its key and the SHA-256 hex of `KEY=value` as written, so no value travels for it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Written {
+    /// The key name.
+    pub key: String,
+    /// SHA-256 hex of the line `KEY=value`.
+    pub fingerprint: String,
+}
+
+/// What [`dotenv_edit`] did, by key name; never a value.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Report {
+    /// Keys whose existing line got the new value.
+    pub written: Vec<String>,
+    /// Keys added at the end.
+    pub added: Vec<String>,
+    /// Keys left as they were: a `${...}` reference, or a line Orbit did not write.
+    pub kept: Vec<String>,
+    /// Keys whose line already held the value.
+    pub unchanged: Vec<String>,
+    /// Keys whose line Orbit wrote went.
+    pub removed: Vec<String>,
 }
 
 /// One assignment's first and last line, as phpdotenv groups a multiline value into one entry.
@@ -99,26 +127,171 @@ const ATTRIBUTE_BOUND: usize = crate::MAX_OUTPUT_BYTES;
 pub fn dotenv_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let (body, at) = at::take(input)?;
     let input: Input = parse(&body)?;
-    if !absolute(&input.path)
-        || !NAME.is_match(&input.user)
-        || input.values.is_empty()
-        || !input
-            .values
-            .iter()
-            .all(|pair| KEY.is_match(&pair.key) && !pair.value.contains(['\n', '\r', '\0']))
-    {
+    if !absolute(&input.path) || !NAME.is_match(&input.user) || input.values.is_empty() {
         return Err(invalid("dotenv"));
     }
-    let mut keys: Vec<&str> = input.values.iter().map(|pair| pair.key.as_str()).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    if keys.len() != input.values.len() {
-        return Err(invalid("a key named twice"));
-    }
+    dotenv_check(&input.values, &[]).map_err(|detail| invalid(&detail))?;
     match at {
         Some(at) => dotenv_at(system, &input, &at),
         None => dotenv_node(system, &input),
     }
+}
+
+/// Checks the shape of a [`dotenv_edit`]: valid key names, no key named twice, no line break in a value, and SHA-256 hex
+/// fingerprints. The error names keys, never a value.
+///
+/// # Errors
+///
+/// The first shape the edit breaks.
+pub fn dotenv_check(set: &[Pair], remove: &[Written]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for key in set
+        .iter()
+        .map(|p| &p.key)
+        .chain(remove.iter().map(|w| &w.key))
+    {
+        if !KEY.is_match(key) {
+            return Err(format!("{key:?} is not a key name"));
+        }
+        if !seen.insert(key) {
+            return Err(format!("key {key} is named twice"));
+        }
+    }
+    if set.iter().any(|p| p.value.contains(['\n', '\r', '\0'])) {
+        return Err("a value holds a line break".into());
+    }
+    if remove
+        .iter()
+        .any(|w| w.fingerprint.len() != 64 || !w.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("a fingerprint is not SHA-256 hex".into());
+    }
+    Ok(())
+}
+
+/// Applies `set` with the guest editor, then removes each line `remove` names, to a dotenv file's bytes. Only a single-line
+/// assignment whose text (without its CR and the BOM) has the named fingerprint goes; a changed line stays as `kept`.
+/// Answers the new bytes, or `None` when every byte already matches, and what happened to each key. The caller reads and
+/// writes the file; call [`dotenv_check`] first.
+///
+/// # Errors
+///
+/// A bare carriage return, an unclosed multiline value, or a multiline value of a key to set.
+pub fn dotenv_edit(
+    data: &[u8],
+    set: &[Pair],
+    remove: &[Written],
+) -> Result<(Option<Vec<u8>>, Report), String> {
+    let mut report = Report::default();
+    let lines = split(data);
+    let found = assignments(&lines)?;
+    for pair in set {
+        match found.get(pair.key.as_bytes()) {
+            None => report.added.push(pair.key.clone()),
+            Some(spans) if spans.iter().any(|span| referenced(&lines, span)) => {
+                report.kept.push(pair.key.clone());
+            }
+            Some(spans) => {
+                let wanted = format!("{}={}", pair.key, pair.value);
+                if spans
+                    .iter()
+                    .all(|span| line_text(&lines[span.start], span.start) == wanted.as_bytes())
+                {
+                    report.unchanged.push(pair.key.clone());
+                } else {
+                    report.written.push(pair.key.clone());
+                }
+            }
+        }
+    }
+    let after_set = edited(data, set)?;
+    let base = after_set.as_deref().unwrap_or(data);
+    let after_remove = without(base, remove, &mut report)?;
+    let out = after_remove.or(after_set);
+    Ok((out.filter(|bytes| bytes != data), report))
+}
+
+/// The line's text without its CR and, on the first line, without the BOM.
+fn line_text(line: &[u8], index: usize) -> &[u8] {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if index == 0 {
+        line.strip_prefix(BOM).unwrap_or(line)
+    } else {
+        line
+    }
+}
+
+fn split(data: &[u8]) -> Vec<Vec<u8>> {
+    data.split(|byte| *byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn join(lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+/// The file without each assignment line whose fingerprint `remove` names for its key. A line someone changed, a multiline
+/// value and a `${...}` reference stay (`kept`). `None` when no line went.
+fn without(
+    data: &[u8],
+    remove: &[Written],
+    report: &mut Report,
+) -> Result<Option<Vec<u8>>, String> {
+    if remove.is_empty() {
+        return Ok(None);
+    }
+    if bare_cr(data) {
+        return Err("line endings".to_owned());
+    }
+    let lines = split(data);
+    let found = assignments(&lines)?;
+    let mut drop = std::collections::BTreeSet::new();
+    for w in remove {
+        let Some(spans) = found.get(w.key.as_bytes()) else {
+            continue;
+        };
+        let mut went = false;
+        let mut stayed = false;
+        for span in spans {
+            let digest = crate::sha256(line_text(&lines[span.start], span.start));
+            if span.start == span.end && digest.eq_ignore_ascii_case(&w.fingerprint) {
+                drop.insert(span.start);
+                went = true;
+            } else {
+                stayed = true;
+            }
+        }
+        if went {
+            report.removed.push(w.key.clone());
+        }
+        if stayed {
+            report.kept.push(w.key.clone());
+        }
+    }
+    if drop.is_empty() {
+        return Ok(None);
+    }
+    let mut kept: Vec<Vec<u8>> = lines
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !drop.contains(index))
+        .map(|(_, line)| line)
+        .collect();
+    // A dropped first line takes the BOM along; the new first line gets it back.
+    if drop.contains(&0) && data.starts_with(BOM) {
+        if let Some(first) = kept.first_mut() {
+            first.splice(0..0, BOM.iter().copied());
+        }
+    }
+    Ok(Some(join(&kept)))
 }
 
 /// The file on the Node.
@@ -607,10 +780,7 @@ fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
     if bare_cr(data) {
         return Err("line endings".to_owned());
     }
-    let mut lines: Vec<Vec<u8>> = data
-        .split(|byte| *byte == b'\n')
-        .map(<[u8]>::to_vec)
-        .collect();
+    let mut lines = split(data);
     let found = assignments(&lines)?;
     let mut order: Vec<&Pair> = values.iter().collect();
     order.sort_by(|one, other| one.key.cmp(&other.key));
@@ -649,13 +819,7 @@ fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
         lines.append(&mut appended);
         lines.push(Vec::new());
     }
-    let mut out = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        if index > 0 {
-            out.push(b'\n');
-        }
-        out.extend_from_slice(line);
-    }
+    let out = join(&lines);
     Ok((out != data).then_some(out))
 }
 
@@ -940,5 +1104,95 @@ mod link_tests {
         assert!(occupant.is_file(), "a name that is already there stays");
         assert_eq!(std::fs::read(&occupant).expect("occupant"), b"keep");
         assert_eq!(std::fs::read(&source_path).expect("source"), b"source");
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::{dotenv_check, dotenv_edit, Pair, Written};
+    use crate::sha256 as sha256_hex;
+
+    fn pairs(values: &[(&str, &str)]) -> Vec<Pair> {
+        values
+            .iter()
+            .map(|(key, value)| Pair {
+                key: (*key).to_owned(),
+                value: (*value).to_owned(),
+            })
+            .collect()
+    }
+
+    fn written(key: &str, value: &str) -> Written {
+        Written {
+            key: key.into(),
+            fingerprint: sha256_hex(format!("{key}={value}").as_bytes()),
+        }
+    }
+
+    #[test]
+    fn edit_reports_key_names_and_a_repeat_changes_nothing() {
+        let laravel = b"APP_NAME=Laravel\nDB_CONNECTION=sqlite\n# DB_HOST=127.0.0.1\nCACHE=${DB_CONNECTION}\n";
+        let set = pairs(&[
+            ("DB_CONNECTION", "pgsql"),
+            ("DB_HOST", "127.0.0.1"),
+            ("CACHE", "file"),
+        ]);
+        let (out, report) = dotenv_edit(laravel, &set, &[]).unwrap();
+        let out = out.unwrap();
+        assert_eq!(
+            String::from_utf8(out.clone()).unwrap(),
+            "APP_NAME=Laravel\nDB_CONNECTION=pgsql\n# DB_HOST=127.0.0.1\nCACHE=${DB_CONNECTION}\nDB_HOST=127.0.0.1\n"
+        );
+        assert_eq!(report.written, ["DB_CONNECTION"]);
+        assert_eq!(report.added, ["DB_HOST"]);
+        assert_eq!(report.kept, ["CACHE"]);
+        let (again, report) = dotenv_edit(&out, &set, &[]).unwrap();
+        assert!(again.is_none());
+        assert_eq!(report.unchanged, ["DB_CONNECTION", "DB_HOST"]);
+    }
+
+    #[test]
+    fn removal_takes_only_the_line_orbit_wrote() {
+        let file = b"A=1\nDB_HOST=127.0.0.1\nDB_PASSWORD=changed-by-hand\nDB_PORT=5432\nDB_PORT=5432\nB=2\n";
+        let remove = [
+            written("DB_HOST", "127.0.0.1"),
+            written("DB_PASSWORD", "secret"),
+            written("DB_PORT", "5432"),
+            written("REVERB_APP_ID", "x"),
+        ];
+        let (out, report) = dotenv_edit(file, &[], &remove).unwrap();
+        assert_eq!(
+            String::from_utf8(out.unwrap()).unwrap(),
+            "A=1\nDB_PASSWORD=changed-by-hand\nB=2\n"
+        );
+        assert_eq!(report.removed, ["DB_HOST", "DB_PORT"]);
+        assert_eq!(report.kept, ["DB_PASSWORD"]);
+        let (out, _) = dotenv_edit(b"A=1\n", &[], &remove).unwrap();
+        assert!(out.is_none());
+    }
+
+    #[test]
+    fn removal_keeps_crlf_and_the_bom() {
+        let file = b"\xef\xbb\xbfDB_HOST=h\r\nA=1\r\n";
+        let (out, report) = dotenv_edit(file, &[], &[written("DB_HOST", "h")]).unwrap();
+        assert_eq!(out.as_deref(), Some(&b"\xef\xbb\xbfA=1\r\n"[..]));
+        assert_eq!(report.removed, ["DB_HOST"]);
+    }
+
+    #[test]
+    fn check_refuses_bad_names_twice_named_keys_line_breaks_and_short_fingerprints() {
+        assert!(dotenv_check(&pairs(&[("A", "1")]), &[written("B", "2")]).is_ok());
+        assert!(dotenv_check(&pairs(&[("1A", "1")]), &[]).is_err());
+        assert!(dotenv_check(&pairs(&[("A", "1")]), &[written("A", "1")]).is_err());
+        assert!(dotenv_check(&pairs(&[("A", "1\n")]), &[]).is_err());
+        let short = Written {
+            key: "A".into(),
+            fingerprint: "ab".into(),
+        };
+        assert!(dotenv_check(&[], &[short]).is_err());
+        assert_eq!(
+            sha256_hex(b"A=1"),
+            "f1d316d330440dea46d96ad43f6562ff9411c1b84700794dcd584f18146a18f6"
+        );
     }
 }

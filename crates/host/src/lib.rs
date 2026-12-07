@@ -7,6 +7,8 @@
 //! - [`account_read`]: the uid, primary group and home of one account, read only through the host's NSS, or from the
 //!   account files of one Incus instance on it.
 //! - [`dotenv_ensure`]: keys of one dotenv file, on the node or inside one local container.
+//! - [`dotenv_edit`]: the same guest editor on bytes the caller holds, with removal of lines Orbit wrote and a report by
+//!   key name; [`dotenv_check`] checks its input.
 //! - [`manager_ensure`]: the systemd manager has loaded its unit files.
 //! - [`unit_ensure`]: one unit, enabled and running or stopped.
 //! - [`probe`]: one HTTP answer, read with a bounded wait and a typed expectation, on the node or in the network namespace
@@ -61,7 +63,10 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
-pub use dotenv::dotenv_ensure;
+pub use dotenv::{
+    dotenv_check, dotenv_edit, dotenv_ensure, Pair as DotenvPair, Report as DotenvReport,
+    Written as DotenvWritten,
+};
 pub use file::file_ensure;
 pub use lock::{lock_exclusive, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
