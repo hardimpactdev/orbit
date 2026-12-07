@@ -10424,7 +10424,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Read by the Gateway with `git ls-remote`.",
+        "description": "Reads the deployment branch's head commit from GitHub's REST API (`ORBIT_GITHUB_API_URL`), using a GitHub App `contents: read` installation token when installed or anonymously for public repositories (60 requests an hour). Projects with `gh_cli` source access and non-`github.com` repositories cannot be read by the Gateway.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -10432,7 +10432,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The branch and its head.",
+            "description": "The deployment branch and its head commit.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10442,7 +10442,20 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "type": "object",
+                      "required": [
+                        "branch",
+                        "head"
+                      ],
+                      "properties": {
+                        "branch": {
+                          "type": "string"
+                        },
+                        "head": {
+                          "type": "string",
+                          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+                        }
+                      }
                     }
                   }
                 }
@@ -10450,7 +10463,7 @@
             }
           },
           "409": {
-            "description": "`deployment_config.unavailable`, or `instance.auto_deploy_gate_unreadable`.",
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -10460,7 +10473,7 @@
             }
           },
           "502": {
-            "description": "The source could not be read (`source.head_unavailable`, `instance.auto_deploy_gate_unavailable`).",
+            "description": "The branch head could not be read (`source.head_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -10485,7 +10498,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Up to 20 first-parent commits from the head back to `base`, each with whether it descends from it.",
+        "description": "Reads up to 20 first-parent commits (scanning at most 100) from the deployment branch's head back to `base` via GitHub's REST API (`ORBIT_GITHUB_API_URL`), checking whether each commit descends from `base`. Uses a GitHub App `contents: read` installation token when installed, or anonymously for public repositories (60 requests an hour).",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -10495,13 +10508,15 @@
             "in": "query",
             "required": true,
             "schema": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "description": "Full lowercase hex Git commit ID to walk back to (exclusive)."
           }
         ],
         "responses": {
           "200": {
-            "description": "The head, commits, reached_base and truncated.",
+            "description": "The branch head, first-parent commits, reached_base, and truncated flags.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10511,7 +10526,49 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "type": "object",
+                      "required": [
+                        "head",
+                        "commits",
+                        "reached_base",
+                        "truncated"
+                      ],
+                      "properties": {
+                        "head": {
+                          "type": "string"
+                        },
+                        "commits": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "sha",
+                              "parents",
+                              "descends"
+                            ],
+                            "properties": {
+                              "sha": {
+                                "type": "string"
+                              },
+                              "parents": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "descends": {
+                                "type": "boolean"
+                              }
+                            }
+                          }
+                        },
+                        "reached_base": {
+                          "type": "boolean"
+                        },
+                        "truncated": {
+                          "type": "boolean"
+                        }
+                      }
                     }
                   }
                 }
@@ -10529,7 +10586,7 @@
             }
           },
           "502": {
-            "description": "The source could not be read (`source.head_unavailable`, `instance.auto_deploy_gate_unavailable`).",
+            "description": "GitHub did not answer or the branch has no commits (`instance.auto_deploy_gate_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -10557,7 +10614,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "The Instance's `merge_check` gate and its newest check runs.",
+        "description": "Reads the Instance's `merge_check` Required check runs on `commit` through the stored GitHub App (`checks: read`). Returns `{gate: null, checks: []}` when no `merge_check` is set. Every matching run must come from `github-actions` and pass on that exact commit; automatic deploys treat `missing` as `pending`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -10567,13 +10624,15 @@
             "in": "query",
             "required": true,
             "schema": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            "description": "Full lowercase hex Git commit ID."
           }
         ],
         "responses": {
           "200": {
-            "description": "The gate and its runs.",
+            "description": "The configured merge check gate, its evaluated state (when a gate is set), and matching check runs.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10583,7 +10642,72 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "type": "object",
+                      "required": [
+                        "gate",
+                        "checks"
+                      ],
+                      "properties": {
+                        "gate": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "passed",
+                            "pending",
+                            "missing",
+                            "failed"
+                          ]
+                        },
+                        "checks": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "name"
+                            ],
+                            "properties": {
+                              "name": {
+                                "type": "string"
+                              },
+                              "status": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "conclusion": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "head_sha": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "app_slug": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "url": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -10601,7 +10725,7 @@
             }
           },
           "502": {
-            "description": "The source could not be read (`source.head_unavailable`, `instance.auto_deploy_gate_unavailable`).",
+            "description": "GitHub did not answer or the check-run read failed (`instance.auto_deploy_gate_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {

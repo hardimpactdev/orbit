@@ -1,0 +1,44 @@
+sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deployment-source-head.mmd
+  %% command: instance:deployment-source:head
+  %% kind: instance.deployment_source.head
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: Gateway reads GitHub's refs API (ORBIT_GITHUB_API_URL) with a GitHub App contents:read installation token when installed, or anonymously for public repositories (60 req/hr), instead of spawning git ls-remote; gh_cli and non-github.com projects return 502 source.head_unavailable
+  %% deviation: enforces cloning/active production Instance guard (409 deployment_config.unavailable) and removes the PHP/Rust proxy contrast
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant GH as GitHub API<br/>ORBIT_GITHUB_API_URL
+  C->>G: Read the branch head<br/>GET /api/v1/instances/{instance}/deployment-source/head
+  %%> Request:
+  %%> - `GET /api/v1/instances/{instance}/deployment-source/head` with a bearer token and numeric Instance ID
+  %%> - MCP: `tools/call instance-deployment-source-head`
+  Note over G: Authenticate and check Instance<br/>bearer token · production with branch
+  %%> Guards:
+  %%> - valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
+  %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
+  alt allowed
+    G->>D: Load Instance, Project, and GitHub App<br/>deployment_branch · source_access
+    D-->>G: Project and optional App credentials
+    G->>GH: Read branch ref<br/>GET /repos/{owner}/{name}/git/ref/heads/{branch}
+    %%> What it does:
+    %%> - uses a short-lived GitHub App installation token (`contents: read` on that repository) when the App is stored and installed there
+    %%> - falls back to an anonymous request when no App is installed (public repositories only; 60 requests an hour)
+    %%> - refuses `gh_cli` Projects and non-`github.com` repositories (`502 source.head_unavailable`)
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    alt commit SHA returned
+      GH-->>G: 200 Ref object<br/>object.sha (commit)
+      G-->>C: 200 Source head<br/>data: branch · head
+    else branch missing, unreadable, or GitHub failed
+      GH--xG: 404 or error
+      G--xC: 502 source.head_unavailable
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 500
+  end

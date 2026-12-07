@@ -1,0 +1,60 @@
+---
+title: "instance:update"
+sidebarTitle: "instance:update"
+openapi: "/openapi.json PATCH /api/v1/instances/{instance}"
+description: "Change the deployment branch or shared paths of a production Instance."
+---
+
+Updates a production Instance's deployment branch (`deployment_branch`) or `shared_paths` override for future releases. The change is stored in the Gateway database without touching any node, deploy steps, or running release, and takes effect on the next [`instance:deploy`](/api/instance/deploy).
+
+```sh
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"branch":"release","shared_paths":["storage","var/uploads"]}' \
+  https://gateway.example/api/v1/instances/14
+```
+
+## Request
+
+Send at least one of `branch` or `shared_paths`. Unknown fields (such as `auto_deploy`) are rejected with `422`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `branch` | string | Deployment branch override: a valid Git branch name of at most 255 bytes. Orbit does not verify that the branch exists remotely at update time; a typo fails at the next deploy. Once set, later Project default branch changes do not replace it. |
+| `shared_paths` | string[] \| null | Replace the shared directory list relative to the repository root. Pass `[]` to disable sharing, or `null` to restore the Project-type default (`storage` under the application folder for `laravel-app`, empty for other types). |
+
+### Shared path rules
+
+Each entry in `shared_paths` must follow these rules (the whole request is rejected with `422` if any rule fails):
+
+- At most 32 distinct, non-overlapping directory paths (no path may be a duplicate or a parent/child of another).
+- Each path is 1 to 255 bytes, relative to the repository root, with no trailing `/` and no empty segments.
+- Every path component uses ASCII letters, digits, `.`, `_`, or `-`, and must not start with `.`.
+- The first component cannot be `releases`, `current`, `env`, or `database.sqlite`.
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
+- **Execution**: Validates the whole body, updates `deployment_branch` and/or `shared_paths` in one transaction, and returns HTTP `200 OK` with the Instance (`deployment_branch`, unchanged `selected_branch`, and effective `shared_paths`).
+- **Automatic deploys**: Updating the deployment branch does not change `auto_deploy` settings, pause state, or history, but the next automatic deployment tick reads the new branch head. Use [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) and [`instance:auto-deploy:disable`](/api/instance/auto-deploy-disable) to manage automatic deployments.
+- **Being built**: Setting `never_sleep` to keep an Instance awake during idle sleep is being built.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/update"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), validates Git branch syntax and shared path rules (`422 validation_failed`), and removed the PHP/Rust proxy contrast from the chart notes.
+- Kept the `never_sleep` idle-sleep override flag in the flow as not built yet.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `422` | `validation_failed` | Neither `branch` nor `shared_paths` was provided, a field is unknown, `branch` is not a valid Git branch name, or `shared_paths` breaks a path rule. |
+| `500` | `internal` | Internal database error. |

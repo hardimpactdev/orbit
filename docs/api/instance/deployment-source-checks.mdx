@@ -1,0 +1,55 @@
+---
+title: "instance:deployment-source:checks"
+sidebarTitle: "instance:deployment-source:checks"
+openapi: "/openapi.json GET /api/v1/instances/{instance}/deployment-source/checks"
+description: "Read the Required merge check runs on a commit for a production Instance."
+---
+
+Reads the check runs matching a production Instance's configured `merge_check` gate on a commit through the stored [GitHub App](/concepts/github-app). The automatic deployment tick uses the same check to decide whether a commit is green. Contacts no node and starts no Operation.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  "https://gateway.example/api/v1/instances/14/deployment-source/checks?commit=2222222222222222222222222222222222222222"
+```
+
+## Query parameters
+
+Unknown query parameters are rejected with `422`.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `commit` | Yes | Full lowercase hex Git commit ID (40 or 64 characters; GitHub check-run lookups require a 40-character SHA). |
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
+- **No gate configured**: When `auto_deploy.merge_check` is `null`, returns HTTP `200 OK` immediately with `{"gate": null, "checks": []}` (without a `state` field) and makes no GitHub API call.
+- **GitHub App requirement**: Reading a configured `merge_check` requires `source_access: "github_app"` on a `github.com/` repository, a stored GitHub App with a usable private key, and an installation of that App on the repository (`409 instance.auto_deploy_gate_unreadable`). Unlike `head` and `commits`, check runs are never read anonymously.
+- **Evaluation**: The Gateway mints a repository-scoped `checks: read` installation token, pages through every check run matching `merge_check` on `commit`, and returns `gate`, `state`, and `checks` (`name`, `status`, `conclusion`, `head_sha`, `app_slug`, `url`):
+  - `passed`: At least one run exists, and every matching run came from `github-actions` on that exact `commit` with `status: "completed"` and `conclusion: "success"`.
+  - `pending`: Every matching run came from `github-actions` on that exact `commit`, and at least one is not yet `completed`.
+  - `missing`: No run of that name exists on `commit` yet. Automatic deployment treats `missing` as `pending`.
+  - `failed`: Any matching run came from another GitHub App, reported a different `head_sha`, or completed with a conclusion other than `success`.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/deployment-source-checks"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Returns `{gate: null, checks: []}` directly when no `merge_check` is configured; otherwise reads Required check runs exclusively through the stored GitHub App (`checks: read`) and computes `state` (`passed`, `pending`, `missing`, `failed`) for `github-actions` runs on that commit.
+- Validates the `commit` query parameter (`422 validation_failed`), enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), and removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `409` | `instance.auto_deploy_gate_unreadable` | The Project does not use `github_app` on `github.com/`, no GitHub App is stored, the App is not installed on the repository, or its private key is unusable. |
+| `422` | `validation_failed` | `commit` is missing or not a full lowercase hex commit ID, or unknown query parameters were passed. |
+| `502` | `instance.auto_deploy_gate_unavailable` | GitHub returned an error, timed out, reported an inconsistent run count across pages, or the commit is not a 40-character SHA. |
+| `500` | `internal` | Internal database error. |

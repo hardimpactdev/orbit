@@ -1,0 +1,46 @@
+sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deployment-source-commits.mmd
+  %% command: instance:deployment-source:commits
+  %% kind: instance.deployment_source.commits
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: Gateway reads GitHub's commits and compare APIs (ORBIT_GITHUB_API_URL) with a GitHub App contents:read installation token when installed, or anonymously for public repositories (60 req/hr); gh_cli and non-github.com projects return 409 instance.auto_deploy_gate_unreadable
+  %% deviation: validates base commit query param (422 validation_failed), enforces cloning/active production guard (409 deployment_config.unavailable), and removes the PHP/Rust proxy contrast
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant GH as GitHub API<br/>ORBIT_GITHUB_API_URL
+  C->>G: Read first-parent commits<br/>GET /api/v1/instances/{instance}/deployment-source/commits?base={sha}
+  %%> Request:
+  %%> - `GET /api/v1/instances/{instance}/deployment-source/commits?base=<sha>` with a bearer token
+  %%> - `base` must be a full 40- or 64-character lowercase hex commit ID (unknown query parameters refused with `422`)
+  %%> - MCP: `tools/call instance-deployment-source-commits`
+  Note over G: Authenticate, validate, and check source<br/>bearer token · base · production · github_app
+  %%> Guards:
+  %%> - valid bearer token (`401 unauthorized`), valid `base` (`422 validation_failed`), and numeric Instance ID (`404 not_found`)
+  %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
+  %%> - Project uses `source_access: "github_app"` on a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`)
+  alt allowed
+    G->>D: Load Instance, Project, and GitHub App<br/>deployment_branch · repository_identity
+    D-->>G: Project and optional App credentials
+    G->>GH: List commits and compare ancestry<br/>GET /commits?per_page=100 · GET /compare/{base}...{sha}
+    %%> What it does:
+    %%> - scans up to 100 commits on `deployment_branch` and walks up to 20 first-parent commits back to `base` (exclusive)
+    %%> - checks each candidate's ancestry with GitHub's compare API (`descends` is `true` for `ahead` or `identical`)
+    %%> - uses a GitHub App installation token (`contents: read`) when installed, or an anonymous request otherwise (public repositories only; 60 requests an hour)
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    alt GitHub answered 200
+      GH-->>G: Commits and compare statuses
+      G-->>C: 200 Commits<br/>data: head · commits · reached_base · truncated
+    else GitHub failed or branch empty
+      GH--xG: Error or empty list
+      G--xC: 502 instance.auto_deploy_gate_unavailable
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+  end

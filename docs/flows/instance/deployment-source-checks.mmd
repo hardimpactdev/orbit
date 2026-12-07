@@ -1,0 +1,52 @@
+sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deployment-source-checks.mmd
+  %% command: instance:deployment-source:checks
+  %% kind: instance.deployment_source.checks
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: returns {gate: null, checks: []} immediately when no merge_check is configured; otherwise reads check runs exclusively through the stored GitHub App (checks:read) and evaluates RequiredCheckState (passed, pending, missing, failed) for github-actions runs on that commit
+  %% deviation: validates commit query param (422 validation_failed), enforces cloning/active production guard (409 deployment_config.unavailable), and removes the PHP/Rust proxy contrast
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant GH as GitHub API<br/>ORBIT_GITHUB_API_URL
+  C->>G: Read merge check runs<br/>GET /api/v1/instances/{instance}/deployment-source/checks?commit={sha}
+  %%> Request:
+  %%> - `GET /api/v1/instances/{instance}/deployment-source/checks?commit=<sha>` with a bearer token
+  %%> - `commit` must be a full lowercase hex commit ID (unknown query parameters refused with `422`)
+  %%> - MCP: `tools/call instance-deployment-source-checks`
+  Note over G: Authenticate, validate, and check Instance<br/>bearer token · commit · production
+  %%> Guards:
+  %%> - valid bearer token (`401 unauthorized`), valid `commit` (`422 validation_failed`), and numeric Instance ID (`404 not_found`)
+  %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+  else no merge_check configured
+    G-->>C: 200 No gate<br/>data: gate: null · checks: []
+    %%> Result:
+    %%> - contacts neither GitHub nor any node
+  else merge_check configured
+    G->>D: Load Project and stored GitHub App<br/>source_access · installation
+    D-->>G: Project and App credentials
+    alt Project uses github_app on github.com with App installed
+      G->>GH: Read Required check runs<br/>GET /repos/{owner}/{name}/commits/{commit}/check-runs
+      %%> What it does:
+      %%> - mints a repository-scoped `checks: read` installation token and pages through every run matching `merge_check`
+      %%> - evaluates `state`: `passed` (every run is from `github-actions` on `commit` with `completed`/`success`), `pending` (any matching run not completed), `missing` (no matching runs; automatic deploys treat this as `pending`), or `failed` (foreign app, wrong SHA, or non-success conclusion)
+      %%> Not included:
+      %%> - never falls back to anonymous reads; no node contact, no Operation, no JetStream order
+      alt GitHub answered 200
+        GH-->>G: Check runs
+        G-->>C: 200 Check state<br/>data: gate · state · checks
+      else GitHub failed or count drifted
+        GH--xG: Error
+        G--xC: 502 instance.auto_deploy_gate_unavailable
+      end
+    else no App, not installed, gh_cli, or non-github.com
+      G--xC: 409 instance.auto_deploy_gate_unreadable
+    end
+  end
