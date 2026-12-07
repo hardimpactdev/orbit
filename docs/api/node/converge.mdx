@@ -44,7 +44,7 @@ The Gateway holds every node or none: when another node lifecycle, role or conve
 
 ## How Orbit decides what to run
 
-Every node's agent reports its state at least every 30 seconds and right after each change. For each installed role, the report says whether the role was last applied with the steps the agent would run now and whether any of those steps drifted: a changed file, a stopped service, a service that runs from before its unit file or binary changed, a missing package. It also lists the installed packages per Tool Manager: the apt packages, the release Tools in place, and the agent's own version.
+Every node's agent reports its state at least every 30 seconds and right after each change. For each installed role, the report says whether the role was last applied with the steps the agent would run now and whether any of those steps drifted: a changed file, a stopped service, a service that runs from before its unit file or binary changed, a missing package, a missing or flushed egress nftables table, an Instance bridge missing `raw.dnsmasq=port=0`, or a stale default profile `NO_PROXY`. It also lists the installed packages per Tool Manager: the apt packages, the release Tools in place, and the agent's own version.
 
 - A role **matches** when it was applied with its current steps and nothing drifted. A new agent version or changed node settings can change a role's steps, so the role runs again.
 - A Tool **matches** when the report lists its package under its manager at its desired version, or at any version when it has none. The agent Tool counts only once [`tool:update`](/api/tool/update) has pinned its version. A Tool being removed, or whose removal failed, is left out.

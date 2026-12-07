@@ -28,8 +28,8 @@ Root-level resources created by `node:add` + `role.add app-dev` on Beast (all is
 | Systemd units | `orbit-omega-agent.service`, `orbit-omega-caddy.service`, `orbit-omega-mailpit.service`, `orbit-omega-instance-egress-table.service`, `orbit-omega-instance-egress.service` | `orbit-agent.service`, `caddy.service`, `orbit-mailpit.service`, `orbit-instance-egress.service` |
 | System users | `orbit-omega-caddy`, `orbit-omega-mailpit`, `orbit-omega-egress` | `caddy`, `orbit-mailpit`, `proxy` |
 | Incus project & ZFS pool | Project `omega-instances`, pool `omega-instances` on new dataset `fast/omega-instances` (`user.orbit-omega.instance-host=true`) | Project `orbit-instances`, pool `orbit-instances` on `fast/orbit-instances` |
-| Bridge & guard ACL | Bridge `orbitomegainst0` (auto-picked free `/24` in `10.253.0.0/16`, e.g. `10.253.2.1/24`), ACL `orbit-omega-instances`, UFW comments `orbitomegainst0-*` | Bridge `orbitinst0` (`10.253.0.1/24`), ACL `orbit-instances` |
-| Egress proxy | `/etc/squid/orbit-omega-instance-egress.conf`, `/etc/orbit-omega/instance-egress/egress.nft`, nftables table `inet orbit_omega_instance_egress` (stock `squid.service` stays masked to `/dev/null`) | `/etc/squid/orbit-instance-egress.conf`, table `inet orbit_instance_egress` |
+| Bridge & guard ACL | Bridge `orbitomegainst0` (auto-picked free `/24` in `10.253.0.0/16`, e.g. `10.253.2.1/24`, `raw.dnsmasq=port=0`), ACL `orbit-omega-instances`, UFW comments `orbitomegainst0-*` | Bridge `orbitinst0` (`10.253.0.1/24`), ACL `orbit-instances` |
+| Egress proxy | `/etc/squid/orbit-omega-instance-egress.conf`, `/etc/orbit-omega/instance-egress/egress.nft`, nftables table `inet orbit_omega_instance_egress` (verified with `nft list table`, `PartOf`/`ReloadPropagatedFrom=nftables.service`, stock `squid.service` stays masked to `/dev/null`), base `NO_PROXY=localhost,127.0.0.1,::1,<gateway>` plus per-Instance attached hosts and private names | `/etc/squid/orbit-instance-egress.conf`, table `inet orbit_instance_egress` |
 | Caddy ports | `caddy_http_port: 8480`, `caddy_https_port: 8444` (loopback-trusted behind old Orbit Caddy) | `:80`, `:443` (and Reverb `:8443`) |
 | Mailpit ports | `mailpit_smtp_port: 1125`, `mailpit_ui_port: 8125` | `0.0.0.0:1025`, `127.0.0.1:8025` |
 | ZFS ARC cap | `/etc/modprobe.d/orbit-omega-instances-zfs.conf` (default keeps Beast's running `16466888192` bytes) | Existing host ARC cap (`16466888192`) |
@@ -170,12 +170,14 @@ Run these checks on Beast after `node:add` finishes:
 # 1. Node is online and app-dev is active in Omega Gateway
 curl -fsS -H "Authorization: Bearer $TOKEN" http://10.44.0.7:8452/api/v1/nodes/beast
 
-# 2. ZFS dataset, Incus pool/project/bridge/ACL are isolated
+# 2. ZFS dataset, Incus pool/project/bridge/ACL are isolated and dnsmasq DNS is off
 zfs list fast/omega-instances fast/orbit-instances
 incus storage list
 incus storage get omega-instances user.orbit-omega.instance-host   # true
 incus project list
 incus network list                                                 # orbitomegainst0 alongside orbitinst0
+incus network get orbitomegainst0 raw.dnsmasq                      # port=0
+incus profile get default environment.NO_PROXY --project omega-instances
 incus network acl show orbit-omega-instances
 
 # 3. Omega services active alongside old Orbit services
@@ -199,6 +201,27 @@ cat /sys/module/zfs/parameters/zfs_arc_max
 curl -fsS -H "Host: <app>.omega" http://127.0.0.1:8480/
 curl -fsk --resolve "<app>.omega:443:10.44.0.7" https://<app>.omega/
 ```
+
+## Upgrading Beast's Agent and Converging
+
+When `orbit-agent` changes on `main`, stage the new build into `/opt/orbit-omega-agent/`, restart `orbit-omega-agent.service`, and converge `beast` through the standing Gateway:
+
+```sh
+V=$(~/omega-standing/bin/stage)
+sudo install -d -m 0755 "/opt/orbit-omega-agent/$V/bin"
+sudo install -m 0755 "$HOME/omega-standing/runtime/$V/bin/orbit-agent" "/opt/orbit-omega-agent/$V/bin/orbit-agent"
+sudo ln -sfn "$V" /opt/orbit-omega-agent/current.new
+sudo mv -T /opt/orbit-omega-agent/current.new /opt/orbit-omega-agent/current
+sudo systemctl restart orbit-omega-agent.service
+
+TOKEN=$(cat ~/omega-standing/etc/gateway.token)
+curl -fsS -X POST http://10.44.0.7:8452/api/v1/nodes/beast/converge \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+`node:converge` detects bridge `raw.dnsmasq`, default profile `NO_PROXY`, and egress table/unit/config drift automatically, repairs the bridge and egress table in place, updates the default profile and existing Instances' `NO_PROXY`, and keeps Beast's owned `fast/omega-instances` ZFS pool intact.
 
 ## Rollback
 
