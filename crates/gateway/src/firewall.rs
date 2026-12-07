@@ -318,11 +318,26 @@ pub struct LiveLine {
     pub comment: String,
 }
 
-/// What `firewall.list` answered: whether the table exists and its input rules.
+/// One Orbit-marked UFW mirror rule, as `firewall.list` reads it back when UFW is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UfwLiveLine {
+    pub rule_id: i64,
+    pub action: String,
+    pub protocol: String,
+    pub port: String,
+    pub source: String,
+    pub family: String,
+    pub comment: String,
+}
+
+/// What `firewall.list` answered: whether the table exists, its input rules, and UFW's owned mirror rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
     pub present: bool,
     pub lines: Vec<LiveLine>,
+    pub ufw_active: bool,
+    pub ufw_ipv6: bool,
+    pub ufw_lines: Vec<UfwLiveLine>,
 }
 
 impl Listed {
@@ -343,7 +358,32 @@ impl Listed {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Self { present, lines })
+        let ufw = out["ufw"].as_object()?;
+        let ufw_active = ufw.get("active")?.as_bool()?;
+        let ufw_ipv6 = ufw.get("ipv6")?.as_bool()?;
+        let ufw_lines = ufw
+            .get("live")?
+            .as_array()?
+            .iter()
+            .map(|l| {
+                Some(UfwLiveLine {
+                    rule_id: l["rule_id"].as_i64()?,
+                    action: l["action"].as_str()?.to_owned(),
+                    protocol: l["protocol"].as_str()?.to_owned(),
+                    port: l["port"].as_str()?.to_owned(),
+                    source: l["source"].as_str()?.to_owned(),
+                    family: l["family"].as_str()?.to_owned(),
+                    comment: l["comment"].as_str()?.to_owned(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            present,
+            lines,
+            ufw_active,
+            ufw_ipv6,
+            ufw_lines,
+        })
     }
 }
 
@@ -352,8 +392,8 @@ fn comment(id: i64) -> String {
     format!("orbit:rule-{id}")
 }
 
-/// How the table compares with a rule: `in_sync` when its lines are exactly the rule's (one per protocol),
-/// `missing_on_node` when it has none, `changed_on_node` when they differ.
+/// How the node's table (and UFW mirror when UFW is active) compares with a rule: `in_sync` when both match,
+/// `missing_on_node` when the rule or its UFW mirror is absent, `changed_on_node` when they differ.
 pub fn drift(rule: &Rule, listed: &Listed) -> &'static str {
     let name = comment(rule.id);
     let mut live: Vec<(&str, &str, &str, &str)> = listed
@@ -369,9 +409,6 @@ pub fn drift(rule: &Rule, listed: &Listed) -> &'static str {
             )
         })
         .collect();
-    if live.is_empty() {
-        return drift::MISSING_ON_NODE;
-    }
     let protocols: &[&str] = match rule.protocol.as_str() {
         "any" => &["tcp", "udp"],
         "tcp" => &["tcp"],
@@ -390,16 +427,72 @@ pub fn drift(rule: &Rule, listed: &Listed) -> &'static str {
         .collect();
     live.sort_unstable();
     want.sort_unstable();
-    if live == want {
+    let nft_drift = if live.is_empty() {
+        drift::MISSING_ON_NODE
+    } else if live == want {
         drift::IN_SYNC
+    } else {
+        drift::CHANGED_ON_NODE
+    };
+    if !listed.ufw_active {
+        return nft_drift;
+    }
+    let mut ufw_live: Vec<(&str, &str, &str, &str, &str)> = listed
+        .ufw_lines
+        .iter()
+        .filter(|l| l.rule_id == rule.id)
+        .map(|l| {
+            (
+                l.action.as_str(),
+                l.protocol.as_str(),
+                l.port.as_str(),
+                l.source.as_str(),
+                l.family.as_str(),
+            )
+        })
+        .collect();
+    if rule.action == "deny" {
+        return if ufw_live.is_empty() {
+            nft_drift
+        } else {
+            drift::CHANGED_ON_NODE
+        };
+    }
+    let mut families: Vec<(&str, &str)> = Vec::new();
+    if rule.source == "any" {
+        families.push(("0.0.0.0/0", "v4"));
+        if listed.ufw_ipv6 {
+            families.push(("::/0", "v6"));
+        }
+    } else if rule.source.contains(':') {
+        families.push((rule.source.as_str(), "v6"));
+    } else {
+        families.push((rule.source.as_str(), "v4"));
+    }
+    let mut ufw_want: Vec<(&str, &str, &str, &str, &str)> = protocols
+        .iter()
+        .flat_map(|p| {
+            families
+                .iter()
+                .map(move |(src, fam)| ("allow", *p, rule.port.as_str(), *src, *fam))
+        })
+        .collect();
+    ufw_live.sort_unstable();
+    ufw_want.sort_unstable();
+    if nft_drift == drift::IN_SYNC && ufw_live == ufw_want {
+        drift::IN_SYNC
+    } else if ufw_live.is_empty()
+        && (nft_drift == drift::IN_SYNC || nft_drift == drift::MISSING_ON_NODE)
+    {
+        drift::MISSING_ON_NODE
     } else {
         drift::CHANGED_ON_NODE
     }
 }
 
-/// The table's input rules no Gateway rule explains, each `unmanaged_on_node`.
+/// The table's input rules (and stray Orbit-marked UFW mirrors) no Gateway rule explains, each `unmanaged_on_node`.
 pub fn unmatched(rules: &[Rule], listed: &Listed) -> Vec<Value> {
-    listed
+    let mut out: Vec<Value> = listed
         .lines
         .iter()
         .filter(|l| !rules.iter().any(|r| comment(r.id) == l.comment))
@@ -407,7 +500,24 @@ pub fn unmatched(rules: &[Rule], listed: &Listed) -> Vec<Value> {
             json!({"comment": l.comment, "action": l.action, "protocol": l.protocol, "port": l.port,
                    "source": l.source, "drift": drift::UNMANAGED_ON_NODE})
         })
-        .collect()
+        .collect();
+    if listed.ufw_active {
+        for l in &listed.ufw_lines {
+            let known = rules.iter().any(|r| r.id == l.rule_id);
+            let already_in_nft = listed.lines.iter().any(|n| n.comment == comment(l.rule_id));
+            if !known && !already_in_nft {
+                out.push(json!({
+                    "comment": l.comment,
+                    "action": l.action,
+                    "protocol": l.protocol,
+                    "port": l.port,
+                    "source": l.source,
+                    "drift": drift::UNMANAGED_ON_NODE,
+                }));
+            }
+        }
+    }
+    out
 }
 
 /// The agent's error (`<code>: <detail>` or `<code>`) as the Operation's: a `firewall.*` code becomes
@@ -566,7 +676,7 @@ mod tests {
             // The forward twin is not an input rule.
             {"action": "allow", "protocol": "tcp", "port": "9000", "source": "any", "direction": "fwd", "comment": "orbit:rule-9"},
             line(7, "allow", "tcp", "9000", "any"),
-        ]});
+        ], "ufw": {"active": false, "ipv6": false, "live": []}});
         let listed = Listed::parse(&out).unwrap();
         let rules = [
             rule(1, "allow", "tcp", "443", "10.0.0.0/8"),
@@ -630,8 +740,88 @@ mod tests {
         );
         assert_eq!(error("node.offline: node a is offline").0, "node.offline");
         assert_eq!(
+            error("firewall.ufw_read_failed: permission denied"),
+            (
+                "firewall_rule.ufw_read_failed".into(),
+                "firewall_rule.ufw_read_failed: permission denied".into()
+            )
+        );
+        assert_eq!(
+            error("firewall.rule_foreign: ufw has another rule"),
+            (
+                "firewall_rule.foreign".into(),
+                "firewall_rule.foreign: ufw has another rule".into()
+            )
+        );
+        assert_eq!(
             error("no answer from node a within 30s").0,
             "firewall_rule.agent_failed"
         );
+    }
+
+    #[test]
+    fn drift_sees_a_missing_or_changed_ufw_mirror_when_ufw_is_active() {
+        let ufw_line = |id: i64, protocol: &str, port: &str, source: &str, family: &str| {
+            json!({
+                "rule_id": id,
+                "action": "allow",
+                "protocol": protocol,
+                "port": port,
+                "source": source,
+                "family": family,
+                "comment": format!("orbit-omega:rule-{id}"),
+            })
+        };
+        let out = json!({
+            "table": "orbit_omega_firewall",
+            "present": true,
+            "in_sync": false,
+            "rules": [],
+            "live": [
+                line(1, "allow", "tcp", "5173", "10.6.0.0/24"),
+                line(2, "allow", "tcp", "5174", "10.6.0.0/24"),
+                line(3, "allow", "tcp", "5175", "10.6.0.0/24"),
+                line(3, "allow", "udp", "5175", "10.6.0.0/24"),
+                line(4, "allow", "tcp", "5176", "any"),
+                line(5, "deny", "tcp", "5432", "any"),
+            ],
+            "ufw": {
+                "active": true,
+                "ipv6": true,
+                "live": [
+                    ufw_line(1, "tcp", "5173", "10.6.0.0/24", "v4"),
+                    // rule 2 has NO ufw mirror at all -> missing_on_node
+                    // rule 3 (protocol any) has only tcp in ufw -> changed_on_node
+                    ufw_line(3, "tcp", "5175", "10.6.0.0/24", "v4"),
+                    // rule 4 (source any, ipv6 on) has only v4 in ufw -> changed_on_node
+                    ufw_line(4, "tcp", "5176", "0.0.0.0/0", "v4"),
+                    // stray ufw mirror for unknown rule 99 -> unmatched
+                    ufw_line(99, "tcp", "9999", "10.6.0.0/24", "v4"),
+                ]
+            }
+        });
+        let listed = Listed::parse(&out).unwrap();
+        let rules = [
+            rule(1, "allow", "tcp", "5173", "10.6.0.0/24"),
+            rule(2, "allow", "tcp", "5174", "10.6.0.0/24"),
+            rule(3, "allow", "any", "5175", "10.6.0.0/24"),
+            rule(4, "allow", "tcp", "5176", "any"),
+            rule(5, "deny", "tcp", "5432", "any"),
+        ];
+        let drifts: Vec<_> = rules.iter().map(|r| drift(r, &listed)).collect();
+        assert_eq!(
+            drifts,
+            [
+                drift::IN_SYNC,
+                drift::MISSING_ON_NODE,
+                drift::CHANGED_ON_NODE,
+                drift::CHANGED_ON_NODE,
+                drift::IN_SYNC,
+            ]
+        );
+        let extra = unmatched(&rules, &listed);
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0]["comment"], "orbit-omega:rule-99");
+        assert_eq!(extra[0]["drift"], drift::UNMANAGED_ON_NODE);
     }
 }

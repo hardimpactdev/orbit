@@ -2,11 +2,12 @@
 //!
 //! The rules file (`rules.json` in a root-only folder) is the node's record of its rules, as ufw keeps
 //! `/etc/ufw/user.rules`: nftables forgets every table at reboot, so the agent loads the file again when it starts
-//! ([`Firewall::restore`]). Each action reads the file, changes the set, renders the whole table, replaces it in one
-//! atomic netlink batch, reads it back, and only then writes the file. A repeat finds the table already right and
-//! changes nothing.
+//! ([`Firewall::restore`]). Each action reads the file, checks UFW state (mirroring `allow` rules into UFW under
+//! Orbit's own comment marker when UFW is active, and refusing when UFW state cannot be read), renders the whole
+//! nftables table, replaces it in one atomic netlink batch, applies any UFW mirror changes, reads back both, and only
+//! then writes the file. A repeat finds both already right and changes nothing.
 //!
-//! The agent touches exactly one table, the one it is configured with, and no other.
+//! The agent touches exactly one nftables table and only UFW rules carrying its own comment marker.
 //!
 //! Ported from the old Orbit agent's `crates/firewall/src/store.rs` (the atomic write and the `Netfilter` seam). Left
 //! out: generations, pending and confirm, rollback and the boot fallback, which belong to the whole-node policy.
@@ -23,6 +24,7 @@ use crate::Failure;
 use crate::nft::{Expr, Ruleset};
 use crate::policy;
 use crate::rules::{self, FirewallRule, Verdict};
+use crate::ufw::{self, Ufw};
 
 /// One action at a time per process: each reads the file and the table, then writes both.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -81,25 +83,31 @@ struct Stored {
     rules: Vec<FirewallRule>,
 }
 
-/// The firewall of one node: its table, its rules folder, and the kernel.
+/// The firewall of one node: its table, its UFW marker prefix, its rules folder, the kernel, and UFW.
 #[derive(Debug, Clone)]
-pub struct Firewall<N> {
+pub struct Firewall<N, U> {
     /// The kernel.
     pub netfilter: N,
+    /// UFW on the node (for mirroring `allow` rules when UFW is active).
+    pub ufw: U,
     /// The `inet` table the agent owns, such as `orbit_firewall`.
     pub table: String,
+    /// Comment prefix for mirrored UFW rules, such as `orbit:rule-` or `orbit-omega:rule-`.
+    pub comment_prefix: String,
     /// The root-only folder of the rules file.
     pub dir: PathBuf,
 }
 
-impl<N: Netfilter> Firewall<N> {
-    /// `firewall.allow` and `firewall.deny`: adds or updates one rule, then makes the table match.
+impl<N: Netfilter, U: Ufw> Firewall<N, U> {
+    /// `firewall.allow` and `firewall.deny`: adds or updates one rule, then makes the table and UFW mirror match.
     ///
-    /// Answers `{"table", "changed", "rules"}`; `changed` is false when the table already held the rule.
+    /// Answers `{"table", "changed", "rules"}`; `changed` is false when both the table and UFW already held the rule.
     ///
     /// # Errors
     ///
-    /// The input's codes ([`rules::rule_input`]), admission's ([`rules::admit`]), and those of [`Firewall::converge`].
+    /// The input's codes ([`rules::rule_input`]), admission's ([`rules::admit`]), UFW's (`firewall.ufw_read_failed`,
+    /// `firewall.rule_foreign`, `firewall.ufw_apply_failed`, `firewall.ufw_verify_failed`), and those of
+    /// [`Firewall::converge`].
     pub fn ensure(&self, action: Verdict, params: &Value) -> Result<Value, Failure> {
         let rule = rules::rule_input(action, params)?;
         let _guard = LOCK
@@ -107,19 +115,19 @@ impl<N: Netfilter> Firewall<N> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stored = self.load()?.unwrap_or_default();
         let next = rules::admit(&stored.rules, rule)?;
-        let changed = self.converge(&next)?;
+        let changed = self.apply_with_rollback(&stored.rules, &next)?;
         self.save(&next)?;
         Ok(json!({"table": self.table, "changed": changed, "rules": next.len()}))
     }
 
-    /// `firewall.remove`: removes the rule with this identity, then makes the table match. With no rule left the
-    /// table goes too.
+    /// `firewall.remove`: removes the rule with this identity, then makes the table and UFW mirror match. With no rule
+    /// left the table goes too.
     ///
     /// Answers `{"table", "removed", "changed", "rules"}`; `removed` is false when no rule had the identity.
     ///
     /// # Errors
     ///
-    /// The input's codes ([`rules::identity_input`]) and those of [`Firewall::converge`].
+    /// The input's codes ([`rules::identity_input`]), UFW's, and those of [`Firewall::converge`].
     pub fn remove(&self, params: &Value) -> Result<Value, Failure> {
         let identity = rules::identity_input(params)?;
         let _guard = LOCK
@@ -129,25 +137,28 @@ impl<N: Netfilter> Firewall<N> {
         let before = stored.rules.len();
         let next: Vec<FirewallRule> = stored
             .rules
-            .into_iter()
+            .iter()
             .filter(|r| r.identity() != identity)
+            .cloned()
             .collect();
         let removed = next.len() != before;
-        let changed = self.converge(&next)?;
+        let changed = self.apply_with_rollback(&stored.rules, &next)?;
         self.save(&next)?;
         Ok(
             json!({"table": self.table, "removed": removed, "changed": changed, "rules": next.len()}),
         )
     }
 
-    /// `firewall.list`: the node's rules in the order the table checks them, and what the table holds.
+    /// `firewall.list`: the node's rules in the order the table checks them, what the table holds, and UFW's owned
+    /// mirror rules when UFW is active.
     ///
-    /// Answers `{"table", "present", "in_sync", "rules", "live"}`: `rules` are the recorded rules, `live` the table's
-    /// input rules read back from their expressions, and `in_sync` whether the table is the one the rules render as.
+    /// Answers `{"table", "present", "in_sync", "rules", "live", "ufw"}`: `rules` are the recorded rules, `live` the
+    /// table's input rules read back from their expressions, `ufw` the active flag, IPv6 flag, and owned mirror lines,
+    /// and `in_sync` whether both the table and any active UFW mirror match the recorded rules.
     ///
     /// # Errors
     ///
-    /// `firewall.store_failed` or `firewall.read_failed`.
+    /// `firewall.store_failed`, `firewall.read_failed`, or `firewall.ufw_read_failed`.
     pub fn list(&self) -> Result<Value, Failure> {
         let _guard = LOCK
             .lock()
@@ -155,9 +166,41 @@ impl<N: Netfilter> Firewall<N> {
         let stored = self.load()?.unwrap_or_default();
         let ruleset = self.ruleset(&stored.rules)?;
         let live = self.netfilter.read(&self.table)?;
-        let in_sync = match &ruleset {
+        let nft_in_sync = match &ruleset {
             None => !live.present,
             Some(ruleset) => matches(&live, ruleset),
+        };
+        let ufw_state = ufw::inspect(&self.ufw)?;
+        let (ufw_in_sync, ufw_json) = match &ufw_state {
+            ufw::State::Inactive => (true, json!({"active": false, "ipv6": false, "live": []})),
+            ufw::State::Active { ipv6, all } => {
+                let desired = ufw::desired_records(&stored.rules, &self.comment_prefix, *ipv6);
+                let owned: Vec<&ufw::Record> = all
+                    .iter()
+                    .filter(|r| ufw::owned_rule_id(&r.comment, &self.comment_prefix).is_some())
+                    .collect();
+                let in_sync = owned.len() == desired.len()
+                    && desired.iter().all(|w| owned.contains(&w));
+                let live_rows: Vec<Value> = owned
+                    .iter()
+                    .filter_map(|r| {
+                        let rule_id = ufw::owned_rule_id(&r.comment, &self.comment_prefix)?;
+                        Some(json!({
+                            "rule_id": rule_id,
+                            "action": r.action,
+                            "protocol": r.protocol,
+                            "port": r.port,
+                            "source": r.source,
+                            "family": r.family.as_str(),
+                            "comment": r.comment,
+                        }))
+                    })
+                    .collect();
+                (
+                    in_sync,
+                    json!({"active": true, "ipv6": ipv6, "live": live_rows}),
+                )
+            }
         };
         let described: Vec<policy::LiveRule> = live
             .rules
@@ -167,26 +210,51 @@ impl<N: Netfilter> Firewall<N> {
         Ok(json!({
             "table": self.table,
             "present": live.present,
-            "in_sync": in_sync,
+            "in_sync": nft_in_sync && ufw_in_sync,
             "rules": rules::order(&stored.rules),
             "live": described,
+            "ufw": ufw_json,
         }))
     }
 
-    /// At agent start: loads the rules file into the table again. Answers `None` when the node has no rules file,
-    /// which means the agent has never managed its firewall; then it touches nothing.
+    /// At agent start: loads the rules file into the nftables table first (so deny rules are immediately in force even
+    /// if UFW has an issue), then reconciles UFW mirrors if UFW is active. Answers `None` when the node has no rules
+    /// file, which means the agent has never managed its firewall; then it touches nothing.
     ///
     /// # Errors
     ///
-    /// Those of [`Firewall::converge`].
+    /// Those of [`Firewall::converge`] or UFW reconciliation.
     pub fn restore(&self) -> Result<Option<bool>, Failure> {
         let _guard = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.load()? {
-            None => Ok(None),
-            Some(stored) => self.converge(&stored.rules).map(Some),
-        }
+        let Some(stored) = self.load()? else {
+            return Ok(None);
+        };
+        let nft_changed = self.converge_nft(&stored.rules)?;
+        let ufw_state = ufw::inspect(&self.ufw)?;
+        let plan = ufw::plan_sync(&ufw_state, &stored.rules, &self.comment_prefix)?;
+        let ufw_changed = ufw::apply_plan(&self.ufw, &plan, &self.comment_prefix)?;
+        Ok(Some(nft_changed || ufw_changed))
+    }
+
+    /// Preflights UFW, converges nftables, then applies UFW mirrors; rolls back nftables on UFW apply failure.
+    fn apply_with_rollback(
+        &self,
+        previous: &[FirewallRule],
+        next: &[FirewallRule],
+    ) -> Result<bool, Failure> {
+        let ufw_state = ufw::inspect(&self.ufw)?;
+        let plan = ufw::plan_sync(&ufw_state, next, &self.comment_prefix)?;
+        let nft_changed = self.converge_nft(next)?;
+        let ufw_changed = match ufw::apply_plan(&self.ufw, &plan, &self.comment_prefix) {
+            Ok(changed) => changed,
+            Err(err) => {
+                let _ = self.converge_nft(previous);
+                return Err(err);
+            }
+        };
+        Ok(nft_changed || ufw_changed)
     }
 
     /// The table the rules render as; `None` when there are no rules.
@@ -200,14 +268,23 @@ impl<N: Netfilter> Firewall<N> {
             .map_err(Failure::from)
     }
 
-    /// Makes the kernel's table match the rules and answers whether it changed anything. A table that already matches
-    /// is left as it is, so its counters stay.
+    /// Makes the kernel's table and any active UFW mirror match the rules and answers whether it changed anything.
     ///
     /// # Errors
     ///
-    /// `firewall.input_invalid` for a configured table name outside the shape, `firewall.read_failed`,
-    /// `firewall.apply_failed`, and `firewall.verify_failed` when the table read back is not the one loaded.
+    /// `firewall.input_invalid`, `firewall.read_failed`, `firewall.apply_failed`, `firewall.verify_failed`, and UFW
+    /// inspection/apply/verification failures.
     pub fn converge(&self, rules: &[FirewallRule]) -> Result<bool, Failure> {
+        let ufw_state = ufw::inspect(&self.ufw)?;
+        let plan = ufw::plan_sync(&ufw_state, rules, &self.comment_prefix)?;
+        let nft_changed = self.converge_nft(rules)?;
+        let ufw_changed = ufw::apply_plan(&self.ufw, &plan, &self.comment_prefix)?;
+        Ok(nft_changed || ufw_changed)
+    }
+
+    /// Makes the kernel's nftables table match the rules and answers whether it changed anything. A table that already
+    /// matches is left as it is, so its counters stay.
+    fn converge_nft(&self, rules: &[FirewallRule]) -> Result<bool, Failure> {
         if !policy::table_name(&self.table) {
             return Err(Failure::from("firewall.input_invalid"));
         }

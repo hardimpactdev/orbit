@@ -250,7 +250,7 @@ pub mod action {
     /// `{"table", "removed", "changed", "rules"}`.
     pub const FIREWALL_REMOVE: &str = "firewall.remove";
     /// No params. The node's rules in order and the table read back. Answers
-    /// `{"table", "present", "in_sync", "rules", "live"}`.
+    /// `{"table", "present", "in_sync", "rules", "live", "ufw"}`.
     pub const FIREWALL_LIST: &str = "firewall.list";
     /// Params `{"manager", "package", "desired_version", "package_owned", "repository", "repository_packages"}`.
     /// Installs a Tool's package; refuses a present package Orbit does not own.

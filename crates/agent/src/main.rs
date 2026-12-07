@@ -107,21 +107,47 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
+async fn connect_nats(config: &Config) -> anyhow::Result<async_nats::Client> {
+    // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
+    async_nats::ConnectOptions::with_nkey(credentials::nats_seed(&config.nats_credentials)?)
+        .custom_inbox_prefix(subject::inbox(&config.node))
+        .name(format!("orbit-agent {}", config.node))
+        .connect(&config.nats_url)
+        .await
+        .with_context(|| format!("connect to NATS at {}", config.nats_url))
+}
+
+/// Restores local node firewall rules from disk before anything that needs the network, then connects to NATS.
+/// Keeping restore independent of NATS ensures deny rules take effect at boot even when NATS, the gateway node, or
+/// WireGuard is unreachable.
+async fn boot_connect<F, Fut>(
+    prefix: &str,
+    state_dir: &str,
+    restore_firewall: impl FnOnce(&str, &str),
+    connect: F,
+) -> anyhow::Result<async_nats::Client>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<async_nats::Client>>,
+{
+    restore_firewall(prefix, state_dir);
+    connect().await
+}
+
 async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     config.validate()?;
+    let client = boot_connect(
+        &config.roles.prefix,
+        &config.roles.state,
+        executor::firewall::restore,
+        || connect_nats(&config),
+    )
+    .await?;
     let started_at: DateTime<Utc> = Utc::now();
     let seal = std::sync::Arc::new(credentials::seal_key(&credentials::seal_key_path(
         &config.roles.state,
     ))?);
-    // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
-    let client =
-        async_nats::ConnectOptions::with_nkey(credentials::nats_seed(&config.nats_credentials)?)
-            .custom_inbox_prefix(subject::inbox(&config.node))
-            .name(format!("orbit-agent {}", config.node))
-            .connect(&config.nats_url)
-            .await
-            .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
     tracing::info!(
         node = %config.node,
         nats = %config.nats_url,
@@ -192,7 +218,6 @@ async fn serve() -> anyhow::Result<()> {
         logs,
         dns,
     };
-    executor::firewall::restore(&ctx);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
     let journal_dir = std::env::var("ORBIT_AGENT_JOURNAL")
         .unwrap_or_else(|_| format!("{}/journal", ctx.roles.state));
@@ -223,4 +248,172 @@ async fn serve() -> anyhow::Result<()> {
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use orbit_firewall::Failure;
+    use orbit_firewall::nft::Ruleset;
+    use orbit_firewall::rules::Verdict;
+    use orbit_firewall::store::{Firewall, Live, LiveRule, Netfilter};
+    use orbit_firewall::ufw::{Backend, IpFamily, Ufw};
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeKernel {
+        tables: RefCell<Vec<Ruleset>>,
+    }
+
+    impl Netfilter for &FakeKernel {
+        fn replace(&self, ruleset: &Ruleset) -> Result<(), Failure> {
+            let mut tables = self.tables.borrow_mut();
+            tables.retain(|t| t.table != ruleset.table);
+            tables.push(ruleset.clone());
+            Ok(())
+        }
+
+        fn remove(&self, table: &str) -> Result<(), Failure> {
+            self.tables.borrow_mut().retain(|t| t.table != table);
+            Ok(())
+        }
+
+        fn read(&self, table: &str) -> Result<Live, Failure> {
+            Ok(self
+                .tables
+                .borrow()
+                .iter()
+                .find(|t| t.table == table)
+                .map(|t| Live {
+                    present: true,
+                    comment: Some(t.comment.clone()),
+                    rules: t
+                        .rules
+                        .iter()
+                        .map(|r| LiveRule {
+                            chain: r.chain.clone(),
+                            comment: r.comment.clone(),
+                            exprs: r.exprs.clone(),
+                        })
+                        .collect(),
+                })
+                .unwrap_or_default())
+        }
+    }
+
+    struct InactiveUfw;
+
+    impl Ufw for &InactiveUfw {
+        fn status(&self) -> Result<Backend, Failure> {
+            Ok(Backend::Inactive)
+        }
+
+        fn records(&self, _family: IpFamily) -> Result<String, Failure> {
+            Ok(String::new())
+        }
+
+        fn ipv6(&self) -> Result<bool, Failure> {
+            Ok(false)
+        }
+
+        fn apply(&self, _args: &[String]) -> Result<(), Failure> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn firewall_restore_runs_before_nats_and_enforces_deny_when_nats_connect_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let nkey_path = dir.path().join("nats.nkey");
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        fs::write(&nkey_path, format!("{seed}\n")).unwrap();
+        fs::set_permissions(&nkey_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Save a deny rule to rules.json, then clear the kernel table to simulate a reboot.
+        let kernel = FakeKernel::default();
+        let ufw = InactiveUfw;
+        let saved = Firewall {
+            netfilter: &kernel,
+            ufw: &ufw,
+            table: executor::firewall::table("orbit"),
+            comment_prefix: executor::firewall::ufw_comment_prefix("orbit"),
+            dir: state.join("firewall"),
+        };
+        saved
+            .ensure(
+                Verdict::Deny,
+                &json!({"id": 1, "port": "5432", "protocol": "tcp", "source": "any"}),
+            )
+            .unwrap();
+        kernel.tables.borrow_mut().clear();
+        assert!(kernel.tables.borrow().is_empty());
+
+        // Bind and immediately release an ephemeral localhost port so NATS connect is guaranteed to fail.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let config = Config {
+            nats_url: format!("nats://127.0.0.1:{closed_port}"),
+            nats_credentials: nkey_path,
+            node: "n1".into(),
+            subject_prefix: DEFAULT_SUBJECT_PREFIX.into(),
+            agent_unit: DEFAULT_AGENT_UNIT.into(),
+            roles: executor::roles::Settings {
+                http_port: 80,
+                https_port: 443,
+                websocket_port: 8790,
+                postgres_port: 5432,
+                mailpit_smtp_port: 1025,
+                mailpit_ui_port: 8025,
+                state: state.to_string_lossy().into_owned(),
+                instance_proxy: None,
+                agent: executor::roles::AgentBinary::current().unwrap(),
+                prefix: "orbit".into(),
+            },
+        };
+
+        let result = boot_connect(
+            &config.roles.prefix,
+            &config.roles.state,
+            |prefix, state_dir| {
+                let fw = Firewall {
+                    netfilter: &kernel,
+                    ufw: &ufw,
+                    table: executor::firewall::table(prefix),
+                    comment_prefix: executor::firewall::ufw_comment_prefix(prefix),
+                    dir: std::path::Path::new(state_dir).join("firewall"),
+                };
+                assert_eq!(fw.restore().unwrap(), Some(true));
+            },
+            || {
+                // Verify restore already ran BEFORE NATS connect starts.
+                assert_eq!(
+                    kernel.tables.borrow().len(),
+                    1,
+                    "firewall must be restored before connecting to NATS"
+                );
+                connect_nats(&config)
+            },
+        )
+        .await;
+
+        assert!(result.is_err(), "NATS connect should fail on closed port");
+        let tables = kernel.tables.borrow();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].table, "orbit_firewall");
+        assert!(
+            tables[0]
+                .rules
+                .iter()
+                .any(|r| r.chain == "input" && r.comment == "orbit:rule-1"),
+            "deny rule must be in force despite NATS connect failure"
+        );
+    }
 }
