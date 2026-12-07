@@ -831,15 +831,30 @@ async fn instance_changes_wait_for_a_change_of_its_processes(app: Application) {
     .await
     .unwrap();
     for (method, uri, busy) in [
-        (Method::POST, "/api/v1/instances/5/deploy".to_owned(), "operation.target_busy"),
-        (Method::DELETE, "/api/v1/instances/5".to_owned(), "operation.target_busy"),
-        (Method::POST, format!("{P}/{}/stop", queue.id), "process.operation_busy"),
+        (
+            Method::POST,
+            "/api/v1/instances/5/deploy".to_owned(),
+            "operation.target_busy",
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/instances/5".to_owned(),
+            "operation.target_busy",
+        ),
+        (
+            Method::POST,
+            format!("{P}/{}/stop", queue.id),
+            "process.operation_busy",
+        ),
     ] {
         let t = std::time::Instant::now();
         let (status, res) = call(&s, method, &uri, None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{uri}: {res}");
         assert_eq!(code(&res), busy, "{uri}");
-        assert!(t.elapsed() >= std::time::Duration::from_millis(300), "{uri} did not wait");
+        assert!(
+            t.elapsed() >= std::time::Duration::from_millis(300),
+            "{uri} did not wait"
+        );
     }
     let t = std::time::Instant::now();
     let (status, res) = call(&s, Method::POST, &format!("{P}/{}/stop", web.id), None).await;
@@ -849,5 +864,50 @@ async fn instance_changes_wait_for_a_change_of_its_processes(app: Application) {
     finish(&running).await;
     let (status, res) = call(&s, Method::POST, &format!("{P}/{}/stop", queue.id), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
+}
+
+/// process:update of an Instance's Process waits for the Instance's deploy like the other Process changes: it answers
+/// `process.operation_busy` and keeps the old spec when the deploy outlasts the wait.
+#[laravel::test(app = short_hold)]
+async fn an_instance_process_update_waits_for_the_instance_deploy(app: Application) {
+    let s = with_node(&app).await;
+    with_instance().await;
+    let p = db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "n1".into(),
+            instance_id: Some(5),
+            project_process_id: None,
+            name: "queue".into(),
+            runtime: "systemd".into(),
+            spec: json!({"command": ["/usr/bin/sleep", "infinity"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    db::processes::set_state(p.id, "active", None, Some("active"), Utc::now())
+        .await
+        .unwrap();
+    let deploy = crate::operations::record("n1", "instance.deploy", json!({"instance_id": 5}))
+        .await
+        .unwrap();
+    let uri = format!("{P}/{}", p.id);
+    let change = json!({"restart_policy": "always"});
+    let t = std::time::Instant::now();
+    let (status, res) = call(&s, Method::PATCH, &uri, Some(change.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "process.operation_busy");
+    assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+    let kept = db::processes::get_process(p.id).await.unwrap().unwrap();
+    assert_eq!(kept.spec, p.spec, "a refused update changed the spec");
+    finish(&deploy).await;
+    let (status, res) = call(&s, Method::PATCH, &uri, Some(change)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["input"]["instance_id"], 5);
     wait(&s, res["data"]["id"].as_str().unwrap()).await;
 }
