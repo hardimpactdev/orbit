@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/operation/show.mmd
   %% command: operation:show
   %% kind: operation.show
   autonumber
@@ -6,17 +7,20 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Show an Operation<br/>GET /api/v1/operations/{id}
   %%> Request:
   %%> - `GET /api/v1/operations/{id}`
   %%> - MCP: `tools/call operation-show`
+  %% deviation: bearer token check (401 unauthorized) and UUID parsing (404 not_found) replace WireGuard peer and access check (403) — bearer auth only
   Note over G: Check token and parse UUID<br/>token · id
   %%> Validation:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
   %%> - parses `{id}` as a UUID; a malformed UUID returns `404` (`not_found`)
   alt allowed
+    %% deviation: reads operation_progress phases reported over NATS instead of operation_steps rows — whole-action orders report phase progress
     G->>D: Read the record<br/>operations · operation_progress
     %%> What it does:
     %%> - reads the Operation record and its recorded `progress` phases from SQLite
@@ -25,6 +29,7 @@ sequenceDiagram
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
     alt found
+      %% deviation: returns data with progress and poll_after_seconds without meta wrapper — standard single-record API envelope
       G-->>C: 200 Operation<br/>data · progress · poll_after_seconds
       %%> Returns:
       %%> - the Operation record with `progress[]` (`phase`, `state`, `seconds`); `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`

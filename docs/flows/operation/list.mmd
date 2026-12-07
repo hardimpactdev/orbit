@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/operation/list.mmd
   %% command: operation:list
   %% kind: operation.list
   autonumber
@@ -6,12 +7,16 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
+  %% deviation: filters by node, kind, status, limit and cursor instead of target_type and target_id — Operations store target node name
+  %% not built yet: target_type and target_id filters on operation:list
   C->>G: List Operations<br/>GET /api/v1/operations
   %%> Request:
   %%> - `GET /api/v1/operations`, parameters `node`, `kind`, `status`, `limit`, `cursor`
   %%> - MCP: `tools/call operation-list`
+  %% deviation: bearer token check (401 unauthorized) and query validation (422 validation_failed) replace WireGuard peer and access check (403) — bearer auth only
   Note over G: Check token and query<br/>token · status · limit · cursor
   %%> Validation:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
