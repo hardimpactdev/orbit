@@ -369,7 +369,7 @@ pub async fn busy(id: i64, kinds: &[&str]) -> Result<bool> {
 
 // ---- setup steps ----
 
-/// One named setup step of a Project. Its command may hold secrets: never log it.
+/// One named setup step of a Project. Its command may hold secrets: it is stored encrypted and never logged.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SetupStep {
     pub name: String,
@@ -385,7 +385,7 @@ pub async fn setup_steps(project_id: i64) -> Result<Vec<SetupStep>> {
         let inputs: String = r.try_get(3)?;
         Ok(SetupStep {
             name: r.try_get(0)?,
-            command: r.try_get(1)?,
+            command: r.try_get::<Encrypted<String>>(1)?.into_inner(),
             timeout_seconds: r.try_get(2)?,
             inputs: serde_json::from_str(&inputs).map_err(|e| laravel::Error::msg(format!("setup step inputs: {e}")))?,
         })
@@ -398,7 +398,7 @@ pub async fn save_setup_steps(project_id: i64, steps: &[SetupStep]) -> Result<()
         sql("DELETE FROM project_setup_steps WHERE project_id = ?1")?.bind(project_id).update().await?;
         for (position, s) in steps.iter().enumerate() {
             sql("INSERT INTO project_setup_steps (project_id, position, name, command, timeout_seconds, inputs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.bind(project_id).bind(position as i64).bind(&s.name).bind(&s.command).bind(s.timeout_seconds).bind(Value::from(s.inputs.clone()).to_string()).update().await?;
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.bind(project_id).bind(position as i64).bind(&s.name).bind(&encrypt(s.command.clone()).await?).bind(s.timeout_seconds).bind(Value::from(s.inputs.clone()).to_string()).update().await?;
         }
         Ok(())
     })
@@ -510,12 +510,12 @@ pub(crate) mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn setup_steps_keep_their_order() {
+    async fn setup_steps_keep_their_order_and_store_commands_encrypted() {
         let p = project("shop").await;
         let steps = vec![
             SetupStep {
                 name: "b".into(),
-                command: "x".into(),
+                command: "composer install --token=s3cret".into(),
                 timeout_seconds: 10,
                 inputs: vec!["composer.lock".into()],
             },
@@ -528,6 +528,15 @@ pub(crate) mod tests {
         ];
         save_setup_steps(p, &steps).await.unwrap();
         assert_eq!(setup_steps(p).await.unwrap(), steps);
+        for r in sql("SELECT command FROM project_setup_steps")
+            .unwrap()
+            .select()
+            .await
+            .unwrap()
+        {
+            let raw: String = r.try_get(0).unwrap();
+            assert!(!raw.contains("s3cret") && !raw.contains("composer") && raw != "y");
+        }
         crate::db::projects::delete_project(p).await.unwrap();
         assert!(setup_steps(p).await.unwrap().is_empty());
     }

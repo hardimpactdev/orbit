@@ -14,6 +14,7 @@ mod mcp;
 mod nats_auth;
 mod operations;
 mod redact;
+mod schedule_runs;
 mod secret;
 mod ssh;
 

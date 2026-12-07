@@ -226,6 +226,7 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
                 error_code: None,
                 created_at: now,
                 updated_at: now,
+                last_run: Default::default(),
             },
         };
         sdb::save(&s).await.map_err(db_err)?;

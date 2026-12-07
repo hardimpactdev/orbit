@@ -25,8 +25,13 @@ const ADMIN: Column = Column {
     update: "UPDATE database_servers SET root_password = ?2 WHERE rowid = ?1",
 };
 
-/// Schedule commands and the commands of dev deploy and teardown steps, added after the baseline.
-const LATER_TEXT: [Column; 3] = [
+/// Schedule commands and the commands of setup, dev deploy and teardown steps, encrypted after the baseline.
+const LATER_TEXT: [Column; 4] = [
+    Column {
+        name: "project_setup_steps.command",
+        select: "SELECT rowid, command FROM project_setup_steps",
+        update: "UPDATE project_setup_steps SET command = ?2 WHERE rowid = ?1",
+    },
     Column {
         name: "schedules.command",
         select: "SELECT rowid, command FROM schedules",
@@ -144,6 +149,15 @@ impl Column {
 #[path = "../../database/migrations/2026_12_07_000001_encrypt_secrets.rs"]
 mod encrypt_migration;
 
+/// The migration that encrypts setup step commands, which a test runs by hand on plain rows.
+#[cfg(test)]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "migrations! embeds the file too; the test runs it by hand on plain rows"
+)]
+#[path = "../../database/migrations/2026_12_07_061500_encrypt_setup_step_commands.rs"]
+mod setup_step_migration;
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -155,7 +169,7 @@ mod tests {
     use super::*;
     use crate::db::{self, databases as ddb, instances as idb, processes as pdb, projects};
 
-    use super::encrypt_migration;
+    use super::{encrypt_migration, setup_step_migration};
 
     /// Each secret column with a distinct plain value, written through the Gateway's own code.
     const PLAIN: [&str; 6] = [
@@ -428,6 +442,42 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The setup steps' plain commands, as earlier Gateways stored them, are encrypted by their migration.
+    #[laravel::test(app = crate::app::testing)]
+    async fn the_migration_encrypts_plain_setup_step_commands() {
+        let p = crate::db::instances::tests::project("shop").await;
+        let steps = vec![crate::db::instances::SetupStep {
+            name: "seed".into(),
+            command: "php artisan db:seed --token=plain-step-secret".into(),
+            timeout_seconds: 10,
+            inputs: Vec::new(),
+        }];
+        crate::db::instances::save_setup_steps(p, &steps)
+            .await
+            .unwrap();
+        sql("UPDATE project_setup_steps SET command = ?1")
+            .unwrap()
+            .bind(steps[0].command.clone())
+            .update()
+            .await
+            .unwrap();
+        let raw = || async {
+            sql("SELECT command FROM project_setup_steps")
+                .unwrap()
+                .select()
+                .await
+                .unwrap()[0]
+                .try_get::<String>(0)
+                .unwrap()
+        };
+        assert!(raw().await.contains("plain-step-secret"));
+        laravel::db::transaction(async |tx| setup_step_migration::migrate(tx).await)
+            .await
+            .unwrap();
+        assert!(!raw().await.contains("plain-step-secret"));
+        assert_eq!(crate::db::instances::setup_steps(p).await.unwrap(), steps);
+    }
+
     /// The Schedule and step tables' secrets move to a new key too.
     #[test]
     fn schedule_and_step_commands_move_to_the_new_key() {
@@ -456,6 +506,15 @@ mod tests {
                 timeout_seconds: 1,
             };
             steps::save_teardown_steps(p, &[down]).await.unwrap();
+            let setup = crate::db::instances::SetupStep {
+                name: "a".into(),
+                command: "v".into(),
+                timeout_seconds: 1,
+                inputs: Vec::new(),
+            };
+            crate::db::instances::save_setup_steps(p, &[setup])
+                .await
+                .unwrap();
             let spec = sdb::ProjectScheduleSpec {
                 command: "z".into(),
                 calendar: "daily".into(),
@@ -485,17 +544,22 @@ mod tests {
                 error_code: None,
                 created_at: now,
                 updated_at: now,
+                last_run: sdb::LastRun::default(),
             };
             sdb::save(&s).await.unwrap();
         }));
         let rotated = gateway(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
-            assert_eq!(reencrypt().await.unwrap(), 4);
+            assert_eq!(reencrypt().await.unwrap(), 5);
         }));
         let after = gateway(&path, &new, None);
         laravel::testing::__run(after.scope(async || {
             assert_eq!(sdb::get("s").await.unwrap().unwrap().command, "w");
             assert_eq!(steps::teardown_steps(1).await.unwrap()[0].command, "y");
+            assert_eq!(
+                crate::db::instances::setup_steps(1).await.unwrap()[0].command,
+                "v"
+            );
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

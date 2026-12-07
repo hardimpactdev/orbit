@@ -27,7 +27,7 @@ The agent fixes the run account (`www-data`, home `/var/www`, `/bin/bash` as a l
 | `schedule.disable` | `{instance_id, schedule_id}` | `{service, timer, enabled, active}` |
 | `schedule.run` | `{instance_id, schedule_id}` | `{service}` (started, not waited for) |
 | `schedule.destroy` | `{instance_id, schedule_id, cascade?}` (`cascade` defaults to `false`) | `{removed}`: whether any Schedule file was there |
-| `schedule.logs` | `{instance_id, schedule_id, lines}` (`lines` 1 to 1,000) | `{unit, output}`: newest first, at most 1 MiB, same cut rule as `process.logs` |
+| `schedule.logs` | `{instance_id, schedule_id, lines}` (`lines` 1 to 1,000) | `{unit, output, truncated}`: newest first, at most 1 MiB, same cut rule as `process.logs`; `truncated` when the line or byte limit left out older entries |
 | `schedule.install_instance_definitions` | `{instance_id, schedules: [{schedule_id, working_directory, calendar, command, timeout_seconds, desired}]}` | `{installed: [id], removed: [id]}` |
 
 `schedule.create` is also the update: send the full new values. `enabled` and `active` read back the timer after the change. `schedule.destroy` with `cascade: false` answers `schedule.run_active` while a run is active; send `cascade: true` only when the Instance goes too. Redact secrets in `schedule.logs` output on the Gateway, as for `process:logs`.
@@ -46,4 +46,7 @@ In Omega's `instance.create` Operation, after `instance.start` succeeds:
 
 - Name rules (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most 63) and the per-Instance unique name, from `ScheduleSpecificationValidator`.
 - Cron expressions. Orbit's newer path fires cron calendars from Swamp (`ScheduleTrigger::forCalendar`, `gw:families/core_ops/schedule_cron_calendar.rs`). Omega only uses systemd timers, so the Gateway either refuses cron or converts it to `OnCalendar` before sending.
-- Run completion records. The old agent reported each run to `POST /schedules/{id}/complete`; Omega has no run records yet.
+- Run completion records are built: the service's `ExecStopPost` writes `/var/lib/<prefix>/schedule-runs/<id>` in the
+  container, the agent's observer reads it every 10 s and sends a `ScheduleRun` request on `<prefix>.agent.<node>.schedule_runs`,
+  and the Gateway answers `{ok}` after it records `last_run_at`, `last_run_status`, `last_run_exit_code` and `timer_state`. The
+  old agent's `POST /schedules/{id}/complete` is gone.

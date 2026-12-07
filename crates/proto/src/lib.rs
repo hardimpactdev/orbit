@@ -335,6 +335,26 @@ pub mod subject {
         format!("{prefix}.agent.*.websocket_runtime")
     }
 
+    /// `<prefix>.agent.<node>.schedule_runs`: one [`super::ScheduleRun`] request per ended Schedule run. The Gateway
+    /// answers [`super::ScheduleRunReply`] once it holds the run; until then the node keeps the run and sends it again.
+    pub fn schedule_runs(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.schedule_runs")
+    }
+
+    /// Wildcard that matches every node's Schedule runs.
+    pub fn schedule_runs_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.schedule_runs")
+    }
+
+    /// The node a Schedule run subject names, or None when the subject is not one.
+    pub fn schedule_runs_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
+        subject
+            .strip_prefix(prefix)?
+            .strip_prefix(".agent.")?
+            .strip_suffix(".schedule_runs")
+            .filter(|node| super::is_subject_token(node))
+    }
+
     /// `<prefix>.agent.<node>.progress`: one [`super::Progress`] per phase of a running whole action. Plain NATS, not
     /// stored: the receipt carries every phase again.
     pub fn progress(prefix: &str, node: &str) -> String {
@@ -427,6 +447,47 @@ pub struct Progress {
     pub seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// How a Schedule run ended, Orbit's `ScheduleRunStatus`: `success` when systemd's service result is `success`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleRunStatus {
+    Success,
+    Error,
+}
+
+impl ScheduleRunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One ended run of a Schedule's service, read from its Instance's container. It replaces the old agent's
+/// `POST /schedules/{id}/complete`. Values never hold the command or its output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleRun {
+    pub instance_id: u64,
+    pub schedule_id: String,
+    /// When the service stopped, by the container's clock.
+    pub finished_at: DateTime<Utc>,
+    pub status: ScheduleRunStatus,
+    /// systemd's `SERVICE_RESULT`: `success`, `exit-code`, `signal`, `timeout`, `core-dump`, ...
+    pub result: String,
+    /// The command's exit status when it exited; `None` when a signal or the timeout ended it.
+    pub exit_code: Option<i32>,
+    /// The timer after the run: `enabled` when it is enabled and active, else `disabled`.
+    pub timer_state: String,
+}
+
+/// The Gateway's answer to a [`ScheduleRun`]: `ok` once the run is recorded or needs no record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleRunReply {
+    pub ok: bool,
 }
 
 /// Whether `id` can be an order id: letters, digits, `-` and `.`, at most 100. It names a journal file.

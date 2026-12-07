@@ -366,6 +366,17 @@ async fn setup_steps_are_ordered_named_and_bounded(app: Application) {
         .map(|s| s["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["composer", "migrate", "seed"]);
+    // The list shows each command as Orbit does; the database file holds none of them.
+    assert_eq!(listed["data"][1]["command"], "php artisan migrate");
+    for r in crate::db::sql("SELECT command FROM project_setup_steps")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+    {
+        let raw: String = r.try_get(0).unwrap();
+        assert!(!raw.contains("artisan") && !raw.contains("composer") && raw != "x");
+    }
 
     let (status, body) = call(
         &s,

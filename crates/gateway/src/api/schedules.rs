@@ -132,6 +132,10 @@ fn view(s: &Schedule, with_command: bool) -> Value {
         "status": s.status,
         "failed_step": s.failed_step,
         "error_code": s.error_code,
+        "last_run_at": s.last_run.last_run_at,
+        "last_run_status": s.last_run.last_run_status,
+        "last_run_exit_code": s.last_run.last_run_exit_code,
+        "timer_state": s.last_run.timer_state,
         "created_at": s.created_at,
         "updated_at": s.updated_at,
     });
@@ -297,6 +301,7 @@ async fn create(
                 status: status::PROVISIONING.into(),
                 failed_step: None,
                 error_code: None,
+                last_run: Default::default(),
                 created_at: now,
                 updated_at: now,
             },
@@ -414,12 +419,31 @@ async fn logs(
             let (_, code) = ops::failure(&m, "logs", "schedule.logs_failed");
             ApiError::new(StatusCode::BAD_GATEWAY, code_static(code), m)
         })?;
-    let mut values = redact::values(Some(&i.environment));
+    Ok(data(logs_answer(&s, &i.environment, lines, &out)?))
+}
+
+/// The logs answer from the agent's `{unit, output, truncated}`: the output with the Instance's `.env` values and the
+/// command redacted, and Orbit's `truncated`.
+fn logs_answer(
+    s: &Schedule,
+    environment: &serde_json::Map<String, Value>,
+    lines: u32,
+    out: &Value,
+) -> ApiResult<Value> {
+    let (Some(output), Some(truncated)) = (out["output"].as_str(), out["truncated"].as_bool())
+    else {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "schedule.logs_failed",
+            "the node answered without output and truncated",
+        ));
+    };
+    let mut values = redact::values(Some(environment));
     values.push(s.command.clone());
-    let output = redact::redact(out["output"].as_str().unwrap_or_default(), &values);
-    Ok(data(
-        json!({"id": s.id, "name": s.name, "lines": lines, "output": output}),
-    ))
+    let output = redact::redact(output, &values);
+    Ok(
+        json!({"id": s.id, "name": s.name, "lines": lines, "output": output, "truncated": truncated}),
+    )
 }
 
 /// The static code of an agent failure, from Orbit's `ScheduleErrorCode` and the agent's codes.

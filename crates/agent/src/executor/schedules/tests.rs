@@ -450,7 +450,14 @@ fn removal_waits_for_active_runs_but_cascade_does_not_and_refuses_foreign_artifa
     );
     assert!(fixture.exists(&fixture.paths().script));
     assert_eq!(fixture.state("is-active"), "inactive");
+    let run = fixture.t.guest.at(&fixture.paths().run);
+    fs::create_dir_all(run.parent().unwrap()).unwrap();
+    fs::write(&run, "1765000000 success exited 0\n").unwrap();
     assert_eq!(fixture.t.remove(ID, &group, true), Ok(true));
+    assert!(
+        !run.exists(),
+        "a removed Schedule leaves no run record to report"
+    );
     assert_eq!(fixture.t.remove(ID, &group, true), Ok(false));
     fixture.install().unwrap();
     fs::write(fixture.t.guest.at(&fixture.paths().script), "foreign").unwrap();
@@ -624,18 +631,93 @@ fn logs_read_the_service_journal_newest_first_and_need_its_unit() {
             Err(ScheduleError::Invalid { .. })
         ));
     }
-    let (unit, output) = fixture.t.logs(ID, 2).unwrap();
-    assert_eq!(unit, format!("orbit-schedule-{ID}.service"));
+    let logs = fixture.t.logs(ID, 2).unwrap();
+    assert_eq!(logs.unit, format!("orbit-schedule-{ID}.service"));
     assert_eq!(
-        output,
+        logs.output,
         "2026-09-25T10:15:03+00:00 host job[1]: two\n                                      second stack frame\n2026-09-25T10:15:02+00:00 host job[1]: one\n"
     );
+    assert!(!logs.truncated);
+    // One entry more than asked shows whether older entries were left out.
     assert_eq!(
-        fs::read_to_string(args).unwrap(),
+        fs::read_to_string(&args).unwrap(),
         format!(
-            "--no-pager\n--quiet\n--unit=orbit-schedule-{ID}.service\n--reverse\n--lines=2\n--output=short-iso\n--utc\n"
+            "--no-pager\n--quiet\n--unit=orbit-schedule-{ID}.service\n--reverse\n--lines=3\n--output=short-iso\n--utc\n"
         )
     );
+    let logs = fixture.t.logs(ID, 1).unwrap();
+    assert_eq!(
+        logs.output,
+        "2026-09-25T10:15:03+00:00 host job[1]: two\n                                      second stack frame\n"
+    );
+    assert!(logs.truncated);
+}
+
+#[test]
+fn newest_entries_cut_at_the_entry_or_byte_limit() {
+    let text = b"b: two\n  more\na: one\n";
+    assert_eq!(
+        newest_entries(text, 2, 1024),
+        (String::from_utf8_lossy(text).into(), false)
+    );
+    assert_eq!(
+        newest_entries(text, 1, 1024),
+        ("b: two\n  more\n".into(), true)
+    );
+    assert_eq!(
+        newest_entries(text, 5, text.len()),
+        (String::from_utf8_lossy(text).into(), true)
+    );
+    assert_eq!(newest_entries(b"", 1, 1024), (String::new(), false));
+}
+
+/// The service's `ExecStopPost`, run as systemd runs it after a failed run, writes the record the agent reports.
+#[test]
+fn the_stop_hook_records_how_the_run_ended() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths();
+    let rendered = spec::render(&fixture.input, &paths).unwrap();
+    let line = rendered
+        .service
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStopPost=+"))
+        .unwrap()
+        .replace("$$", "$")
+        .replace("%%", "%");
+    // systemd's split: `/bin/sh -c '<script>' sh <runs> <id>`.
+    let (head, rest) = line.split_once(" '").unwrap();
+    let (script, tail) = rest.rsplit_once("' ").unwrap();
+    let tail: Vec<&str> = tail.split(' ').collect();
+    assert_eq!(head, "/bin/sh -c");
+    assert_eq!(tail, ["sh", paths.runs.as_str(), ID]);
+    let runs = fixture.root().join("runs");
+    for (result, code, status, exit) in [
+        ("exit-code", "exited", "3", Some(3)),
+        ("timeout", "killed", "TERM", None),
+    ] {
+        let out = Command::new("/bin/sh")
+            .args(["-c", script, "sh", runs.to_str().unwrap(), ID])
+            .env("SERVICE_RESULT", result)
+            .env("EXIT_CODE", code)
+            .env("EXIT_STATUS", status)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let record = fs::read_to_string(runs.join(ID)).unwrap();
+        let ended = runs::parse(1, &format!("{ID} {} enabled active", record.trim_end())).unwrap();
+        assert_eq!(ended.run.result, result);
+        assert_eq!(ended.run.exit_code, exit);
+        assert!(!runs.join(format!(".{ID}")).exists());
+    }
+    // A value systemd did not set is `-`.
+    let out = Command::new("/bin/sh")
+        .args(["-c", script, "sh", runs.to_str().unwrap(), ID])
+        .env("SERVICE_RESULT", "success")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let record = fs::read_to_string(runs.join(ID)).unwrap();
+    assert!(record.ends_with(" success - -\n"), "{record}");
 }
 
 fn definition(id: &str, desired: Desired) -> Definition {

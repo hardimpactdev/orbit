@@ -107,6 +107,7 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
         subject::state(prefix, node),
         subject::progress(prefix, node),
         subject::websocket_runtime(prefix, node),
+        subject::schedule_runs(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
     let subscribe = vec![format!("{}.>", subject::inbox(node))];
@@ -385,6 +386,7 @@ mod tests {
         assert!(publish.contains(&json!("omega.agent.a.heartbeat")));
         assert!(publish.contains(&json!("omega.agent.a.state")));
         assert!(publish.contains(&json!("omega.agent.a.progress")));
+        assert!(publish.contains(&json!("omega.agent.a.schedule_runs")));
         assert_eq!(subscribe, &vec![json!("_INBOX.a.>")]);
     }
 

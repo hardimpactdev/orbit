@@ -6,7 +6,7 @@ use laravel::db::AnyRow;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Encrypted, Result, encrypt, json, secret_map, sql, time, ts};
+use super::{Encrypted, Result, encrypt, json, opt_time, secret_map, sql, time, ts};
 
 /// A Schedule's lifecycle, as Orbit's `LifecycleStatus`: `provisioning` while its create runs, `active` once the timer
 /// is installed, `failed` after a failed create or destroy, `removing` while its destroy runs.
@@ -42,6 +42,21 @@ pub struct Schedule {
     pub error_code: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The last run the node reported. [`save`] never writes it; [`record_run`] does.
+    pub last_run: LastRun,
+}
+
+/// A Schedule's last ended run, as its node reported it (Orbit's `last_run_at` and `last_run_status`), with the exit
+/// status and the timer's state after the run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LastRun {
+    pub last_run_at: Option<DateTime<Utc>>,
+    /// `success` or `error` (Orbit's `ScheduleRunStatus`).
+    pub last_run_status: Option<String>,
+    /// The command's exit status; `None` when a signal or the timeout ended it.
+    pub last_run_exit_code: Option<i64>,
+    /// `enabled` when the timer was enabled and active after the run, else `disabled`.
+    pub timer_state: Option<String>,
 }
 
 /// `SELECT <every column> FROM schedules <rest>`.
@@ -49,7 +64,8 @@ macro_rules! select {
     ($rest:literal) => {
         concat!(
             "SELECT id, instance_id, project_schedule_id, name, calendar, command, timeout_seconds, ",
-            "desired_timer_state, status, failed_step, error_code, created_at, updated_at FROM schedules ",
+            "desired_timer_state, status, failed_step, error_code, created_at, updated_at, ",
+            "last_run_at, last_run_status, last_run_exit_code, timer_state FROM schedules ",
             $rest
         )
     };
@@ -70,6 +86,12 @@ fn row(r: &AnyRow) -> Result<Schedule> {
         error_code: r.try_get(10)?,
         created_at: time(r, 11)?,
         updated_at: time(r, 12)?,
+        last_run: LastRun {
+            last_run_at: opt_time(r, 13)?,
+            last_run_status: r.try_get(14)?,
+            last_run_exit_code: r.try_get(15)?,
+            timer_state: r.try_get(16)?,
+        },
     })
 }
 
@@ -185,6 +207,28 @@ pub async fn set_desired(id: &str, desired: &str, now: DateTime<Utc>) -> Result<
         .update()
         .await?;
     Ok(())
+}
+
+/// Records a run that ended at `run.last_run_at`, unless the Schedule is being removed or already holds that run or a
+/// later one. Answers whether it recorded it.
+pub async fn record_run(id: &str, run: &LastRun, now: DateTime<Utc>) -> Result<bool> {
+    let at = run
+        .last_run_at
+        .ok_or_else(|| laravel::Error::msg("a recorded run has its end time"))?;
+    let changed = sql(
+        "UPDATE schedules SET last_run_at = ?2, last_run_status = ?3, last_run_exit_code = ?4, timer_state = ?5,
+             updated_at = ?6
+         WHERE id = ?1 AND status != 'removing' AND (last_run_at IS NULL OR julianday(last_run_at) < julianday(?2))",
+    )?
+    .bind(id)
+    .bind(ts(at))
+    .bind(&run.last_run_status)
+    .bind(run.last_run_exit_code)
+    .bind(&run.timer_state)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(changed > 0)
 }
 
 pub async fn delete(id: &str) -> Result<()> {
@@ -359,7 +403,55 @@ pub(crate) mod tests {
             error_code: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            last_run: LastRun::default(),
         }
+    }
+
+    fn ended(at: &str, status: &str, exit: Option<i64>) -> LastRun {
+        LastRun {
+            last_run_at: Some(
+                DateTime::parse_from_rfc3339(at)
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            last_run_status: Some(status.into()),
+            last_run_exit_code: exit,
+            timer_state: Some(desired::ENABLED.into()),
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn runs_record_the_newest_and_survive_a_save() {
+        let i = instance(project("shop").await).await;
+        let s = schedule(i, "a");
+        save(&s).await.unwrap();
+        assert_eq!(
+            get(&s.id).await.unwrap().unwrap().last_run,
+            LastRun::default()
+        );
+        let first = ended("2026-12-07T10:00:00Z", "error", Some(3));
+        assert!(record_run(&s.id, &first, Utc::now()).await.unwrap());
+        assert_eq!(get(&s.id).await.unwrap().unwrap().last_run, first);
+        // The same run again, or an older one, changes nothing.
+        assert!(!record_run(&s.id, &first, Utc::now()).await.unwrap());
+        let older = ended("2026-12-07T09:59:59Z", "success", Some(0));
+        assert!(!record_run(&s.id, &older, Utc::now()).await.unwrap());
+        let newer = ended("2026-12-07T10:00:01Z", "success", Some(0));
+        assert!(record_run(&s.id, &newer, Utc::now()).await.unwrap());
+        // An update of the Schedule keeps its last run.
+        save(&Schedule {
+            calendar: "daily".into(),
+            ..get(&s.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(get(&s.id).await.unwrap().unwrap().last_run, newer);
+        // A Schedule being removed takes no run.
+        set_state(&s.id, status::REMOVING, None, Utc::now())
+            .await
+            .unwrap();
+        let later = ended("2026-12-07T11:00:00Z", "success", Some(0));
+        assert!(!record_run(&s.id, &later, Utc::now()).await.unwrap());
     }
 
     #[laravel::test(app = crate::app::testing)]

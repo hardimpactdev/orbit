@@ -397,3 +397,75 @@ async fn teardown_steps_follow_the_setup_step_rules(app: Application) {
     let (status, _) = call(&s, Method::DELETE, &format!("{url}/drop"), None).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn list_and_show_carry_the_last_run(app: Application) {
+    let s = state(&app).await;
+    let i = instance("shop", instance_status::ACTIVE).await;
+    let (_, op) = post(&s, S, Some(body(i))).await;
+    settle(&s, &op["data"]).await;
+    let id = sdb::for_instance(i).await.unwrap()[0].id.clone();
+    let (_, shown) = call(&s, Method::GET, &format!("{S}/{id}"), None).await;
+    for field in [
+        "last_run_at",
+        "last_run_status",
+        "last_run_exit_code",
+        "timer_state",
+    ] {
+        assert!(shown["data"][field].is_null(), "{field}: {shown}");
+    }
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let run = sdb::LastRun {
+        last_run_at: Some(at),
+        last_run_status: Some("error".into()),
+        last_run_exit_code: Some(3),
+        timer_state: Some("disabled".into()),
+    };
+    assert!(sdb::record_run(&id, &run, Utc::now()).await.unwrap());
+    let (_, shown) = call(&s, Method::GET, &format!("{S}/{id}"), None).await;
+    let (_, listed) = call(&s, Method::GET, S, None).await;
+    for v in [&shown["data"], &listed["data"][0]] {
+        assert_eq!(v["last_run_at"], json!(at), "{v}");
+        assert_eq!(v["last_run_status"], "error");
+        assert_eq!(v["last_run_exit_code"], 3);
+        assert_eq!(v["timer_state"], "disabled");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn logs_carry_the_agents_truncated_flag_and_redact_the_command(_app: Application) {
+    let i = instance("shop", instance_status::ACTIVE).await;
+    let now = Utc::now();
+    let sch = sdb::Schedule {
+        id: uuid::Uuid::new_v4().to_string(),
+        instance_id: i,
+        project_schedule_id: None,
+        name: "scheduler".into(),
+        calendar: "minutely".into(),
+        command: format!("run --token={SECRET}"),
+        timeout_seconds: 60,
+        desired_timer_state: "enabled".into(),
+        status: status::ACTIVE.into(),
+        failed_step: None,
+        error_code: None,
+        created_at: now,
+        updated_at: now,
+        last_run: sdb::LastRun::default(),
+    };
+    let env = serde_json::Map::new();
+    let out =
+        json!({"unit": "u", "output": format!("ran run --token={SECRET}\n"), "truncated": true});
+    let answer = super::logs_answer(&sch, &env, 5, &out).unwrap();
+    assert_eq!(answer["truncated"], true);
+    assert_eq!(answer["lines"], 5);
+    assert!(!answer["output"].as_str().unwrap().contains(SECRET));
+    let out = json!({"unit": "u", "output": "", "truncated": false});
+    assert_eq!(
+        super::logs_answer(&sch, &env, 5, &out).unwrap()["truncated"],
+        false
+    );
+    let missing = json!({"unit": "u", "output": ""});
+    assert!(super::logs_answer(&sch, &env, 5, &missing).is_err());
+}

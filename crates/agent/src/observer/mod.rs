@@ -2,6 +2,7 @@
 //! actions (`tool.scan`, `tool.manager_list`).
 
 pub mod packages;
+pub mod schedule_runs;
 pub mod state;
 
 pub mod websocket_runtime;

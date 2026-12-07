@@ -161,6 +161,13 @@ async fn serve() -> anyhow::Result<()> {
         &config.roles.state,
         executor::vpn::dns::PORT,
     );
+    // Ended Schedule runs in the Instance containers, for the Gateway's run records.
+    tokio::spawn(observer::schedule_runs::run(
+        client.clone(),
+        config.subject_prefix.clone(),
+        config.node.clone(),
+        config.roles.clone(),
+    ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let changed = std::sync::Arc::new(tokio::sync::Notify::new());
     let state = tokio::spawn(observer::state::run(

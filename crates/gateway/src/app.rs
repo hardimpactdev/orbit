@@ -199,6 +199,14 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
+            let runs = (*state).clone();
+            laravel::task::spawn(async move {
+                // Without it no Schedule run is recorded; systemd restarts the Gateway.
+                if let Err(err) = crate::schedule_runs::run(runs).await {
+                    tracing::error!(%err, "Schedule run listener ended");
+                }
+                std::process::exit(1);
+            });
             let states = (*state).clone();
             laravel::task::spawn(async move {
                 // Without node states every converge sends all work; systemd restarts it.

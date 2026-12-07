@@ -6,6 +6,8 @@
 //! - `schedule.run` starts one run now; the timer keeps its state.
 //! - `schedule.destroy` disables the timer and deletes the Schedule's files.
 //! - `schedule.logs` reads the service's newest journal entries.
+//! - Each run's end is written in the container by the service's `ExecStopPost`; [`runs`] reads it for the
+//!   Gateway's run record (Orbit's `schedule:complete`).
 //! - `schedule.install_instance_definitions` installs a new Instance's Schedules (the Project's
 //!   definitions) and removes any other Schedule its container holds, such as a seed's.
 //!
@@ -18,6 +20,7 @@
 //! every Schedule of a seed from its copy.
 
 mod guest;
+pub mod runs;
 pub mod spec;
 
 #[cfg(test)]
@@ -111,6 +114,9 @@ pub struct Paths {
     pub timer: String,
     pub service_unit: String,
     pub timer_unit: String,
+    /// The folder each ended run's record goes in, and this Schedule's record.
+    pub runs: String,
+    pub run: String,
 }
 
 /// The system a Schedule lives on: its guest, the prefix of its names, and the ids of root.
@@ -131,6 +137,11 @@ impl<G: Guest> Target<G> {
 
     fn scripts(&self) -> String {
         format!("{}/schedules", self.etc())
+    }
+
+    /// Root's folder for the records of ended runs, one file per Schedule.
+    fn runs(&self) -> String {
+        runs::folder(&self.prefix)
     }
 
     fn candidates(&self) -> String {
@@ -154,6 +165,8 @@ impl<G: Guest> Target<G> {
             timer: format!("{UNITS}/{timer_unit}"),
             service_unit,
             timer_unit,
+            runs: self.runs(),
+            run: format!("{}/{id}", self.runs()),
         })
     }
 
@@ -448,7 +461,7 @@ impl<G: Guest> Target<G> {
                 _ => return Err(ScheduleError::Busy {}),
             }
         }
-        for path in [&paths.timer, &paths.service, &paths.script] {
+        for path in [&paths.timer, &paths.service, &paths.script, &paths.run] {
             if self.guest.remove(path).is_err() {
                 return Err(failed("remove"));
             }
@@ -461,8 +474,8 @@ impl<G: Guest> Target<G> {
         Ok(script || service || timer_present)
     }
 
-    /// The service's newest `lines` journal entries, newest first.
-    pub fn logs(&mut self, id: &str, lines: u32) -> Result<(String, String), ScheduleError> {
+    /// The service's newest `lines` journal entries, newest first, and whether a limit left out older entries.
+    pub fn logs(&mut self, id: &str, lines: u32) -> Result<Logs, ScheduleError> {
         let paths = self.paths(id)?;
         if !(1..=MAX_LOG_LINES).contains(&lines) {
             return Err(invalid("the line count is 1 to 1,000"));
@@ -471,14 +484,17 @@ impl<G: Guest> Target<G> {
         if !self.owned(&paths.service, gid, 0o644, &spec::unit_marker(id))? {
             return Err(ScheduleError::NotFound {});
         }
+        // One entry more than asked shows whether older entries were left out.
         let bytes = self
             .guest
-            .journal(&paths.service_unit, lines as usize, MAX_LOG_BYTES)
+            .journal(&paths.service_unit, lines as usize + 1, MAX_LOG_BYTES)
             .map_err(|_| failed("logs"))?;
-        Ok((
-            paths.service_unit,
-            String::from_utf8_lossy(&bytes).into_owned(),
-        ))
+        let (output, truncated) = newest_entries(&bytes, lines as usize, MAX_LOG_BYTES);
+        Ok(Logs {
+            unit: paths.service_unit,
+            output,
+            truncated,
+        })
     }
 
     /// The ids of every Schedule with a file in the container.
@@ -507,6 +523,35 @@ impl<G: Guest> Target<G> {
         ids.sort();
         Ok(ids)
     }
+}
+
+/// A `schedule.logs` answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Logs {
+    pub unit: String,
+    pub output: String,
+    /// Orbit's `truncated`: the line or byte limit left out older entries.
+    pub truncated: bool,
+}
+
+/// The first `entries` journal entries of `bytes` (newest first; a line that starts with a space continues its
+/// entry), and whether more were there or the read stopped at `max_bytes`.
+fn newest_entries(bytes: &[u8], entries: usize, max_bytes: usize) -> (String, bool) {
+    let mut seen = 0;
+    let mut at = 0;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if line.first() != Some(&b' ') {
+            seen += 1;
+            if seen > entries {
+                return (String::from_utf8_lossy(&bytes[..at]).into_owned(), true);
+            }
+        }
+        at += line.len();
+    }
+    (
+        String::from_utf8_lossy(bytes).into_owned(),
+        bytes.len() >= max_bytes,
+    )
 }
 
 /// What an install replaces, so a failure can put it back.
@@ -697,13 +742,13 @@ pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Params [`LogsParams`]. Answers `{unit, output}`: the newest `lines` entries, newest first, at
-/// most [`MAX_LOG_BYTES`].
+/// Params [`LogsParams`]. Answers `{unit, output, truncated}`: the newest `lines` entries, newest first, at
+/// most [`MAX_LOG_BYTES`]; `truncated` when a limit left out older entries.
 pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: LogsParams = parse(params)?;
     let mut t = container(ctx, p.instance_id)?;
     t.logs(&p.schedule_id, p.lines)
-        .map(|(unit, output)| json!({"unit": unit, "output": output}))
+        .map(|l| json!({"unit": l.unit, "output": l.output, "truncated": l.truncated}))
         .map_err(|e| e.to_string())
 }
 

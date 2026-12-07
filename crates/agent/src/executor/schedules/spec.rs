@@ -163,8 +163,9 @@ pub fn render(input: &Intent, paths: &Paths) -> Result<Artifacts, ScheduleError>
     .join(" ");
     let login = if context.login_shell { " --login" } else { "" };
     let service = format!(
-        "[Unit]\nDescription=Orbit Schedule {id}\n{marker}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser={user}\nGroup={group}\nWorkingDirectory={directory}\nExecStart={exec}{login} {script_path}\nTimeoutStartSec={timeout}\n",
+        "[Unit]\nDescription=Orbit Schedule {id}\n{marker}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser={user}\nGroup={group}\nWorkingDirectory={directory}\nExecStart={exec}{login} {script_path}\nTimeoutStartSec={timeout}\n{stop_post}\n",
         marker = unit_marker(id),
+        stop_post = stop_post(&paths.runs, id),
         group = context.group,
         directory = context
             .working_directory
@@ -184,6 +185,15 @@ pub fn render(input: &Intent, paths: &Paths) -> Result<Artifacts, ScheduleError>
         service,
         timer,
     })
+}
+
+/// `ExecStopPost`, as root: records how the run ended in `<runs>/<id>` (written whole, then renamed), one line of
+/// `<unix seconds> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>`, `-` for a value systemd did not set. The agent reads
+/// and reports it ([`super::runs`]); it holds no command and no output. `$$` and `%%` are systemd's escapes.
+fn stop_post(runs: &str, id: &str) -> String {
+    format!(
+        "ExecStopPost=+/bin/sh -c 'umask 077; mkdir -p -- \"$$1\" && echo \"$$(date +%%s) $${{SERVICE_RESULT:--}} $${{EXIT_CODE:--}} $${{EXIT_STATUS:--}}\" > \"$$1/.$$2\" && mv -f -- \"$$1/.$$2\" \"$$1/$$2\"' sh {runs} {id}"
+    )
 }
 
 /// The context and command of an installed script.
