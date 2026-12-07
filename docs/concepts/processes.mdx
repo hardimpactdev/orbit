@@ -1,76 +1,118 @@
 ---
 title: "Processes"
-description: "How Orbit separates Project-level process templates (Project processes) from running service units on a node or Instance (Processes), and how they are installed and controlled."
+description: "How Orbit runs systemd and Docker Processes for an Instance or a node, and how Project processes install matching services into new Instances."
 ---
 
-Applications need long-running services alongside their code—queue workers, asset servers, and background daemons. Orbit models these at two levels:
+A **Process** is a long-running systemd service or Docker container that Orbit manages for one owner: an [Instance](/concepts/projects-and-instances#instances) or a managed node. A [Project](/concepts/projects-and-instances#projects) can also declare reusable **Project processes** (`project:process:*`) that Orbit installs into matching Instances. See [Schedules](/concepts/schedules) for cron-driven jobs.
 
-- **Project processes** (`project:process:*`): Reusable process templates stored on a [Project](/concepts/projects-and-instances#projects).
-- **Processes** (`process:*`): Concrete running service units installed on a node or inside a specific [Instance](/concepts/projects-and-instances#instances) container.
+Orbit models services at two levels:
 
-Separating templates from running units lets every new Instance start with the exact services the Project needs, while keeping each Instance's running units independent.
+- **Project processes** (`project:process:*`): Reusable process templates stored on a Project.
+- **Processes** (`process:*`): Concrete service units or containers installed on a node or inside an Instance container.
+
+Separating templates from running units lets every new Instance start with the services its Project expects, while keeping each Instance's running units independent.
+
+## Owners
+
+Each Process belongs to either an Instance or a node:
+
+- **Instance Process:** Runs inside the Instance container as `www-data:www-data` with `HOME=/var/www`, `UMask=0007`, and the container's `PATH`. Instance Processes always use the `systemd` runtime, never accept a `user` field, and default `working_directory` to the Instance's application directory. Bare program names in `command[0]` resolve against the container's PHP and runtime bin directories. [`instance:destroy`](/api/instance/destroy) cleans them up with the container.
+- **Node Process:** Serves the node itself using either `systemd` or `docker`. A `systemd` Node Process runs as the agent account or an optional non-root `user` (a lowercase letter or `_` followed by up to 31 lowercase letters, digits, `_`, or `-`; never `root`), defaulting its working directory to that account's home (`~`). A `docker` Node Process runs a pinned container image directly on the node; Docker Processes never run inside an Instance.
+
+[`process:create`](/api/process/create) and [`process:list`](/api/process/list) take an owner (`target_type` of `node` or `instance`, and `target_id` as the node name or numeric Instance ID). List also accepts `node` alone to list every Process on a node. [`process:show`](/api/process/show), [`process:update`](/api/process/update), [`process:start`](/api/process/start), [`process:stop`](/api/process/stop), [`process:restart`](/api/process/restart), [`process:logs`](/api/process/logs), and [`process:destroy`](/api/process/destroy) address a Process by its numeric ID.
+
+## Runtimes
+
+A Process uses either `systemd` or `docker`:
+
+| Runtime | Required | Optional | Default working directory |
+| --- | --- | --- | --- |
+| `systemd` | `name`, `command` (1–64 arguments, max 4,096 bytes each; absolute path on a node, or absolute path / bare program name in an Instance) | `working_directory`, `environment`, `restart_policy`, `required_mount_paths`, `user` (node only), `tool` (node only), `start` | Instance application directory, or selected node account home (`~`) |
+| `docker` | `name`, `image` (pinned as `repository@sha256:<64 lowercase hex>`) | `environment`, `ports`, `volumes`, `restart_policy`, `health_check`, `start` | The image's own `WORKDIR` and command |
+
+- **Names and ownership:** Systemd units are named `orbit-process-<id>-<name>.service` and carry `X-Orbit-Process-ID=<id>`. Docker containers are named `orbit-process-<id>-<name>` and carry `orbit.managed=true`, `orbit.container.kind=process`, and `orbit.process.id=<id>` labels. `orbit-agent` verifies these ownership markers before replacing, controlling, or removing any unit or container. A container with the same name that Orbit did not create is never replaced (`process.name_collision`).
+- **`restart_policy`:** `systemd` accepts `never`, `on-failure`, `always` (default), or `unless-stopped`. `docker` accepts `never` (Docker `no`), `always`, or `unless-stopped` (default). On an `app-dev` node, a Docker Process's `always` becomes `unless-stopped`, so a Process you stopped stays down after a reboot.
+- **`required_mount_paths`:** Up to 64 unique canonical absolute paths on a `systemd` Process, rendered as `RequiresMountsFor=` in the unit file.
+- **`ports` and `volumes` (`docker`):** Up to 100 TCP port mappings in `[host_ip:]host_port:container_port[/tcp]` form (defaulting `host_ip` to `127.0.0.1` so ports are never exposed on all interfaces by accident) and up to 100 `{source, target, read_only}` volumes (an absolute `source` is a bind mount; a name is a named Docker volume).
+- **`start`:** Defaults to `true` on create. Pass `start: false` to install a Process stopped.
+
+### Stateful Docker data
+
+Updating a Docker Process replaces its container and discards the old container's writable layer, even though named volumes stay intact. Keep persistent data in a named volume or bind mount at the image's expected data path. Before changing a stateful Docker Process's mounts or image, stop writers, back up any files stored outside mounted volumes, and verify the backup before updating.
+
+## Environment and secrets
+
+`environment` is always a string-to-string map (up to 100 variables; keys match `[A-Za-z_][A-Za-z0-9_]*`; values are single-line strings up to 4,096 bytes), never a list of `NAME=VALUE` strings.
+
+- **Redaction everywhere:** API responses replace every `environment` value with `[REDACTED]`. Operation inputs omit environment values completely.
+- **Root-only environment files:** Managed private values are written to a root-only `0600` file under `/etc/orbit/processes/<id>.env` (never inline in `/etc/systemd/system` unit files or container command lines).
+- **Container units:** Instance systemd units set `HOME=/var/www`, `PATH` for the container runtime, and `NODE_USE_SYSTEM_CA=1`. When a template specifies `environment_file` (such as the Instance's `.env`), systemd loads it as an optional `EnvironmentFile=-...`.
+- **Retired secret redaction:** When `process:update` replaces or removes an environment value, the Gateway retains up to 100 replaced values internally so older log lines stay redacted after a secret rotates.
 
 ## Project processes
 
-**Project processes** live on the Project at `/api/v1/projects/{project}/processes`. Each template describes one named service that Orbit should install on matching Instances.
+**Project processes** live on a Project at `/api/v1/projects/{project}/processes`. Each template describes one named service that Orbit installs into matching Instances.
 
 | Field | Description |
 | --- | --- |
 | `id` | Unique template UUID. |
 | `project_id` | Owning Project ID. |
-| `name` | Unique template slug within the Project: 1 to 63 lowercase letters, digits, or inner hyphens (for example `queue` or `vite`). |
+| `name` | Unique slug within the Project: 1 to 63 lowercase letters, digits, or inner hyphens (for example `queue` or `vite`). |
 | `environments` | Where the template applies: `["development"]`, `["production"]`, or both. |
-| `spec` | Runtime specification: runtime type, command argument list (1 to 64 strings), optional working directory, optional environment map, and optional development presets such as `vite`. |
+| `spec` | Runtime specification: `runtime` (`systemd` or `docker`), `command` (1–64 arguments), optional `working_directory`, `environment`, `environment_file`, `restart_policy`, `keep_alive`, `restart_on_deploy`, `required_mount_paths`, `image`, `ports`, `volumes`, and development `preset` / `preset_version`. |
 
-### Secrets in template environments
+### Secrets and updates on templates
 
-Values inside `spec.environment` are stored encrypted in the Gateway and treated as secrets:
+Values inside `spec.environment` are stored encrypted in the Gateway:
 
 - API read responses replace every value with `[REDACTED]`.
-- Updating a template with `[REDACTED]` for an existing key preserves the stored secret without exposing it.
-- Sending `[REDACTED]` outside `spec.environment` is refused by validation.
+- `PUT` merges supplied `spec` fields into the stored `spec` (starting clean when `runtime` changes, and removing scalar fields set to `null`).
+- Sending `[REDACTED]` for an existing key inside `spec.environment` preserves the stored secret without exposing it.
+- Sending `[REDACTED]` anywhere outside `spec.environment` is refused by validation.
+
+### Development presets
+
+A development-only `systemd` Project process can declare the `vite` preset (`preset: "vite"`, `preset_version: 1`) with the canonical command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`. Existing captured `vp-dev` templates can also be edited while keeping their preset metadata. Presets refuse `required_mount_paths` because the preset owns that configuration.
 
 ### Project process endpoints
 
 | Endpoint | Purpose |
 | --- | --- |
-| [`project:process:list`](/api/project-process/list) | List a Project's process templates ordered by name (`GET /api/v1/projects/{project}/processes`). Commands are omitted from list views. |
-| [`project:process:show`](/api/project-process/show) | Show one Project process template by name, including its command (`GET /api/v1/projects/{project}/processes/{process}`). |
-| [`project:process:create`](/api/project-process/create) | Add a new process template to a Project (`POST /api/v1/projects/{project}/processes`). |
-| [`project:process:update`](/api/project-process/update) | Update a template's name, environments, or spec (`PUT /api/v1/projects/{project}/processes/{process}`). |
-| [`project:process:destroy`](/api/project-process/destroy) | Remove a process template from a Project (`DELETE /api/v1/projects/{project}/processes/{process}`). |
+| [`project:process:list`](/api/project-process/list) | List a Project's templates ordered by name (`GET /api/v1/projects/{project}/processes`). Commands are omitted from list views. |
+| [`project:process:show`](/api/project-process/show) | Show one template by name, including its command (`GET /api/v1/projects/{project}/processes/{process}`). |
+| [`project:process:create`](/api/project-process/create) | Add a template to a Project (`POST /api/v1/projects/{project}/processes`). Duplicate names return `project_process.name_taken` (409). |
+| [`project:process:update`](/api/project-process/update) | Update a template's name, environments, or merged spec (`PUT /api/v1/projects/{project}/processes/{process}`). |
+| [`project:process:destroy`](/api/project-process/destroy) | Remove a template from a Project (`DELETE /api/v1/projects/{project}/processes/{process}`). |
 
-Editing or deleting a Project process updates the template for future Instances without unexpectedly mutating Processes already running on existing Instances. Deleting a Project deletes all of its Project processes automatically.
+### How Project processes install into Instances
 
-## How Project processes run inside Instances
+Editing or deleting a Project process updates the template without mutating already-running Processes immediately. Deleting a Project deletes all of its Project processes.
 
-<Note>
-  **What is built vs. being built:** `process:*` runs `systemd` Processes on nodes and inside development Instance containers. `orbit-agent` also creates, updates, starts, stops, restarts, destroys and reads the logs of `docker` Processes on a node; their Gateway endpoints and production Instances are being built.
-</Note>
-
-When Orbit creates an Instance on an `app-dev` node, it installs and starts the Instance's Processes directly inside the container through the Process family:
-
-1. **Match environment.** Development Instances receive Project processes whose `environments` include `development` (and production Instances receive those matching `production`).
-2. **Install units.** During `instance:create`, the Gateway records one Process per matching template and passes them in the whole `instance.create` order. `orbit-agent` removes any stale Process units copied from the seed container, then renders, verifies, and installs each unit inside the container. A matching Docker template refuses the install before anything changes.
-3. **Start alongside FrankenPHP.** The same action starts FrankenPHP for web-serving Projects and starts every Process of the Instance, setting each Process's desired state to `running`. During [`instance:deploy`](/api/instance/deploy), Processes whose template was removed are marked `removing` and cleaned up once the deploy finishes.
-4. **Wire environment.** Each container unit runs as `www-data` with access to the Instance's `.env` configuration (including attached database and websocket keys) when its template specifies `environment_file`. Process environment files are kept root-only and redacted in logs.
-5. **Track independently.** Every installed unit is a Process record owned by that Instance (`orbit-process-<id>-<name>.service`). A cloned Instance gets its own independent Process records, and [`instance:destroy`](/api/instance/destroy) removes them with the container.
+1. **Match environment.** Development Instances receive Project processes whose `environments` include `development`; production Instances receive those matching `production`. Only `systemd` templates can be installed inside an Instance container; a matching `docker` template refuses the install before anything changes (`process.target_unsupported`).
+2. **Development `instance:create` and `instance:deploy`.** The Gateway records one Process per matching template (defaulting `working_directory` to the Instance's application directory) and passes them in the whole action order. `orbit-agent` removes stale units copied from a seed container, renders and verifies each unit, and starts them alongside FrankenPHP. During [`instance:deploy`](/api/instance/deploy), Processes whose template was renamed or removed from the environment are marked `removing` and deleted after the deploy succeeds; Processes created directly by [`process:create`](/api/process/create) or left by a deleted template stay installed.
+3. **Production `instance:deploy`, `instance:rollback`, and `env:sync`.** Production deploys and rollbacks install and start matching `production` Project processes inside the release container (see [Production instances](/concepts/production-instances)). Running `env:sync` on a production Instance rewrites `.env` in the live release container, reloads the web server, and cycles running Processes whose `restart_on_deploy` is not `false`.
+4. **Independent tracking.** Every installed unit is its own Process record owned by that Instance (`orbit-process-<id>-<name>.service`). A name conflict with an existing Instance Process returns `process.name_taken`.
 
 ## Operating a Process
 
-Each running Process on a node or inside an Instance container is managed through `/api/v1/processes`. State-changing calls return HTTP `202 Accepted` with an [Operation](/concepts/operations).
+Each Process on a node or inside an Instance container is managed through `/api/v1/processes`. State-changing calls return HTTP `202 Accepted` with an [Operation](/concepts/operations). Competing Operations on the same Process return `operation.target_busy` (409).
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
-| [`process:list`](/api/process/list) | — | List a node's or Instance's Processes with desired state and last observed status. |
-| [`process:create`](/api/process/create) | `process.create` | Install a systemd unit as a Process on a node or inside an Instance container. |
-| [`process:start`](/api/process/start) | `process.start` | Start a stopped Process and set its desired state to `running`. |
-| [`process:stop`](/api/process/stop) | `process.stop` | Stop a running Process and set its desired state to `stopped`. |
-| [`process:restart`](/api/process/restart) | `process.restart` | Run `process:restart` to cycle a Process and set its desired state to `running`. |
-| [`process:logs`](/api/process/logs) | — | Read a Process's newest journal entries, with secrets redacted, without SSH access. |
-| [`process:destroy`](/api/process/destroy) | `process.destroy` | Stop the unit, remove it from the node or container, and delete the Process record. |
+| [`process:list`](/api/process/list) | — | List Processes by owner (`target_type` + `target_id`), by `node`, or across the fleet. |
+| [`process:show`](/api/process/show) | — | Read one Process record with its redacted `runtime_config`, desired state, and runtime status. |
+| [`process:create`](/api/process/create) | `process.create` | Install a `systemd` or `docker` Process (`process.name_taken` on duplicate name for the same owner). |
+| [`process:update`](/api/process/update) | `process.update` | Partially update a Process's spec in place, keeping its ID, name, owner, runtime, and desired state intact. |
+| [`process:start`](/api/process/start) | `process.start` | Start a stopped Process and set `desired_state` to `running`. |
+| [`process:stop`](/api/process/stop) | `process.stop` | Stop a running Process and set `desired_state` to `stopped`. A stopped Docker container stays in place with its data. |
+| [`process:restart`](/api/process/restart) | `process.restart` | Run `process:restart` to cycle a Process and set `desired_state` to `running`. |
+| [`process:logs`](/api/process/logs) | — | Read 1 to 1,000 newest log lines (default 100, newest first, secrets redacted), or stream live lines with `follow=true` for node Processes. |
+| [`process:destroy`](/api/process/destroy) | `process.destroy` | Stop and remove the unit or container (and any parked container from an interrupted update), remove its environment file, and delete the record. Volumes stay. |
 
-To pick up configuration or code changes in a running worker, call [`process:restart`](/api/process/restart). Attaching or detaching a database or websocket app automatically cycles the Instance's running units after updating `.env`.
+- **Update rules:** [`process:update`](/api/process/update) changes only the fields you send; pass `null` to clear an optional field. Identity fields (`target_type`, `target_id`, `name`), `start`, and runtime changes (`process.target_unsupported`) are refused. For a `systemd` Process, `process:update` converges the unit via `process.create`; for a `docker` Process, it runs the safe container replacement below.
+- **Confirming Instance Process removal:** Calling [`process:destroy`](/api/process/destroy) on an Instance's Process requires `{"instance_id": <id>}` in the request body to confirm ownership (`process.instance_mismatch` on mismatch).
+- **Logs:** Both systemd and Docker log reads cap each line at 256 KiB and each response at 1 MiB. Live streaming (`follow=true`) works on node-owned `systemd` and `docker` Processes, following the container across cycles with secrets redacted; it is not supported for container Instance Processes (`process.target_unsupported`).
+- **Attachment changes:** Attaching or detaching a database or websocket app automatically cycles the Instance's running units after updating `.env`.
 
 ### Upgrade a Process
 
@@ -78,44 +120,44 @@ A Process is upgraded where its version lives:
 
 | Process | Where its version lives | How it is upgraded |
 | --- | --- | --- |
-| `docker` | its image, pinned as `repository@sha256:<digest>` | Update the Process with a new image. |
-| `systemd` running a [Tool](/concepts/tools)'s program | the Tool | Update the Tool. The Process names the Tool it runs. |
-| `systemd` running the app's code | the Instance's code | Deploy the Instance. |
+| `docker` | Its pinned image (`repository@sha256:<digest>`) | Call [`process:update`](/api/process/update) with the new image. |
+| `systemd` running a [Tool](/concepts/tools)'s program | The Tool | Update the Tool. The Process names the Tool in its `tool` field. |
+| `systemd` running the app's code | The Instance's code | Deploy the Instance with [`instance:deploy`](/api/instance/deploy). |
 
-Both upgrades end with the same step. `orbit-agent` restarts each affected Process and checks it: the Process runs within 30 seconds, still runs 5 seconds later without having restarted, and then passes its own health check when it has one. A `docker` Process whose image defines a Docker `HEALTHCHECK` must also read `healthy` within the health check's time (30 seconds when it has none). When a Process fails the check, `orbit-agent` switches back to the previous version and checks every Process again.
+Both Tool upgrades and Docker image updates end with the same verification step. `orbit-agent` cycles each affected Process and checks it: the Process must come up within 30 seconds, stay up 5 seconds later with the same start (no crash loop), and then pass its own health check when it has one. A `docker` Process whose image defines a Docker `HEALTHCHECK` must also report `healthy` within the health check's timeout (30 seconds when unset). When any check fails, `orbit-agent` switches back to the previous version and verifies every affected Process again.
 
-A health check is a command, without a shell, that exits 0 when the Process serves, with an optional `timeout_seconds` (1 to 120, default 30). It runs in the container for a `docker` Process or a Process in an Instance, and on the Node otherwise. It must not contain a secret.
+A `health_check` is a command without a shell that exits `0` when the Process serves, with an optional `timeout_seconds` (1 to 120, default 30). It runs in the container for a `docker` Process and must not contain a secret:
 
 ```json
 {"command": ["redis-cli", "ping"], "timeout_seconds": 15}
 ```
 
-#### Update a docker Process
+#### How a Docker update replaces the container
 
-Updating a `docker` Process with a new image pulls the image, creates the new container beside the old one, stops the old one and keeps it, and moves the new one onto the Process's container name `orbit-process-<id>-<name>`. When the check passes, the old container is removed. When it fails, the new container is removed and the old one comes back with its own image, settings and data, and starts again (`process.upgrade_rolled_back`). Named volumes stay throughout. Old images stay on the Node.
-
-A container with the Process's name that Orbit did not create is never replaced (`process.name_collision`). The Process's environment values reach the container only through a root-only file on the Node.
-
-#### Operate a docker Process
-
-The same Process actions work on a `docker` Process's container:
-
-- **Start, stop, restart:** a stop keeps the container, so a start brings back the same container with its data.
-- **Destroy:** removes the container, and any previous container an interrupted update left parked, and the environment file. Volumes stay, named and anonymous.
-- **Logs:** the newest lines, newest first, with Docker's timestamp. A line over 256 KiB is cut there, and the read stops at 1 MiB, as for a unit. A live log stream follows the container through restarts, with secrets redacted.
-- **Restart policy:** `no`, `always` or `unless-stopped` (the default). On an `app-dev` node, `always` becomes `unless-stopped`, so a Process someone stopped stays down after a reboot.
+Updating a `docker` Process pulls the new pinned image, creates the replacement container beside the running one, parks the previous container, and moves the replacement onto `orbit-process-<id>-<name>`. When verification passes, the parked container is removed. When verification fails, the replacement is removed, the parked container returns with its previous image, settings, and writable layer, and the Gateway restores the Process's previous spec while keeping the Process `active` (`process.upgrade_rolled_back`). Named volumes and older pulled images remain on the node.
 
 ### Desired state and live status
 
-Orbit tracks two separate facts for every Process:
+Orbit tracks three separate state fields for every Process:
 
-- **Desired state** (`running` or `stopped`): What Orbit intends for the Process, stored in the Gateway.
-- **Runtime status**: The unit state `orbit-agent` reported after the last action (for example `active`, `inactive`, or `failed`).
+- **`desired_state`** (`running` or `stopped`): What Orbit intends for the Process.
+- **`status`** (`creating`, `active`, `removing`, or `failed`): Lifecycle status of the Process record in the Gateway.
+- **`runtime_status`**: The live unit or container state `orbit-agent` reported after the last action (for example `active`, `inactive`, `running`, or `failed`).
 
-Keeping intent separate from observation makes it clear to both humans and coding agents when a Process crashed versus when it was intentionally stopped.
+Keeping intent separate from observation makes it clear when a Process crashed versus when it was intentionally stopped.
+
+## Why it works this way
+
+- **Node Processes stay out of Instance lifecycles.** Shared services such as node-level Docker containers belong to the node rather than any Instance, so Instance deployments and removals never touch them.
+- **Templates on the Project, independent copies on Instances.** Separating Project processes from Instance Processes keeps every new Instance predictable while preventing template edits from mutating running services unexpectedly.
+- **Private environment files.** Writing secrets to root-only `0600` files keeps credentials out of world-readable `/etc/systemd/system` unit files, container command lines, and Operation history.
 
 ## Next steps
 
 - Learn how web traffic reaches your Instances in [Routes](/concepts/routes).
-- See how Instances are created and run setup steps in [Projects and instances](/concepts/projects-and-instances).
-- Track Process start, stop, and destroy jobs in [Operations](/concepts/operations).
+- See how Instances run setup steps and deploys in [Projects and instances](/concepts/projects-and-instances) and [Production instances](/concepts/production-instances).
+- Track Process Operations to completion in [Operations](/concepts/operations).
+
+---
+
+*Based on Orbit's reference page: Processes and schedules.*
