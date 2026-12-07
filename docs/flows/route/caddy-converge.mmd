@@ -34,10 +34,9 @@ sequenceDiagram
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     %% deviation: NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp operation-route-caddy, SSH, and cfgmgmt
-    %% not built yet: NATS authentication for agent orders
     GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes the full site set as a JetStream order (`orbit.agent.{node}.orders`, 30 s timeout)
+    %%> - publishes the full site set as a sealed JetStream order (`orbit.agent.{node}.orders`, 30 s timeout)
     Note over A: Lock and render site files<br/>one file per Route
     %%> What it does:
     %%> - pulls the order from the node consumer, acquires the web proxy lock, and renders one managed site file (`route-<domain>.caddy`) per Route while keeping non-route site files

@@ -37,10 +37,9 @@ sequenceDiagram
     %%> Next:
     %%> - follow the Operation with `operation:show`
     %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, and cfgmgmt; default private/public sites use Caddy's internal CA or ACME instead of per-site CSR signing (operation:direct:certificate-sign)
-    %% not built yet: NATS authentication for agent orders
     GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - loads every `active` Route plus this `pending` Route on the serving node (resolving development app Routes to port 8080 and production Routes to `upstream.caddy`) and publishes a JetStream order (`route.caddy_converge`, 30 s timeout)
+    %%> - loads every `active` Route plus this `pending` Route on the serving node (resolving development app Routes to port 8080 and production Routes to `upstream.caddy`) and publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout)
     A->>N: Stage, validate, swap, reload<br/>full node Route set
     %%> What it does:
     %%> - pulls the order from the node consumer, acquires the web proxy lock, renders one site file per Route, validates the full staged configuration, atomically swaps changed files, and reloads the web proxy

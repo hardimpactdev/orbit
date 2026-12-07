@@ -16,15 +16,11 @@ description: "Create a Route and publish it through the node's web proxy."
     - **Custom proxy**: `node` (required serving node name) and `upstream` (required `http://` or `https://` URL with a host and optional port, at most 253 characters, with no path). A trailing `/` is dropped and the host is lowercased before the Route is stored, so `http://App.Internal:9000/` is stored as `http://app.internal:9000`. `http://` on port `443` and `https://` on port `80` are refused.
   - `process_id` and `ingress_node_id` are not supported yet (`422 validation_failed`). Unknown fields are rejected.
 - **Execution**:
-  1. Validates the domain, target shape, Instance state (for app Routes), and serving node guards: the node must exist, hold an active `app-dev`, `app-prod`, or `websocket` role, be online (heartbeat within 15 seconds), and have no other running Route Operation.
+  1. Validates the domain, target shape, Instance state (for app Routes), and serving node guards: the node must exist, hold an active `app-dev`, `app-prod`, `websocket`, or `ingress` role, be online (heartbeat within 15 seconds), and have no other running Route Operation.
   2. Inserts the Route as `pending` (refusing duplicate domains), starts a `route.create` Operation, and returns HTTP `202 Accepted`.
-  3. Runs a web proxy converge ([`route:converge`](/api/route/converge), action `route.caddy_converge`) by publishing an order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waiting for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` renders one site file per `pending` or `active` Route on the node, validates the staged configuration, swaps changed files atomically, and reloads the web proxy.
+  3. Runs a web proxy converge ([`route:converge`](/api/route/converge), action `route.caddy_converge`) by publishing a sealed order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waiting for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` renders one site file per `active` Route plus this `pending` Route on the node, validates the staged configuration, swaps changed files atomically, and reloads the web proxy.
   4. Marks the Route `active` on success or `failed` on failure.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
-
-<Note>
-  NATS authentication and sealed credentials for agent orders are being built.
-</Note>
 
 ## Flow
 
@@ -34,7 +30,7 @@ description: "Create a Route and publish it through the node's web proxy."
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp, Ansible, `cfgmgmt`, and per-site CSR signing (`operation:direct:certificate-sign`) on default sites with a single web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Refuses concurrent Route changes on a held node (`409 route.publication_held`) instead of queueing waiting Operations, refuses `web_root` (FrankenPHP serves the Instance's own root), and added the admission refusal branch (`401`, `404`, `409`, `422`).
-- Kept `process_id` and `ingress_node_id` targets, TLS SNI probing, LAN/edge firewall rules, private DNS publication on a VPN node, and NATS authentication in the chart as not built yet.
+- Kept `process_id` and `ingress_node_id` targets, TLS SNI probing, LAN/edge firewall rules, and private DNS publication on a VPN node in the chart as not built yet.
 </Accordion>
 
 ## Error codes
@@ -47,7 +43,7 @@ description: "Create a Route and publish it through the node's web proxy."
 | `409` | `route.domain_conflict` | Another Route already serves this domain. |
 | `409` | `route.target_conflict` | The target Instance serves no web pages, or another Route already serves it. |
 | `409` | `route.publication_held` | Another Route change already runs on the serving node. |
-| `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, or `websocket` role. |
+| `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. |
 | `422` | `validation_failed` | One or more fields are missing, invalid, unsupported, unknown, or combined incompatibly. |
 | `422` | `route.upstream_invalid` | `upstream` is not a valid `http://` or `https://` URL with a host and optional port and no path, or pairs `http://` with port `443` or `https://` with port `80`. |
 | `500` | `internal` | Internal database error. |

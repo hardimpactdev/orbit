@@ -38,10 +38,9 @@ sequenceDiagram
       %%> - completes `route.target_set` immediately as `succeeded` with no web proxy converge
     else target changes
       %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, and CSR signing
-      %% not built yet: NATS authentication for agent orders
       GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a JetStream order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080 (or its production `upstream.caddy`)
+      %%> - publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080 (or its production `upstream.caddy`)
       A->>N: Stage, validate, swap, reload<br/>cut over traffic
       %%> What it does:
       %%> - renders the site for the new Instance, validates the full node configuration, swaps it in, and reloads the web proxy without removing the domain

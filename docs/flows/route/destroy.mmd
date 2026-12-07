@@ -40,10 +40,9 @@ sequenceDiagram
         GW->>N: Remove private DNS and wait 31 s<br/>not built yet
       end
       %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, and PHP-FPM pool convergence (FrankenPHP runs inside each Instance container)
-      %% not built yet: NATS authentication for agent orders
       GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a JetStream order (`route.caddy_converge`, 30 s timeout) omitting `removing` Routes so the domain is withdrawn
+      %%> - publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout) omitting `removing` Routes so the domain is withdrawn
       A->>N: Validate, remove site, reload<br/>withdraw domain
       %%> What it does:
       %%> - validates the remaining Route set, removes this Route's site file, and reloads the web proxy

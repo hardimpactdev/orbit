@@ -12,9 +12,9 @@ description: "Withdraw a Route from the web proxy and delete it."
   - An empty body means the defaults, also with `Content-Type: application/json`.
   - `force`: optional boolean (default `false`). When `true` and the serving node is unavailable (`route.executor_unavailable`), skips node contact and deletes the Route record immediately; the node drops the site on its next web proxy converge. Unknown fields are rejected.
 - **Execution**:
-  1. Checks that the Route exists, that the Instance it serves is not `active` (an active Instance keeps its Route, even with `force`; [`instance:destroy`](/api/instance/destroy) withdraws it), that the Route is not already `removing`, and that the serving node exists, is not held by another running Route Operation, and is online with an active `app-dev`, `app-prod`, or `websocket` role (unless `force` is `true` on an unavailable node).
+  1. Checks that the Route exists, that the Instance it serves is not `active` (an active Instance keeps its Route, even with `force`; [`instance:destroy`](/api/instance/destroy) withdraws it), that the Route is not already `removing`, and that the serving node exists, is not held by another running Route Operation, and is online with an active `app-dev`, `app-prod`, `websocket`, or `ingress` role (unless `force` is `true` on an unavailable node).
   2. Saves the Route's previous status, marks it `removing`, starts a `route.destroy` Operation, and returns HTTP `202 Accepted`.
-  3. When contacting the node, publishes a web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) omitting `removing` Routes and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
+  3. When contacting the node, publishes a sealed web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) omitting `removing` Routes and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
   4. On success (or when forced without node contact), deletes the Route record and marks the Operation `succeeded`. On failure, restores the Route's previous status and marks the Operation `failed`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
@@ -26,7 +26,7 @@ description: "Withdraw a Route from the web proxy and delete it."
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp, Ansible, `cfgmgmt`, and PHP-FPM pool convergence (FrankenPHP runs inside each Instance container) with a web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Renamed `--offline` to `force` (skipping node contact on an unavailable node and deleting the record immediately without recording per-node residue), refuses held nodes (`409 route.publication_held`) instead of queueing, and added the admission refusal branch.
-- Kept private DNS removal with the 31-second DNS grace wait, unused LAN firewall rule removal, and NATS authentication in the chart as not built yet.
+- Kept private DNS removal with the 31-second DNS grace wait and unused LAN firewall rule removal in the chart as not built yet.
 </Accordion>
 
 ## Error codes
@@ -37,6 +37,6 @@ description: "Withdraw a Route from the web proxy and delete it."
 | `404` | `not_found` | No Route has this ID, or its serving node does not exist. |
 | `409` | `route.target_conflict` | The Route serves an `active` Instance. Destroy the Instance instead; it withdraws its Routes. |
 | `409` | `route.publication_held` | The Route is already being removed, or another Route change already runs on the serving node. |
-| `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, or `websocket` role while `force` is `false`. |
+| `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role while `force` is `false`. |
 | `422` | `validation_failed` | `force` is not a boolean, the JSON body is invalid, or the body has unknown fields. |
 | `500` | `internal` | Internal database error. |

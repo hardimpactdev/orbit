@@ -9,21 +9,17 @@ description: "Run a web proxy converge for every Route served by a node."
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**:
-  - `node`: required name of an online node with an active `app-dev`, `app-prod`, or `websocket` role. Unknown fields are rejected.
+  - `node`: required name of an online node with an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. Unknown fields are rejected.
 - **Execution**:
-  1. Checks that `node` exists, holds an active `app-dev`, `app-prod`, or `websocket` role, is online (heartbeat within 15 seconds), and has no other running Route Operation.
+  1. Checks that `node` exists, holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role, is online (heartbeat within 15 seconds), and has no other running Route Operation.
   2. Starts a `route.caddy_converge` Operation (web proxy converge) with `input: {"node": "<node>"}` and returns HTTP `202 Accepted`.
-  3. Loads every `active` Route served by the node (a `pending` Route goes live only with the Operation that creates it, such as `route:create`, `instance:create` or `instance:clone`; `removing` and `failed` Routes are left out), resolves Instance Routes to their container's FrankenPHP port (`8080`, skipping Instances that do not have a container address yet) or a production Instance's `upstream.caddy`, and publishes a `route.caddy_converge` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout).
+  3. Loads every `active` Route served by the node (a `pending` Route goes live only with the Operation that creates it, such as `route:create`, `instance:create` or `instance:clone`; `removing` and `failed` Routes are left out), resolves Instance Routes to their container's FrankenPHP port (`8080`, skipping Instances that do not have a container address yet) or a production Instance's `upstream.caddy`, and publishes a sealed `route.caddy_converge` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout).
   4. `orbit-agent` acquires the node's web proxy lock, renders one managed site file per Route (`route-<domain>.caddy`), stages them beside non-route site files, validates the candidate configuration as the web proxy user, atomically swaps changed files, removes stale managed Route files, reloads the web proxy only when files or certificates changed, journals the result, and publishes a receipt (`orbit.agent.<node>.receipts`).
 - **Unready sites**: A production Route whose Instance has no `upstream.caddy` on the node yet is skipped and listed in `skipped`; the node's other Routes are served. An Operation that must make a skipped Route live (creating it, or pointing it at another Instance) fails with `route.target_not_ready`.
 - **Result**: The Operation `result` contains `sites`, `changed`, `removed`, `reloaded`, `certificates_changed`, and `skipped` (Route IDs).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:destroy`](/api/route/destroy), and [`route:target:set`](/api/route/target-set)) runs this same web proxy converge on the serving node. Use `route:converge` to render a node's Routes again after a failure or drift.
-
-<Note>
-  NATS authentication and sealed credentials for agent orders are being built.
-</Note>
 
 ## Flow
 
@@ -33,7 +29,7 @@ Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:dest
 - Replaced Swamp, `cfgmgmt`, SSH, and the Gateway-only `orbit:caddy-build NODE` command with the `POST /api/v1/routes/converge` HTTP/MCP endpoint and a `route.caddy_converge` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Stages one managed site file per Route alongside non-route site files instead of one whole-node Caddyfile, atomically swaps changed files, removes stale Route files, and reloads the web proxy only when files or certificates changed.
 - Added bearer token authentication (`401 unauthorized`), admission refusal branches (`404`, `409`, `422`), and `operation:show` polling; leaves another Operation's `pending` Routes and all `failed` Routes out of the site set, and skips production sites whose `upstream.caddy` is not ready (`route.target_not_ready` only when that Operation must publish the skipped Route).
-- Kept recording a captured Caddy publication version on the node record and NATS authentication in the chart as not built yet.
+- Kept recording a captured Caddy publication version on the node record in the chart as not built yet.
 </Accordion>
 
 ## Error codes
@@ -42,7 +38,7 @@ Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:dest
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name. |
-| `409` | `route.executor_unavailable` | The node is offline or lacks an active `app-dev`, `app-prod`, or `websocket` role. |
+| `409` | `route.executor_unavailable` | The node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. |
 | `409` | `route.publication_held` | Another Route change already runs on the node. |
 | `422` | `validation_failed` | `node` is missing or invalid, or the body has unknown fields. |
 | `500` | `internal` | Internal database error. |
