@@ -563,6 +563,7 @@ esac
 "#,
         );
         stub("systemd-detect-virt", "exit 1\n");
+        stub("mountpoint", "[ -e \"$d/mounted\" ]\n");
         let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
         let out = std::process::Command::new("sh")
             .args(["-c", body, "sh"])
@@ -764,6 +765,14 @@ exit 0
         // A second run has nothing left to do.
         let (out, _) = with_stubs(&dir, REMOVE, &args);
         assert_eq!(out, "unchanged\n");
+        // A folder the node mounts stays; the pool's folder inside it goes.
+        std::fs::create_dir_all(folder.join("pool")).unwrap();
+        std::fs::write(dir.join("mounted"), "").unwrap();
+        std::fs::write(dir.join("pool"), "used_by: []\n").unwrap();
+        let (out, _) = with_stubs(&dir, REMOVE, &args);
+        assert_eq!(out, "changed\n");
+        assert!(!folder.join("pool").exists());
+        assert!(folder.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

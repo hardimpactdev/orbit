@@ -1,7 +1,7 @@
 # Removes a container host's Incus project (its images and profile with it) once it holds no container, and the bridge
 # once no other project's container or profile uses it, with the ufw rules instance-host.sh made for it (comment
-# `<bridge>-<what>`). The pool goes when it carries the role's owner key (`<owner>=true`), and then its folder, unless the
-# folder is a mount; a pool the role owns that something still uses refuses. An operator's pool and the Incus packages stay,
+# `<bridge>-<what>`). The pool goes when it carries the role's owner key (`<owner>=true`), with its `<folder>/pool` and the
+# folder itself, unless the folder is a mount; a pool the role owns that something still uses refuses. An operator's pool and the Incus packages stay,
 # as apt packages do with every role.
 # Args: project bridge pool owner folder. Prints `changed` or `unchanged`.
 set -eu
@@ -31,9 +31,11 @@ if incus storage show "$pool" >/dev/null 2>&1 && [ "$(incus storage get "$pool" 
 	fi
 	incus storage delete "$pool"
 	changed=changed
-	# Incus takes the pool's subvolume; the folder the role made goes with it.
+	# The pool lived in `<folder>/pool`, which goes with it. The folder goes too, unless it is a mount the node provides.
+	if [ -d "$folder/pool" ]; then
+		rmdir "$folder/pool"
+	fi
 	if [ -d "$folder" ] && ! mountpoint -q "$folder"; then
-		rmdir "$folder/pool" 2>/dev/null || true
 		rmdir "$folder"
 	fi
 fi
