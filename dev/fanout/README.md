@@ -111,6 +111,15 @@ Gateway token is in `gateway:/etc/orbit/gateway.env` (read it into a variable, n
   it is missing (laravel-rust needs it; generated in the guest, never printed). They move a rusqlite-era `gateway.db` aside, the
   one-time step from `dev/dev-instance.md`. They lift the `orbit-gateway` unit's start limit: the unit restarts every 2 s, and the
   default limit of 5 starts in 10 s gave up when NATS needed longer on a cold boot.
+- **NATS authentication (main d541cb9):** when the runtime has `orbit-gateway nats-config`, the runtime step follows
+  "Move to NATS authentication and sealed orders" in `dev/standing-gateway.md` inside the inner `gateway`: an
+  `ORBIT_NATS_SEED` in `gateway.env` (never printed), the rendered `/etc/nats/nats-auth.conf` included by `nats.conf`, the old
+  JetStream store moved aside, NATS and the Gateway restarted. Anonymous NATS clients then get `Authorization Violation`.
+- **Clone create on a copied base:** the clone keys go on with the copy; base keys are unset only when present; a rerun after a
+  failed create removes that create's leftovers (registry entry, container with `inner-<name>` and the registry's address,
+  volume and ACL marked with the name). Clones of a copied base get their hostname set (the copy has no Incus templates).
+- **Clone check:** the checkout passes when HEAD is on origin/main's history and the remote answers; it reports how far behind
+  (main moves several times an hour).
 - **Inner `base` snapshots** of `gateway`, `app-dev` and `app-prod` are kept: `omega-clone.sh reset` and `fanout-proof.sh --reset`
   restore them.
 - **Host copy:** the same zfs-to-LAN sync, holding datasets (`<zpool>/mig-sync/omega-base`), rsync of the root file system,

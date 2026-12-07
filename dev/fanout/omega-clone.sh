@@ -72,7 +72,32 @@ check_name() {
   [[ "$name" == "$BASE" ]] && die "name '$name' is the base"
   return 0
 }
-is_clone() { [ -n "$(inc config get "$1" "$TAG.base" 2>/dev/null)" ]; }
+is_clone() { [ -n "$(inc config get "$1" "$TAG.base" 2>/dev/null)" ] || is_partial_clone "$1"; }
+in_registry() { mstate registry-list 2>/dev/null | cut -f1 | grep -qx "$1"; }
+# A create that failed after its copy leaves a container without the clone keys (creates before 2026-12-07 15:00 set them only
+# after the copy). It is this script's when the registry names it, its inner-pool is inner-<name> and its eth0 holds the
+# registry's address: the two devices this script's copy sets.
+is_partial_clone() {
+  local reg
+  reg=$(mstate registry-list 2>/dev/null | awk -F'\t' -v n="$1" '$1 == n { print $2 }')
+  [ -n "$reg" ] && [ "$(inc config device get "$1" inner-pool source 2>/dev/null)" = "inner-$1" ] \
+    && [ "$(inc config device get "$1" eth0 ipv4.address 2>/dev/null)" = "$reg" ]
+}
+# Leftovers of a failed create of <name>: the registry names it, and each part that exists is marked as this clone's.
+partial_create_leftovers() {
+  local name=$1
+  in_registry "$name" || return 1
+  exists_container "$name" || exists_volume "inner-$name" || exists_acl "$name" || return 1
+  if exists_container "$name"; then
+    [ -z "$(inc config get "$name" "$TAG.base" 2>/dev/null)" ] && is_partial_clone "$name" || return 1
+    [ "$(status_of "$name")" = STOPPED ] || return 1
+  fi
+  if exists_volume "inner-$name"; then [ "$(inc storage volume get "$POOL" "inner-$name" "$TAG" 2>/dev/null)" = "$name" ] || return 1; fi
+  if exists_acl "$name"; then [ "$(incus network acl get "$name" "$TAG" 2>/dev/null)" = "$name" ] || return 1; fi
+  return 0
+}
+# Unsets a key only when it is set (a host copy of the base does not carry user.fanout-base.source).
+unset_if_set() { [ -z "$(inc config get "$1" "$2" 2>/dev/null)" ] || run inc config unset "$1" "$2"; }
 
 # The addresses any NIC on the network holds, in every project, the dnsmasq reservations, and both registries.
 used_addresses() {
@@ -139,6 +164,17 @@ warn_behind() {
   return 0
 }
 
+# A clone of a host-copied base keeps the base's hostname: the copied record has no Incus templates to rename it on first
+# start. Set it to the clone's name (and the 127.0.1.1 line), when it differs.
+clone_hostname() { # clone_hostname <name>
+  local name=$1 now
+  now=$(cx "$name" hostname)
+  [ "$now" = "$name" ] && return 0
+  # shellcheck disable=SC2016 # expanded in the clone
+  cx "$name" sh -c 'echo "$1" > /etc/hostname; hostname "$1"; sed -i -E "s/(^127\.0\.1\.1[[:space:]].*)\b$2\b/\1$1/" /etc/hosts' set "$name" "$now"
+  say "$name: hostname $name (was $now)"
+}
+
 cmd_create() {
   local name=$1 snap snap_json address volume acl dev t0=$SECONDS t old proxies
   check_name "$name"
@@ -154,6 +190,10 @@ cmd_create() {
       say "--replace: destroying $name${old:+ (from $old)} first${ADDRESS:+, keeping its address $ADDRESS}"
       cmd_destroy "$name"
     fi
+  fi
+  if [ "$REPLACE" = 0 ] && partial_create_leftovers "$name"; then
+    say "$name: cleaning up the leftovers of a failed create (registry entry, and its container, inner volume or ACL)"
+    cmd_destroy "$name"
   fi
   guard_or_refuse
   with_lock
@@ -185,14 +225,16 @@ d = json.load(sys.stdin)
 print(json.dumps({"description": "Omega fan-out clone " + sys.argv[1] + " (copy of " + sys.argv[2] + ")",
                   "egress": d.get("egress") or [], "ingress": d.get("ingress") or [],
                   "config": {"user.fanout-clone": sys.argv[1]}}, indent=2))' "$name" "$BASE")" incus network acl create "$name"
+  # The clone keys go on with the copy, so a create that fails later still leaves a container marked as this script's.
   run inc copy "$BASE/$snap" "$name" --target-project "$PROJECT" \
+    -c "$TAG.base=$BASE" -c "$TAG.snapshot=$snap" -c "$TAG.address=$address" \
     --device "eth0,ipv4.address=$address" --device "inner-pool,source=inner-$name"
   [ "$DRY_RUN" = 1 ] || mstate registry-add "$name" "$address" "$BASE" "$snap" "$(now_utc)"
   run inc config device set "$name" eth0 security.acls="${acl/$BASE/$name}"
   proxies=$(python3 -c 'import json,sys; [print(k) for k,v in json.load(sys.stdin)["devices"].items() if v.get("type")=="proxy"]' <<<"$snap_json")
   for dev in $proxies; do run inc config device remove "$name" "$dev"; done
-  run inc config unset "$name" user.fanout-base
-  run inc config unset "$name" user.fanout-base.source
+  unset_if_set "$name" user.fanout-base
+  unset_if_set "$name" user.fanout-base.source
   run inc config set "$name" "$TAG.base=$BASE" "$TAG.snapshot=$snap" "$TAG.address=$address" boot.autostart=false
   run inc config set "$name" --property description="Omega fan-out clone of $BASE/$snap"
   # The base carries the fence (marker and drop-ins); the marker gets the clone's name.
@@ -211,6 +253,7 @@ print(json.dumps({"description": "Omega fan-out clone " + sys.argv[1] + " (copy 
   [ "$DRY_RUN" = 1 ] && return 0
   wait_fleet "$name"
   local boot=$((SECONDS - t))
+  clone_hostname "$name"
   for dev in "${FENCE_UNITS[@]}"; do
     cx "$name" systemctl is-active --quiet "$dev" && die "$dev is active in $name"
   done
@@ -270,9 +313,10 @@ o=$(a "id -un; hostname") && ok shell "$(echo $o | tr "\n" " ")" || bad shell "$
 o=$(a "rustc --version && cargo --version") && ok rust "$(echo $o | tr "\n" " ")" || bad rust "$o"
 head=$(a "git rev-parse HEAD") ; br=$(a "git rev-parse --abbrev-ref HEAD"); url=$(a "git remote get-url origin")
 remote=$(a "git ls-remote origin refs/heads/main" | cut -f1)
-if [ -n "$remote" ] && a "git fetch -q origin main" >/dev/null && [ "$head" = "$(a "git rev-parse origin/main")" ]; then
-  ok checkout "$br ${head%"${head#????????????}"} = origin/main, remote $url reachable (ls-remote main ${remote%"${remote#????????????}"})"
-else bad checkout "$br $head, origin/main $(a "git rev-parse origin/main"), remote $url: ${remote:-unreachable}"; fi
+if [ -n "$remote" ] && a "git fetch -q origin main" >/dev/null && a "git merge-base --is-ancestor HEAD origin/main" >/dev/null; then
+  behind=$(a "git rev-list --count HEAD..origin/main")
+  ok checkout "$br ${head%"${head#????????????}"} on origin/main ($behind behind; refresh brings it to the head), remote $url reachable (main ${remote%"${remote#????????????}"})"
+else bad checkout "$br $head is not on origin/main $(a "git rev-parse origin/main"), remote $url: ${remote:-unreachable}"; fi
 if o=$(incus launch images:alpine/3.22 fanout-nest-probe -s inner --no-profiles -q 2>&1) && incus exec fanout-nest-probe -- sh -c "id -u; touch /probe" >/dev/null 2>&1; then
   ok nested-incus "launched and ran alpine/3.22 on pool inner ($(incus version | tail -1 | tr -d " "))"
 else bad nested-incus "$o"; fi

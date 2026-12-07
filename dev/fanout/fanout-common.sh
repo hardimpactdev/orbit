@@ -204,6 +204,7 @@ wait_fleet() {
     out=$(gateway_health "$ct" 2>&1) && break
     if [ "$fixed" = 0 ] && ((SECONDS - started > 30)); then
       gateway_env_ensure "$ct" || true
+      nats_auth_ensure "$ct" || true
       gateway_db_ready "$ct" || true
       gateway_unit_fix "$ct" || true
       fixed=1
@@ -266,7 +267,7 @@ runtime_install() { # runtime_install <ct> [force]
     say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
     return 0
   fi
-  [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime with omega-clone.sh runtime-relay"
+  [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime: dev/fanout/omega-host-copy.sh --runtime <host>:<clone> $FANOUT_HOST:$ct (from the Mac)"
   say "$ct: building the runtime (${reason:-forced})"
   [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" cargo build --release -p orbit-gateway -p orbit-agent; printf '\n'; return 0; }
   # shellcheck source=dev/fanout/fanout-slots.sh
@@ -278,6 +279,7 @@ runtime_install() { # runtime_install <ct> [force]
   mig_slot_release
   gateway_env_ensure "$ct"
   cx "$ct" "$RUNTIME_REFRESH" || die "omega-runtime-refresh failed in $ct"
+  nats_auth_ensure "$ct"
   gateway_db_ready "$ct"
   RUNTIME_CHANGED=1
 }
@@ -290,6 +292,28 @@ GATEWAY_ENV_SH='set -e; f=/etc/orbit/gateway.env
 grep -q "^APP_KEY=" "$f" && exit 0
 umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"; echo "APP_KEY added to $f"'
 gateway_env_ensure() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+
+# NATS authentication (main d541cb9, "Move to NATS authentication and sealed orders" in dev/standing-gateway.md), applied in
+# the inner gateway guest when the runtime has `orbit-gateway nats-config`: ORBIT_NATS_SEED (base64: and 32 random bytes,
+# never printed) in gateway.env, the rendered authorization (public keys only) in /etc/nats/nats-auth.conf included by
+# nats.conf, the old JetStream store (account $G) moved aside, NATS and the Gateway restarted. Idempotent: the seed is made
+# once, the authorization re-rendered on every call, the store moved only when the include is added.
+# shellcheck disable=SC2016 # expanded in the inner guest
+NATS_AUTH_SH='set -e; env=/etc/orbit/gateway.env; bin=/opt/orbit-runtime/current/bin/orbit-gateway; conf=/etc/nats/nats.conf
+grep -q nats-config "$bin" || exit 0
+if ! grep -q "^ORBIT_NATS_SEED=" "$env"; then
+  (umask 077; printf "ORBIT_NATS_SEED=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$env"); echo "ORBIT_NATS_SEED added to $env"
+fi
+(set -a; . "$env"; set +a; umask 077; "$bin" nats-config > /etc/nats/nats-auth.conf.next)
+chown nats:nats /etc/nats/nats-auth.conf.next; mv -f /etc/nats/nats-auth.conf.next /etc/nats/nats-auth.conf
+if ! grep -q "^include nats-auth.conf" "$conf"; then
+  printf "include nats-auth.conf\n" >> "$conf"
+  systemctl stop orbit-gateway nats-server
+  aside=/var/lib/nats-pre-auth-$(date -u +%Y%m%dT%H%M%SZ); mv /var/lib/nats "$aside"; install -d -m 0700 -o nats -g nats /var/lib/nats
+  echo "NATS authentication on; old store moved to $aside"
+fi
+systemctl restart nats-server; systemctl reset-failed orbit-gateway 2>/dev/null || true; systemctl restart orbit-gateway'
+nats_auth_ensure() { ig "$1" "$INNER_GATEWAY" bash -c "$NATS_AUTH_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
 # The one-time step of dev/dev-instance.md for the laravel-rust Gateway: a gateway.db the rusqlite Gateway made has no
 # `migrations` table (or an empty one, left by a failed first start), and the baseline migration fails on it. Stop orbit-gateway, move gateway.db, -wal and -shm aside

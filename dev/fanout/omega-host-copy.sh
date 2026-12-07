@@ -104,7 +104,7 @@ if [ -n "$RUNTIME_FROM" ]; then
   on "$dst_host" "set -e; incus exec --project $PROJECT $dst_ct -- runuser -u agent -- mkdir -p /srv/workspace/target/release </dev/null
     incus exec --project $PROJECT $dst_ct -- runuser -u agent -- tar -C /srv/workspace/target/release -xf - < /tmp/fanout-runtime-$dst_ct.tar
     rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
-  on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120'"
+  on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; nats_auth_ensure $dst_ct; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120'"
   say "$dst_host:$dst_ct runs the runtime of ${commit:0:12}"
   exit 0
 fi
