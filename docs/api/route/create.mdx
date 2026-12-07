@@ -29,6 +29,12 @@ description: "Create a Route and publish it through the node's web proxy."
 
 <div className="flow-at" data-chart="route/create"></div>
 
+### route.caddy_converge
+
+Every mutating Route Operation (`route.create`, `route.destroy`, `route.target_set`) runs web proxy converge (`route.caddy_converge`) on the serving node so the live web proxy always matches full Gateway state.
+
+<div className="flow-at" data-chart="route/caddy-converge"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

@@ -1,59 +1,68 @@
 sequenceDiagram
   %% kind: route.destroy
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Serving node<br/>web proxy
-  Caller->>Gateway: DELETE /api/v1/routes/{route}<br/>force
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=server pill=host tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant H as Serving node<br/>web proxy
+  C->>G: route:destroy<br/>DELETE /api/v1/routes/{route}
   %%> Request:
-  %%> - checks bearer authentication, confirms the Route exists (`404 not_found`), validates optional `force` (`422`), checks the serving node is not held (`409 route.publication_held`), and checks no active Instance requires it as its primary Route (`409 route.target_conflict`)
-  %%> - refuses when the serving node is offline and `force` is `false` (`409 route.executor_unavailable`)
-  Note over Gateway: Record Operation<br/>route.destroy · status: running
-  %%> What it does:
-  %%> - records a `route.destroy` Operation as `running` in SQLite
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  alt serving node is online
-    Gateway->>NATS: Request web proxy converge<br/>route.caddy_converge
+  %%> - `DELETE /api/v1/routes/{route}` with optional `force` boolean (default `false`)
+  %%> - MCP: `tools/call` with `route-destroy`
+  Note over G: Validate and check guards<br/>auth · primary Route · hold · node
+  %%> Guards:
+  %%> - checks bearer authentication (`401 unauthorized`), body validation (`422 validation_failed`), and that the Route exists (`404 not_found`)
+  %%> - confirms the Route is not already being removed or held (`409 route.publication_held`) and is not the primary Route of an active Instance (`409 route.target_conflict`)
+  %%> - checks the serving node is online (`409 route.executor_unavailable` when offline and `force` is `false`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    Note over G: Mark removing and start<br/>route.destroy · status: running
     %%> What it does:
-    %%> - sends a web proxy converge (`route.caddy_converge`) action over NATS to withdraw the domain
-    NATS->>Agent: Deliver web proxy converge
-    %%> What it does:
-    %%> - delivers the action to `orbit-agent` on the serving node
-    Agent->>Node: Withdraw domain and reload proxy
-    %%> What it does:
-    %%> - updates the web proxy configuration without the Route and reloads the web proxy
-    Node-->>Agent: Proxy reloaded
-    alt web proxy converge succeeds
-      Agent-->>NATS: ActionResult reply<br/>status: ok
-      NATS-->>Gateway: Deliver ActionResult
-      Note over Gateway: Delete Route and finish<br/>status: succeeded
-      %%> Result:
-      %%> - deletes the Route record from SQLite and marks `route.destroy` as `succeeded`
-    else converge fails or times out
-      Agent--xNATS: ActionResult error or timeout
-      NATS--xGateway: Deliver failure
-      Note over Gateway: Record failure<br/>status: failed
-      %%> Result:
-      %%> - marks `route.destroy` as `failed` with the error message
+    %%> - marks the Route `removing` in SQLite and starts a `route.destroy` Operation as `running`
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
+    alt serving node online
+      G->>B: Request web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
+      %%> What it does:
+      %%> - sends a web proxy converge (`route.caddy_converge`) action omitting `removing` Routes so the domain is withdrawn
+      B->>A: Deliver web proxy converge
+      A->>H: Validate, remove site, reload<br/>withdraw domain
+      %%> What it does:
+      %%> - validates the remaining Route set, removes this Route's site file, and reloads the web proxy
+      alt web proxy converge succeeds
+        H-->>A: Domain withdrawn
+        A-->>B: ActionResult reply<br/>status: ok
+        B-->>G: Deliver ActionResult
+        Note over G: Delete Route and finish<br/>status: succeeded
+        %%> Result:
+        %%> - deletes the Route record from SQLite and marks `route.destroy` as `succeeded`
+      else converge fails or times out
+        H--xA: Converge failed
+        A--xB: ActionResult error or timeout
+        B--xG: Deliver failure
+        Note over G: Restore previous status<br/>status: failed
+        %%> Result:
+        %%> - restores the Route's previous status in SQLite and marks `route.destroy` as `failed` with the error message
+      end
+    else force is true and node offline
+      Note over G: Delete Route without contact<br/>status: succeeded
+      %%> What it does:
+      %%> - skips node contact, deletes the Route record immediately, and marks `route.destroy` as `succeeded`; the node drops the site on its next web proxy converge
     end
-  else serving node offline with force: true
-    Note over Gateway: Delete Route without contact<br/>status: succeeded
-    %%> Result:
-    %%> - deletes the Route record from SQLite and marks `route.destroy` as `succeeded`
-    %%> - the offline node reconciles its proxy configuration on its next converge
-  end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
-    %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    loop until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
   end

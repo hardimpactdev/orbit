@@ -14,6 +14,10 @@ description: "List Routes across the fleet newest first."
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads Route records from SQLite ordered by `id` descending, including each Route's `targets` in position order. Makes no node contact and starts no Operation.
 
+## Flow
+
+<div className="flow-at" data-chart="route/list"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

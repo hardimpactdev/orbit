@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% kind: route.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=state tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: route:list<br/>GET /api/v1/routes
+  %%> Request:
+  %%> - `GET /api/v1/routes`
+  %%> - MCP: `tools/call` with `route-list`
+  Note over G: Authenticate request<br/>bearer token
+  %%> Guards:
+  %%> - checks the bearer token (`401 unauthorized`)
+  alt allowed
+    G->>D: Read Routes newest first<br/>routes · targets
+    %%> What it does:
+    %%> - reads Route records from SQLite ordered by `id` descending, including each Route's `targets` in position order
+    %%> Not included:
+    %%> - no node contact, no Operation, no NATS action
+    D-->>G: Route rows
+    G-->>C: 200 OK<br/>data[] · meta
+    %%> Returns:
+    %%> - HTTP `200 OK` with the Route list and pagination metadata
+  else refused or failed
+    G--xC: Error reply<br/>401 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`: missing or invalid bearer token
+    %%> - `500 internal`: internal database error
+  end
