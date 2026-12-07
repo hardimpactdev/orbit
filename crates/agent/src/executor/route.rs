@@ -6,7 +6,7 @@
 //! are kept and validated with the candidate. A failed validation leaves the live files as they
 //! were.
 //!
-//! A development Instance's Route may carry a wake handler (`site.wake`), as Orbit's Gateway renders it
+//! An Instance's Route (development or production) may carry a wake handler (`site.wake`), as Orbit's Gateway renders it
 //! (`route_publication/caddy/routes.rs`: `container_wake`): while the Instance's asleep marker exists, a visit first
 //! goes to the Gateway's activation endpoint (`forward_auth`), which wakes the Instance and answers once it runs; then
 //! the proxy serves the visit. Every other visit is written to the Instance's access log, which dates its last visit.
@@ -44,7 +44,7 @@ pub struct Site {
     pub domain: String,
     pub public: bool,
     pub upstream: Upstream,
-    /// The wake handler of a development Instance's Route.
+    /// The wake handler of a development or production Instance's Route.
     pub wake: Option<Wake>,
     /// Serve the Gateway-signed certificate of the domain (`"tls": "orbit"`), not one from Caddy's internal authority.
     pub orbit_certificate: bool,
@@ -163,8 +163,10 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
                 return Err("site.router_sources needs \"tls\": \"orbit\"".into());
             }
             let wake = parse_wake(&v["wake"])?;
-            if wake.is_some() && matches!(upstream, Upstream::Release(_)) {
-                return Err("site.wake: a production Route has no wake handler yet".into());
+            if let (Some(w), Upstream::Release(id)) = (&wake, &upstream)
+                && w.instance_id != *id
+            {
+                return Err("site.wake.instance_id must match site.release".into());
             }
             Ok(Site {
                 id: v["id"].as_i64().ok_or("site.id is required")?,
@@ -210,7 +212,6 @@ pub fn render(site: &Site, hibernation: &str, certificates: &str, production: &s
     };
     let proxy = match &site.upstream {
         Upstream::Url(url) => proxy(url),
-        // Slice 6 (ADR 0265) adds the production wake handler around this import.
         Upstream::Release(id) => format!("import {}", upstream_file(production, *id)),
     };
     let mut handlers = match &site.wake {
@@ -513,12 +514,26 @@ mod tests {
             text.contains("\nshop.example {\n    tls force_automate\n    import "),
             "{text}"
         );
+        let woke = json!({"sites": [{"id": 9, "domain": "shop.orbit", "publication": "private", "release": 12,
+            "wake": {"instance_id": 12, "activation_origin": "http://10.0.0.1:8080"}}]});
+        let woke_text = render(
+            &parse(&woke).unwrap()[0],
+            "/var/lib/orbit/caddy/hibernation",
+            CERTS,
+            PROD,
+        );
+        assert!(
+            woke_text.contains("forward_auth @orbit_asleep http://10.0.0.1:8080")
+                && woke_text.contains("uri /api/v1/runtime-activations/app-instance/12")
+                && woke_text.contains("import /var/lib/orbit/production/12/upstream.caddy"),
+            "{woke_text}"
+        );
         for bad in [
             json!({"id": 9, "domain": "a.orbit", "publication": "private", "release": 0}),
             json!({"id": 9, "domain": "a.orbit", "publication": "private", "release": 3, "upstream": "http://x"}),
             json!({"id": 9, "domain": "a.orbit", "publication": "private"}),
             json!({"id": 9, "domain": "a.orbit", "publication": "private", "release": 3,
-                "wake": {"instance_id": 3, "activation_origin": "http://x"}}),
+                "wake": {"instance_id": 4, "activation_origin": "http://x"}}),
         ] {
             assert!(parse(&json!({"sites": [bad]})).is_err(), "{bad}");
         }

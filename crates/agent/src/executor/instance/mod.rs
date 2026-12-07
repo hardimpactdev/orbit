@@ -54,7 +54,8 @@ mod power;
 mod rootfs;
 mod transfer;
 pub use github::github_token;
-pub use power::{activity, power_discard, power_forget, sleep, wake};
+pub use power::{activity, clear_booted_markers, power_discard, power_forget, sleep, wake};
+pub(super) use release::{Live, live as release_live};
 pub use rootfs::container_root;
 pub use transfer::{transfer_export, transfer_import, transfer_restore};
 
@@ -276,9 +277,10 @@ fn settings() -> Value {
 }
 
 /// A release container's settings: Orbit's limits on the default unprivileged ID map, which every release of the
-/// Instance shares with its shared volume, so a clone needs no shift either.
+/// Instance shares with its shared volume, so a clone needs no shift either. Running releases never swap (ADR 0265);
+/// `orbit-power` opens swap limits only while a release is frozen.
 fn release_settings() -> Value {
-    json!({"limits.cpu": "4", "limits.memory": "8GiB", "limits.processes": "4096"})
+    json!({"limits.cpu": "4", "limits.memory": "8GiB", "limits.memory.swap": "false", "limits.processes": "4096"})
 }
 
 /// Makes the container from the Instance image in the flavor's project, with [`settings`] and `config`, and a 40 GiB root

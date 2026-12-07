@@ -16,9 +16,10 @@ use serde_json::{Value, json};
 use super::super::super::Context;
 use super::super::super::processes::{self, container::Container};
 use super::super::super::roles::{Settings, instances, runtime::Flavor};
-use super::super::super::route;
+use super::super::super::{route, schedules};
 use super::super::attach;
 use super::super::phases::Step;
+use super::super::power;
 use super::super::render::{self, Names};
 use super::super::{
     AGENT_UID, APP_GID, WORKSPACE, address, as_agent, bridge_gateway, create_from_image, exec,
@@ -211,7 +212,28 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
             Err(e) => return Err(format!("remove {}: {e}", dir.display())),
         }
     }
+    power::forget_production(s, id, &removed);
     Ok(json!({"removed": removed, "volume": volume}))
+}
+
+/// Reads production Instance `id`'s live release container from its `live` symlink without taking `.release/lock`.
+/// Callers in `power.rs` hold `power.lock(id)` so they serialize with `route_switch` without deadlocking.
+pub fn live_container_unlocked(s: &Settings, id: u64) -> Result<Option<(String, String)>, String> {
+    let link = Paths::new(s, id).root.join("live");
+    match fs::read_link(&link) {
+        Ok(target) => {
+            let target = target.to_string_lossy().into_owned();
+            let prefix = format!("instance-{id}-");
+            if !target.starts_with(&prefix) {
+                return Err(
+                    "deployment.selection_invalid: the live link names another Instance".into(),
+                );
+            }
+            Ok(Some((project(s), target)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read the live link: {e}")),
+    }
 }
 
 fn mirror(s: &Settings, id: u64) -> String {
@@ -358,7 +380,7 @@ impl<'a> Node<'a> {
         prep_name(self.id)
     }
 
-    fn name(&self, sha: &str) -> String {
+    pub fn name(&self, sha: &str) -> String {
         release_name(self.id, sha)
     }
 
@@ -526,6 +548,14 @@ impl<'a> Node<'a> {
                 running: spec["start"].as_bool() == Some(true),
             });
         }
+        for (timer_unit, enabled) in
+            schedules::install_release_definitions(self.ctx, &self.project, name, &p.schedules)?
+        {
+            units.push(Unit {
+                name: timer_unit,
+                running: enabled,
+            });
+        }
         Ok(units)
     }
 
@@ -642,7 +672,7 @@ fi"#;
         ))
     }
 
-    /// Each Route's answer through the node's Caddy, as a visitor gets it.
+    /// Each Route's answer through the node's Caddy, as a visitor gets it (marked as a probe so it never resets idle).
     fn public(&self, r: &super::RouteSpec) -> String {
         let p = self.plan.map(|p| p.health_path.as_str()).unwrap_or("/");
         let s = self.s();
@@ -650,7 +680,7 @@ fi"#;
         let resolve = format!("{}:{port}:127.0.0.1", r.domain);
         let url = format!("https://{}:{port}{p}", r.domain);
         let root = format!("{}/caddy/pki/authorities/local/root.crt", s.lib());
-        let mut args = vec!["--resolve", resolve.as_str()];
+        let mut args = vec!["--resolve", resolve.as_str(), "-H", "X-Orbit-Probe: 1"];
         if r.publication == "private" {
             args.extend(["--cacert", root.as_str()]);
         }
@@ -771,7 +801,7 @@ impl Releases for Node<'_> {
             )?;
         }
         self.config_set(&prep, &[(&format!("{KEY}operation"), op)])?;
-        start_container(&self.project, &prep, None)
+        power::wake_preparation(self.s(), &self.project, &prep)
     }
 
     fn prepare_checkout(&mut self) -> Result<Vec<Unit>, String> {
@@ -923,11 +953,13 @@ impl Releases for Node<'_> {
     }
 
     fn park_preparation(&mut self) -> Result<(), String> {
-        // Orbit freezes preparation into swap (or stops it without swap); slice 6 adds the freeze with the production
-        // power family (ADR 0265). Until then it stops, Orbit's swapless path.
+        // ADR 0265: freeze preparation into swap when swap is configured (stopping on swap full), or stop without swap.
         let prep = self.prep();
         if self.status(&prep)?.is_some_and(|s| s != "Stopped") {
-            incus::ensure(&self.project, &prep, 180, json!({"state": "stopped"}))?;
+            let op = self.plan.map_or("park-preparation", |p| p.operation.as_str());
+            power::sleep_preparation(self.s(), &self.project, &prep, op)?;
+        } else {
+            let _ = power::discard_preparation(self.s(), &self.project, &prep);
         }
         Ok(())
     }
@@ -959,8 +991,13 @@ impl Releases for Node<'_> {
             None => Err(format!(
                 "deployment.selection_invalid: release {name} is gone"
             )),
-            Some("Running") => Ok(()),
-            Some(_) => self.start(&name),
+            Some("Running") | Some("Frozen") => {
+                power::wake_release_lifecycle(self.s(), self.id, &self.project, &name)
+            }
+            Some(_) => {
+                let _ = power::discard_release_state(self.s(), self.id, &self.project, &name);
+                self.start(&name)
+            }
         }
     }
 
@@ -1088,6 +1125,11 @@ impl Releases for Node<'_> {
     fn route_switch(&mut self, upstream: &str, live: Option<&str>) -> Result<(), String> {
         let ctx = self.ctx;
         let s = &ctx.roles;
+        // Lock ordering (ADR 0265): .release/lock -> power.lock -> route::LOCK -> .routing.lock.
+        let power_lock = power::lock_instance(s, self.id)?;
+        let _power = power_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // The node-wide routing lock: one Caddy publication at a time, in this agent and across releases.
         let _publication = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _routing = lock(&Path::new(&route::production(s)).join(".routing.lock"))?;
@@ -1124,6 +1166,10 @@ impl Releases for Node<'_> {
                 Ok(()) => e,
                 Err(r) => format!("{e}; putting the previous upstream back failed too: {r}"),
             });
+        }
+        // A newly switched live release is awake; clear any asleep marker left by its predecessor.
+        if live.is_some() {
+            power::remove_marker(s, self.id)?;
         }
         Ok(())
     }
@@ -1304,6 +1350,10 @@ for u in "$@"; do case "$u" in *.timer) ;; *) systemctl disable --now -- "$u" >/
     fn retire(&mut self, sha: &str) -> Result<(), String> {
         let name = self.name(sha);
         self.set_autostart(sha, false)?;
+        if self.status(&name)?.as_deref() == Some("Frozen") {
+            // Thaw first; Incus cannot shut down a frozen container cleanly (ADR 0265).
+            power::wake_release_lifecycle(self.s(), self.id, &self.project, &name)?;
+        }
         if self.status(&name)?.as_deref() != Some("Stopped") {
             // The handover already drained it; a guest that ignores the shutdown must not hold the release open.
             if cli(self.s(), 180, &["stop", &name, "--timeout", "120"]).is_err() {
@@ -1313,6 +1363,7 @@ for u in "$@"; do case "$u" in *.timer) ;; *) systemctl disable --now -- "$u" >/
         if self.status(&name)?.as_deref() != Some("Stopped") {
             return Err("release.container_not_stopped".into());
         }
+        let _ = power::discard_release_state(self.s(), self.id, &self.project, &name);
         Ok(())
     }
 
@@ -1327,6 +1378,7 @@ for u in "$@"; do case "$u" in *.timer) ;; *) systemctl disable --now -- "$u" >/
             // The client: `orbit-incus` keeps an instance that attaches a custom volume.
             cli(self.s(), 300, &["delete", &name, "--force"])?;
         }
+        let _ = power::discard_release_state(self.s(), self.id, &self.project, &name);
         match fs::remove_file(self.record_path(sha)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

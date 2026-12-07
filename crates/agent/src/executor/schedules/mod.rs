@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use super::Context;
 use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
-use super::roles::instances;
+use super::roles::{instances, runtime::Flavor};
 use guest::{Container, Guest};
 use spec::{Desired, ExecutionContext, Intent};
 
@@ -588,6 +588,8 @@ pub struct Definition {
 #[serde(deny_unknown_fields)]
 struct CreateParams {
     instance_id: u64,
+    #[serde(default)]
+    flavor: Option<String>,
     schedule_id: String,
     working_directory: String,
     calendar: String,
@@ -600,6 +602,8 @@ struct CreateParams {
 #[serde(deny_unknown_fields)]
 struct TargetParams {
     instance_id: u64,
+    #[serde(default)]
+    flavor: Option<String>,
     schedule_id: String,
 }
 
@@ -607,6 +611,8 @@ struct TargetParams {
 #[serde(deny_unknown_fields)]
 struct DestroyParams {
     instance_id: u64,
+    #[serde(default)]
+    flavor: Option<String>,
     schedule_id: String,
     /// Remove the Schedule while a run is active (the Instance goes too).
     #[serde(default)]
@@ -617,6 +623,8 @@ struct DestroyParams {
 #[serde(deny_unknown_fields)]
 struct LogsParams {
     instance_id: u64,
+    #[serde(default)]
+    flavor: Option<String>,
     schedule_id: String,
     lines: u32,
 }
@@ -625,6 +633,8 @@ struct LogsParams {
 #[serde(deny_unknown_fields)]
 struct DefinitionsParams {
     instance_id: u64,
+    #[serde(default)]
+    flavor: Option<String>,
     schedules: Vec<Definition>,
 }
 
@@ -652,23 +662,85 @@ fn intent(path: &str, d: &Definition) -> Result<Intent, ScheduleError> {
     })
 }
 
-/// The Instance's container, which must exist.
-fn container(ctx: &Context, instance_id: u64) -> Result<Target<Container>, String> {
-    let project = instance::project(&ctx.roles);
-    let name = instance::container_name(instance_id);
-    if !incus::exists(&project, &name)? {
-        return Err(ScheduleError::TargetUnavailable {}.to_string());
+/// Resolves an Instance's target container (`instance-<id>` for development, or the live release container for
+/// production under its release lock) and the container's runtime `PATH`.
+fn target(
+    ctx: &Context,
+    instance_id: u64,
+    flavor: Option<&str>,
+) -> Result<(Target<Container>, Option<instance::Live>, String), String> {
+    match flavor {
+        None | Some("development") => {
+            let project = instance::project(&ctx.roles);
+            let name = instance::container_name(instance_id);
+            if !incus::exists(&project, &name)? {
+                return Err(ScheduleError::TargetUnavailable {}.to_string());
+            }
+            Ok((
+                Target {
+                    guest: Container { project, name },
+                    prefix: ctx.roles.prefix.clone(),
+                    uid: 0,
+                    gid: 0,
+                },
+                None,
+                instances::path(&ctx.roles, Flavor::Development),
+            ))
+        }
+        Some("production") => {
+            let live = instance::release_live(ctx, instance_id)?
+                .ok_or_else(|| ScheduleError::TargetUnavailable {}.to_string())?;
+            if !incus::exists(&live.project, &live.name)? {
+                return Err(ScheduleError::TargetUnavailable {}.to_string());
+            }
+            let t = Target {
+                guest: Container {
+                    project: live.project.clone(),
+                    name: live.name.clone(),
+                },
+                prefix: ctx.roles.prefix.clone(),
+                uid: 0,
+                gid: 0,
+            };
+            Ok((t, Some(live), instances::path(&ctx.roles, Flavor::Production)))
+        }
+        Some(_) => Err(invalid("params.flavor must be development or production").to_string()),
     }
-    Ok(Target {
-        guest: Container { project, name },
+}
+
+/// Installs a production release's Schedule definitions disabled inside `project`/`name` (preparation or candidate);
+/// returns `(timer_unit, should_enable_at_handover)` for each installed Schedule.
+pub fn install_release_definitions(
+    ctx: &Context,
+    project: &str,
+    name: &str,
+    definitions: &[Definition],
+) -> Result<Vec<(String, bool)>, String> {
+    let mut t = Target {
+        guest: Container {
+            project: project.to_owned(),
+            name: name.to_owned(),
+        },
         prefix: ctx.roles.prefix.clone(),
         uid: 0,
         gid: 0,
-    })
-}
-
-fn container_path(ctx: &Context) -> String {
-    instances::path(&ctx.roles, instance::FLAVOR)
+    };
+    let disabled: Vec<Definition> = definitions
+        .iter()
+        .map(|d| Definition {
+            desired: Desired::Disabled,
+            ..d.clone()
+        })
+        .collect();
+    let path = instances::path(&ctx.roles, Flavor::Production);
+    install_definitions(&mut t, &path, &disabled).map_err(|e| e.to_string())?;
+    definitions
+        .iter()
+        .map(|d| {
+            let paths = t.paths(&d.schedule_id).map_err(|e| e.to_string())?;
+            Ok((paths.timer_unit, d.desired == Desired::Enabled))
+        })
+        .collect()
 }
 
 /// The timer's state after a change.
@@ -698,13 +770,13 @@ pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
         timeout_seconds: p.timeout_seconds,
         desired: p.desired,
     };
-    let mut t = container(ctx, p.instance_id)?;
-    create(&mut t, &container_path(ctx), &d).map_err(|e| e.to_string())
+    let (mut t, _live, path) = target(ctx, p.instance_id, p.flavor.as_deref())?;
+    create(&mut t, &path, &d).map_err(|e| e.to_string())
 }
 
 fn set_enabled_action(ctx: &Context, params: &Value, enabled: bool) -> Result<Value, String> {
     let p: TargetParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
+    let (mut t, _live, _) = target(ctx, p.instance_id, p.flavor.as_deref())?;
     let run = |t: &mut Target<Container>| -> Result<Value, ScheduleError> {
         t.set_enabled(&p.schedule_id, enabled)?;
         let paths = t.paths(&p.schedule_id)?;
@@ -726,7 +798,7 @@ pub fn disable_action(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// Params [`TargetParams`]. Starts one run now. Answers `{service}`.
 pub fn run_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: TargetParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
+    let (mut t, _live, _) = target(ctx, p.instance_id, p.flavor.as_deref())?;
     t.run(&p.schedule_id, APP_USER)
         .and_then(|()| t.paths(&p.schedule_id))
         .map(|paths| json!({"service": paths.service_unit}))
@@ -736,7 +808,7 @@ pub fn run_action(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// Params [`DestroyParams`]. Answers `{removed}`: whether the Schedule had files.
 pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: DestroyParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
+    let (mut t, _live, _) = target(ctx, p.instance_id, p.flavor.as_deref())?;
     t.remove(&p.schedule_id, APP_USER, p.cascade)
         .map(|removed| json!({"removed": removed}))
         .map_err(|e| e.to_string())
@@ -746,7 +818,7 @@ pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// most [`MAX_LOG_BYTES`]; `truncated` when a limit left out older entries.
 pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: LogsParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
+    let (mut t, _live, _) = target(ctx, p.instance_id, p.flavor.as_deref())?;
     t.logs(&p.schedule_id, p.lines)
         .map(|l| json!({"unit": l.unit, "output": l.output, "truncated": l.truncated}))
         .map_err(|e| e.to_string())
@@ -789,6 +861,6 @@ fn install_definitions<G: Guest>(
 /// list, then installs each one in order. Answers `{installed, removed}` (ids).
 pub fn install_instance_definitions_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: DefinitionsParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
-    install_definitions(&mut t, &container_path(ctx), &p.schedules).map_err(|e| e.to_string())
+    let (mut t, _live, path) = target(ctx, p.instance_id, p.flavor.as_deref())?;
+    install_definitions(&mut t, &path, &p.schedules).map_err(|e| e.to_string())
 }

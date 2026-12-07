@@ -103,6 +103,29 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             plan,
         )));
     }
+    if let [_, mode, prefix] = args.as_slice()
+        && mode == "--clear-booted-markers"
+    {
+        let prefix = prefix.to_string_lossy().into_owned();
+        if !is_name_prefix(&prefix) {
+            return Ok(std::process::ExitCode::FAILURE);
+        }
+        let settings = executor::roles::Settings {
+            http_port: 80,
+            https_port: 443,
+            websocket_port: 8790,
+            postgres_port: 5432,
+            mailpit_smtp_port: 1025,
+            mailpit_ui_port: 8025,
+            state: format!("/var/lib/{prefix}/agent"),
+            instance_proxy: None,
+            agent: executor::roles::AgentBinary::current()
+                .context("read the running agent binary")?,
+            prefix,
+        };
+        executor::instance::clear_booted_markers(&settings);
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     tokio::runtime::Runtime::new()?.block_on(serve())?;
     Ok(std::process::ExitCode::SUCCESS)
 }
@@ -193,6 +216,7 @@ async fn serve() -> anyhow::Result<()> {
         dns,
     };
     executor::firewall::restore(&ctx);
+    executor::instance::clear_booted_markers(&ctx.roles);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
     let journal_dir = std::env::var("ORBIT_AGENT_JOURNAL")
         .unwrap_or_else(|_| format!("{}/journal", ctx.roles.state));

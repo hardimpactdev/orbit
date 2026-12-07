@@ -30,7 +30,7 @@ use super::super::Context;
 use super::phases::Step;
 use super::render::Web;
 use super::{in_workspace, parse, valid_branch};
-pub use node::{Lock, capacity_read};
+pub use node::{Lock, capacity_read, live_container_unlocked};
 use node::{Node, Paths};
 
 /// Params of a production `instance.deploy` or `instance.rollback`. The `.env` content is a secret: it never reaches a
@@ -70,6 +70,9 @@ pub struct ReleaseParams {
     /// Each Process as `process.create` takes it; `start` names whether the release runs it.
     #[serde(default)]
     pub processes: Vec<Value>,
+    /// Each Schedule as `schedule.install_instance_definitions` takes it; enabled timers start at handover.
+    #[serde(default)]
+    pub schedules: Vec<super::super::schedules::Definition>,
     /// What the Instance's attachments need each release container to reach, as `instance.connection_environment`
     /// takes it.
     pub access: super::attach::Access,
@@ -217,12 +220,18 @@ pub(super) fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
     }))
 }
 
-/// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact}`.
+/// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact, power}`.
 pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: InstanceParams = parse(params)?;
     let mut node = Node::new(ctx, p.instance_id, None)?;
     let _lock = node.lock()?;
-    flow::readback(&mut node)
+    let mut out = flow::readback(&mut node)?;
+    let power = match out["live"].as_str() {
+        Some(sha) => super::power::release_power_state(&ctx.roles, p.instance_id, &node.name(sha)),
+        None => "awake",
+    };
+    out["power"] = json!(power);
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]

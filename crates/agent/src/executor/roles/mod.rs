@@ -296,6 +296,7 @@ pub fn packages(role: &str, s: &Settings) -> std::collections::BTreeSet<String> 
 /// shared part stays while one of them uses it. `purge` also deletes kept data.
 pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) -> Vec<Step> {
     let mut steps = match role {
+        "app-prod" => app_prod::uninstall(s),
         "database" => database::uninstall(s, purge),
         "websocket" => websocket::uninstall(s),
         _ => Vec::new(),
