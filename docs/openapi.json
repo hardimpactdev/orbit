@@ -3819,7 +3819,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.create` Operation that reserves the domain, runs a web proxy converge (`route.caddy_converge`) on the serving node, and for an Instance Route records `instances.domain` and `APP_URL` and writes `APP_URL` to the Instance's `.env` (rolling back on `route.app_url_failed`).",
+        "description": "Starts a `route.create` Operation that reserves the domain (or restarts an identical `failed` Route), runs a web proxy converge (`route.caddy_converge`) on the serving node, and for an Instance Route records `instances.domain` and `APP_URL` and writes `APP_URL` to the Instance's `.env` (rolling back on `route.app_url_failed`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -3894,7 +3894,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route serves it, `route.domain_conflict` when another Route serves the domain or it is a reserved platform hostname, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4050,7 +4050,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.destroy` Operation that runs a web proxy converge (`route.caddy_converge`) to withdraw the Route and deletes the record. Refuses the Route of an `active` Instance (`409 route.target_conflict`), also with `force`; destroying the Instance withdraws its Routes. An empty body means the defaults.",
+        "description": "Starts a `route.destroy` Operation that runs a web proxy converge (`route.caddy_converge`) to withdraw the Route and deletes the record. Refuses an `active` Route of an `active` Instance (`409 route.target_conflict`), also with `force`; destroying the Instance withdraws its Routes, while a `pending` or `failed` Route of an active Instance can be destroyed. An empty body means the defaults.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"

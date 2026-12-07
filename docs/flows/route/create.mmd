@@ -23,7 +23,7 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise); valid domain (at least two labels, no wildcards), suffix, and target shape with no unknown or unsupported fields (`422 validation.failed`, `422 route.upstream_invalid`)
   %%> - domain is not a reserved platform hostname (`409 route.domain_conflict`); target Instance or serving node exists (`404 not_found`); Instance is `active` (`409 route.target_inactive`) and serves web pages (`409 route.target_conflict`)
-  %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), domain is free (`409 route.domain_conflict`), and an app Route's Instance has no other Route (`409 route.target_conflict`); database errors return `500` (`internal`)
+  %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), domain is free or belongs to an identical `failed` Route (`409 route.domain_conflict` on an existing non-failed or different-kind Route; `409 route.retry_conflict` on a `failed` Route with conflicting target, node, or publication), and an app Route's Instance has no other Route (`409 route.target_conflict`); database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500 · 503
     %%> Failure:
@@ -31,7 +31,7 @@ sequenceDiagram
   else admitted
     Note over GW: Record pending Route, start Operation<br/>route.create · status: running
     %%> What it does:
-    %%> - inserts the Route as `pending` in SQLite and starts a `route.create` Operation as `running`
+    %%> - inserts the Route as `pending` (or resets an identical `failed` Route to `pending`) in SQLite and starts a `route.create` Operation as `running`
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
