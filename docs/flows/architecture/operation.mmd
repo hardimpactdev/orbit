@@ -9,52 +9,48 @@ sequenceDiagram
   participant Caller as Caller<br/>HTTP API · MCP
   participant Gateway as Gateway<br/>orbit-gateway
   participant DB as SQLite<br/>fleet state
-  participant NATS as NATS<br/>message bus
+  participant NATS as NATS JetStream<br/>orders · receipts
   participant Agent as Node agent<br/>orbit-agent
   Caller->>Gateway: Request a state change<br/>HTTP /api/v1 · MCP
   %%> Request:
   %%> - panels, scripts, and coding agents call the HTTP API under `/api/v1` or the MCP server
-  %%> - both interfaces share the same handlers and check the bearer token in constant time
+  %%> - Operations start only through the HTTP API, MCP, or the Gateway itself; agents never start Operations
   %%> Before admission:
-  %%> - the Gateway validates inputs and guards before recording anything, returning `401`, `404`, `409`, or `422` on refusal
+  %%> - the Gateway checks bearer auth, validates inputs, and checks guards before recording anything, returning `401`, `404`, `409`, or `422` on refusal
   Gateway->>DB: Record Operation<br/>status: running
   %%> What it does:
   %%> - writes a durable Operation row with a UUID, target node, kind, recorded inputs, and `status: running`
   %%> Why before dispatch:
-  %%> - recording the Operation first guarantees a stable ID even if the connection closes or the Gateway recovers from downtime
+  %%> - recording the Operation first guarantees a stable ID even if the connection closes or the Gateway recovers after downtime
   Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll hint
   %%> Returns:
   %%> - HTTP `202 Accepted` with the Operation record, its UUID, and `poll_after_seconds: 2`
   %%> Async contract:
   %%> - closing the HTTP connection never cancels the Operation; the Gateway finishes the work in the background
-  Gateway->>NATS: Publish ActionRequest<br/>orbit.agent.{node}.action
+  Gateway->>NATS: Publish Order<br/>orbit.agent.{node}.orders
   %%> What it does:
-  %%> - sends a typed JSON `ActionRequest` over NATS request/reply with a 30-second timeout
-  %%> - default subject prefix is `orbit`, addressed to the target node name
-  NATS->>Agent: Deliver ActionRequest<br/>subject subscription
+  %%> - publishes one whole-action `Order` (`id: <operation>.<n>`, `kind`, `params`, `expires_at`) to the `ORBIT_ORDERS` work-queue stream with `Nats-Msg-Id` set to the order ID
+  %%> - retries publishing until the action deadline if NATS is briefly unreachable; waits if the node is down until the agent returns or the order expires
+  NATS->>Agent: Pull Order<br/>durable consumer node-{node}
   %%> What it does:
-  %%> - delivers the `ActionRequest` to `orbit-agent` on the target node, which subscribes to its own action subject
-  Note over Agent: Run whole action<br/>executor worker thread
+  %%> - `orbit-agent` pulls one order per free worker slot from its durable consumer
+  %%> - refuses expired orders and checks its results journal first so a resent order answers without running twice
+  Note over Agent: Run whole action<br/>progress acks · journal result
   %%> What it does:
-  %%> - the agent's `executor` runs the whole self-contained action on a blocking worker thread
-  %%> - the Gateway decides what should happen; the agent owns how to execute it on the node
+  %%> - runs the whole self-contained action on a blocking worker thread while sending JetStream progress acknowledgements every 5 s
+  %%> - writes the result atomically to its root-only results journal (kept 7 days) before publishing the receipt
+  Agent->>NATS: Publish Receipt & ack Order<br/>orbit.agent.{node}.receipts
+  %%> What it does:
+  %%> - publishes a `Receipt` (`order`, `result`) to the `ORBIT_RECEIPTS` work-queue stream
+  %%> - acknowledges the order only after JetStream stores the receipt
+  NATS->>Gateway: Deliver Receipt<br/>consumer gateway-receipts
+  %%> What it does:
+  %%> - the Gateway's receipt router reads receipts from `gateway-receipts`, verifies the node matches the order, and hands the receipt to the waiting Operation job
   alt action succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok · result
-    %%> Returns:
-    %%> - replies on the NATS inbox with a structured `ActionResult` carrying the action output
-    NATS-->>Gateway: Deliver ActionResult
-    %%> What it does:
-    %%> - routes the agent's reply back to the waiting Gateway request
     Gateway->>DB: Save state and finish<br/>status: succeeded
     %%> Result:
     %%> - updates fleet state and marks the Operation `succeeded` with its `result` and `finished_at`
-  else action fails or times out
-    Agent--xNATS: ActionResult error<br/>error message or timeout
-    %%> When:
-    %%> - the agent returns an error result, or the 30-second NATS request/reply timeout expires
-    NATS--xGateway: Deliver failure
-    %%> What it does:
-    %%> - returns the agent error or timeout to the Gateway
+  else action fails or expires
     Gateway->>DB: Record failure<br/>status: failed
     %%> Result:
     %%> - marks the Operation `failed` with its `error` message and `finished_at`

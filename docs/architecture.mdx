@@ -1,55 +1,87 @@
 ---
 title: "Architecture"
-description: "How Orbit's Rust Gateway, node agent, NATS message bus, roles, Operations, and Swamp bootstrap fit together."
+description: "How Orbit's Rust Gateway, node agent, NATS JetStream bus, encrypted storage, roles, and bootstrap fit together."
 ---
 
-One central Rust Gateway owns all fleet state in Orbit. When a caller requests a change through the HTTP API or MCP server, the Gateway records an Operation in SQLite and sends a typed action over NATS to the target node. A Rust agent on that node carries out the whole action and reports the result back.
+One central Rust Gateway owns all fleet state in Orbit. When a caller requests a change through the HTTP API or MCP server, the Gateway records an [Operation](/concepts/operations) in SQLite and publishes a whole-action order over NATS JetStream to the target node. A Rust agent on that node carries out the whole action, journals the result, and publishes a receipt back.
 
 ## Components
 
-Each part of Orbit has one clear responsibility and lives in its own directory in the repository.
+Each part of Orbit has one clear responsibility in the repository.
 
 | Component | Path | Responsibility |
 | --- | --- | --- |
-| Gateway | `crates/gateway` | Control plane running on the `gateway` node. Serves the HTTP API (`/api/v1`) and MCP server, checks bearer authentication, stores fleet state in SQLite, and drives Operations over NATS. |
-| Node agent | `crates/agent` | Single Rust binary running as a systemd unit on every managed Linux node. Its `observer` reports heartbeats and node state; its `executor` carries out whole actions from the Gateway. |
-| Protocol | `crates/proto` | Shared Rust message types and NATS subject builders used by both the Gateway and the agent. |
-| Bootstrap | `swamp/` | Swamp workflow that prepares a new Linux machine over SSH, sets up the `orbit` login user, starts the agent, and locks root SSH login. |
+| Gateway | `crates/gateway` | Control plane running on the `gateway` node on `laravel-rust`. Serves the HTTP API (`/api/v1`) and MCP server, checks bearer authentication, stores fleet state and encrypted secrets in SQLite, and drives Operations over NATS JetStream. |
+| Node agent | `crates/agent` | Single Rust binary running as a systemd unit on every managed Linux node. Its `observer` reports heartbeats and node state; its `executor` carries out whole actions using ported system crates. |
+| Protocol | `crates/proto` | Shared Rust message types (`Order`, `Receipt`, `Heartbeat`, `NodeState`), role list, and NATS subject and stream builders. |
+| Executor crates | `crates/{incus,host,git,docker,firewall,power,redact}` | Focused libraries used by the agent (and shared redaction in the Gateway) to talk directly to Incus, Docker, Linux host primitives, Git, kernel nftables, container sleep/wake, and secret redaction. |
+| Proof workflows | `swamp/` | Swamp workflows used only for automated proofs, not for operating nodes. |
 
-Orbit has no CLI. Panels, scripts, and coding agents talk directly to the Gateway through the HTTP API or MCP server.
+Orbit has no CLI. Panels, scripts, and coding agents talk directly to the Gateway through the HTTP API or MCP server. Operations start only through the HTTP API, MCP, or the Gateway itself; node agents never start Operations.
 
 ## Main flow
 
-Every state change runs asynchronously as an [Operation](/concepts#operations). A caller starts the Operation on the Gateway, the Gateway sends an action over NATS, and the target agent carries it out locally and sends back the result.
+Every state change runs asynchronously as an [Operation](/concepts/operations). A caller starts the Operation on the Gateway, the Gateway publishes a whole-action order on NATS JetStream, and the target agent executes it locally and returns a receipt.
 
 <div className="flow-at" data-chart="architecture/operation"></div>
 
-Two NATS message patterns connect the Gateway and every agent:
+Three NATS message patterns connect the Gateway and every agent:
 
-- **Orders and receipts (JetStream).** Each action is one `Order` on `<prefix>.agent.<node>.orders` (default prefix `orbit`) in the `<PREFIX>_ORDERS` work-queue stream, with the Order's id as its message id and an expiry at the end of the action's wait. The agent's `executor` pulls its orders from the durable consumer `node-<node>`, runs each whole action on a blocking worker thread, sends progress acknowledgements while it runs, stores the result in its results journal, publishes a `Receipt` on `<prefix>.agent.<node>.receipts` (stream `<PREFIX>_RECEIPTS`), and acknowledges the order only after JetStream stored the receipt. A resent order is answered from the journal and never runs twice; an order to a node that is down waits in the stream until its agent returns, unless it expired. The Gateway reads receipts through the durable consumer `gateway-receipts` and hands each to the job that waits for its order.
-- **Heartbeats (publish/subscribe).** Every 5 seconds, each agent's `observer` publishes a `Heartbeat` to `<prefix>.agent.<node>.heartbeat`. The Gateway subscribes to `<prefix>.agent.*.heartbeat`, verifies that the payload node name matches the subject, and records `last_seen` using its own clock.
-- **Node state (publish/subscribe).** Each agent's `observer` publishes the node's state to `<prefix>.agent.<node>.state` after every action, within about 5 seconds of a change to a role's files or the installed packages, and at least every 30 seconds. It says, for each installed role, whether the role was applied with its current steps and which steps drifted, and lists the installed packages. Its digests are keyed per agent run, so they carry no secret. The Gateway keeps the newest state per node, shows the drift in [`node:show`](/api/node/show) and a health word in [`node:list`](/api/node/list), and uses it to skip matching nodes and roles in [`node:converge`](/api/node/converge).
+- **Orders and receipts (JetStream).** Each action is one whole-action `Order` (`id`, `kind`, `params`, `expires_at`) on `<prefix>.agent.<node>.orders` (default prefix `orbit`) in the `<PREFIX>_ORDERS` work-queue stream, with the order ID (`<operation>.<n>`) as `Nats-Msg-Id`. The agent's `executor` pulls orders from its durable consumer `node-<node>`, runs each action on a blocking worker thread, sends progress acknowledgements every 5 seconds while it runs, writes the result atomically to a root-only results journal (kept for 7 days), publishes a `Receipt` on `<prefix>.agent.<node>.receipts` (stream `<PREFIX>_RECEIPTS`), and acknowledges the order only after JetStream stores the receipt. A resent order is answered from the journal and never runs twice; an order for an offline node waits in the stream until the agent returns or the order expires. The Gateway reads receipts through its durable consumer `gateway-receipts`, verifies the receipt came from the target node, and delivers it to the waiting job.
+- **Heartbeats (publish/subscribe).** Every 5 seconds, each agent's `observer` publishes a `Heartbeat` to `<prefix>.agent.<node>.heartbeat` carrying the node name, agent version, runtime folder version, binary SHA-256, and latest self-update swap record. The Gateway subscribes to `<prefix>.agent.*.heartbeat`, verifies that the payload node name matches the subject, and records `last_seen` using its own clock.
+- **Node state (publish/subscribe).** Each agent's `observer` publishes the node's state to `<prefix>.agent.<node>.state` after every action, within about 5 seconds of a change to a role's files or installed packages, and at least every 30 seconds. It reports keyed digests and drift per installed role plus installed packages. The Gateway keeps the newest state per node, shows per-item drift in [`node:show`](/api/node/show) and a health word in [`node:list`](/api/node/list), and skips matching nodes and roles during [`node:converge`](/api/node/converge) and [`fleet:converge`](/api/fleet/converge).
 
 ## Gateway
 
-The Gateway (`orbit-gateway`) runs on the `gateway` node and is the single source of truth for fleet state.
+The Gateway (`orbit-gateway`) runs on the `gateway` node on `laravel-rust` and is the single source of truth for fleet state.
 
-- **HTTP API and MCP.** Serves the versioned HTTP API under `/api/v1`, an unauthenticated `GET /health` endpoint, and an MCP server backed by the same handlers. Every `/api/v1` request requires a bearer token checked in constant time. See [Using the API](/api/overview).
-- **SQLite.** Stores nodes, role assignments, and Operations in an embedded SQLite database.
-- **Durable Operations.** Admits async requests with HTTP `202 Accepted` and a `poll_after_seconds` hint, then updates the Operation to `succeeded` or `failed` when the agent finishes. If the Gateway recovers after downtime, it resumes pending `node.add` waits and marks interrupted in-flight Operations as failed.
+- **HTTP API and MCP.** Serves the versioned HTTP API under `/api/v1`, an unauthenticated `GET /health` endpoint, and an MCP server (being built) backed by the same handlers. Every `/api/v1` request requires a bearer token checked in constant time. See [Using the API](/api/overview).
+- **Data layer and encrypted secrets.** Runs on `laravel-rust`'s database layer (SQLite in WAL mode via `sqlx`), applying pending schema files automatically at startup. Every stored secret—database connection passwords, database user passwords, WebSocket app secrets, Instance `.env` values, and Process and Project process specs—is encrypted at rest with the Gateway's `APP_KEY` using `laravel-rust` `Encrypted<T>` columns. Key rotation uses `APP_PREVIOUS_KEYS`, and the Gateway re-encrypts older rows under the current key at startup. The Gateway refuses to start without a valid `APP_KEY`.
+- **Durable Operations and recovery.** Admits async requests with HTTP `202 Accepted` and a `poll_after_seconds` hint, then updates the Operation to `succeeded` or `failed` when the agent finishes. When the Gateway comes back after downtime, resumable Operations (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.destroy`, and `process.*`) resume automatically and send the same deterministic order IDs (`<operation>.<n>`), so the agent answers completed orders from its journal and waits for in-flight orders without running them twice. Other Operation kinds are marked `failed` so nothing remains stuck in `running`.
 
 ## Node agent
 
-Every managed Linux node runs `orbit-agent` as a systemd service (`orbit-agent.service` by default). One binary contains two modules:
+Every managed Linux node runs `orbit-agent` as a systemd service (`orbit-agent.service` by default) from a versioned runtime folder (`/opt/orbit-runtime/current/bin/orbit-agent`).
 
-- **Observer (`observer/`).** Tracks node liveness and publishes periodic heartbeats to NATS. A node counts as online when its last heartbeat arrived within the last 15 seconds. Heartbeats from unregistered node names are ignored until the node is added with [`node:add`](/api/node/add).
-- **Executor (`executor/`).** Subscribes to the node's action subject and carries out whole, self-contained actions on the machine, such as applying a role, creating an Instance, or disabling its own systemd unit during `node.remove`. The Gateway decides what should happen; the agent owns how to execute it on the node.
+### Trust boundary and security
+
+`orbit-agent` runs as `root` so it can manage systemd units, Incus containers, Docker containers, WireGuard interfaces, private DNS, and kernel nftables rules directly.
+
+<Note>
+  **Being built:** NATS authentication and per-node sealed credentials are under active development. Once built, NATS authentication isolates each agent to its own subjects and consumers, and per-node credential sealing ensures secrets never travel in plaintext inside orders.
+</Note>
+
+Protection rests on NATS authentication (preventing any node from publishing receipts or pulling orders for another node) and sealed per-node credentials rather than splitting the agent into restricted local users.
+
+### Observer and executor
+
+One binary contains two modules:
+
+- **Observer (`observer/`).** Publishes heartbeats every 5 seconds, watches role files and package state, publishes keyed state digests, and supports read-only Tool Manager scans. A node counts as online when its last heartbeat arrived within the last 15 seconds. Heartbeats from unregistered node names are ignored until the node is added with [`node:add`](/api/node/add).
+- **Executor (`executor/`).** Pulls whole-action orders from JetStream, keeps a root-only results journal, and executes actions through focused Rust crates:
+  - `orbit-incus` — talks directly to Incus over its Unix socket for containers, snapshots, pools, projects, profiles, networks, devices, and container exec.
+  - `orbit-host` — manages files, `.env` editing, systemd units, HTTP probes, apt packages, PostgreSQL helpers, and locks on the host or inside an Incus container.
+  - `orbit-git` — handles repository mirrors, fetches, bundles, and checkouts with in-memory credentials.
+  - `orbit-docker` — talks directly to the Docker Engine API over its Unix socket for managed database containers, images, and volumes.
+  - `orbit-firewall` — manages the node's nftables table directly over netlink.
+  - `orbit-power` — freezes and wakes development Instance containers using swap-backed memory snapshots.
+  - `orbit-redact` — redacts secrets from logs and error outputs (shared with the Gateway).
+
+### Self-updating core Tool
+
+`orbit-agent` is managed as a core [Tool](/concepts/tools) (manager `agent`) and cannot be removed. When updated to a pinned release:
+
+1. Downloads the release tarball and verifies its SHA-256 digest before unpacking.
+2. Builds the next complete runtime version folder (`/opt/orbit-runtime/<version>`), hard-linking shared runtime parts such as PHP and Composer alongside the new agent binary.
+3. Journals the result and sends its receipt, then runs the swap from a transient systemd unit (`orbit-agent-install.service`).
+4. Flips `current`, cycles the agent service, and requires a heartbeat within 30 seconds plus 5 seconds of staying active; it also cycles the agent inside running Instance containers that mount the runtime folder read-only.
+5. Automatically flips `current` back to the previous version if any health check fails.
 
 ### Node firewall
 
-The agent keeps the node's operator firewall rules in one nftables table that it owns whole: `inet orbit_firewall`, or `inet orbit_omega_firewall` when `ORBIT_NAME_PREFIX` is `orbit-omega`. It talks to the kernel over netlink and runs no `nft` or `ufw` program. It never reads or changes another table.
+The agent keeps the node's operator firewall rules in one nftables table that it owns whole (`inet orbit_firewall`, or `inet <prefix>_firewall` when using a custom `ORBIT_NAME_PREFIX`). It talks to the kernel over netlink and runs no `nft` or `ufw` program. It never reads or changes another table.
 
-A rule allows or denies one port or port range (`8000:8100`) for `tcp`, `udp` or `any` (both), from `any` source or one address or CIDR. Its identity is the port, protocol and source. The table checks narrower sources first (one address, then a CIDR, then any), allow or deny alike, and otherwise keeps creation order. Each rule applies to traffic for the node itself and to a container's published port, matched by the port the client used before Docker's address translation. Traffic from Docker's own bridges is not judged by these rules.
+A rule allows or denies one port or port range (`8000:8100`) for `tcp`, `udp`, or `any` (both), from `any` source or one address or CIDR. Its identity is the port, protocol, and source. The table checks narrower sources first (one address, then a CIDR, then any), allow or deny alike, and otherwise keeps creation order. Each rule applies to traffic for the node itself and to a container's published port, matched by the port the client used before Docker's address translation. Traffic from Docker's own bridges is not judged by these rules.
 
 The table only judges new connections: loopback and established connections pass. Both chains keep policy accept, so a port without a rule stays as it was. A deny drops the traffic even when another firewall on the node would accept it.
 
@@ -65,7 +97,7 @@ Each change replaces the whole table in one kernel transaction, so the node neve
 | --- | --- |
 | `firewall.input_invalid` | A field is missing or unknown, or `id` is 0. |
 | `firewall.port_invalid` | The port is not 1 to 65535, or the range is not `first:last` with first below last. |
-| `firewall.protocol_invalid` | The protocol is not `tcp`, `udp` or `any`. |
+| `firewall.protocol_invalid` | The protocol is not `tcp`, `udp`, or `any`. |
 | `firewall.source_invalid` | The source is not `any` or a canonical address or CIDR, such as `10.0.0.0/8` or `2001:db8::1`. |
 | `firewall.rule_conflict` | A rule with the same identity has the other action. |
 | `firewall.rule_overlap` | A rule for both protocols would sit beside a `tcp` or `udp` rule on the same port and source. |
@@ -74,17 +106,21 @@ Each change replaces the whole table in one kernel transaction, so the node neve
 | `firewall.apply_failed`, `firewall.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
 | `firewall.read_failed`, `firewall.store_failed` | The table or the rules file could not be read or written. |
 
-## Node bootstrap with Swamp
+## Node bootstrap
 
-Before a machine can talk to the Gateway over NATS, Orbit prepares it over SSH with Swamp (`swamp/`). You provide a new machine with SSH root access and the runtime folder in place. Orbit handles the rest:
+Before a machine can talk to the Gateway over NATS, [`node:add`](/api/node/add) prepares it over a short SSH bootstrap path, then the agent takes over all ongoing work:
 
-1. Connects as `root` on a new machine (or as `orbit` on later runs) after checking all inputs.
-2. Creates the `orbit` login user, installs its SSH public key, grants it passwordless sudo, and proves both key login and sudo work over a new SSH connection.
-3. Confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the runtime folder. Orbit runs the agent from this versioned folder rather than downloading a binary per node.
+1. Connects as `root` on a new machine (or as `orbit` on later runs) after checking inputs.
+2. Creates the `orbit` login user, installs its SSH public key, grants passwordless sudo, and proves both key login and sudo work over a new SSH connection.
+3. Installs `gnupg` if missing and confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the versioned runtime folder.
 4. Writes `/etc/orbit/agent.env`, sets up and starts `orbit-agent.service`, and checks that the agent stays active and connected to NATS.
-5. Disables root SSH login as the final step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, Orbit restores the previous SSH state and stops.
+5. Disables root SSH login as the final step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, the previous SSH state is restored and the run stops.
 
-Every step is idempotent. Once the agent is running and sending heartbeats over NATS, Swamp is no longer involved. Ongoing node management runs from the Gateway to the agent over NATS.
+<Note>
+  **Being built:** Running the SSH bootstrap steps directly from `node:add` is being wired into the Gateway. Today, `node:add` registers the node and waits for the agent's first heartbeat after the machine is prepared over SSH.
+</Note>
+
+Every step is idempotent. Once `orbit-agent` is running and sending heartbeats over NATS, SSH is no longer used for day-to-day operations. Swamp (`swamp/`) is kept only for automated proofs, not for operating nodes.
 
 ## Nodes and roles
 
@@ -92,11 +128,12 @@ A node is any Linux machine enrolled in an Orbit fleet. Roles are assigned durin
 
 | Role | Responsibility |
 | --- | --- |
-| `gateway` | Runs the Gateway, NATS, and the Gateway SQLite database. |
-| `app-dev` | Hosts development instances in Incus containers. |
-| `app-prod` | Hosts production instances. |
-| `database` | Runs managed database services. |
-| `websocket` | Runs realtime websocket services. |
+| `gateway` | Marks the node running the Gateway, NATS JetStream, and the Gateway SQLite database. |
+| `app-dev` | Hosts development Instances in Incus containers with Caddy, FrankenPHP, static PHP, and Composer. |
+| `app-prod` | Hosts production Instances in Incus release containers with Caddy and the production PHP runtime. |
+| `database` | Runs managed PostgreSQL database servers in Docker. |
+| `websocket` | Runs the Reverb websocket server and Caddy. |
+| `vpn` | Runs the fleet's WireGuard hub and private DNS server. |
 
 Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`.
 

@@ -3,41 +3,51 @@ title: "Tech stack"
 description: "Languages, Rust crates, runtime services, and verification tools used by Orbit."
 ---
 
-Orbit is built as a small Rust workspace paired with proven Linux infrastructure tools. Everything compiles to native binaries with minimal runtime dependencies.
+Orbit is built as a small Rust workspace paired with standard Linux infrastructure tools. Everything compiles to native binaries with minimal runtime dependencies.
 
 ## Rust workspace
 
-The core control plane and node agent live in one Cargo workspace using Rust 2024 edition (`crates/*`).
+The control plane, node agent, and system libraries live in one Cargo workspace (`crates/*`).
 
 | Crate | Binary or library | Purpose |
 | --- | --- | --- |
-| `crates/gateway` | `orbit-gateway` | HTTP API, MCP server, bearer auth, SQLite state, and Operation orchestration. |
-| `crates/agent` | `orbit-agent` | Node daemon containing both the `observer` and `executor` modules. |
-| `crates/proto` | `orbit-proto` | Shared message structs, role list, and NATS subject builders. |
+| `crates/gateway` | `orbit-gateway` | HTTP API, MCP server (being built), bearer auth, `laravel-rust` SQLite data layer, encrypted secrets, and Operation orchestration. |
+| `crates/agent` | `orbit-agent` | Node daemon containing the `observer` and `executor` modules, including self-update as a core Tool. |
+| `crates/proto` | `orbit-proto` | Shared message types, role list, and NATS subject and JetStream stream builders. |
+| `crates/incus` | `orbit-incus` | Incus REST API client over the Unix socket for containers, snapshots, devices, pools, projects, profiles, networks, and exec. |
+| `crates/host` | `orbit-host` | Host and container primitives for files, `.env` editing, systemd units, HTTP probes, apt packages, PostgreSQL helpers, and locks. |
+| `crates/git` | `orbit-git` | Git fetch, bundle, checkout, and worktree inspection on the host or inside a container. |
+| `crates/docker` | `orbit-docker` | Docker Engine API client over the Unix socket for containers, images, and volumes. |
+| `crates/firewall` | `orbit-firewall` | Native Linux nftables table management over netlink. |
+| `crates/power` | `orbit-power` | Swap-backed freeze and prefetched wake for development Instance containers. |
+| `crates/redact` | `orbit-redact` | Shared secret redaction for logs, errors, and Operation inputs. |
 
-### Key crates
-
-The workspace relies on a focused set of crates defined in the root `Cargo.toml`:
+### Key dependencies
 
 - **Async runtime:** `tokio` (multi-threaded runtime, timers, networking, and signals) and `futures`.
-- **Gateway framework:** `laravel-rust` 0.1.4 (on `axum`) for the application, routing, the bearer middleware, the service container and HTTP tests. The Gateway starts it from an environment with only `APP_KEY`, `APP_CIPHER` and `APP_PREVIOUS_KEYS`, and sets everything else from `ORBIT_*`. Errors, including a path no route matches, answer as `{"error": {"code", "message"}}`.
-- **Messaging:** `async-nats` for NATS heartbeats (publish/subscribe) and JetStream orders and receipts for actions.
-- **Storage:** SQLite through laravel-rust's database layer (sqlx), in WAL mode, with migrations in `crates/gateway/database/migrations` that the Gateway runs when it starts. Every stored secret (database passwords, WebSocket app secrets, Instance `.env` values, Process specs) is a laravel-rust `Encrypted<T>` column encrypted with `APP_KEY`; the Gateway does not start without a valid key.
-- **Serialization and types:** `serde`, `serde_json`, `chrono`, and `uuid`.
-- **Observability and errors:** `tracing` (the Gateway logs through laravel-rust; the agent uses `tracing-subscriber`), and `anyhow` (plus `libc` in the agent for Linux host inspection).
+- **Gateway framework and data layer:** `laravel-rust` (on `axum` and `sqlx`) for the application lifecycle, routing, bearer middleware, service container, HTTP tests, and SQLite database access in WAL mode. Pending database schema files run automatically when the Gateway starts.
+- **Encrypted secrets:** Every stored secret—database passwords, WebSocket app secrets, Instance `.env` values, and Process and Project process specs—is stored in a `laravel-rust` `Encrypted<T>` column encrypted with the Gateway's `APP_KEY`. Key rotation uses `APP_PREVIOUS_KEYS`, and the Gateway refuses to start without a valid `APP_KEY`.
+- **Messaging:** `async-nats` for NATS publish/subscribe heartbeats and state reports, and NATS JetStream whole-action orders, receipts, and transfer object storage.
+- **Private DNS:** `hickory-server` inside the agent on `vpn` nodes for authoritative private fleet DNS.
+- **Serialization and observability:** `serde`, `serde_json`, `chrono`, `uuid`, `tracing`, `anyhow`, and `libc`.
 
 ## Runtime infrastructure
 
-Orbit combines the Rust binaries with standard Linux services on managed nodes.
+Orbit combines its Rust binaries with proven Linux services on managed nodes.
 
 | Tool | Role in Orbit |
 | --- | --- |
-| **NATS** | Message bus carrying heartbeats, and JetStream orders and receipts for actions, between the Gateway and every node agent. Run `nats-server` with JetStream (`-js`). |
-| **SQLite** | Embedded Gateway database for nodes, roles, and Operations. No external database server is required for fleet state. |
-| **Incus** | Runs isolated Linux containers for development instances on `app-dev` nodes. |
-| **Caddy** | Serves HTTP and HTTPS traffic for hosted applications and routes. |
-| **systemd** | Supervises `orbit-gateway`, NATS, and `orbit-agent` on Linux nodes. |
-| **Swamp** | Runs idempotent SSH workflows (`@swamp/cfgmgmt`) to bootstrap new Linux nodes before the agent connects to NATS. |
+| **NATS JetStream** | Message bus carrying heartbeats, node state, live log streams, transfer objects, and JetStream whole-action orders and receipts between the Gateway and every node agent. |
+| **SQLite** | Embedded Gateway database (WAL mode) for fleet state, Operations, and encrypted secrets. No external database server is required for fleet state. |
+| **Incus** | Runs isolated Linux containers for development Instances on `app-dev` nodes and release containers on `app-prod` nodes. |
+| **FrankenPHP and static PHP** | Serves web traffic inside Instance containers (FrankenPHP) and provides the CLI PHP binary from the read-only runtime folder. |
+| **Docker** | Runs managed PostgreSQL database servers on `database` nodes. |
+| **Caddy** | Serves HTTP and HTTPS traffic for Routes and Cluster Routers. |
+| **Reverb** | Runs the managed realtime websocket server (one server per `websocket` node). |
+| **WireGuard** | Connects fleet nodes in a hub-and-peer private network managed by the `vpn` role. |
+| **nftables** | Enforces per-node operator firewall rules managed directly over kernel netlink. |
+| **systemd** | Supervises `orbit-gateway`, NATS, `orbit-agent`, Instance Processes, and Schedules on Linux nodes and inside containers. |
+| **Swamp** | Used only for automated proof workflows in `swamp/`, not for operating nodes. |
 | **Mintlify** | Builds and serves this documentation site from `docs/`. |
 
 ## Quality checks
@@ -53,13 +63,6 @@ cargo test --workspace
 cargo build --workspace
 ```
 
-- **Swamp bootstrap:** Run from `swamp/`:
-
-```sh
-swamp workflow validate
-python3 -m unittest -v tests/test_node_bootstrap.py
-```
-
 - **Documentation:** Run from `docs/`:
 
 ```sh
@@ -67,4 +70,4 @@ npx mint validate
 npx mint broken-links
 ```
 
-Next, read [Architecture decisions](/decisions) to see how design decisions are tracked and folded into the docs.
+Next, read [Architecture decisions](/decisions) to see Orbit's recorded design decisions and how new ones are tracked.
