@@ -154,3 +154,25 @@ itself, so there is no such gap.
 4. Stage the new main, run `~/omega-standing/bin/update`, copy the new agent to both nodes (the "To roll a new agent out" steps above, without
    the restart), run node-bootstrap with the credentials file, then call role add app-dev again on both so `current` gets a
    PHP version carrying the new agent. Check `GET /api/v1/nodes` (online, app-dev active) and repeat the Instance proof.
+
+## Changes from the laravel-rust move (`dev/laravel-rust-move.md`)
+
+Update past `ed9bcf9` with these in mind:
+
+1. **Database (step 2, `24bb04d`).** The Gateway now builds its schema from laravel-rust migrations and records them in a
+   `migrations` table. A `gateway.db` from the rusqlite Gateway has no such table, so the new Gateway fails on
+   `CREATE TABLE nodes`. The standing database holds no real rows: stop 2973, move `data/gateway.db*` into a backup folder,
+   and start 2973; it builds a fresh database. `update` cannot roll back across this step without the moved file.
+2. **Secrets (step 3, `1ada87f`).** `APP_KEY` from `etc/app.key` is now read and required: the Gateway does not start
+   without a valid key, and every stored password, app secret and `.env` value is encrypted with it. Keep `app.key` with
+   every backup, as the backups already do. A Gateway older than step 3 cannot read the encrypted values.
+3. **Actions over JetStream (step 4, `d752368`).** The Gateway sends orders on the `<PREFIX>_ORDERS` stream and reads
+   receipts from `<PREFIX>_RECEIPTS` (here `OMEGA_ORDERS`, `OMEGA_RECEIPTS`); request/reply is gone. `etc/nats.conf` already
+   enables JetStream (`data/nats`). Update the Gateway and every agent (Sabre, Shark) together: an agent older than
+   `d752368` answers no order, and a newer agent finds no consumer until the newer Gateway made it. Each agent keeps a
+   results journal in `/var/lib/<prefix>/agent/journal` (root only).
+4. **NATS authentication (decided, not landed yet).** When it lands, `nats.conf` refuses anonymous connections: the
+   Gateway connects with its own credentials (kept next to its token and `APP_KEY`), and each node gets its own
+   credentials at `node:add`, delivered into a root-only file that `agent.env` names. Process 2972 then needs the new
+   `nats.conf` and a restart, and Sabre and Shark join only once their credentials are in place; until then they cannot
+   connect at all.
