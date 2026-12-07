@@ -1,0 +1,38 @@
+---
+title: "Introduction"
+sidebarTitle: "Introduction"
+description: "What Orbit Omega is: a fresh restart of Orbit built on a Rust Gateway and a Rust node agent communicating over NATS."
+---
+
+Orbit Omega is a fresh restart of Orbit: a self-hosted platform for managing servers and running software on machines you own. It replaces the legacy stack with a Rust Gateway (`orbit-omega-gateway`) and a single Rust node agent binary (`orbit-omega-agent`) that talk over NATS.
+
+<Note>
+  Orbit Omega is under active development in **Slice 1**. API reference pages in this site document the **target** shapes while the Rust Gateway is being built in parallel.
+</Note>
+
+## How Orbit Omega is built
+
+- **Rust Gateway (`crates/gateway`)**: Serves the HTTP API and MCP server directly, stores fleet state in SQLite (WAL mode), verifies peer identity and access, and coordinates asynchronous Operations over NATS.
+- **Rust node agent (`crates/agent`)**: One `orbit-omega-agent` binary per managed Linux node with two modules — `observer/` reports live state and events, and `executor/` carries out signed orders from the Gateway.
+- **NATS (`crates/proto`)**: All control-plane and agent traffic flows over NATS subjects under `omega.>`.
+- **No CLI**: Orbit Omega has no command-line client. Operators, panels, Conn, and coding agents call the HTTP API (`/api/v1`) or MCP directly.
+- **Side-by-side isolation**: Orbit Omega runs alongside the legacy Orbit on the same machines without touching its files, systemd units, or Instances. Every name on a node carries `orbit-omega` (user, units, paths, Incus project, Caddy folder), NATS subjects use `omega.>`, and Omega Instances use the `<name>.omega` domain suffix.
+
+## Slice 1 scope
+
+Slice 1 brings up the core control plane, the first Omega dev Instance on **Beast** (an outer container holding an inner fleet of `gateway`, `app-dev`, and `app-prod` containers), and the initial target API surface for Gateway status, Nodes, Node roles, and Operations.
+
+<CardGroup cols={2}>
+  <Card title="Concepts" icon="book-open" href="/concepts">
+    Gateway, agent (observer and executor), NATS, nodes, roles, Operations, and the Slice 1 dev Instance topology.
+  </Card>
+  <Card title="Using the API" icon="code" href="/api/overview">
+    HTTP API and MCP conventions, authentication, response envelopes, warnings, and Operation handles.
+  </Card>
+  <Card title="Nodes API" icon="server" href="/api/node/list">
+    Target endpoints for registering, listing, inspecting, removing Nodes, and managing Node roles.
+  </Card>
+  <Card title="Operations API" icon="activity" href="/api/operation/list">
+    Target endpoints for listing and inspecting tracked asynchronous Operations.
+  </Card>
+</CardGroup>

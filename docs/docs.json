@@ -1,0 +1,125 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "Orbit Omega",
+  "description": "Self-hosted platform built on a Rust Gateway and Rust node agent communicating over NATS.",
+  "colors": {
+    "primary": "#20231f",
+    "light": "#f4f2ec",
+    "dark": "#20231f"
+  },
+  "logo": {
+    "light": "/logo/light.svg",
+    "dark": "/logo/dark.svg"
+  },
+  "favicon": "/logo/favicon.svg",
+  "appearance": {
+    "default": "system",
+    "strict": false
+  },
+  "background": {
+    "color": {
+      "light": "#f6f5f1",
+      "dark": "#050506"
+    }
+  },
+  "fonts": {
+    "family": "Space Grotesk",
+    "heading": {
+      "family": "Space Grotesk",
+      "weight": 500
+    },
+    "body": {
+      "family": "Space Grotesk",
+      "weight": 400
+    }
+  },
+  "styling": {
+    "codeblocks": "dark",
+    "eyebrows": "section"
+  },
+  "icons": {
+    "library": "lucide"
+  },
+  "contextual": {
+    "options": [
+      "copy",
+      "view",
+      "claude",
+      "chatgpt"
+    ]
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Start here",
+            "pages": [
+              "index",
+              "concepts"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API",
+        "groups": [
+          {
+            "group": "Using the API",
+            "pages": [
+              "api/overview"
+            ]
+          },
+          {
+            "group": "Gateway",
+            "pages": [
+              "api/gateway/status"
+            ]
+          },
+          {
+            "group": "Nodes",
+            "pages": [
+              "api/node/list",
+              "api/node/add",
+              "api/node/show",
+              "api/node/remove",
+              "api/node/role-list",
+              "api/node/role-add",
+              "api/node/role-remove"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "api/operation/list",
+              "api/operation/show"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/hardimpactdev/orbit-omega"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/hardimpactdev/orbit-omega"
+    }
+  },
+  "api": {
+    "playground": {
+      "display": "simple"
+    },
+    "examples": {
+      "languages": [
+        "curl"
+      ]
+    }
+  }
+}

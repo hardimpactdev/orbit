@@ -1,0 +1,23 @@
+---
+title: "node:list"
+sidebarTitle: "node:list"
+openapi: "/openapi.json GET /api/v1/nodes"
+description: "Target contract for GET /api/v1/nodes — list Nodes the caller can access with assignments, liveness, and settings."
+---
+
+<Warning>
+  **Target contract**: This page describes the target shape for `node:list`. The Rust Gateway handler is being built at the same time.
+</Warning>
+
+## Behavior
+
+- **Execution**: Checks WireGuard peer identity and node access, then bulk-loads Nodes, role `assignments`, Clusters, and agent liveness from Gateway SQLite records in a constant number of queries. No Node contact and no Operation.
+- **Target shape changes**: Drops the legacy `roles` array from each Node row because it duplicated `assignments[].role`. Callers read `assignments[].role` directly.
+- **Audit**: Successful reads are sampled into the Activity log (once per caller and path every 60 seconds).
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown` | The caller's address is not an active WireGuard Node. |
+| `403` | `node_access.required` | The calling Node has no access grant to the serving Node. |

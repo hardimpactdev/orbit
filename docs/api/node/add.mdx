@@ -1,0 +1,43 @@
+---
+title: "node:add"
+sidebarTitle: "node:add"
+openapi: "/openapi.json POST /api/v1/nodes"
+description: "Target contract for POST /api/v1/nodes — register and bootstrap a Node over SSH, then apply its roles over NATS."
+---
+
+<Warning>
+  **Target contract**: This page describes the target shape for `node:add`. The Rust Gateway handler is being built at the same time.
+</Warning>
+
+## Behavior
+
+- **MCP tool**: `node-add` (passes `Idempotency-Key` as `idempotency_key` and uses bounded server-side wait).
+- **Execution**:
+  1. The Gateway verifies peer identity, Gateway access, `Idempotency-Key` replay, request validation, and identity guards, then records a `node.add` Operation.
+  2. Because a brand-new Node has no `orbit-omega-agent` yet, the Gateway bootstraps it over SSH: scans and pins the SSH host key, creates the managed user (`orbit-omega`), installs `orbit-omega-agent`, and joins WireGuard.
+  3. Once the agent is connected, the Gateway dispatches the requested role phases as signed orders to the Node's executor over NATS (`omega.>`).
+- **Operation handle & `wait`**:
+  - By default returns HTTP `202` with only the compact handle (`id`, `kind`, `status`, `poll_after_seconds`) and `meta { request_id, warnings }`. Follow progress with [`operation:show`](/api/operation/show).
+  - With `?wait=1..60`, holds the reply until the Operation ends (HTTP `200` with the full `operation:show` shape) or the wait expires (HTTP `202` with the handle).
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown` | The caller's address is not an active WireGuard Node. |
+| `403` | `node_access.required` | The calling Node has no access grant to the serving Node. |
+| `404` | `cluster.not_found` | The specified Cluster does not exist. |
+| `409` | `node.tld_taken` | Another Node already has this TLD. |
+| `409` | `node.has_instances` | An existing Node of this name owns Instances and cannot be reprovisioned. |
+| `409` | `node.user_change_unsupported` | An existing Node with roles or Instances cannot change its managed user. |
+| `409` | `cluster.membership_conflict` | The Node already belongs to another Cluster. |
+| `409` | `cluster.lan_ip_conflict` | The LAN address conflicts with the Cluster. |
+| `409` | `operation.target_busy` | Another Operation holds the same target. |
+| `409` | `operation.idempotency_conflict` | The `Idempotency-Key` already belongs to another target or input. |
+| `422` | `node.platform_unsupported` | The platform is not supported. |
+| `422` | `node.architecture_unsupported` | The architecture is not supported. |
+| `422` | `node.invalid_linux_user` | The Linux user name is invalid. |
+| `422` | `node.ssh_host_fingerprint_required` | An expected SSH host fingerprint is required. |
+| `422` | `node.tld_required` | An `app-dev` Node requires a TLD. |
+| `422` | `node.tld_invalid` | The TLD is invalid. |
+| `422` | `validation.failed` | A field is invalid; `error.details` names each field. |

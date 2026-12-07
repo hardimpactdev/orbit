@@ -1,0 +1,23 @@
+---
+title: "node:role:list"
+sidebarTitle: "node:role:list"
+openapi: "/openapi.json GET /api/v1/nodes/{node}/roles"
+description: "Target contract for GET /api/v1/nodes/{node}/roles — list a Node's role assignments with their lifecycle status."
+---
+
+<Warning>
+  **Target contract**: This page describes the target shape for `node:role:list`. The Rust Gateway handler is being built at the same time.
+</Warning>
+
+## Behavior
+
+- **Execution**: Checks WireGuard peer identity and node access, then reads the Node's role assignments from Gateway SQLite records. Returns the same `NodeRoleAssignment` list carried on [`node:show`](/api/node/show), lighter for callers that need only roles. No Node contact and no Operation.
+- **Audit**: Successful reads are sampled into the Activity log (once per caller and path every 60 seconds).
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown` | The caller's address is not an active WireGuard Node. |
+| `403` | `node_access.required` | The calling Node has no access grant to the serving Node. |
+| `404` | `http.404` | No Node has this ID. |

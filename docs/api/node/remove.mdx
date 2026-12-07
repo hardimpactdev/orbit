@@ -1,0 +1,32 @@
+---
+title: "node:remove"
+sidebarTitle: "node:remove"
+openapi: "/openapi.json DELETE /api/v1/nodes/{node}"
+description: "Target contract for DELETE /api/v1/nodes/{node} — shed a Node's roles, revoke its access, and delete its record."
+---
+
+<Warning>
+  **Target contract**: This page describes the target shape for `node:remove`. The Rust Gateway handler is being built at the same time.
+</Warning>
+
+## Behavior
+
+- **MCP tool**: `node-remove` (destructive; passes `Idempotency-Key` as `idempotency_key` and uses bounded server-side wait).
+- **Execution**:
+  1. Verifies peer identity, node access, `Idempotency-Key` replay, strict JSON booleans (`force`, `offline`), and the Instance guard (`node.has_instances`), then records a `node.remove` Operation.
+  2. Sheds each role via signed orders to the Node's executor over NATS (`omega.>`) — or removes only Gateway records when `offline: true` — then revokes WireGuard access and deletes the Node record.
+- **Operation handle & `wait`**:
+  - By default returns HTTP `202` with only the compact handle (`id`, `kind`, `status`, `poll_after_seconds`) and `meta { request_id, warnings }`. Follow progress with [`operation:show`](/api/operation/show).
+  - With `?wait=1..60`, holds the reply until the Operation ends (HTTP `200` with the full `operation:show` shape) or the wait expires (HTTP `202` with the handle).
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown` | The caller's address is not an active WireGuard Node. |
+| `403` | `node_access.required` | The calling Node has no access grant to the serving Node. |
+| `404` | `http.404` | No Node has this ID. |
+| `409` | `node.has_instances` | The Node still owns Instances. |
+| `409` | `operation.target_busy` | Another Operation holds the same target. |
+| `409` | `operation.idempotency_conflict` | The `Idempotency-Key` already belongs to another target or input. |
+| `422` | `validation.failed` | `force` or `offline` is not a JSON boolean, or `Idempotency-Key` is malformed. |
