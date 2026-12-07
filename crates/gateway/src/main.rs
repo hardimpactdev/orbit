@@ -193,6 +193,8 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    /// Cached GitHub App repository installations and scoped read tokens.
+    pub github_tokens: github::TokenCache,
 }
 
 impl AppState {
@@ -226,6 +228,7 @@ impl AppState {
             gateway_url: config.gateway_url.trim_end_matches('/').into(),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            github_tokens: github::TokenCache::new(),
         })
     }
 }
@@ -267,6 +270,7 @@ impl AppState {
             gateway_url: "http://10.0.0.1:8080".into(),
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
+            github_tokens: github::TokenCache::new(),
         }
     }
 }

@@ -548,6 +548,7 @@ async fn destroy() -> ApiResult {
 
 pub(crate) async fn destroy_data() -> ApiResult<Value> {
     let app = gdb::delete_app().await?.ok_or_else(app_missing)?;
+    github::cache::clear_current().await;
     let mut view = view(Some(&app), Utc::now());
     view["installations"] = json!([]);
     view["installations_status"] = json!("unknown");

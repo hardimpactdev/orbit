@@ -8,7 +8,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::repository::{repository_installation, repository_read_token};
+use super::cache;
 use super::{
     Credentials, GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request, send,
 };
@@ -108,9 +108,55 @@ pub fn valid_check_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 255 && name.trim() == name
 }
 
+/// A cached `checks: read` token for `repository`, reused across every candidate in a walk.
+///
+/// # Errors
+///
+/// [`GitHubError::Missing`] without an App, [`GitHubError::NotInstalled`] when the App is not on the repository,
+/// [`GitHubError::Key`] for an unusable stored key, and [`GitHubError::Unavailable`] when GitHub fails to mint one.
+pub async fn checks_token(api: &str, repository: &Repository) -> Result<String> {
+    let credentials = Credentials::stored().await?;
+    cache::cached_read_token(api, &credentials, repository, "checks").await
+}
+
+/// Reads Required check `check_name` on commit `sha` of `repository` using an already-minted `checks: read` `token`.
+/// Drops the repository's cached credentials on failure so the next read mints fresh ones.
+///
+/// # Errors
+///
+/// [`GitHubError::Invalid`] for a malformed SHA or check name, and [`GitHubError::Unavailable`] for anything GitHub did
+/// not answer as expected.
+pub async fn required_check_with_token(
+    api: &str,
+    token: &str,
+    repository: &Repository,
+    sha: &str,
+    check_name: &str,
+) -> Result<RequiredCheck> {
+    if !valid_sha(sha) {
+        return Err(GitHubError::Invalid("commit"));
+    }
+    if !valid_check_name(check_name) {
+        return Err(GitHubError::Invalid("check name"));
+    }
+    let runs = match check_runs(api, token, repository, sha, check_name).await {
+        Ok(runs) => runs,
+        Err(err) => {
+            cache::forget_current(api, repository).await;
+            return Err(err);
+        }
+    };
+    Ok(RequiredCheck {
+        name: check_name.to_owned(),
+        commit: sha.to_owned(),
+        state: RequiredCheckState::of(&runs, sha, check_name),
+        runs,
+    })
+}
+
 /// Reads Required check `check_name` on commit `sha` of `repository` (a Project's repository identity,
 /// `github.com/owner/name`) through the stored App: the App's installation on the repository, a token that holds
-/// only `checks: read` there, then every run of that name on the commit.
+/// only `checks: read` there (both cached via [`cache::TokenCache`]), then every run of that name on the commit.
 ///
 /// # Errors
 ///
@@ -130,17 +176,8 @@ pub async fn required_check(
         return Err(GitHubError::Invalid("check name"));
     }
     let repository = Repository::parse(repository)?;
-    let credentials = Credentials::stored().await?;
-    let installation = repository_installation(api, &credentials, &repository).await?;
-    let token =
-        repository_read_token(api, &credentials, installation, &repository, &["checks"]).await?;
-    let runs = check_runs(api, &token, &repository, sha, check_name).await?;
-    Ok(RequiredCheck {
-        name: check_name.to_owned(),
-        commit: sha.to_owned(),
-        state: RequiredCheckState::of(&runs, sha, check_name),
-        runs,
-    })
+    let token = checks_token(api, &repository).await?;
+    required_check_with_token(api, &token, &repository, sha, check_name).await
 }
 
 /// Every run of `check_name` on commit `sha` (`GET /repos/{owner}/{name}/commits/{sha}/check-runs`), across pages until

@@ -624,6 +624,9 @@ async fn the_merge_check_reads_the_required_check_through_the_app(_app: Applicat
     assert_eq!(read().await.unwrap().state, RequiredCheckState::Failed);
     drop(_http);
 
+    // Clear the cache so this check exercises minting a wider token; its failure also drops the cached installation.
+    crate::github::cache::clear_current().await;
+
     // A token that grants more than asked is never used.
     let http = client::fake()
         .with(
@@ -647,6 +650,81 @@ async fn the_merge_check_reads_the_required_check_through_the_app(_app: Applicat
     );
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn required_check_caches_installation_and_token_and_drops_on_failure(_app: Application) {
+    store_app(None).await;
+    let minted = |tok: &str| {
+        json!({
+            "token": tok,
+            "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+            "permissions": {"checks": "read", "metadata": "read"},
+        })
+    };
+    let http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/installation",
+            client::sequence()
+                .push(json!({"id": 8}))
+                .push(client::response().status(500)),
+        )
+        .with(
+            "api.github.com/app/installations/8/access_tokens",
+            client::sequence()
+                .push(minted("ghs_checks_1"))
+                .push(client::response().status(500)),
+        )
+        .with(
+            "api.github.com/repos/acme/shop/commits/*/check-runs?*",
+            check_runs(json!([ci_run("github-actions", "success")])),
+        )
+        .prevent_stray_requests();
+    for _ in 0..20 {
+        let check = required_check(DEFAULT_API, "github.com/acme/shop", SHA, "CI")
+            .await
+            .unwrap();
+        assert_eq!(check.state, RequiredCheckState::Passed);
+    }
+    // 1 installation lookup + 1 checks token mint + 20 check-run reads.
+    http.assert_sent_count(22);
+    drop(http);
+
+    // A failed check-runs read drops the cached installation and token.
+    let _http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/commits/*/check-runs?*",
+            client::response().status(401),
+        )
+        .prevent_stray_requests();
+    assert_eq!(
+        required_check(DEFAULT_API, "github.com/acme/shop", SHA, "CI").await,
+        Err(GitHubError::Unavailable)
+    );
+    drop(_http);
+
+    // The next read re-resolves the installation and mints a fresh checks token.
+    let http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/installation",
+            json!({"id": 9}),
+        )
+        .with(
+            "api.github.com/app/installations/9/access_tokens",
+            minted("ghs_checks_2"),
+        )
+        .with(
+            "api.github.com/repos/acme/shop/commits/*/check-runs?*",
+            check_runs(json!([ci_run("github-actions", "success")])),
+        )
+        .prevent_stray_requests();
+    let check = required_check(DEFAULT_API, "github.com/acme/shop", SHA, "CI")
+        .await
+        .unwrap();
+    assert_eq!(check.state, RequiredCheckState::Passed);
+    http.assert_sent_count(3);
+    http.assert_sent(|r| {
+        r.url().contains("check-runs") && r.header("authorization") == Some("Bearer ghs_checks_2")
+    });
+}
 
 async fn mcp(s: &TestState, method: &str, params: Value) -> Value {
     let res = s

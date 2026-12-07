@@ -5,11 +5,13 @@
 //! `RequiredCheckState` and the Rust Gateway's `github_app.rs` (the RS256 JWT and the read-token check). The key, the
 //! JWT and every installation token stay in the Gateway's memory: no log line, error or answer carries them.
 
+pub mod cache;
 pub mod checks;
 pub mod repository;
 
 pub mod token;
 
+pub use cache::TokenCache;
 pub use repository::Repository;
 pub use token::{Access, refresh, source_token};
 

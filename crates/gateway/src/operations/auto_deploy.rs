@@ -255,9 +255,18 @@ async fn facts(
     }
     let walked = source::commits(api, p, branch, live).await?;
     let mut candidates = Vec::with_capacity(walked.commits.len());
+    let mut checks_token: Option<String> = None;
     for c in walked.commits {
         let state = if c.descends {
-            Gate::from(source::checks(api, p, &c.sha, gate).await?.state)
+            let token = match &checks_token {
+                Some(t) => t,
+                None => checks_token.insert(source::checks_token(api, p).await?),
+            };
+            Gate::from(
+                source::checks_with_token(api, p, token, &c.sha, gate)
+                    .await?
+                    .state,
+            )
         } else {
             Gate::Failed
         };
@@ -644,5 +653,116 @@ mod tests {
             (sha(3), true, Gate::Passed),
         ]);
         assert_eq!(decide(&sha(1), &f, &blocked, now), Decision::Deploy(sha(3)));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_twenty_candidate_facts_walk_mints_one_installation_and_reuses_tokens() {
+        use laravel::http::client;
+
+        let identity = crate::db::github::Identity {
+            app_id: 77,
+            slug: "orbit-acme".into(),
+            name: "Orbit Acme".into(),
+            owner: "acme".into(),
+            owner_type: crate::db::github::OwnerType::Organization,
+            url: "https://github.com/apps/orbit-acme".into(),
+        };
+        assert!(
+            crate::db::github::insert_app(
+                &identity,
+                crate::github::tests::TEST_KEY,
+                None,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+        );
+
+        let project = Project {
+            id: 1,
+            name: "shop".into(),
+            slug: "shop".into(),
+            code: "SHO".into(),
+            kind: "laravel-app".into(),
+            repository_url: Some("https://github.com/a/shop".into()),
+            repository_identity: Some("github.com/a/shop".into()),
+            source_access: "github_app".into(),
+            default_branch: Some("main".into()),
+            root: None,
+            node: None,
+            instructions: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let rows: Vec<Value> = (1..=21u8)
+            .rev()
+            .map(|n| {
+                let parents = if n == 1 {
+                    json!([])
+                } else {
+                    json!([{"sha": sha(n - 1)}])
+                };
+                json!({"sha": sha(n), "parents": parents})
+            })
+            .collect();
+        let minted = |tok: &str, perm: &str| {
+            json!({
+                "token": tok,
+                "expires_at": (Utc::now() + chrono::TimeDelta::minutes(59)).to_rfc3339(),
+                "permissions": {perm: "read", "metadata": "read"},
+            })
+        };
+        let api = "https://api.github.test";
+        let http = client::fake()
+            .with(
+                "api.github.test/repos/a/shop/installation",
+                client::sequence()
+                    .push(json!({"id": 8}))
+                    .push(client::response().status(500)),
+            )
+            .with(
+                "api.github.test/app/installations/8/access_tokens",
+                client::sequence()
+                    .push(minted("ghs_contents", "contents"))
+                    .push(minted("ghs_checks", "checks"))
+                    .push(client::response().status(500)),
+            )
+            .with(
+                "api.github.test/repos/a/shop/git/ref/heads/main",
+                json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": sha(21)}}),
+            )
+            .with("api.github.test/repos/a/shop/commits?*", json!(rows))
+            .with(
+                "api.github.test/repos/a/shop/compare/*",
+                json!({"status": "ahead"}),
+            )
+            .with(
+                "api.github.test/repos/a/shop/commits/*/check-runs?*",
+                json!({"total_count": 0, "check_runs": []}),
+            )
+            .prevent_stray_requests();
+
+        let first = facts(api, &project, "main", &sha(1), Some("CI"))
+            .await
+            .unwrap();
+        assert_eq!(first.head, sha(21));
+        assert_eq!(first.candidates.as_ref().unwrap().len(), source::CANDIDATES);
+        // 1 installation + 1 contents token + 1 head + 1 commits + 20 compares + 1 checks token + 20 check-runs.
+        http.assert_sent_count(45);
+        http.assert_sent(|r| {
+            r.url().contains("/check-runs?")
+                && r.header("authorization") == Some("Bearer ghs_checks")
+        });
+
+        // A second tick within the cache lifetime mints zero installation lookups and zero tokens.
+        let second = facts(api, &project, "main", &sha(1), Some("CI"))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.candidates.as_ref().unwrap().len(),
+            source::CANDIDATES
+        );
+        // + 1 head + 1 commits + 20 compares + 20 check-runs (0 installation, 0 access_tokens).
+        http.assert_sent_count(87);
     }
 }
