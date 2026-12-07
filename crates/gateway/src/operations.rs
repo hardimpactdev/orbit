@@ -175,11 +175,11 @@ fn order_id(kind: &str, step: Option<&str>) -> String {
         .unwrap_or_else(|_| Uuid::new_v4().to_string())
 }
 
-/// The ids of the next `n` orders the current job sends, taken now. A job whose sends run concurrently, or depend on
-/// what earlier sends answered, takes its ids up front in a fixed order, so it gives each send the id it had before a
-/// restart.
-pub(crate) fn next_orders(n: usize) -> Vec<String> {
-    (0..n).map(|_| next_order_id()).collect()
+/// The id of the order of `kind` the current job sends as its step `step`, taken now: for a job that takes its ids before
+/// it knows which orders it sends, or sends them concurrently. `step` names the order (letters, digits and `-`, not a
+/// number, which [`send_action`]'s count uses), so a resumed job gives each order the id it had before a restart.
+pub(crate) fn step_order_id(kind: &str, step: &str) -> String {
+    order_id(kind, Some(step))
 }
 
 pub mod processes;
@@ -724,7 +724,7 @@ pub async fn send_actions(
     .await
 }
 
-/// Sends one action as order `id` ([`next_orders`]) and returns its output.
+/// Sends one action as order `id` ([`step_order_id`]) and returns its output.
 pub(crate) async fn send_order(
     state: &AppState,
     node: &str,

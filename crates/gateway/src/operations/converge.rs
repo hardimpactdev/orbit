@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Job, JobResult, current_operation, db_err, kind, next_orders, online, send_order, tools,
+    Job, JobResult, current_operation, db_err, kind, online, send_order, step_order_id, tools,
 };
 use crate::{
     AppState,
@@ -84,12 +84,10 @@ pub async fn run(
 ) -> JobResult {
     let started = Instant::now();
     // Each node's `node.converge` and `tool.converge` orders, whether it needs them or not.
-    let mut orders = next_orders(2 * targets.len()).into_iter();
-    let orders: Vec<Orders> = targets
-        .iter()
-        .map(|_| Orders {
-            roles: orders.next().expect("two per node"),
-            tools: orders.next().expect("two per node"),
+    let orders: Vec<Orders> = (0..targets.len())
+        .map(|i| Orders {
+            roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
+            tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
         })
         .collect();
     let prepared = plans(&state, &targets, full, resumed).await?;

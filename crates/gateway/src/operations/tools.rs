@@ -18,7 +18,7 @@ use orbit_proto::{Heartbeat, InstallOutcome, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Job, JobResult, db_err, next_orders, send_action, send_order};
+use super::{Job, JobResult, db_err, send_action, send_order, step_order_id};
 use crate::{
     AppState,
     converge::Claim,
@@ -355,7 +355,7 @@ fn verb_of(tool: &Tool) -> &'static str {
 
 /// tool.converge (`tool:converge`): every chosen Tool, whatever the node reports.
 pub async fn converge(state: AppState, node: String, ids: Vec<i64>, claim: Claim) -> JobResult {
-    let order = next_orders(1).remove(0);
+    let order = step_order_id(action::TOOL_CONVERGE, "tools");
     let mut tools = Vec::new();
     for id in ids {
         tools.push(load(id).await?);
