@@ -76,6 +76,25 @@ pub mod action {
     pub const PROCESS_DESTROY: &str = "process.destroy";
     /// Params `{"process_id", "name", "lines"}`. The unit's newest journal entries.
     pub const PROCESS_LOGS: &str = "process.logs";
+    /// Params `{"instance_id", "schedule_id", "working_directory", "calendar", "command",
+    /// "timeout_seconds", "desired"}`. Writes a Schedule's script, service and timer in the
+    /// Instance's container and sets the timer to `desired` (`enabled` or `disabled`).
+    pub const SCHEDULE_CREATE: &str = "schedule.create";
+    /// Params `{"instance_id", "schedule_id"}`. Enables and starts the Schedule's timer.
+    pub const SCHEDULE_ENABLE: &str = "schedule.enable";
+    /// Params `{"instance_id", "schedule_id"}`. Stops and disables the Schedule's timer.
+    pub const SCHEDULE_DISABLE: &str = "schedule.disable";
+    /// Params `{"instance_id", "schedule_id"}`. Starts one run of the Schedule now.
+    pub const SCHEDULE_RUN: &str = "schedule.run";
+    /// Params `{"instance_id", "schedule_id", "cascade"}`. Disables the timer and deletes the
+    /// Schedule's files; without `cascade` it refuses while a run is active.
+    pub const SCHEDULE_DESTROY: &str = "schedule.destroy";
+    /// Params `{"instance_id", "schedule_id", "lines"}`. The service's newest journal entries.
+    pub const SCHEDULE_LOGS: &str = "schedule.logs";
+    /// Params `{"instance_id", "schedules": [{"schedule_id", "working_directory", "calendar",
+    /// "command", "timeout_seconds", "desired"}]}`. Installs a new Instance's Schedules and
+    /// removes every other Schedule its container holds.
+    pub const SCHEDULE_INSTALL_INSTANCE_DEFINITIONS: &str = "schedule.install_instance_definitions";
 }
 
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.
@@ -169,6 +188,20 @@ mod tests {
         for bad in ["", "a.b", "a*", ">", "a b"] {
             assert!(!is_subject_token(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn schedule_kinds() {
+        assert_eq!(action::SCHEDULE_CREATE, "schedule.create");
+        assert_eq!(action::SCHEDULE_ENABLE, "schedule.enable");
+        assert_eq!(action::SCHEDULE_DISABLE, "schedule.disable");
+        assert_eq!(action::SCHEDULE_RUN, "schedule.run");
+        assert_eq!(action::SCHEDULE_DESTROY, "schedule.destroy");
+        assert_eq!(action::SCHEDULE_LOGS, "schedule.logs");
+        assert_eq!(
+            action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
+            "schedule.install_instance_definitions"
+        );
     }
 
     #[test]

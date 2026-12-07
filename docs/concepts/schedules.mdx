@@ -1,0 +1,63 @@
+---
+title: "Schedules"
+description: "How a Schedule runs one shell command on a calendar inside an Instance, as a systemd timer in the Instance's container."
+---
+
+A **Schedule** runs one shell command on a calendar inside an [Instance](/concepts/projects-and-instances#instances), for example `php artisan schedule:run` every minute. Orbit installs each Schedule as a systemd timer and a one-shot service in the Instance's container, so runs keep going without the Gateway and each run's output lands in the container's journal.
+
+<Note>
+  **Being built:** `orbit-agent` carries out the Schedule actions below. The Gateway's `schedule:*` endpoints, Project schedule definitions, and the hook that installs them when an Instance is created come later.
+</Note>
+
+## What a Schedule holds
+
+| Field | Description |
+| --- | --- |
+| `schedule_id` | The Schedule's UUID. It names its units: `orbit-schedule-<id>.service` and `orbit-schedule-<id>.timer`. |
+| `working_directory` | The folder the command runs in. It must be inside the Instance workspace, `/srv/workspace`. |
+| `calendar` | A systemd calendar, such as `minutely`, `daily`, or `*:0/5`. It is 1 to 255 printable ASCII characters, and systemd in the container must accept it. Cron expressions are not accepted. |
+| `command` | One line of shell, at most 4,096 bytes. It is treated as a secret. |
+| `timeout_seconds` | How long one run may take: 1 to 86,400 seconds. |
+| `desired` | `enabled` (the timer runs) or `disabled` (the timer is stopped; you can still run the Schedule by hand). |
+
+## How a run works
+
+Each run starts as the Instance's app account, `www-data`, in a login Bash shell with a clean environment: `HOME=/var/www`, the container's `PATH` (the runtime folder's PHP and programs first), `USER`, `LOGNAME`, and `SHELL`. Nothing else from systemd's or Orbit's environment reaches the command. A run that is still going when the timer fires again is not started twice, because systemd starts a service only once at a time.
+
+The timer is `Persistent`, so a run missed while the container was stopped starts once the container is back.
+
+### Where the command is kept
+
+The command is written only to `/etc/orbit/schedules/<id>.sh`, owned by `root` with group `www-data` and mode `0750`. The service and timer files in `/etc/systemd/system` are readable by every account in the container and never hold the command. Orbit acts only on files that carry the Schedule's own marker line; when it finds a Schedule file it did not write, it stops with `schedule.artifact_conflict` and changes nothing.
+
+## Changing a Schedule
+
+A create or update writes new unit files as candidates, checks them with `systemd-analyze verify`, and only then replaces the installed ones and sets the timer. When any step fails, Orbit puts back the previous files and timer state. Repeating a create with the same values changes no file.
+
+| Action | What it does |
+| --- | --- |
+| `schedule.create` | Install or update the Schedule and set its timer to `desired`. |
+| `schedule.enable` | Enable and start the timer. |
+| `schedule.disable` | Stop and disable the timer. A run that already started finishes. |
+| `schedule.run` | Start one run now. The timer keeps its state. |
+| `schedule.logs` | Read the newest 1 to 1,000 journal entries of the Schedule's service, newest first, at most 1 MiB. Each entry is cut at 256 KiB, as for [Process logs](/concepts/processes). |
+| `schedule.destroy` | Disable the timer and delete the Schedule's files. It refuses with `schedule.run_active` while a run is active, unless the Instance is being removed. |
+| `schedule.install_instance_definitions` | Install a new Instance's Schedules and remove every other Schedule in its container, such as those a copy brought from its seed. |
+
+## Errors
+
+| Code | Meaning |
+| --- | --- |
+| `schedule.invalid` | A value does not pass its checks, such as an id that is not a UUID or a working directory outside the workspace. |
+| `schedule.calendar_invalid` | systemd does not accept the calendar. |
+| `schedule.target_unavailable` | The Instance's container does not exist, or `www-data` cannot enter the working directory. |
+| `schedule.artifact_conflict` | A Schedule file exists that Orbit did not write. |
+| `schedule.not_found` | The Schedule has no units in the container. |
+| `schedule.run_active` | A run is still active, so the Schedule was not removed. |
+| `schedule.rollback_failed` | A step failed, and putting back the previous state failed too. |
+| `schedule.failed` | A step failed in the container; the message names the step. |
+
+## Next steps
+
+- See how long-running services are installed in [Processes](/concepts/processes).
+- See how Instances are created in [Projects and instances](/concepts/projects-and-instances).

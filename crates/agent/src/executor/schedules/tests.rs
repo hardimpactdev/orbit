@@ -1,0 +1,710 @@
+//! Ported from the old agent's `apps/agent/src/commands/schedules/tests.rs`. The guest is a
+//! folder that stands for the container's `/`; `systemctl`, `systemd-analyze` and `journalctl`
+//! are the old fake programs, so every file, render, rollback and inspection step is real.
+
+use super::guest::{Guest, Meta};
+use super::*;
+use std::{
+    fs, io,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+pub(super) const ID: &str = "123e4567-e89b-42d3-a456-426614174000";
+const OTHER: &str = "223e4567-e89b-42d3-a456-426614174000";
+
+/// The folder `root` is the guest's `/`.
+pub(super) struct Local {
+    root: PathBuf,
+    gid: u32,
+    group: String,
+}
+
+impl Local {
+    fn at(&self, path: &str) -> PathBuf {
+        self.root.join(path.trim_start_matches('/'))
+    }
+
+    fn program(&self, name: &str, arguments: &[&str]) -> Option<std::process::Output> {
+        Command::new(self.root.join("bin").join(name))
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+    }
+}
+
+impl Guest for Local {
+    fn meta(&mut self, path: &str) -> io::Result<Option<Meta>> {
+        match fs::symlink_metadata(self.at(path)) {
+            Ok(m) => Ok(Some(Meta {
+                regular: m.is_file(),
+                directory: m.is_dir(),
+                uid: m.uid(),
+                gid: m.gid(),
+                mode: m.mode(),
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read(&mut self, path: &str) -> io::Result<String> {
+        fs::read_to_string(self.at(path))
+    }
+
+    fn write(
+        &mut self,
+        path: &str,
+        content: &str,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> io::Result<()> {
+        let target = self.at(path);
+        let staged = target.with_extension("orbit-new");
+        fs::write(&staged, content)?;
+        std::os::unix::fs::chown(&staged, Some(uid), Some(gid))?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(mode))?;
+        fs::rename(&staged, target)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.at(from), self.at(to))
+    }
+
+    fn remove(&mut self, path: &str) -> io::Result<()> {
+        match fs::remove_file(self.at(path)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn make_dirs(&mut self, path: &str) -> io::Result<()> {
+        fs::create_dir_all(self.at(path))
+    }
+
+    fn make_dir(&mut self, path: &str) -> io::Result<()> {
+        fs::create_dir(self.at(path))
+    }
+
+    fn chmod(&mut self, path: &str, mode: u32) -> io::Result<()> {
+        fs::set_permissions(self.at(path), fs::Permissions::from_mode(mode))
+    }
+
+    fn list(&mut self, path: &str) -> io::Result<Vec<String>> {
+        match fs::read_dir(self.at(path)) {
+            Ok(entries) => entries
+                .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn group_id(&mut self, name: &str) -> Option<u32> {
+        (name == self.group || name == APP_USER).then_some(self.gid)
+    }
+
+    fn runnable(&mut self, _user: &str, directory: &str) -> bool {
+        self.at(directory).is_dir()
+    }
+
+    fn systemctl(&mut self, arguments: &[&str]) -> bool {
+        self.program("systemctl", arguments)
+            .is_some_and(|o| o.status.success())
+    }
+
+    fn unit_state(&mut self, query: &str, unit: &str) -> String {
+        self.program("systemctl", &[query, unit])
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    fn analyze(&mut self, arguments: &[&str]) -> bool {
+        self.program("systemd-analyze", arguments)
+            .is_some_and(|o| o.status.success())
+    }
+
+    fn journal(&mut self, unit: &str, lines: usize, max_bytes: usize) -> io::Result<Vec<u8>> {
+        let command = Command::new(self.root.join("bin/journalctl"));
+        crate::executor::processes::journal::read_newest_with(command, unit, lines, max_bytes)
+    }
+}
+
+fn executable(path: &Path, content: String) {
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn current_user() -> (u32, u32, String, String) {
+    // SAFETY: getuid and getgid cannot fail. getpwuid and getgrgid return pointers that are
+    // checked for null and read at once, before any other call can reuse their buffers.
+    unsafe {
+        let (uid, gid) = (libc::getuid(), libc::getgid());
+        let pw = libc::getpwuid(uid);
+        assert!(!pw.is_null());
+        let user = std::ffi::CStr::from_ptr((*pw).pw_name)
+            .to_string_lossy()
+            .into_owned();
+        let gr = libc::getgrgid(gid);
+        assert!(!gr.is_null());
+        let group = std::ffi::CStr::from_ptr((*gr).gr_name)
+            .to_string_lossy()
+            .into_owned();
+        (uid, gid, user, group)
+    }
+}
+
+pub(super) struct Fixture {
+    pub(super) t: Target<Local>,
+    pub(super) input: Intent,
+}
+
+impl Fixture {
+    pub(super) fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("orbit-schedules-{}", uuid::Uuid::new_v4()));
+        for dir in ["etc/systemd/system", "bin", "srv/workspace"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let (uid, gid, user, group) = current_user();
+        assert_ne!(uid, 0, "Schedule tests run as a normal user");
+        // External systemd is stateful, but all filesystem, rendering, rollback, and inspection
+        // logic is real.
+        let state = root.to_str().unwrap();
+        executable(
+            &root.join("bin/systemctl"),
+            format!(
+                r#"#!/bin/sh
+state='{state}'
+case "$1" in
+  is-enabled) cat "$state/enabled" 2>/dev/null || echo disabled ;;
+  is-active) case "$2" in *.service) cat "$state/service-active" 2>/dev/null || echo inactive;; *) cat "$state/active" 2>/dev/null || echo inactive;; esac ;;
+  enable) [ ! -f "$state/fail-enable" ] || exit 1; echo enabled > "$state/enabled"; [ "$2" != --now ] || echo active > "$state/active" ;;
+  disable) [ ! -f "$state/fail-disable" ] || exit 1; echo disabled > "$state/enabled"; [ "$2" != --now ] || echo inactive > "$state/active" ;;
+  start) [ ! -f "$state/fail-start" ] || exit 1; case "$2" in --no-block) echo "$*" >> "$state/started";; *) echo active > "$state/active";; esac ;;
+  stop) echo inactive > "$state/active" ;;
+  daemon-reload) [ ! -f "$state/fail-reload" ] ;;
+  reset-failed) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        executable(
+            &root.join("bin/systemd-analyze"),
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  calendar) [ "$2" != invalid ] ;;
+  verify) [ ! -f '{state}/fail-verify' ] ;;
+  *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        let input = Intent {
+            id: ID.into(),
+            context: ExecutionContext {
+                user,
+                group: group.clone(),
+                home: "/var/www".into(),
+                working_directory: "/srv/workspace".into(),
+                shell: "/bin/bash".into(),
+                login_shell: true,
+            },
+            path: "/opt/rt/bin:/usr/bin:/bin".into(),
+            desired: Desired::Enabled,
+            calendar: "daily".into(),
+            command: "printf '%s' \"$USER:$LOGNAME:$HOME\"".into(),
+            timeout_seconds: 60,
+        };
+        Self {
+            t: Target {
+                guest: Local { root, gid, group },
+                prefix: "orbit".into(),
+                uid,
+                gid,
+            },
+            input,
+        }
+    }
+
+    fn root(&self) -> &Path {
+        &self.t.guest.root
+    }
+
+    fn paths(&self) -> Paths {
+        self.t.paths(ID).unwrap()
+    }
+
+    fn install(&mut self) -> Result<(), ScheduleError> {
+        let input = self.input.clone();
+        self.t.install(&input)
+    }
+
+    fn files(&self) -> Vec<Vec<u8>> {
+        let p = self.paths();
+        [&p.script, &p.service, &p.timer]
+            .map(|p| fs::read(self.t.guest.at(p)).unwrap())
+            .to_vec()
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        fs::symlink_metadata(self.t.guest.at(path)).is_ok()
+    }
+
+    fn fail(&self, step: &str) {
+        fs::write(self.root().join(format!("fail-{step}")), "").unwrap();
+    }
+
+    fn pass(&self, step: &str) {
+        fs::remove_file(self.root().join(format!("fail-{step}"))).unwrap();
+    }
+
+    fn state(&mut self, query: &str) -> String {
+        let timer = self.paths().timer_unit;
+        self.t.guest.unit_state(query, &timer)
+    }
+
+    fn group(&self) -> String {
+        self.input.context.group.clone()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.root());
+    }
+}
+
+#[test]
+fn rejects_invalid_intent_and_foreign_artifacts_before_mutation() {
+    for change in [
+        "id",
+        "calendar",
+        "calendar-text",
+        "timeout",
+        "shell",
+        "command",
+        "root",
+        "directory",
+        "group",
+    ] {
+        let mut fixture = Fixture::new();
+        match change {
+            "id" => fixture.input.id = "abcd-1".into(),
+            "calendar" => fixture.input.calendar = "invalid".into(),
+            "calendar-text" => fixture.input.calendar = "daily\nOnCalendar=x".into(),
+            "timeout" => fixture.input.timeout_seconds = 0,
+            "shell" => fixture.input.context.shell = "/bin/bash\nExecStart=/bad".into(),
+            "command" => fixture.input.command = "echo first\necho second".into(),
+            "root" => fixture.input.context.user = "root".into(),
+            "directory" => fixture.input.context.working_directory = "/srv/missing".into(),
+            _ => fixture.input.context.group = "orbit-missing-group".into(),
+        }
+        assert!(fixture.install().is_err(), "{change}");
+        assert!(!fixture.exists("/etc/orbit"), "{change}");
+        assert!(!fixture.root().join("enabled").exists(), "{change}");
+    }
+    let mut fixture = Fixture::new();
+    fs::create_dir_all(fixture.t.guest.at("/etc/orbit/schedules")).unwrap();
+    fs::set_permissions(
+        fixture.t.guest.at("/etc/orbit"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::write(fixture.t.guest.at(&fixture.paths().script), "foreign").unwrap();
+    assert_eq!(fixture.install(), Err(ScheduleError::ArtifactConflict {}));
+    assert_eq!(
+        fs::read_to_string(fixture.t.guest.at(&fixture.paths().script)).unwrap(),
+        "foreign"
+    );
+    assert_eq!(
+        fs::metadata(fixture.t.guest.at("/etc/orbit"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn installs_repeatedly_without_changing_files() {
+    let mut fixture = Fixture::new();
+    fixture.install().unwrap();
+    let before = fixture.files();
+    fixture.install().unwrap();
+    assert_eq!(fixture.files(), before);
+    assert_eq!(fixture.state("is-enabled"), "enabled");
+    assert_eq!(fixture.state("is-active"), "active");
+    // The script is the only file with the command; only root and its group read it.
+    let script = fs::metadata(fixture.t.guest.at(&fixture.paths().script)).unwrap();
+    assert_eq!(script.mode() & 0o7777, 0o750);
+    assert_eq!(
+        fs::metadata(fixture.t.guest.at("/etc/orbit"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o711
+    );
+}
+
+#[test]
+fn a_disabled_install_leaves_the_timer_stopped() {
+    let mut fixture = Fixture::new();
+    fixture.input.desired = Desired::Disabled;
+    fixture.install().unwrap();
+    assert_eq!(fixture.state("is-enabled"), "disabled");
+    assert_eq!(fixture.state("is-active"), "inactive");
+}
+
+#[test]
+fn failed_install_restores_files_and_enabled_active_state() {
+    let mut fixture = Fixture::new();
+    fixture.install().unwrap();
+    let before = fixture.files();
+    fixture.input.command = "echo replacement".into();
+    fixture.fail("verify");
+    assert_eq!(fixture.install(), Err(failed("verify")));
+    assert_eq!(fixture.files(), before);
+    assert_eq!(fixture.state("is-enabled"), "enabled");
+    assert_eq!(fixture.state("is-active"), "active");
+}
+
+#[test]
+fn first_install_failure_removes_its_files_and_reports_failed_rollback() {
+    let mut fixture = Fixture::new();
+    fixture.fail("verify");
+    assert_eq!(fixture.install(), Err(failed("verify")));
+    let paths = fixture.paths();
+    assert!(
+        [paths.script, paths.service, paths.timer]
+            .iter()
+            .all(|p| !fixture.exists(p))
+    );
+    let candidates = fs::read_dir(fixture.t.guest.at("/etc/orbit/schedule-candidates")).unwrap();
+    assert_eq!(candidates.count(), 0);
+    fixture.fail("reload");
+    assert_eq!(fixture.install(), Err(ScheduleError::RollbackFailed {}));
+}
+
+#[test]
+fn enable_and_disable_set_the_timer_and_need_its_units() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.t.set_enabled(ID, true),
+        Err(ScheduleError::NotFound {})
+    );
+    fixture.install().unwrap();
+    fixture.t.set_enabled(ID, false).unwrap();
+    assert_eq!(fixture.state("is-enabled"), "disabled");
+    assert_eq!(fixture.state("is-active"), "inactive");
+    fixture.t.set_enabled(ID, true).unwrap();
+    assert_eq!(fixture.state("is-enabled"), "enabled");
+    assert_eq!(fixture.state("is-active"), "active");
+    fixture.fail("disable");
+    assert_eq!(fixture.t.set_enabled(ID, false), Err(failed("disable")));
+    fs::write(fixture.t.guest.at(&fixture.paths().timer), "foreign").unwrap();
+    assert_eq!(
+        fixture.t.set_enabled(ID, true),
+        Err(ScheduleError::ArtifactConflict {})
+    );
+}
+
+#[test]
+fn manual_runs_start_the_service_and_keep_the_disabled_timer() {
+    let mut fixture = Fixture::new();
+    let group = fixture.group();
+    assert_eq!(fixture.t.run(ID, &group), Err(ScheduleError::NotFound {}));
+    fixture.input.desired = Desired::Disabled;
+    fixture.install().unwrap();
+    fixture.t.run(ID, &group).unwrap();
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("started")).unwrap(),
+        format!("start --no-block orbit-schedule-{ID}.service\n")
+    );
+    assert_eq!(fixture.state("is-enabled"), "disabled");
+    // A run needs the working directory it was installed with.
+    fs::remove_dir(fixture.t.guest.at("/srv/workspace")).unwrap();
+    assert_eq!(
+        fixture.t.run(ID, &group),
+        Err(ScheduleError::TargetUnavailable {})
+    );
+    fs::create_dir(fixture.t.guest.at("/srv/workspace")).unwrap();
+    fixture.fail("start");
+    assert_eq!(fixture.t.run(ID, &group), Err(failed("run")));
+}
+
+#[test]
+fn removal_waits_for_active_runs_but_cascade_does_not_and_refuses_foreign_artifacts() {
+    let mut fixture = Fixture::new();
+    let group = fixture.group();
+    fixture.install().unwrap();
+    fs::write(fixture.root().join("service-active"), "active").unwrap();
+    assert_eq!(
+        fixture.t.remove(ID, &group, false),
+        Err(ScheduleError::Busy {})
+    );
+    assert!(fixture.exists(&fixture.paths().script));
+    assert_eq!(fixture.state("is-active"), "inactive");
+    assert_eq!(fixture.t.remove(ID, &group, true), Ok(true));
+    assert_eq!(fixture.t.remove(ID, &group, true), Ok(false));
+    fixture.install().unwrap();
+    fs::write(fixture.t.guest.at(&fixture.paths().script), "foreign").unwrap();
+    assert_eq!(
+        fixture.t.remove(ID, &group, true),
+        Err(ScheduleError::ArtifactConflict {})
+    );
+    assert_eq!(fixture.state("is-active"), "active");
+}
+
+#[test]
+fn removal_keeps_artifacts_when_disabling_fails_and_reports_reload_failure() {
+    let mut fixture = Fixture::new();
+    let group = fixture.group();
+    fixture.install().unwrap();
+    let before = fixture.files();
+    fixture.fail("disable");
+    assert_eq!(fixture.t.remove(ID, &group, false), Err(failed("remove")));
+    assert_eq!(fixture.files(), before);
+    fixture.pass("disable");
+    fixture.fail("reload");
+    assert_eq!(fixture.t.remove(ID, &group, false), Err(failed("remove")));
+    fixture.pass("reload");
+    fixture.t.remove(ID, &group, false).unwrap();
+}
+
+#[test]
+fn renders_only_project_code_in_the_protected_file_and_quotes_systemd_values() {
+    let mut fixture = Fixture::new();
+    fixture.input.context.home = "/home/a b%h\\\"$X".into();
+    fixture.input.command = "printf '%s' 'secret; $HOME'".into();
+    let paths = fixture.paths();
+    let rendered = spec::render(&fixture.input, &paths).unwrap();
+    assert!(!rendered.service.contains("secret") && !rendered.timer.contains("secret"));
+    assert!(
+        rendered
+            .service
+            .contains(" \"HOME=/home/a b%%h\\\\\\\"$$X\" "),
+        "{}",
+        rendered.service
+    );
+    assert!(rendered.service.contains(&format!(
+        "\"/bin/bash\" --login /etc/orbit/schedules/{ID}.sh\n"
+    )));
+    assert!(rendered.service.contains("User="));
+    assert!(rendered.timer.contains(&format!(
+        "OnCalendar=daily\nPersistent=true\nUnit=orbit-schedule-{ID}.service\n"
+    )));
+    let (context, command) = spec::execution(&rendered.script, ID).unwrap();
+    assert_eq!(context.home, fixture.input.context.home);
+    assert_eq!(command, fixture.input.command);
+    assert!(context.login_shell);
+    fixture.input.context.login_shell = false;
+    let rendered = spec::render(&fixture.input, &paths).unwrap();
+    assert!(!spec::execution(&rendered.script, ID).unwrap().0.login_shell);
+    assert!(!rendered.service.contains("--login"));
+    for id in [
+        "",
+        "abcd-1",
+        "../id",
+        "123e4567-e89b-02d3-a456-426614174000",
+        "123e4567-e89b-42d3-f456-426614174000",
+    ] {
+        assert!(fixture.t.paths(id).is_err());
+    }
+}
+
+#[test]
+fn systemd_accepts_the_rendered_service_and_timer() {
+    let mut fixture = Fixture::new();
+    fixture.input.context.working_directory = "/srv/workspace/with spaces".into();
+    let paths = fixture.paths();
+    let rendered = spec::render(&fixture.input, &paths).unwrap();
+    let units = fixture.t.guest.at("/etc/systemd/system");
+    let (service, timer) = (
+        units.join(&paths.service_unit),
+        units.join(&paths.timer_unit),
+    );
+    fs::write(&service, rendered.service).unwrap();
+    fs::write(&timer, rendered.timer).unwrap();
+    let output = Command::new("systemd-analyze")
+        .arg("verify")
+        .args([&service, &timer])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The rendered `ExecStart` runs the script as Orbit's direct service does: a clean
+/// environment, a login shell, and the command from the script.
+#[test]
+fn the_service_runs_the_script_in_a_clean_login_shell() {
+    let mut fixture = Fixture::new();
+    fixture.input.command =
+        "shopt -q login_shell && printf '%s|%s|%s' \"$HOME\" \"$PATH\" \"${LEAK-}\"".into();
+    let paths = fixture.paths();
+    let rendered = spec::render(&fixture.input, &paths).unwrap();
+    let script = fixture.root().join("script.sh");
+    fs::write(&script, &rendered.script).unwrap();
+    let line = rendered
+        .service
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .unwrap();
+    // systemd's unquoting of these arguments: quoted values hold no quote or backslash here.
+    let mut argv: Vec<String> = line
+        .split(" \"")
+        .flat_map(|part| {
+            let part = part.trim_start_matches('"');
+            match part.split_once('"') {
+                Some((quoted, rest)) => std::iter::once(quoted.to_owned())
+                    .chain(rest.split_whitespace().map(str::to_owned))
+                    .collect::<Vec<_>>(),
+                None => part.split_whitespace().map(str::to_owned).collect(),
+            }
+        })
+        .collect();
+    *argv.last_mut().unwrap() = script.display().to_string();
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("LEAK", "outer")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{argv:?}");
+    // A login shell's profile may add folders to PATH after the given ones.
+    let out = String::from_utf8(output.stdout).unwrap();
+    let parts: Vec<&str> = out.split('|').collect();
+    assert_eq!(parts[0], "/var/www");
+    assert!(parts[1].starts_with("/opt/rt/bin:/usr/bin:/bin"), "{out}");
+    assert_eq!(
+        parts[2], "",
+        "the outer environment does not reach the command"
+    );
+}
+
+#[test]
+fn ownership_read_errors_are_not_treated_as_absence_and_symlinks_are_refused() {
+    let mut fixture = Fixture::new();
+    let gid = fixture.t.gid;
+    symlink("loop", fixture.t.guest.at("/loop")).unwrap();
+    assert_eq!(
+        fixture.t.owned("/loop/file", gid, 0o750, "marker"),
+        Err(failed("inspect-artifacts"))
+    );
+    assert_eq!(
+        fixture.t.owned("/loop", gid, 0o750, "marker"),
+        Err(ScheduleError::ArtifactConflict {})
+    );
+}
+
+#[test]
+fn logs_read_the_service_journal_newest_first_and_need_its_unit() {
+    let mut fixture = Fixture::new();
+    let args = fixture.root().join("journal-args");
+    executable(
+        &fixture.root().join("bin/journalctl"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '2026-09-25T10:15:03+00:00 host job[1]: two' '                                      second stack frame' '2026-09-25T10:15:02+00:00 host job[1]: one'\n",
+            args.display()
+        ),
+    );
+    assert_eq!(fixture.t.logs(ID, 2), Err(ScheduleError::NotFound {}));
+    fixture.install().unwrap();
+    for lines in [0, 1001] {
+        assert!(matches!(
+            fixture.t.logs(ID, lines),
+            Err(ScheduleError::Invalid { .. })
+        ));
+    }
+    let (unit, output) = fixture.t.logs(ID, 2).unwrap();
+    assert_eq!(unit, format!("orbit-schedule-{ID}.service"));
+    assert_eq!(
+        output,
+        "2026-09-25T10:15:03+00:00 host job[1]: two\n                                      second stack frame\n2026-09-25T10:15:02+00:00 host job[1]: one\n"
+    );
+    assert_eq!(
+        fs::read_to_string(args).unwrap(),
+        format!(
+            "--no-pager\n--quiet\n--unit=orbit-schedule-{ID}.service\n--reverse\n--lines=2\n--output=short-iso\n--utc\n"
+        )
+    );
+}
+
+fn definition(id: &str, desired: Desired) -> Definition {
+    Definition {
+        schedule_id: id.into(),
+        working_directory: "/srv/workspace".into(),
+        calendar: "*:0/5".into(),
+        command: "php artisan schedule:run".into(),
+        timeout_seconds: 300,
+        desired,
+    }
+}
+
+/// A copy of a seed holds the seed's Schedules; only the new Instance's own stay.
+#[test]
+fn instance_definitions_replace_every_other_schedule() {
+    let mut fixture = Fixture::new();
+    fixture.install().unwrap();
+    let path = "/opt/rt/bin:/usr/bin";
+    let out = install_definitions(
+        &mut fixture.t,
+        path,
+        &[definition(OTHER, Desired::Disabled)],
+    )
+    .unwrap();
+    assert_eq!(out, json!({"installed": [OTHER], "removed": [ID]}));
+    assert!(!fixture.exists(&fixture.paths().script));
+    let other = fixture.t.paths(OTHER).unwrap();
+    let script = fs::read_to_string(fixture.t.guest.at(&other.script)).unwrap();
+    let (context, command) = spec::execution(&script, OTHER).unwrap();
+    assert_eq!(context.user, APP_USER);
+    assert_eq!(context.home, APP_HOME);
+    assert_eq!(command, "php artisan schedule:run");
+    assert_eq!(fixture.t.installed_ids().unwrap(), [OTHER]);
+
+    // A repeat keeps it; a directory outside the workspace and a repeated id are refused.
+    let out =
+        install_definitions(&mut fixture.t, path, &[definition(OTHER, Desired::Enabled)]).unwrap();
+    assert_eq!(out, json!({"installed": [OTHER], "removed": []}));
+    let mut outside = definition(ID, Desired::Enabled);
+    outside.working_directory = "/etc".into();
+    assert!(matches!(
+        install_definitions(&mut fixture.t, path, &[outside]),
+        Err(ScheduleError::Invalid { .. })
+    ));
+    let twice = [
+        definition(ID, Desired::Enabled),
+        definition(ID, Desired::Enabled),
+    ];
+    assert!(matches!(
+        install_definitions(&mut fixture.t, path, &twice),
+        Err(ScheduleError::Invalid { .. })
+    ));
+    assert_eq!(fixture.t.installed_ids().unwrap(), [OTHER]);
+}
+
+#[test]
+fn params_refuse_unknown_fields_and_bad_desired_states() {
+    let base = json!({
+        "instance_id": 1, "schedule_id": ID, "working_directory": "/srv/workspace",
+        "calendar": "daily", "command": "true", "timeout_seconds": 60, "desired": "enabled"
+    });
+    assert!(parse::<CreateParams>(&base).is_ok());
+    let mut extra = base.clone();
+    extra["environment"] = json!({"A": "b"});
+    let err = parse::<CreateParams>(&extra).unwrap_err();
+    assert!(err.starts_with("schedule.invalid"), "{err}");
+    let mut desired = base;
+    desired["desired"] = json!("running");
+    assert!(parse::<CreateParams>(&desired).is_err());
+    assert!(parse::<DestroyParams>(&json!({"instance_id": 1, "schedule_id": ID})).is_ok());
+}

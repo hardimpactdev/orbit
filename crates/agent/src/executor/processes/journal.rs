@@ -28,7 +28,20 @@ pub fn read_newest(
     lines: usize,
     max_bytes: usize,
 ) -> std::io::Result<Vec<u8>> {
-    let mut child = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    command.env_clear();
+    read_newest_with(command, unit, lines, max_bytes)
+}
+
+/// [`read_newest`] through `command`, which starts `journalctl` (on the node, or in a container
+/// through `incus exec`); this adds the read's own arguments.
+pub fn read_newest_with(
+    mut command: std::process::Command,
+    unit: &str,
+    lines: usize,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut child = command
         .args(["--no-pager", "--quiet"])
         .arg(format!("--unit={unit}"))
         .args([
@@ -37,7 +50,6 @@ pub fn read_newest(
             TEXT_FORMAT[0],
             TEXT_FORMAT[1],
         ])
-        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -12,7 +12,7 @@
 //! The Gateway sends every value; the agent checks each one's shape and builds every command itself.
 
 mod env;
-mod incus;
+pub(super) mod incus;
 pub mod render;
 mod shift;
 
@@ -33,9 +33,9 @@ const WORKSPACE: &str = instances::WORKSPACE;
 const AGENT_UID: &str = "2750";
 const APP_GID: &str = "33";
 
-const FLAVOR: Flavor = Flavor::Development;
+pub(super) const FLAVOR: Flavor = Flavor::Development;
 
-fn project(s: &Settings) -> String {
+pub(super) fn project(s: &Settings) -> String {
     instances::project(s, FLAVOR)
 }
 
@@ -49,7 +49,7 @@ fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
 }
 
 /// `instance-<id>`, the container of Instance `id`.
-fn container_name(id: u64) -> String {
+pub(super) fn container_name(id: u64) -> String {
     format!("instance-{id}")
 }
 
@@ -73,7 +73,7 @@ fn valid_seed(s: &str) -> bool {
 }
 
 /// An absolute path inside the workspace without `..`.
-fn in_workspace(p: &str) -> bool {
+pub(super) fn in_workspace(p: &str) -> bool {
     (p == WORKSPACE || p.starts_with(&format!("{WORKSPACE}/")))
         && !p.split('/').any(|s| s == "..")
         && !p.contains(['\n', '\r', '\0'])

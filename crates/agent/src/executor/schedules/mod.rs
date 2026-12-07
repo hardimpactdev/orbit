@@ -1,0 +1,749 @@
+//! `schedule.*`: a Schedule is a systemd timer and a oneshot service in its Instance's container.
+//!
+//! - `schedule.create` writes the Schedule's script, service and timer and sets the timer to
+//!   its desired state, restoring what it replaced on failure.
+//! - `schedule.enable` and `schedule.disable` set the timer's state.
+//! - `schedule.run` starts one run now; the timer keeps its state.
+//! - `schedule.destroy` disables the timer and deletes the Schedule's files.
+//! - `schedule.logs` reads the service's newest journal entries.
+//! - `schedule.install_instance_definitions` installs a new Instance's Schedules (the Project's
+//!   definitions) and removes any other Schedule its container holds, such as a seed's.
+//!
+//! Each call acts only on files that carry the Schedule's own marker.
+//!
+//! Ported from the old Orbit agent, `apps/agent/src/commands/schedules.rs` (`install_at`,
+//! `restore`, `settle`, `run_at`, `remove_at`, `owned`, `shared_orbit_directory`). The old
+//! agent acted on its own node; here every step runs in the container through [`Guest`]. The
+//! purge of other Schedules follows `apps/agent/crates/instance/src/prepare.rs`, which removes
+//! every Schedule of a seed from its copy.
+
+mod guest;
+pub mod spec;
+
+#[cfg(test)]
+mod tests;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::Context;
+use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
+use super::roles::instances;
+use guest::{Container, Guest};
+use spec::{Desired, ExecutionContext, Intent};
+
+/// The most lines and bytes one `schedule.logs` read returns, as for `process.logs`.
+pub const MAX_LOG_LINES: u32 = 1000;
+pub const MAX_LOG_BYTES: usize = super::processes::MAX_LOG_BYTES;
+/// The shell that runs a Schedule's command, as a login shell (Orbit's container Schedules).
+const SHELL: &str = "/bin/bash";
+
+/// Why a Schedule call failed. [`ScheduleError::code`] is stable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScheduleError {
+    Invalid { check: String },
+    TargetUnavailable {},
+    ArtifactConflict {},
+    CalendarInvalid {},
+    RollbackFailed {},
+    NotFound {},
+    Busy {},
+    Failed { step: String },
+}
+
+impl ScheduleError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Invalid { .. } => "schedule.invalid",
+            Self::TargetUnavailable {} => "schedule.target_unavailable",
+            Self::ArtifactConflict {} => "schedule.artifact_conflict",
+            Self::CalendarInvalid {} => "schedule.calendar_invalid",
+            Self::RollbackFailed {} => "schedule.rollback_failed",
+            Self::NotFound {} => "schedule.not_found",
+            Self::Busy {} => "schedule.run_active",
+            Self::Failed { .. } => "schedule.failed",
+        }
+    }
+
+    fn summary(&self) -> &'static str {
+        match self {
+            Self::Invalid { .. } => "the Schedule request does not pass its checks",
+            Self::TargetUnavailable {} => "the Schedule's user cannot enter its working directory",
+            Self::ArtifactConflict {} => "a Schedule file exists that Orbit did not write",
+            Self::CalendarInvalid {} => "systemd does not accept the Schedule calendar",
+            Self::RollbackFailed {} => {
+                "the step failed and restoring the previous state failed too"
+            }
+            Self::NotFound {} => "the Schedule has no units in the container",
+            Self::Busy {} => "a run of the Schedule is still active",
+            Self::Failed { .. } => "a Schedule step failed in the container",
+        }
+    }
+}
+
+impl std::fmt::Display for ScheduleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code(), self.summary())?;
+        match self {
+            Self::Invalid { check } => write!(f, " ({check})"),
+            Self::Failed { step } => write!(f, " (step {step})"),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for ScheduleError {}
+
+pub(crate) fn failed(step: &str) -> ScheduleError {
+    ScheduleError::Failed { step: step.into() }
+}
+
+fn invalid(check: impl Into<String>) -> ScheduleError {
+    ScheduleError::Invalid {
+        check: check.into(),
+    }
+}
+
+/// Where a Schedule's files are, by the agent's prefix.
+pub struct Paths {
+    pub script: String,
+    pub service: String,
+    pub timer: String,
+    pub service_unit: String,
+    pub timer_unit: String,
+}
+
+/// The system a Schedule lives on: its guest, the prefix of its names, and the ids of root.
+pub struct Target<G> {
+    pub guest: G,
+    pub prefix: String,
+    /// The owner of the units: root.
+    pub uid: u32,
+    pub gid: u32,
+}
+
+const UNITS: &str = "/etc/systemd/system";
+
+impl<G: Guest> Target<G> {
+    fn etc(&self) -> String {
+        format!("/etc/{}", self.prefix)
+    }
+
+    fn scripts(&self) -> String {
+        format!("{}/schedules", self.etc())
+    }
+
+    fn candidates(&self) -> String {
+        format!("{}/schedule-candidates", self.etc())
+    }
+
+    /// Every Schedule unit starts with this.
+    fn unit_prefix(&self) -> String {
+        format!("{}-schedule-", self.prefix)
+    }
+
+    pub fn paths(&self, id: &str) -> Result<Paths, ScheduleError> {
+        if !spec::valid_id(id) {
+            return Err(invalid("the Schedule id is a UUID"));
+        }
+        let service_unit = format!("{}{id}.service", self.unit_prefix());
+        let timer_unit = format!("{}{id}.timer", self.unit_prefix());
+        Ok(Paths {
+            script: format!("{}/{id}.sh", self.scripts()),
+            service: format!("{UNITS}/{service_unit}"),
+            timer: format!("{UNITS}/{timer_unit}"),
+            service_unit,
+            timer_unit,
+        })
+    }
+
+    /// Whether the file is Orbit's: absent is fine; present must be a regular file with the
+    /// mode, owner and marker.
+    fn owned(
+        &mut self,
+        path: &str,
+        group: u32,
+        mode: u32,
+        marker: &str,
+    ) -> Result<bool, ScheduleError> {
+        let Some(meta) = self
+            .guest
+            .meta(path)
+            .map_err(|_| failed("inspect-artifacts"))?
+        else {
+            return Ok(false);
+        };
+        let ours = meta.regular
+            && meta.uid == self.uid
+            && meta.gid == group
+            && meta.mode & 0o7777 == mode
+            && self
+                .guest
+                .read(path)
+                .is_ok_and(|text| text.lines().any(|line| line == marker));
+        if ours {
+            Ok(true)
+        } else {
+            Err(ScheduleError::ArtifactConflict {})
+        }
+    }
+
+    /// `/etc/<prefix>` is root's, passable by every account, and nothing else.
+    fn shared_orbit_directory(&mut self) -> Result<(), ScheduleError> {
+        let directory = self.etc();
+        match self.guest.meta(&directory) {
+            Ok(Some(meta)) if !meta.directory || meta.uid != self.uid || meta.gid != self.gid => {
+                return Err(ScheduleError::ArtifactConflict {});
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => self
+                .guest
+                .make_dir(&directory)
+                .map_err(|_| ScheduleError::ArtifactConflict {})?,
+            Err(_) => return Err(failed("inspect-artifacts")),
+        }
+        self.guest
+            .chmod(&directory, 0o711)
+            .map_err(|_| ScheduleError::ArtifactConflict {})
+    }
+
+    fn previous_file(
+        &mut self,
+        path: &str,
+        group: u32,
+        mode: u32,
+        marker: &str,
+    ) -> Result<Option<String>, ScheduleError> {
+        Ok(if self.owned(path, group, mode, marker)? {
+            Some(
+                self.guest
+                    .read(path)
+                    .map_err(|_| failed("inspect-artifacts"))?,
+            )
+        } else {
+            None
+        })
+    }
+
+    fn settle(&mut self, timer: &str, enabled: bool) -> bool {
+        if enabled {
+            self.guest.systemctl(&["enable", "--now", timer])
+                && self.guest.unit_state("is-enabled", timer) == "enabled"
+                && self.guest.unit_state("is-active", timer) == "active"
+        } else {
+            self.guest.systemctl(&["disable", "--now", timer])
+                && self.guest.unit_state("is-enabled", timer) == "disabled"
+                && matches!(
+                    self.guest.unit_state("is-active", timer).as_str(),
+                    "inactive" | "failed"
+                )
+        }
+    }
+
+    fn restore(&mut self, paths: &Paths, previous: &Previous, group: u32) -> bool {
+        self.guest
+            .systemctl(&["disable", "--now", &paths.timer_unit]);
+        let mut restored = true;
+        let (uid, gid) = (self.uid, self.gid);
+        for (path, content, file_group, mode) in [
+            (&paths.script, &previous.script, group, 0o750),
+            (&paths.service, &previous.service, gid, 0o644),
+            (&paths.timer, &previous.timer, gid, 0o644),
+        ] {
+            restored &= match content {
+                Some(content) => self
+                    .guest
+                    .write(path, content, uid, file_group, mode)
+                    .is_ok(),
+                None => self.guest.remove(path).is_ok(),
+            };
+        }
+        restored &= self.guest.systemctl(&["daemon-reload"]);
+        if previous.timer.is_some() {
+            restored &= self.guest.systemctl(&[
+                if previous.enabled {
+                    "enable"
+                } else {
+                    "disable"
+                },
+                &paths.timer_unit,
+            ]);
+            restored &= self.guest.systemctl(&[
+                if previous.active { "start" } else { "stop" },
+                &paths.timer_unit,
+            ]);
+        } else {
+            self.guest.systemctl(&["reset-failed", &paths.timer_unit]);
+        }
+        restored
+    }
+
+    /// Writes the Schedule's units and sets its timer; a repeat with the same intent changes no
+    /// file.
+    pub fn install(&mut self, input: &Intent) -> Result<(), ScheduleError> {
+        let paths = self.paths(&input.id)?;
+        input.context.validate()?;
+        if !self
+            .guest
+            .runnable(&input.context.user, &input.context.working_directory)
+        {
+            return Err(ScheduleError::TargetUnavailable {});
+        }
+        let group = self
+            .guest
+            .group_id(&input.context.group)
+            .ok_or_else(|| failed("schedule-group"))?;
+        let artifacts = spec::render(input, &paths)?;
+        let (unit_marker, script_marker) =
+            (spec::unit_marker(&input.id), spec::script_marker(&input.id));
+        let gid = self.gid;
+        let previous = Previous {
+            script: self.previous_file(&paths.script, group, 0o750, &script_marker)?,
+            service: self.previous_file(&paths.service, gid, 0o644, &unit_marker)?,
+            timer: self.previous_file(&paths.timer, gid, 0o644, &unit_marker)?,
+            enabled: self.guest.unit_state("is-enabled", &paths.timer_unit) == "enabled",
+            active: self.guest.unit_state("is-active", &paths.timer_unit) == "active",
+        };
+        if !self.guest.analyze(&["calendar", &input.calendar]) {
+            return Err(ScheduleError::CalendarInvalid {});
+        }
+        self.shared_orbit_directory()?;
+        let candidates = self.candidates();
+        let service = format!("{candidates}/{}", paths.service_unit);
+        let timer = format!("{candidates}/{}", paths.timer_unit);
+        let result = (|| -> Result<(), ScheduleError> {
+            for directory in [self.scripts(), candidates.clone()] {
+                self.guest
+                    .make_dirs(&directory)
+                    .map_err(|_| failed("install"))?;
+                self.guest
+                    .chmod(&directory, 0o755)
+                    .map_err(|_| failed("install"))?;
+            }
+            let (uid, gid) = (self.uid, self.gid);
+            self.guest
+                .write(&service, &artifacts.service, uid, gid, 0o644)
+                .map_err(|_| failed("install"))?;
+            self.guest
+                .write(&timer, &artifacts.timer, uid, gid, 0o644)
+                .map_err(|_| failed("install"))?;
+            self.guest
+                .systemctl(&["disable", "--now", &paths.timer_unit]);
+            self.guest
+                .write(&paths.script, &artifacts.script, uid, group, 0o750)
+                .map_err(|_| failed("install"))?;
+            if !self.guest.analyze(&["verify", &service, &timer]) {
+                return Err(failed("verify"));
+            }
+            self.guest
+                .rename(&service, &paths.service)
+                .map_err(|_| failed("install"))?;
+            self.guest
+                .rename(&timer, &paths.timer)
+                .map_err(|_| failed("install"))?;
+            if !self.guest.systemctl(&["daemon-reload"])
+                || !self.settle(&paths.timer_unit, input.desired == Desired::Enabled)
+            {
+                return Err(failed("install"));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for candidate in [&service, &timer] {
+                let _ = self.guest.remove(candidate);
+            }
+            if !self.restore(&paths, &previous, group) {
+                return Err(ScheduleError::RollbackFailed {});
+            }
+        }
+        result
+    }
+
+    /// The timer must be the Schedule's own.
+    fn require_timer(&mut self, paths: &Paths, id: &str) -> Result<(), ScheduleError> {
+        let gid = self.gid;
+        if self.owned(&paths.timer, gid, 0o644, &spec::unit_marker(id))? {
+            Ok(())
+        } else {
+            Err(ScheduleError::NotFound {})
+        }
+    }
+
+    /// Enables and starts the timer, or stops and disables it.
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), ScheduleError> {
+        let paths = self.paths(id)?;
+        self.require_timer(&paths, id)?;
+        if self.settle(&paths.timer_unit, enabled) {
+            Ok(())
+        } else {
+            Err(failed(if enabled { "enable" } else { "disable" }))
+        }
+    }
+
+    /// The context of the installed script, which must be the Schedule's own.
+    fn installed_context(
+        &mut self,
+        id: &str,
+        group: &str,
+    ) -> Result<(Paths, ExecutionContext), ScheduleError> {
+        let paths = self.paths(id)?;
+        let group = self
+            .guest
+            .group_id(group)
+            .ok_or_else(|| failed("schedule-group"))?;
+        if !self.owned(&paths.script, group, 0o750, &spec::script_marker(id))? {
+            return Err(ScheduleError::NotFound {});
+        }
+        let script = self
+            .guest
+            .read(&paths.script)
+            .map_err(|_| failed("inspect-artifacts"))?;
+        let (context, _) = spec::execution(&script, id)?;
+        Ok((paths, context))
+    }
+
+    /// Starts one run without waiting for it.
+    pub fn run(&mut self, id: &str, group: &str) -> Result<(), ScheduleError> {
+        let (paths, context) = self.installed_context(id, group)?;
+        if !self
+            .guest
+            .runnable(&context.user, &context.working_directory)
+        {
+            return Err(ScheduleError::TargetUnavailable {});
+        }
+        if self
+            .guest
+            .systemctl(&["start", "--no-block", &paths.service_unit])
+        {
+            Ok(())
+        } else {
+            Err(failed("run"))
+        }
+    }
+
+    /// Disables the timer and deletes the files. A cascade removes the Schedule while a run is
+    /// active; a standalone removal waits for it. Answers whether any file was there.
+    pub fn remove(&mut self, id: &str, group: &str, cascade: bool) -> Result<bool, ScheduleError> {
+        let paths = self.paths(id)?;
+        let group = self.guest.group_id(group).unwrap_or(u32::MAX);
+        let (unit_marker, gid) = (spec::unit_marker(id), self.gid);
+        let script = self.owned(&paths.script, group, 0o750, &spec::script_marker(id))?;
+        let service = self.owned(&paths.service, gid, 0o644, &unit_marker)?;
+        let timer_present = self.owned(&paths.timer, gid, 0o644, &unit_marker)?;
+        if !self
+            .guest
+            .systemctl(&["disable", "--now", &paths.timer_unit])
+            && timer_present
+        {
+            return Err(failed("remove"));
+        }
+        if !cascade {
+            match self
+                .guest
+                .unit_state("is-active", &paths.service_unit)
+                .as_str()
+            {
+                "" => return Err(failed("inspect-service")),
+                "inactive" | "failed" | "unknown" => {}
+                _ => return Err(ScheduleError::Busy {}),
+            }
+        }
+        for path in [&paths.timer, &paths.service, &paths.script] {
+            if self.guest.remove(path).is_err() {
+                return Err(failed("remove"));
+            }
+        }
+        if !self.guest.systemctl(&["daemon-reload"]) {
+            return Err(failed("remove"));
+        }
+        self.guest.systemctl(&["reset-failed", &paths.service_unit]);
+        self.guest.systemctl(&["reset-failed", &paths.timer_unit]);
+        Ok(script || service || timer_present)
+    }
+
+    /// The service's newest `lines` journal entries, newest first.
+    pub fn logs(&mut self, id: &str, lines: u32) -> Result<(String, String), ScheduleError> {
+        let paths = self.paths(id)?;
+        if !(1..=MAX_LOG_LINES).contains(&lines) {
+            return Err(invalid("the line count is 1 to 1,000"));
+        }
+        let gid = self.gid;
+        if !self.owned(&paths.service, gid, 0o644, &spec::unit_marker(id))? {
+            return Err(ScheduleError::NotFound {});
+        }
+        let bytes = self
+            .guest
+            .journal(&paths.service_unit, lines as usize, MAX_LOG_BYTES)
+            .map_err(|_| failed("logs"))?;
+        Ok((
+            paths.service_unit,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    }
+
+    /// The ids of every Schedule with a file in the container.
+    pub fn installed_ids(&mut self) -> Result<Vec<String>, ScheduleError> {
+        let unit_prefix = self.unit_prefix();
+        let mut ids = Vec::new();
+        let units = self
+            .guest
+            .list(UNITS)
+            .map_err(|_| failed("inspect-artifacts"))?;
+        let scripts = self
+            .guest
+            .list(&self.scripts())
+            .map_err(|_| failed("inspect-artifacts"))?;
+        let unit_ids = units.iter().filter_map(|name| {
+            let rest = name.strip_prefix(&unit_prefix)?;
+            rest.strip_suffix(".service")
+                .or_else(|| rest.strip_suffix(".timer"))
+        });
+        let script_ids = scripts.iter().filter_map(|name| name.strip_suffix(".sh"));
+        for id in unit_ids.chain(script_ids) {
+            if spec::valid_id(id) && !ids.iter().any(|known| known == id) {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+}
+
+/// What an install replaces, so a failure can put it back.
+struct Previous {
+    script: Option<String>,
+    service: Option<String>,
+    timer: Option<String>,
+    enabled: bool,
+    active: bool,
+}
+
+// ---- actions ----
+
+fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
+    T::deserialize(params).map_err(|e| invalid(format!("invalid params: {e}")).to_string())
+}
+
+/// One Schedule as the Gateway sends it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Definition {
+    pub schedule_id: String,
+    /// The folder the command runs in, inside the workspace.
+    pub working_directory: String,
+    /// A systemd calendar (`OnCalendar=`).
+    pub calendar: String,
+    /// One shell line. A secret: it goes only into the script.
+    pub command: String,
+    pub timeout_seconds: u32,
+    pub desired: Desired,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateParams {
+    instance_id: u64,
+    schedule_id: String,
+    working_directory: String,
+    calendar: String,
+    command: String,
+    timeout_seconds: u32,
+    desired: Desired,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetParams {
+    instance_id: u64,
+    schedule_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DestroyParams {
+    instance_id: u64,
+    schedule_id: String,
+    /// Remove the Schedule while a run is active (the Instance goes too).
+    #[serde(default)]
+    cascade: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogsParams {
+    instance_id: u64,
+    schedule_id: String,
+    lines: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DefinitionsParams {
+    instance_id: u64,
+    schedules: Vec<Definition>,
+}
+
+/// The intent of a Definition in an Instance container: the app account runs it, as it runs the
+/// Processes, through a login shell with the container's `PATH`.
+fn intent(path: &str, d: &Definition) -> Result<Intent, ScheduleError> {
+    if !instance::in_workspace(&d.working_directory) {
+        return Err(invalid("the working directory is inside the workspace"));
+    }
+    Ok(Intent {
+        id: d.schedule_id.clone(),
+        context: ExecutionContext {
+            user: APP_USER.into(),
+            group: APP_USER.into(),
+            home: APP_HOME.into(),
+            working_directory: d.working_directory.clone(),
+            shell: SHELL.into(),
+            login_shell: true,
+        },
+        path: path.into(),
+        desired: d.desired,
+        calendar: d.calendar.clone(),
+        command: d.command.clone(),
+        timeout_seconds: d.timeout_seconds,
+    })
+}
+
+/// The Instance's container, which must exist.
+fn container(ctx: &Context, instance_id: u64) -> Result<Target<Container>, String> {
+    let project = instance::project(&ctx.roles);
+    let name = instance::container_name(instance_id);
+    if incus::query(&incus::instance_path(&project, &name))?.is_none() {
+        return Err(ScheduleError::TargetUnavailable {}.to_string());
+    }
+    Ok(Target {
+        guest: Container { project, name },
+        prefix: ctx.roles.prefix.clone(),
+        uid: 0,
+        gid: 0,
+    })
+}
+
+fn container_path(ctx: &Context) -> String {
+    instances::path(&ctx.roles, instance::FLAVOR)
+}
+
+/// The timer's state after a change.
+fn timer_state<G: Guest>(t: &mut Target<G>, paths: &Paths) -> Value {
+    json!({
+        "service": paths.service_unit,
+        "timer": paths.timer_unit,
+        "enabled": t.guest.unit_state("is-enabled", &paths.timer_unit) == "enabled",
+        "active": t.guest.unit_state("is-active", &paths.timer_unit) == "active",
+    })
+}
+
+fn create<G: Guest>(t: &mut Target<G>, path: &str, d: &Definition) -> Result<Value, ScheduleError> {
+    t.install(&intent(path, d)?)?;
+    let paths = t.paths(&d.schedule_id)?;
+    Ok(timer_state(t, &paths))
+}
+
+/// Params [`CreateParams`]. Answers `{service, timer, enabled, active}`.
+pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: CreateParams = parse(params)?;
+    let d = Definition {
+        schedule_id: p.schedule_id,
+        working_directory: p.working_directory,
+        calendar: p.calendar,
+        command: p.command,
+        timeout_seconds: p.timeout_seconds,
+        desired: p.desired,
+    };
+    let mut t = container(ctx, p.instance_id)?;
+    create(&mut t, &container_path(ctx), &d).map_err(|e| e.to_string())
+}
+
+fn set_enabled_action(ctx: &Context, params: &Value, enabled: bool) -> Result<Value, String> {
+    let p: TargetParams = parse(params)?;
+    let mut t = container(ctx, p.instance_id)?;
+    let run = |t: &mut Target<Container>| -> Result<Value, ScheduleError> {
+        t.set_enabled(&p.schedule_id, enabled)?;
+        let paths = t.paths(&p.schedule_id)?;
+        Ok(timer_state(t, &paths))
+    };
+    run(&mut t).map_err(|e| e.to_string())
+}
+
+/// Params [`TargetParams`]. Enables and starts the timer. Answers `{service, timer, enabled, active}`.
+pub fn enable_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    set_enabled_action(ctx, params, true)
+}
+
+/// Params [`TargetParams`]. Stops and disables the timer; a run that started finishes.
+pub fn disable_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    set_enabled_action(ctx, params, false)
+}
+
+/// Params [`TargetParams`]. Starts one run now. Answers `{service}`.
+pub fn run_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: TargetParams = parse(params)?;
+    let mut t = container(ctx, p.instance_id)?;
+    t.run(&p.schedule_id, APP_USER)
+        .and_then(|()| t.paths(&p.schedule_id))
+        .map(|paths| json!({"service": paths.service_unit}))
+        .map_err(|e| e.to_string())
+}
+
+/// Params [`DestroyParams`]. Answers `{removed}`: whether the Schedule had files.
+pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: DestroyParams = parse(params)?;
+    let mut t = container(ctx, p.instance_id)?;
+    t.remove(&p.schedule_id, APP_USER, p.cascade)
+        .map(|removed| json!({"removed": removed}))
+        .map_err(|e| e.to_string())
+}
+
+/// Params [`LogsParams`]. Answers `{unit, output}`: the newest `lines` entries, newest first, at
+/// most [`MAX_LOG_BYTES`].
+pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: LogsParams = parse(params)?;
+    let mut t = container(ctx, p.instance_id)?;
+    t.logs(&p.schedule_id, p.lines)
+        .map(|(unit, output)| json!({"unit": unit, "output": output}))
+        .map_err(|e| e.to_string())
+}
+
+fn install_definitions<G: Guest>(
+    t: &mut Target<G>,
+    path: &str,
+    definitions: &[Definition],
+) -> Result<Value, ScheduleError> {
+    let intents = definitions
+        .iter()
+        .map(|d| intent(path, d))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (i, d) in definitions.iter().enumerate() {
+        t.paths(&d.schedule_id)?;
+        if definitions[..i]
+            .iter()
+            .any(|o| o.schedule_id == d.schedule_id)
+        {
+            return Err(invalid("each Schedule id appears once"));
+        }
+    }
+    let mut removed = Vec::new();
+    for id in t.installed_ids()? {
+        if !definitions.iter().any(|d| d.schedule_id == id) {
+            t.remove(&id, APP_USER, true)?;
+            removed.push(id);
+        }
+    }
+    let mut installed = Vec::new();
+    for intent in &intents {
+        t.install(intent)?;
+        installed.push(intent.id.clone());
+    }
+    Ok(json!({"installed": installed, "removed": removed}))
+}
+
+/// Params [`DefinitionsParams`]. Removes every Schedule of the container that is not in the
+/// list, then installs each one in order. Answers `{installed, removed}` (ids).
+pub fn install_instance_definitions_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: DefinitionsParams = parse(params)?;
+    let mut t = container(ctx, p.instance_id)?;
+    install_definitions(&mut t, &container_path(ctx), &p.schedules).map_err(|e| e.to_string())
+}

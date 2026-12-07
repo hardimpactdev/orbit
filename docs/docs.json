@@ -71,6 +71,7 @@
               "concepts/nodes-and-roles",
               "concepts/projects-and-instances",
               "concepts/processes",
+              "concepts/schedules",
               "concepts/routes",
               "concepts/databases",
               "concepts/websockets",

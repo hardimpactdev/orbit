@@ -12,6 +12,7 @@ pub mod processes;
 mod role;
 pub mod roles;
 mod route;
+pub mod schedules;
 mod websocket;
 
 use chrono::{DateTime, Utc};
@@ -52,6 +53,15 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::PROCESS_RESTART => processes::restart_action(ctx, &req.params),
         action::PROCESS_DESTROY => processes::destroy_action(ctx, &req.params),
         action::PROCESS_LOGS => processes::logs_action(ctx, &req.params),
+        action::SCHEDULE_CREATE => schedules::create_action(ctx, &req.params),
+        action::SCHEDULE_ENABLE => schedules::enable_action(ctx, &req.params),
+        action::SCHEDULE_DISABLE => schedules::disable_action(ctx, &req.params),
+        action::SCHEDULE_RUN => schedules::run_action(ctx, &req.params),
+        action::SCHEDULE_DESTROY => schedules::destroy_action(ctx, &req.params),
+        action::SCHEDULE_LOGS => schedules::logs_action(ctx, &req.params),
+        action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
+            schedules::install_instance_definitions_action(ctx, &req.params)
+        }
         other => Err(format!("unknown action kind: {other}")),
     };
     match result {

@@ -4,7 +4,7 @@
 //! stages and verifies a candidate, publishes it and sets the desired state. Every call acts
 //! only on a unit that carries the Process's marker (see [`unit`]).
 
-mod journal;
+pub mod journal;
 pub mod render;
 pub mod unit;
 
