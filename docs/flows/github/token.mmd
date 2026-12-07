@@ -1,0 +1,54 @@
+sequenceDiagram
+  %% command: github:token
+  %% kind: github.token
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=amber
+  %% lane GH icon=server pill=external tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant GH as GitHub<br/>App API
+  C->>G: Issue installation token<br/>GET /api/v1/github/token
+  %%> Request:
+  %%> - `GET /api/v1/github/token` with a bearer token in `Authorization`
+  %%> - MCP: `tools/call` with name `github-token`
+  Note over G: Check token and rate limit<br/>Authorization · 12 / hour
+  %%> Validation:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks the per-caller hourly limit of 12 requests (`429 github_token.rate_limited`)
+  alt allowed
+    G->>D: Read GitHub App config<br/>app credentials
+    %%> What it does:
+    %%> - loads the configured GitHub App credentials from SQLite
+    %%> - returns `503 github_token.unconfigured` when no GitHub App is configured
+    D-->>G: App credentials
+    %%> Returns:
+    %%> - App ID, installation ID, and signing key
+    G->>GH: Mint installation token<br/>POST /app/installations/.../access_tokens
+    %%> What it does:
+    %%> - signs a short-lived App JWT and requests a new installation token from GitHub
+    %%> Not included:
+    %%> - no node contact, no NATS action, and no Operation started
+    alt GitHub issues token
+      GH-->>G: Installation token<br/>token · expires_at
+      %%> Returns:
+      %%> - returns the short-lived installation token and its UTC expiry timestamp
+      G-->>C: 200 Token<br/>Cache-Control: no-store
+      %%> Result:
+      %%> - returns `{ "data": { "token", "expires_at" } }` with `Cache-Control: no-store`
+      %%> - the token is never written to logs or Activity
+    else GitHub unavailable
+      GH--xG: Upstream error or timeout
+      %%> When:
+      %%> - GitHub refuses the request, times out, or returns an unexpected payload
+      G--xC: 503 github_token.unavailable
+      %%> Result:
+      %%> - returns `503` (`github_token.unavailable`)
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 429 · 503
+    %%> Result:
+    %%> - returns `401 unauthorized`, `429 github_token.rate_limited`, or `503 github_token.unconfigured`
+  end

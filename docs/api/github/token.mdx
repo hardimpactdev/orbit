@@ -1,0 +1,31 @@
+---
+title: "github:token"
+sidebarTitle: "github:token"
+openapi: "/openapi.json GET /api/v1/github/token"
+description: "Mint a short-lived GitHub App installation token for repository access."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the configured GitHub App credentials from the Gateway database, enforces the per-caller rate limit, requests a short-lived installation token from the GitHub API, and returns `token` and `expires_at` with `Cache-Control: no-store`. Makes no node contact and starts no Operation.
+- **Token scope and isolation**: Each call mints a new installation token used by development Instances to clone repositories, push branches, and open pull requests, and by clients to list branches and pull requests. Tokens are not shared across callers and are never written to Activity or logs.
+- **Rate limit**: Enforces a limit of 12 calls per hour per caller. Exceeding the limit returns `429` (`github_token.rate_limited`).
+
+## Flow
+
+<div className="flow-at" data-chart="github/token"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `429` | `github_token.rate_limited` | More than 12 token requests in an hour from this caller. |
+| `500` | `internal` | Internal Gateway error. |
+| `503` | `github_token.unconfigured` | No GitHub App credentials are configured on the Gateway. |
+| `503` | `github_token.unavailable` | GitHub did not return an installation token. |
