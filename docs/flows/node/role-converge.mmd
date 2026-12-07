@@ -7,8 +7,8 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
-  GW->>B: node.converge<br/>roles that differ · full
-  B->>N: Deliver node.converge
+  GW->>B: Publish node.converge order<br/>orbit.agent.{node}.orders
+  B->>N: Pull node.converge order
   Note over N: Read the node<br/>role marks · drift
   %%> What it does:
   %%> - compares each role's current step digest with the digest in its role mark and checks its files, links, folders, users, packages and services
@@ -22,7 +22,7 @@ sequenceDiagram
     %%> What it does:
     %%> - packages: installs only those dpkg does not list, from one read of dpkg's status
     %%> - files and links: rewrites only content that differs; owner and mode are set when they differ
-    %%> - services: start when stopped, restart only when a file they depend on changed
+    %%> - services: start when stopped, reload or cycle only when a file they depend on changed
     %%> - scripts: each reports `changed` or `unchanged` and acts only when needed
     alt every step passes
       %% path: converged
@@ -34,5 +34,5 @@ sequenceDiagram
       %%> - later roles do not run; finished changes stay
     end
   end
-  N-->>B: Each role's outcome<br/>and the fresh node state
+  N-->>B: Publish receipt<br/>role outcomes · current state
   B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts

@@ -31,21 +31,25 @@ sequenceDiagram
       %%> - no records change and no Operation starts
     else node found
       %% path: node-found
+      Note over GW: Compute health and drift<br/>state report · 75 s window
+      %%> What it does:
+      %%> - compares the node's latest state report (`orbit.agent.<node>.state`, kept in memory) with its desired roles and Tools
+      %%> - projects `health` (`offline`, `drifted`, `unverified`, or `healthy`) and `drift` (`reported_at`, `observed_at`, `items`)
       alt agent never seen
         %% path: agent-not-seen
-        GW-->>C: 200 Recorded node<br/>last_seen: null · online: false
+        GW-->>C: 200 Recorded node<br/>online: false · health: offline · drift
         %%> Result:
-        %%> - before the first heartbeat, `last_seen` and `version` are `null` and `online` is `false`
+        %%> - before the first heartbeat, `last_seen` and `version` are `null`, `online` is `false`, and `health` is `offline`
       else agent heartbeat stale
         %% path: agent-offline
-        GW-->>C: 200 Recorded node<br/>online: false
+        GW-->>C: 200 Recorded node<br/>online: false · health: offline · drift
         %%> Result:
         %%> - `last_seen` is older than 15 seconds; stale data is not a refusal
       else agent heartbeat recent
         %% path: agent-online
-        GW-->>C: 200 Recorded node<br/>online: true
+        GW-->>C: 200 Recorded node<br/>online: true · health · drift
         %%> Result:
-        %%> - a recorded heartbeat arrived within the 15-second liveness window
+        %%> - a recorded heartbeat arrived within the 15-second liveness window; `health` is `healthy`, `drifted`, or `unverified`
       end
     end
   end

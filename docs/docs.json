@@ -118,6 +118,7 @@
               "api/node/role-list",
               "api/node/role-add",
               "api/node/role-remove",
+              "api/node/action",
               "api/node/access-add",
               "api/node/access-remove"
             ]

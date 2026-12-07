@@ -424,7 +424,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node already has this role (`role.exists`) or the role is changing (`role.busy`).",
+            "description": "The node already has this role (`role.exists`), the role is changing (`role.busy`), or another converge or role change holds this node (`node.busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -517,7 +517,7 @@
             }
           },
           "409": {
-            "description": "The role is already changing (`role.busy`).",
+            "description": "The role is already changing (`role.busy`), or another converge or role change holds this node (`node.busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -525,6 +525,64 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/actions": {
+      "post": {
+        "operationId": "node-action",
+        "summary": "Run a debug action on a node",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Debugging endpoint that starts a `node.action` Operation for one allow-listed agent action. Actions with dedicated Gateway endpoints and params containing secrets are refused.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "$ref": "#/components/schemas/DebugActionKind"
+                  },
+                  "params": {
+                    "description": "Optional JSON parameters for the action. Must not contain secrets.",
+                    "example": {}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `node.action` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -4789,7 +4847,8 @@
           "app-dev",
           "app-prod",
           "database",
-          "websocket"
+          "websocket",
+          "vpn"
         ],
         "description": "Role assigned to a node."
       },
@@ -6966,6 +7025,30 @@
             "description": "True when the caller removed its own access to the Gateway node."
           }
         }
+      },
+      "DebugActionKind": {
+        "type": "string",
+        "enum": [
+          "ping",
+          "tls.certificate_request",
+          "cluster.router_prepare",
+          "cluster.router_probe",
+          "cluster.router_withdraw",
+          "database.import_read",
+          "instance.sleep",
+          "instance.wake",
+          "instance.activity",
+          "schedule.enable",
+          "schedule.disable",
+          "schedule.run",
+          "firewall.allow",
+          "firewall.deny",
+          "firewall.remove",
+          "firewall.list",
+          "tool.scan",
+          "tool.manager_list"
+        ],
+        "description": "Allow-listed debug action kind accepted by `POST /api/v1/nodes/{node}/actions`."
       }
     }
   }

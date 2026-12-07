@@ -20,7 +20,7 @@ description: "List registered nodes ordered by name with cursor pagination."
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed CLI-specific syntax and exit codes.
 - Replaced shared WireGuard node authority checks (`node_access.required`) with bearer token authentication (`401 unauthorized`), and added the `422` (`validation_failed`) branch for `limit` and `cursor`.
-- Replaced Laravel API, Cluster, reboot/image hold, and `agent: unknown` / Swamp notes with current SQLite cursor pagination and 15-second heartbeat liveness (`online`, `last_seen`, `version`).
+- Replaced Laravel API, Cluster, reboot/image hold, and `agent: unknown` / Swamp notes with SQLite cursor pagination, 15-second heartbeat liveness (`online`, `last_seen`, `version`), and the `health` word computed from the node's reported state (`offline`, `drifted`, `unverified`, `healthy`).
 </Accordion>
 
 ## Error codes

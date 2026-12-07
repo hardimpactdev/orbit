@@ -31,7 +31,7 @@ Every node's agent reports its state at least every 30 seconds and right after e
 - A Tool **matches** when its package is installed at its desired version, or at any version when it has none.
 - A node with no report from the last 75 seconds matches nothing, so every item runs.
 
-For the items that differ, Orbit sends the node one request. The agent checks again, skips a role that matches by now, and runs the rest in order. Within a role, each step checks first and acts only when its result is not in place, so a role with one changed file rewrites that file and restarts only the services that depend on it.
+For the items that differ, Orbit publishes one `node.converge` order over NATS JetStream (`orbit.agent.<node>.orders`, answered by a receipt on `orbit.agent.<node>.receipts`, 30-minute timeout) and, when Tools differ, one `tool.converge` order. The agent checks again under the node's role lock, skips a role that matches by now, and runs the rest in order. Within a role, each step checks first and acts only when its result is not in place, so a role with one changed file rewrites that file and reloads or cycles only the services that depend on it.
 
 ## Result
 
@@ -42,6 +42,7 @@ The Operation's `result.nodes.<node>` describes the node:
 | `status` | `unchanged` when the node got no work, `converged` when it did. |
 | `unchanged` | Items that matched and did not run, such as `role:websocket` or `tool:apt/jq`. |
 | `roles` | For each role sent: `status` (`unchanged`, `converged` or `failed`), the `changed` steps, `steps` (how many ran), `duration_ms`, and `error` on failure. |
+| `tools` | Included when Tools were sent; the agent's `tool.converge` outcome. |
 | `observed_at` | When the node made the report Orbit compared against, or `null`. |
 | `duration_ms` | Time spent on the node. |
 
@@ -79,5 +80,5 @@ A node that needs work but is offline fails the Operation with `node is offline`
 
 <Accordion title="Changes from Orbit">
 - Runs inside the agent's `node.converge` action, one role after another, instead of as its own Swamp run per role.
-- A role runs its install steps again; each step checks before it acts. Site publication, the firewall, certificates and Metrics are not role steps in Orbit Omega.
+- A role runs its install steps again; each step checks before it acts. Site publication, the firewall, certificates and Metrics are not role steps here.
 </Accordion>

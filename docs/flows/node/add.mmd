@@ -18,7 +18,7 @@ sequenceDiagram
   Note over GW: Validate, record the node<br/>SQLite · roles pending
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
-  %%> - `name`: 1 to 63 ASCII letters, digits, `-`, or `_`; `host`: trimmed hostname or address, 1 to 255 characters, no whitespace; `roles`: subset of `gateway`, `app-dev`, `app-prod`, `database`, `websocket` (`422 validation_failed`)
+  %%> - `name`: 1 to 63 ASCII letters, digits, `-`, or `_`; `host`: trimmed hostname or address, 1 to 255 characters, no whitespace; `roles`: subset of `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn` (`422 validation_failed`)
   %%> - `name` must not already exist (`409 node.exists`); database errors return `500` (`internal`)
   %%> Result:
   %%> - sorts and deduplicates `roles`, inserts the node in SQLite (`version` and `last_seen` start as `null`) with each role set to `pending`
@@ -42,16 +42,16 @@ sequenceDiagram
     opt roles requested
       loop each non-active role
         Note over GW: Check node online<br/>last_seen within 15 s
-        GW->>B: Request role.add<br/>orbit.agent.{node}.action
+        GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
         %%> What it does:
-        %%> - sends `ActionRequest` (`role.add`, 30-minute timeout per role) over NATS
-        B->>N: Deliver role.add
-        Note over N: Install role software<br/>idempotent steps · record role
+        %%> - publishes a JetStream `Order` (`role.add`, 30-minute timeout per role) with deterministic order ID `<operation-id>.<step>`
+        B->>N: Pull role.add order
+        Note over N: Install role software<br/>idempotent steps · record digest
         %%> What it does:
-        %%> - runs idempotent steps to install what the role needs (`app-dev` and `app-prod`: Caddy and shared runtime; `database`: PostgreSQL; `websocket`: Caddy, shared runtime, and Reverb; `gateway`: no extra node software)
-        %%> - records the installed role on the node once every step succeeds
-        N-->>B: ActionResult reply<br/>installed · error
-        B-->>GW: Deliver ActionResult
+        %%> - runs idempotent steps to install what the role needs (`app-dev` and `app-prod`: Incus container host, Caddy, shared runtime; `database`: PostgreSQL; `websocket`: Caddy, shared runtime, Reverb; `vpn`: `wireguard-tools`; `gateway`: no extra node software)
+        %%> - sends JetStream progress acks while running, writes the step plan digest to the role mark after success, and journals the result
+        N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
+        B-->>GW: Deliver receipt
         Note over GW: Record role status<br/>active or failed
         %%> Result:
         %%> - marks the role `active` on success, or `failed` on error and stops applying further roles

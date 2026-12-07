@@ -11,7 +11,7 @@ description: "Stop an online node's agent and delete the node record."
 - **Execution**:
   1. Checks that the node exists and has no `node.remove` Operation currently `running`.
   2. Starts a `node.remove` Operation with `input: {}` and returns HTTP `202 Accepted`.
-  3. If the node is online (`last_seen` within 15 seconds), sends `node.remove` over NATS (`orbit.agent.<node>.action`, 30-second timeout) so `orbit-agent` stops and disables its systemd unit.
+  3. If the node is online (`last_seen` within 15 seconds), publishes a `node.remove` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for its receipt (`orbit.agent.<node>.receipts`). `orbit-agent` journals the result, publishes the receipt, acknowledges the order, and then stops and disables its systemd unit.
   4. Deletes the node and its role assignments from SQLite, and sets `node` to `null` on any generic Project referencing it. If the node is offline, its records are deleted without contacting it.
   5. On success, the Operation `result` contains `contacted` (`true` or `false`) and `agent` (agent output or `null`).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
@@ -22,7 +22,7 @@ description: "Stop an online node's agent and delete the node record."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed `--force` / `--offline` CLI flags.
-- Replaced WireGuard node access grants, SSH management key revocation, hub peer removal, and fleet Metrics/DNS/Router withdrawal with bearer token authentication (`401 unauthorized`) and a single `node.remove` action over NATS that stops and disables `orbit-agent` when the node is online.
+- Replaced WireGuard node access grants, SSH management key revocation, hub peer removal, and fleet Metrics/DNS/Router withdrawal with bearer token authentication (`401 unauthorized`) and a `node.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) that stops and disables `orbit-agent` when the node is online.
 - Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `500 internal`, clearing `node` on generic Projects referencing the removed node).
 </Accordion>
 

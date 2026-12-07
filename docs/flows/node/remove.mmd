@@ -29,18 +29,18 @@ sequenceDiagram
     %%> Next:
     %%> - poll `operation:show` after `poll_after_seconds` (2 seconds)
     opt online (last_seen within 15 s)
-      GW->>B: Request node.remove<br/>orbit.agent.{node}.action
+      GW->>B: Publish node.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - sends `ActionRequest` (`node.remove`, 30-second timeout) over NATS when `last_seen` is within 15 seconds
+      %%> - publishes a JetStream `Order` (`node.remove`, 30-second timeout) with deterministic order ID `<operation-id>.<step>` when `last_seen` is within 15 seconds
       %%> - an offline node skips contact and proceeds directly to record deletion
-      B->>N: Deliver node.remove
-      N-->>B: ActionResult reply<br/>unit · systemd · stopping
+      B->>N: Pull node.remove order
+      N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
       %%> Returns:
-      %%> - answers first with unit name and systemd state, then flushes the NATS connection so the Gateway receives the reply before stopping
-      B-->>GW: Deliver ActionResult
+      %%> - journals the result (`unit`, `systemd`, `stopping`), publishes the receipt, acknowledges the order, and flushes the NATS connection before stopping
+      B-->>GW: Deliver receipt
       Note over N: Stop and disable agent<br/>systemctl disable --now
       %%> What it does:
-      %%> - when running under systemd, disables and stops its own agent unit after the reply is flushed
+      %%> - when running under systemd, disables and stops its own agent unit after the receipt is stored and flushed
     end
     alt contact succeeded or node offline
       Note over GW: Delete the node record<br/>succeeded · contacted · agent
@@ -48,9 +48,9 @@ sequenceDiagram
       %%> - deletes the node and its role assignments from SQLite, and sets `node` to `null` on any generic Project referencing it
       %%> - marks `node.remove` as `succeeded` with `contacted` (`true` or `false`) and `agent` output (or `null`)
     else online agent fails or times out
-      B--xGW: Action error or timeout
+      B--xGW: Receipt error or timeout
       %%> When:
-      %%> - the online agent returns an error, has no responder, or does not answer within 30 seconds
+      %%> - the online agent returns an error receipt or does not answer within 30 seconds
       Note over GW: Keep the node, mark failed<br/>status: failed
       %%> Result:
       %%> - marks `node.remove` as `failed` and leaves the node record in SQLite

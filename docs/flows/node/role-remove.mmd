@@ -13,22 +13,21 @@ sequenceDiagram
   C->>GW: node:role:remove<br/>DELETE /api/v1/nodes/{node}/roles/{role}
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
-  %%> - optional body `{"force": true, "purge_data": true}`: `purge_data` also deletes the data the role keeps (the database role's volume and password) and needs `force: true`
-  Note over GW: Validate<br/>token · node · role · status
+  %%> - optional body `{"force": true, "purge_data": true}`: `purge_data` also deletes kept role data (the database volume and root password; the `vpn` WireGuard private key) and needs `force: true`
+  Note over GW: Validate and hold node<br/>token · body · node · role · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
-  %%> - checks that the node exists and holds the role (`404 not_found`), and that the role is not `pending` or `removing` (`409 role.busy`)
-  %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation_failed`)
-  %%> - `purge_data: true` without `force: true` is refused: `The force field must be true when purge data is requested.` (`422 validation_failed`)
+  %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation_failed`); `purge_data: true` without `force: true` is refused: `The force field must be true when purge data is requested.`
+  %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 role.busy`), and claims the node lock (`409 node.busy`)
   %%> - both `active` and `failed` roles can be removed; database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy`), or `422` (`validation_failed`); no Operation starts
+    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy` or `node.busy`), or `422` (`validation_failed`); no Operation starts
   else admitted
     Note over GW: Mark removing<br/>save previous status · node.role_remove
     %%> Result:
-    %%> - saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>}`
+    %%> - holds the node lock, saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>}`
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (2 seconds)
@@ -36,30 +35,30 @@ sequenceDiagram
     alt node is offline
       Note over GW: Restore previous status<br/>status: failed
       %%> Result:
-      %%> - sends no NATS action, restores the role's previous status, and marks `node.role_remove` as `failed`
+      %%> - publishes no order, restores the role's previous status, releases the node lock, and marks `node.role_remove` as `failed`
     else node is online
-      GW->>B: Request role.remove<br/>orbit.agent.{node}.action
+      GW->>B: Publish role.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - sends `ActionRequest` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; 30-minute timeout) over NATS
-      B->>N: Deliver role.remove
-      Note over N: Remove the role<br/>keep shared parts · clear record
+      %%> - publishes a JetStream `Order` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; 30-minute timeout)
+      B->>N: Pull role.remove order
+      Note over N: Remove the role<br/>keep shared parts · clear mark
       %%> What it does:
-      %%> - checks which other roles remain on the node and keeps shared software (Caddy and shared runtimes) still used by another role
-      %%> - stops and removes the role's services and software in idempotent steps, then clears the node's record of the role
+      %%> - runs under the node's role lock, checks which other roles remain on the node, and keeps shared software (Caddy, runtimes, container hosts) still used by another role
+      %%> - stops and removes the role's services and software in idempotent steps (for `vpn`, also stops the hub and private DNS), clears the role mark, and journals the result
       %%> Retained:
-      %%> - database data and credentials stay unless `purge_data`; system packages and the agent user stay on the node
+      %%> - database data and credentials, and the `vpn` private key, stay unless `purge_data`; system packages and the agent user stay on the node
       alt every step passes
-        N-->>B: ActionResult reply<br/>removed: true · kept_for
-        B-->>GW: Deliver ActionResult
+        N-->>B: Publish receipt<br/>removed: true · purged · kept_for
+        B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
         Note over GW: Delete the role<br/>status: succeeded
         %%> Result:
-        %%> - deletes the role assignment from SQLite and marks `node.role_remove` as `succeeded`
+        %%> - deletes the role assignment from SQLite, releases the node lock, and marks `node.role_remove` as `succeeded`
       else a step fails or times out
-        N--xB: ActionResult error or timeout
+        N--xB: Error receipt or timeout
         B--xGW: Deliver failure
         Note over GW: Restore previous status<br/>status: failed
         %%> Result:
-        %%> - restores the role to its previous status (`active` or `failed`) and marks `node.role_remove` as `failed`
+        %%> - restores the role to its previous status (`active` or `failed`), releases the node lock, and marks `node.role_remove` as `failed`
         %%> On the node:
         %%> - finished steps stay; there is no rollback
         %%> Retry:

@@ -24,7 +24,10 @@ sequenceDiagram
   %%> Requirements:
   %%> - requires a valid bearer token (`401 unauthorized`)
   %%> - admission uses recorded node and role state; no live preflight
-  alt unknown node
+  alt unauthorized
+    %% path: access-refused
+    GW--xC: Refused<br/>401 unauthorized
+  else unknown node
     %% path: unknown-node
     GW--xC: Refused<br/>404 not_found
   else invalid body or unassigned role
@@ -44,13 +47,13 @@ sequenceDiagram
     %%> - with no state from the last 75 s, or with `full`, nothing matches
     alt everything matches
       %% path: unchanged
-      Note over GW: Skip the node<br/>no request sent
+      Note over GW: Skip the node<br/>no order sent
       %%> Result:
       %%> - the node's status is `unchanged`; its roles become `active`
     else items differ
       %% path: converge
-      GW->>B: One order: differing roles<br/>orbit.agent.{node}.orders
-      B->>N: Deliver node.converge
+      GW->>B: Publish node.converge order<br/>orbit.agent.{node}.orders
+      B->>N: Pull node.converge order
       loop each role, in order
         Note over N: node.role_converge<br/>skip if in sync now
         %%> What it does:
@@ -58,12 +61,13 @@ sequenceDiagram
         %%> - runs the role's install steps; each step checks before it acts
         %%> - records the steps' digest in the role mark only after success
       end
-      N-->>B: Outcomes and fresh state
+      N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt Tools differ
-        GW->>B: tool.converge order<br/>orbit.agent.{node}.orders
-        B->>N: Make each Tool match
-        N-->>GW: Tool outcomes
+        GW->>B: Publish tool.converge order<br/>orbit.agent.{node}.orders
+        B->>N: Pull tool.converge order
+        N-->>B: Publish receipt<br/>Tool outcomes
+        B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       end
     end
     alt every item passes
