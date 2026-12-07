@@ -268,7 +268,18 @@ async fn create(
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    let mut new = validate_create(&body, &state.domain_suffix)?;
+    Ok(accepted(create_op(&state, &body).await?))
+}
+
+/// route:create with a JSON body, as the API takes it.
+pub(crate) async fn create_value(state: &AppState, body: Value) -> ApiResult<Operation> {
+    let body: CreateBody =
+        serde_json::from_value(body).map_err(|e| ApiError::validation(format!("body: {e}")))?;
+    create_op(state, &body).await
+}
+
+async fn create_op(state: &AppState, body: &CreateBody) -> ApiResult<Operation> {
+    let mut new = validate_create(body, &state.domain_suffix)?;
     if let Some(id) = new.instance_id {
         let target = rdb::instance_target(id)
             .await?
@@ -276,18 +287,18 @@ async fn create(
         servable(&target)?;
         new.node = target.node;
     }
-    serving_node(&state, &new.node).await?;
+    serving_node(state, &new.node).await?;
     let id = rdb::insert(&new, Utc::now())
         .await?
         .ok_or_else(|| domain_conflict(&new.domain))?;
     let input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
         "instance_id": new.instance_id, "web_root": new.web_root, "upstream": new.upstream});
     let node = new.node.clone();
-    let op = operations::start(&state, &new.node, kind::CREATE, input, move |s| {
+    let op = operations::start(state, &new.node, kind::CREATE, input, move |s| {
         create_job(s, node, id)
     })
     .await?;
-    Ok(accepted(op))
+    Ok(op)
 }
 
 /// The Operations of this family that can run again after a Gateway restart. Routes hold no secret: each job renders
@@ -390,7 +401,12 @@ async fn destroy(
     body: Option<Json<DestroyBody>>,
 ) -> ApiResult<Response> {
     let force = body.is_some_and(|Json(b)| b.force);
-    let route = find(&id).await?;
+    Ok(accepted(destroy_op(&state, &id, force).await?))
+}
+
+/// route:destroy: `force` drops the record of a Route whose node is unavailable.
+pub(crate) async fn destroy_op(state: &AppState, id: &str, force: bool) -> ApiResult<Operation> {
+    let route = find(id).await?;
     if route.status == "removing" {
         return Err(ApiError::conflict(
             "route.publication_held",
@@ -398,7 +414,7 @@ async fn destroy(
         ));
     }
     // Forced on an unavailable node: the record goes now; the node's next converge drops the site.
-    let contact = match serving_node(&state, &route.node).await {
+    let contact = match serving_node(state, &route.node).await {
         Ok(_) => true,
         Err(e) if force && e.code == "route.executor_unavailable" => false,
         Err(e) => return Err(e),
@@ -408,11 +424,11 @@ async fn destroy(
     let input = json!({"route_id": route.id, "domain": route.domain, "force": force,
         "previous": previous, "contact": contact});
     let node = route.node.clone();
-    let op = operations::start(&state, &route.node, kind::DESTROY, input, move |s| {
+    let op = operations::start(state, &route.node, kind::DESTROY, input, move |s| {
         destroy_job(s, node, route.id, previous, contact)
     })
     .await?;
-    Ok(accepted(op))
+    Ok(op)
 }
 
 async fn destroy_job(

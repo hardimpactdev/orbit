@@ -49,8 +49,13 @@ pub(crate) fn sqlite(path: &str) -> ConnectionConfig {
     .max_connections(1)
 }
 
+/// The Gateway's migrations, then every extension's own.
 fn migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("database/migrations")
+    let mut migrations = laravel::db::migrations!("database/migrations");
+    for extension in crate::extensions::registry().iter() {
+        migrations.add(extension.migrations());
+    }
+    migrations
 }
 
 /// The application without services: configuration, database, middleware and routes. `listen` is
@@ -72,6 +77,16 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             config.database.default = CONNECTION.into();
         })
         .with_migrations(migrations())
+        .with_services(|services| {
+            // What extensions build on: the core families, through the state this application serves with.
+            services.singleton_as(|app| async move {
+                let state = app.resolve::<AppState>().await?;
+                Ok(
+                    Arc::new(crate::extension_host::GatewayHost::new((*state).clone()))
+                        as Arc<dyn orbit_extension::Host>,
+                )
+            });
+        })
         .with_middleware(|middleware, _| {
             // The API answers any Host it is reached on, takes JSON as sent, and has no browser clients.
             middleware
@@ -345,12 +360,14 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            // Each migration file ran once.
+            // Each migration ran once: every Gateway file and every extension's own.
             let files =
                 std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/database/migrations"))
                     .unwrap()
                     .count();
-            assert_eq!(ran, files as i64);
+            let all = migrations().by_name().len();
+            assert!(all >= files);
+            assert_eq!(ran, all as i64);
             crate::db::ping().await.unwrap();
         }));
         // SQLite header bytes 18 and 19 are 2 in WAL mode.

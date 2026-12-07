@@ -417,6 +417,11 @@ async fn create(
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(StrictValue(body)) = body?;
+    Ok(accepted(create_op(&state, body).await?))
+}
+
+/// process:create with a parsed body: checks it, records the Process and starts its Operation.
+pub(crate) async fn create_op(state: &AppState, body: Value) -> ApiResult<db::Operation> {
     let tool = body.get("tool").cloned();
     let runtime = body.get("runtime").cloned();
     let mut body = validate_create(body)?;
@@ -475,8 +480,8 @@ async fn create(
         Ok((p, op))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| jobs::create(s, p.id, start));
-    Ok(accepted(op))
+    operations::run(state, op.clone(), move |s| jobs::create(s, p.id, start));
+    Ok(op)
 }
 
 // ---- start, stop, restart, destroy ----
@@ -550,7 +555,16 @@ async fn destroy(
                 })?),
             }
         };
-    let (p, op) = begin(&raw, kind::PROCESS_DESTROY, |p| {
+    Ok(accepted(destroy_op(&state, &raw, confirm).await?))
+}
+
+/// process:destroy: `confirm` is the Instance id an Instance's Process must name.
+pub(crate) async fn destroy_op(
+    state: &AppState,
+    raw: &str,
+    confirm: Option<i64>,
+) -> ApiResult<db::Operation> {
+    let (p, op) = begin(raw, kind::PROCESS_DESTROY, |p| {
         match (p.instance_id, confirm) {
             (Some(_), None) => Err(ApiError::validation(
                 "instance_id: is required to destroy an Instance's Process",
@@ -567,8 +581,8 @@ async fn destroy(
         }
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| jobs::destroy(s, p.id));
-    Ok(accepted(op))
+    operations::run(state, op.clone(), move |s| jobs::destroy(s, p.id));
+    Ok(op)
 }
 
 // ---- logs ----

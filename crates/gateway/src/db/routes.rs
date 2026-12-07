@@ -63,7 +63,11 @@ pub async fn get(id: i64) -> Result<Option<Route>> {
     sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
 }
 
-/// Newest first, starting below `before`.
+/// The Route that serves this domain.
+pub async fn by_domain(domain: &str) -> Result<Option<Route>> {
+    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE domain = ?1")?.bind(domain).select_one().await?.as_ref().map(row).transpose()
+}
+
 /// Newest first, on one node or for one Instance when given.
 pub async fn list(
     node: Option<&str>,

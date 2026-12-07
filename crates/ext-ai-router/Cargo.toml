@@ -1,0 +1,34 @@
+[package]
+name = "orbit-ext-ai-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "AI Router: CLIProxyAPI quota and model lists collected into shared Valkey, and the collector's setup."
+
+[[bin]]
+name = "orbit-ai-router-collector"
+path = "src/bin/orbit-ai-router-collector.rs"
+
+[dependencies]
+orbit-extension = { path = "../extension" }
+laravel-rust.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tracing.workspace = true
+libc.workspace = true
+# The collector, as Orbit's: CLIProxyAPI's Management API, its YAML config and the Grok billing decoder.
+base64 = "0.22"
+rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde_yaml = "0.9"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+sha2 = "0.10"
+url = "2"
+
+# The ported collector was written for Orbit's agent lints; like the Gateway, this crate keeps the default lints.
+[lints]

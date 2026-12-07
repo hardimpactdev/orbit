@@ -8,14 +8,25 @@
 //!
 //! The switch only shows or hides a feature. Routes and MCP tools always register, so the schema does not depend on
 //! the switch, and turning an extension off keeps its data.
+//!
+//! An extension builds on the Gateway's core families through [`Host`], and keeps its own tables in its own
+//! migrations ([`Extension::migrations`]), which the Gateway runs with its own.
+
+mod host;
 
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use laravel::db::Migrations;
 use laravel::routing::Router;
 use serde_json::Value;
+
+pub use host::{
+    DatabaseConnection, FirewallRuleFacts, Host, HostResult, NodeFacts, OperationFacts,
+    ProcessFacts, RouteFacts, Secret,
+};
 
 /// A refusal with an HTTP status and an error code, such as an enable check that is not met yet. The Gateway renders
 /// it as its error envelope, `{"error": {"code", "message"}}`.
@@ -27,6 +38,8 @@ pub struct Refusal {
     pub code: &'static str,
     /// What went wrong and what to do about it.
     pub message: String,
+    /// Fields that say more, such as the Operation that is still running.
+    pub details: Option<Value>,
 }
 
 impl Refusal {
@@ -36,7 +49,15 @@ impl Refusal {
             status,
             code,
             message: message.into(),
+            details: None,
         }
+    }
+
+    /// The refusal with these details.
+    #[must_use]
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     /// A 409 refusal: the request conflicts with the current state.
@@ -56,8 +77,9 @@ impl std::error::Error for Refusal {}
 /// What an MCP tool call returns: the API's JSON, or a refusal.
 pub type ToolResult = Result<Value, Refusal>;
 
-/// The function an MCP tool runs with its arguments.
-pub type ToolCall = Arc<dyn Fn(Value) -> BoxFuture<'static, ToolResult> + Send + Sync>;
+/// The function an MCP tool runs with the Gateway's [`Host`] and its arguments.
+pub type ToolCall =
+    Arc<dyn Fn(Arc<dyn Host>, Value) -> BoxFuture<'static, ToolResult> + Send + Sync>;
 
 /// An MCP tool an extension adds. The Gateway lists it only while the extension is on, and refuses a call while it is
 /// off.
@@ -101,7 +123,27 @@ impl Tool {
             description,
             input_schema,
             read_only: false,
-            call: Arc::new(move |arguments| Box::pin(call(arguments))),
+            call: Arc::new(move |_, arguments| Box::pin(call(arguments))),
+        }
+    }
+
+    /// A tool that runs `call` with the Gateway's [`Host`] and its arguments.
+    pub fn hosted<F, Fut>(
+        name: &'static str,
+        description: &'static str,
+        input_schema: Value,
+        call: F,
+    ) -> Self
+    where
+        F: Fn(Arc<dyn Host>, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ToolResult> + Send + 'static,
+    {
+        Self {
+            name,
+            description,
+            input_schema,
+            read_only: false,
+            call: Arc::new(move |host, arguments| Box::pin(call(host, arguments))),
         }
     }
 
@@ -148,6 +190,13 @@ pub trait Extension: Send + Sync + 'static {
     /// The extension's MCP tools. They always register; the Gateway hides them while the switch is off.
     fn tools(&self) -> Vec<Tool> {
         Vec::new()
+    }
+
+    /// The migrations of the extension's own tables, usually `laravel::db::migrations!("database/migrations")` in its
+    /// crate. The Gateway runs them with its own, whatever the switch says, so the schema does not depend on it. Name
+    /// each file after the extension, such as `..._ai_router_setups.rs`, so no two crates share a migration name.
+    fn migrations(&self) -> Migrations {
+        Migrations::default()
     }
 }
 

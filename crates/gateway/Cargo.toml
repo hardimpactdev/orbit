@@ -8,6 +8,8 @@ license.workspace = true
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
 orbit-extension = { path = "../extension" }
+# Extensions, composed in src/extensions.rs.
+orbit-ext-ai-router = { path = "../ext-ai-router" }
 anyhow.workspace = true
 laravel-rust.workspace = true
 laravel-database.workspace = true

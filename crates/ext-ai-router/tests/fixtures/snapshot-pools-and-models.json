@@ -1,0 +1,22 @@
+{
+  "before": {
+    "accounts": [
+      {"id": "claude-1", "provider": "claude", "label": "claude", "disabled": false, "status": "active", "windows": []},
+      {"id": "codex-1", "provider": "codex", "label": "codex", "disabled": false, "status": "active", "windows": []}
+    ],
+    "models": [{"id": "claude-model", "provider": "claude"}, {"id": "codex-model", "provider": "codex"}]
+  },
+  "pool_left": {
+    "accounts": [
+      {"id": "claude-1", "provider": "claude", "label": "claude", "disabled": false, "status": "active", "windows": []}
+    ],
+    "models": [{"id": "claude-model", "provider": "claude"}, {"id": "codex-model", "provider": "codex"}]
+  },
+  "model_moved": {
+    "accounts": [
+      {"id": "claude-1", "provider": "claude", "label": "claude", "disabled": false, "status": "active", "windows": []},
+      {"id": "codex-1", "provider": "codex", "label": "codex", "disabled": false, "status": "active", "windows": []}
+    ],
+    "models": [{"id": "claude-model", "provider": "claude"}, {"id": "codex-model", "provider": "claude"}]
+  }
+}

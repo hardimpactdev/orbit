@@ -185,8 +185,18 @@ async fn create(
     Path(node): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    Ok(accepted(create_op(&state, &node, &body).await?))
+}
+
+/// firewall-rule:create on `node` with a JSON body, as the API takes it.
+pub(crate) async fn create_op(
+    state: &AppState,
+    node: &str,
+    body: &[u8],
+) -> ApiResult<db::Operation> {
+    let node = node.to_owned();
     let n = find_node(&node).await?;
-    let rule = input(&body)?;
+    let rule = input(body)?;
     linux(&n)?;
     let kind = create_kind(rule.action);
     let admitted = super::transaction(async || {
@@ -271,17 +281,27 @@ async fn create(
         Admitted::Apply(op) => {
             let id = op.input["rule_id"].as_i64().unwrap_or_default();
             let (node, kind) = (node.clone(), kind.to_owned());
-            operations::run(&state, op.clone(), move |s| jobs::job(s, kind, node, id));
+            operations::run(state, op.clone(), move |s| jobs::job(s, kind, node, id));
             op
         }
     };
-    Ok(accepted(op))
+    Ok(op)
 }
 
 async fn destroy(
     state: Inject<AppState>,
     Path((node, rule)): Path<(String, String)>,
 ) -> ApiResult<Response> {
+    Ok(accepted(destroy_op(&state, &node, &rule).await?))
+}
+
+/// firewall-rule:destroy for the rule with this id on `node`.
+pub(crate) async fn destroy_op(
+    state: &AppState,
+    node: &str,
+    rule: &str,
+) -> ApiResult<db::Operation> {
+    let node = node.to_owned();
     let n = find_node(&node).await?;
     let missing = || {
         ApiError::new(
@@ -302,10 +322,10 @@ async fn destroy(
     })
     .await?;
     let node2 = node.clone();
-    operations::run(&state, op.clone(), move |s| {
+    operations::run(state, op.clone(), move |s| {
         jobs::job(s, jobs::REMOVE.into(), node2, id)
     });
-    Ok(accepted(op))
+    Ok(op)
 }
 
 #[derive(Deserialize)]

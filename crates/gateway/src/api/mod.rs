@@ -6,7 +6,7 @@ pub(crate) mod caddy;
 mod converge;
 pub(crate) mod databases;
 pub(crate) mod extensions;
-mod firewall_rules;
+pub(crate) mod firewall_rules;
 mod gateway;
 pub(crate) mod instances;
 mod node_settings;
@@ -20,6 +20,8 @@ pub(crate) mod schedules;
 mod tools;
 pub(crate) mod websockets;
 
+#[cfg(test)]
+mod extension_host_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
@@ -292,7 +294,21 @@ impl From<orbit_extension::Refusal> for ApiError {
     fn from(refusal: orbit_extension::Refusal) -> Self {
         let status =
             StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        Self::new(status, refusal.code, refusal.message)
+        let error = Self::new(status, refusal.code, refusal.message);
+        match refusal.details {
+            Some(details) => error.with_details(details),
+            None => error,
+        }
+    }
+}
+
+impl From<ApiError> for orbit_extension::Refusal {
+    fn from(error: ApiError) -> Self {
+        let refusal = Self::new(error.status.as_u16(), error.code, error.message);
+        match error.details {
+            Some(details) => refusal.with_details(details),
+            None => refusal,
+        }
     }
 }
 

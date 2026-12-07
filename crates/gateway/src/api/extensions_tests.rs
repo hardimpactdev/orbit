@@ -59,6 +59,8 @@ async fn the_list_shows_every_extension_and_a_new_install_starts_with_all_off(ap
     assert_eq!(
         body["data"],
         json!([
+            {"name": "ai-router", "description": "Collect CLIProxyAPI quota and model lists into shared Valkey and publish the collector.",
+             "dependencies": [], "enabled": false},
             {"name": "probe", "description": "A test extension with one route and one MCP tool.",
              "dependencies": [], "enabled": false},
             {"name": "probe-dependent", "description": "A test extension that needs the probe extension.",
@@ -76,15 +78,15 @@ async fn enable_and_disable_turn_one_extension_on_and_off(app: Application) {
     // Enabling an enabled extension succeeds and leaves it on.
     assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
     let (_, list) = call(&s, Method::GET, E, None).await;
-    assert_eq!(list["data"][0]["enabled"], true);
-    assert_eq!(list["data"][1]["enabled"], false);
+    assert_eq!(list["data"][1]["enabled"], true);
+    assert_eq!(list["data"][2]["enabled"], false);
 
     let (status, body) = switch(&s, "probe", "disable").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"], json!({"name": "probe", "enabled": false}));
     assert_eq!(switch(&s, "probe", "disable").await.0, StatusCode::OK);
     let (_, list) = call(&s, Method::GET, E, None).await;
-    assert_eq!(list["data"][0]["enabled"], false);
+    assert_eq!(list["data"][1]["enabled"], false);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -110,7 +112,7 @@ async fn enabling_refuses_while_a_dependency_is_off(app: Application) {
         json!({"extension": "probe-dependent", "dependency": "probe"})
     );
     let (_, list) = call(&s, Method::GET, E, None).await;
-    assert_eq!(list["data"][1]["enabled"], false, "the switch stays off");
+    assert_eq!(list["data"][2]["enabled"], false, "the switch stays off");
 
     switch(&s, "probe", "enable").await;
     assert_eq!(
@@ -132,7 +134,7 @@ async fn disabling_refuses_while_an_enabled_extension_depends_on_it(app: Applica
         json!({"extension": "probe", "required_by": "probe-dependent"})
     );
     let (_, list) = call(&s, Method::GET, E, None).await;
-    assert_eq!(list["data"][0]["enabled"], true, "the switch stays on");
+    assert_eq!(list["data"][1]["enabled"], true, "the switch stays on");
 
     switch(&s, "probe-dependent", "disable").await;
     assert_eq!(switch(&s, "probe", "disable").await.0, StatusCode::OK);
@@ -187,7 +189,7 @@ async fn the_extension_tools_return_the_apis_answers(app: Application) {
     let s = state(&app).await;
     let (body, is_error) = tool(&s, "extension-list", json!({})).await;
     assert!(!is_error);
-    assert_eq!(body["data"][0]["name"], "probe");
+    assert_eq!(body["data"][1]["name"], "probe");
     let (body, is_error) = tool(
         &s,
         "extension-enable",

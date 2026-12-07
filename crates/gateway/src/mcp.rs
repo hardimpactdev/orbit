@@ -17,8 +17,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::future::BoxFuture;
-use laravel::routing::Router;
-use orbit_extension::ToolCall;
+use laravel::{container::Inject, routing::Router};
+use orbit_extension::{Host, ToolCall};
 use serde_json::{Value, json};
 
 use crate::{
@@ -155,7 +155,7 @@ fn error_result(error: &ApiError) -> Value {
     tool_result(body.to_string(), true)
 }
 
-async fn handle(body: Bytes) -> Response {
+async fn handle(host: Inject<dyn Host>, body: Bytes) -> Response {
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return rpc_error(
             StatusCode::BAD_REQUEST,
@@ -188,7 +188,7 @@ async fn handle(body: Bytes) -> Response {
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
         },
-        "tools/call" => call(id, params).await,
+        "tools/call" => call(host.into(), id, params).await,
         _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
     }
 }
@@ -213,7 +213,7 @@ async fn list() -> ApiResult<Vec<Value>> {
         .collect())
 }
 
-async fn call(id: &Value, params: &Value) -> Response {
+async fn call(host: std::sync::Arc<dyn Host>, id: &Value, params: &Value) -> Response {
     let name = params["name"].as_str().unwrap_or_default();
     let Some(entry) = catalogue().into_iter().find(|e| e.name == name) else {
         return rpc_error(
@@ -236,7 +236,7 @@ async fn call(id: &Value, params: &Value) -> Response {
     let outcome = match entry.call {
         Call::Core(call) => call(arguments).await.map(|data| json!({ "data": data })),
         Call::CoreBody(call) => call(arguments).await,
-        Call::Extension(call) => call(arguments).await.map_err(ApiError::from),
+        Call::Extension(call) => call(host, arguments).await.map_err(ApiError::from),
     };
     rpc_result(
         id,

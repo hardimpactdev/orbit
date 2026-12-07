@@ -419,6 +419,7 @@ mod tests {
         let core = |uri: &str| {
             uri.starts_with("/api/v1")
                 && !uri.starts_with("/api/v1/extensions")
+                && !uri.starts_with("/api/v1/ai-router")
                 && uri != "/api/v1/probe"
         };
         for route in routes.iter().filter(|r| core(&r.uri)) {
