@@ -300,7 +300,11 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             let deadline = op.created_at + state.node_add_timeout;
             Box::pin(node_add(s, target, op.created_at, deadline))
         }
-        kind::NODE_REMOVE => Box::pin(node_remove(s, op.node.clone())),
+        kind::NODE_REMOVE => Box::pin(node_remove(
+            s,
+            op.node.clone(),
+            op.input["offline"].as_bool()?,
+        )),
         kind::ACTION => Box::pin(node_action(
             s,
             op.node.clone(),
@@ -627,7 +631,15 @@ pub async fn role_remove(
     purge: bool,
     previous: String,
 ) -> JobResult {
-    let res = match require_online(&state, &node).await {
+    let refused = db::node_removal::role_refusal(&node, &role)
+        .await
+        .map_err(db_err)?
+        .map(|r| format!("{}: {}", r.code, r.message));
+    let ready = match refused {
+        Some(refused) => Err(refused),
+        None => require_online(&state, &node).await,
+    };
+    let res = match ready {
         Ok(()) => {
             let params = role_remove_params(&role, purge);
             send_action(&state, &node, action::ROLE_REMOVE, params).await
@@ -643,18 +655,42 @@ pub async fn role_remove(
     res
 }
 
-/// node.remove: an online node gets `node.remove` (its agent stops itself); then the
-/// node and its roles are deleted. An offline node is deleted without contact.
-pub async fn node_remove(state: AppState, node: String) -> JobResult {
-    let Some(live) = online(&state, &node).await? else {
+/// node.remove: checks Orbit's removal guards again and claims the node in one transaction, so no record can be placed
+/// on it from then on. Without `offline`, it sends `node.remove` to the online agent (which stops itself); an offline
+/// node refuses it (`node.unreachable`). Then the node is deleted with its own configuration. A refused guard or a
+/// failed contact leaves the node, its records and its agent as they were.
+pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobResult {
+    if load_node(&node).await?.is_none() {
         return Err(format!("node {node} not found"));
-    };
-    let agent = if live {
-        Some(send_action(&state, &node, action::NODE_REMOVE, json!({})).await?)
-    } else {
+    }
+    if let Some(refused) = db::node_removal::claim(&node, offline, Utc::now())
+        .await
+        .map_err(db_err)?
+    {
+        return Err(format!("{}: {}", refused.code, refused.message));
+    }
+    let agent = if offline {
         None
+    } else {
+        let reached = match online(&state, &node).await {
+            Ok(Some(true)) => send_action(&state, &node, action::NODE_REMOVE, json!({})).await,
+            Ok(_) => Err(
+                "node.unreachable: The Node does not answer. Remove it with offline and force."
+                    .to_owned(),
+            ),
+            Err(e) => Err(e),
+        };
+        match reached {
+            Ok(agent) => Some(agent),
+            Err(e) => {
+                db::node_removal::release(&node).await.map_err(db_err)?;
+                return Err(e);
+            }
+        }
     };
-    db::delete_node(&node).await.map_err(db_err)?;
+    db::node_removal::delete(&node, offline)
+        .await
+        .map_err(db_err)?;
     Ok(json!({"contacted": agent.is_some(), "agent": agent}))
 }
 
@@ -964,7 +1000,7 @@ mod resume_tests {
                     "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
                     "harden_ssh": true, "roles": []}),
             ),
-            (kind::NODE_REMOVE, json!({})),
+            (kind::NODE_REMOVE, json!({"offline": false, "force": false})),
             (kind::ACTION, json!({"kind": "ping", "params": null})),
             (kind::ROLE_ADD, json!({"role": "database"})),
             (instances::CREATE, json!({"instance_id": 4})),

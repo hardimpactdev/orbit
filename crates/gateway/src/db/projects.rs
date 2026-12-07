@@ -327,7 +327,7 @@ mod tests {
         let mut f = fields("a", "AAA");
         f.node = Some("n1".into());
         insert_project(&f, Utc::now()).await.unwrap();
-        assert!(crate::db::delete_node("n1").await.unwrap());
+        assert!(crate::db::node_removal::delete("n1", false).await.unwrap());
         assert_eq!(get_project("a").await.unwrap().unwrap().node, None);
     }
 

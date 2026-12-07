@@ -660,15 +660,237 @@ async fn offline_node_remove_deletes_without_contact(app: Application) {
         ),
     )
     .await;
-    let (status, body) = call(&state, Method::DELETE, "/api/v1/nodes/gone", None).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    // A node-level Process goes with an offline removal.
+    db::sql("INSERT INTO processes (node, name, runtime, spec, desired_state, status, created_at, updated_at)
+             VALUES ('gone', 'p', 'systemd', '{}', 'running', 'active', 't', 't')")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/gone",
+        Some(json!({"offline": true, "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["data"]["kind"], "node.remove");
+    assert_eq!(
+        body["data"]["input"],
+        json!({"offline": true, "force": true})
+    );
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(done["result"]["contacted"], false);
     let (status, _) = call(&state, Method::GET, "/api/v1/nodes/gone", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(db::list_roles("gone").await.unwrap().is_empty());
+    assert_eq!(count("SELECT COUNT(*) FROM processes").await, 0);
+}
+
+async fn count(query: &'static str) -> i64 {
+    db::sql(query)
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn exec(query: &'static str) {
+    db::sql(query).unwrap().statement().await.unwrap();
+}
+
+/// Adds node `n`, with the agent online.
+async fn online_node(state: &TestState) {
+    call(
+        state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+    )
+    .await;
+    heartbeat("n").await;
+}
+
+async fn node_remove_operations() -> i64 {
+    count("SELECT COUNT(*) FROM operations WHERE kind = 'node.remove'").await
+}
+
+/// Orbit's NodeRemovalPolicy: each record a node owns refuses its removal with Orbit's code, before any Operation
+/// starts; the node, its records and its agent stay as they were.
+#[laravel::test(app = crate::app::testing)]
+async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
+    let state = state(&app).await;
+    online_node(&state).await;
+    exec(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+          VALUES (1, 'p', 'p', 'PPP', 'laravel', 'public', 't', 't')",
+    )
+    .await;
+    let guards: [(&str, &'static str, &'static str); 7] = [
+        (
+            "node.has_instances",
+            "INSERT INTO instances (project_id, node, name, status, created_at, updated_at)
+             VALUES (1, 'n', 'i', 'active', 't', 't')",
+            "DELETE FROM instances",
+        ),
+        (
+            "node.has_database_servers",
+            "INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
+             VALUES ('pg', 'pgsql', 'n', '18', 5432, 'active', 't', 't')",
+            "DELETE FROM database_servers",
+        ),
+        (
+            "node.gateway_removal_forbidden",
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'gateway', 'active', '2026-12-07 00:00:00+00:00')",
+            "DELETE FROM node_roles",
+        ),
+        (
+            "node.vpn_removal_forbidden",
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'vpn', 'active', '2026-12-07 00:00:00+00:00')",
+            "DELETE FROM node_roles",
+        ),
+        (
+            "node.has_routes",
+            "INSERT INTO routes (domain, publication, node, status, created_at, updated_at)
+             VALUES ('a.test', 'public', 'n', 'active', 't', 't')",
+            "DELETE FROM routes",
+        ),
+        (
+            "node.has_firewall_rules",
+            "INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
+             VALUES ('n', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')",
+            "DELETE FROM firewall_rules",
+        ),
+        (
+            "node.has_processes",
+            "INSERT INTO processes (node, name, runtime, spec, desired_state, status, created_at, updated_at)
+             VALUES ('n', 'p', 'systemd', '{}', 'running', 'active', 't', 't')",
+            "DELETE FROM processes",
+        ),
+    ];
+    for (code, add, clear) in guards {
+        exec(add).await;
+        let (status, body) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/n",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{code}: {body}");
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(node_remove_operations().await, 0, "{code}");
+        assert!(db::get_node("n").await.unwrap().is_some(), "{code}");
+        assert!(!db::node_removal::claimed("n").await.unwrap(), "{code}");
+        exec(clear).await;
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_remove_needs_force_for_offline_and_for_roles(app: Application) {
+    let state = state(&app).await;
+    online_node(&state).await;
+    let (status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n",
+        Some(json!({"offline": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "validation.failed");
+    assert_eq!(body["error"]["message"], "The request data is invalid.");
+    assert_eq!(
+        body["error"]["details"]["force"],
+        json!(["The force field must be true when offline removal is requested."])
+    );
+    let (status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n",
+        Some(json!({"offline": "yes", "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "validation.failed");
+    assert!(body["error"]["details"]["offline"].is_array(), "{body}");
+    db::set_role("n", "database", "active", Utc::now())
+        .await
+        .unwrap();
+    let (status, body) = call(&state, Method::DELETE, "/api/v1/nodes/n", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "node.confirmation_required");
+    assert_eq!(node_remove_operations().await, 0);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn unreachable_node_remove_needs_offline_and_force(app: Application) {
+    let state = state(&app).await;
+    call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+    )
+    .await;
+    for body in [None, Some(json!({"force": true}))] {
+        let (status, res) = call(&state, Method::DELETE, "/api/v1/nodes/n", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.unreachable");
+    }
+    assert_eq!(node_remove_operations().await, 0);
+    assert!(db::get_node("n").await.unwrap().is_some());
+    let (status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n",
+        Some(json!({"offline": true, "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(db::get_node("n").await.unwrap().is_none());
+}
+
+/// The Operation checks the guards again before it contacts the node, so a record placed after admission refuses the
+/// removal with the node, the record and the agent untouched.
+#[laravel::test(app = crate::app::testing)]
+async fn node_remove_operation_checks_the_guards_before_contact(app: Application) {
+    let state = state(&app).await;
+    online_node(&state).await;
+    exec("INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
+          VALUES ('n', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
+    .await;
+    for offline in [false, true] {
+        let err = crate::operations::node_remove((*state).clone(), "n".into(), offline)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "node.has_firewall_rules: The Node still owns firewall rules."
+        );
+        assert!(db::get_node("n").await.unwrap().is_some());
+        assert!(!db::node_removal::claimed("n").await.unwrap());
+        assert_eq!(count("SELECT COUNT(*) FROM firewall_rules").await, 1);
+    }
+}
+
+/// A removal that cannot reach the agent frees the node and leaves its records; the node takes records again.
+#[laravel::test(app = crate::app::testing)]
+async fn failed_node_remove_contact_leaves_the_node_whole(app: Application) {
+    let state = state(&app).await;
+    online_node(&state).await;
+    let err = crate::operations::node_remove((*state).clone(), "n".into(), false).await;
+    assert!(err.is_err());
+    assert!(db::get_node("n").await.unwrap().is_some());
+    assert!(!db::node_removal::claimed("n").await.unwrap());
+    exec("INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
+          VALUES ('n', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
+    .await;
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -947,7 +1169,13 @@ async fn operation_list_filters_and_pages(app: Application) {
         )
         .await;
     }
-    let (_, removed) = call(&state, Method::DELETE, "/api/v1/nodes/c", None).await;
+    let (_, removed) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/c",
+        Some(json!({"offline": true, "force": true})),
+    )
+    .await;
     finished(&state, removed["data"]["id"].as_str().unwrap()).await;
 
     let (_, all) = call(&state, Method::GET, "/api/v1/operations", None).await;
@@ -1253,6 +1481,11 @@ async fn stalled_subscriber_reports_unknown_and_recovers(app: Application) {
         (Method::POST, "/api/v1/nodes/n1/caddy/adopt", None),
         (Method::GET, "/api/v1/tool-inventory?node=n1", None),
         (Method::GET, "/api/v1/tool-managers?node=n1", None),
+        (
+            Method::DELETE,
+            "/api/v1/nodes/n1",
+            Some(json!({"force": true})),
+        ),
     ] {
         let (status, res) = call(&state, method, path, body).await;
         assert_eq!(
@@ -1558,4 +1791,169 @@ async fn node_add_admits_compatible_role_pairs(app: Application) {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{name}: {res}");
     }
+}
+
+/// Orbit's role removal refusals: a role that still serves records on its node is not removed, and the agent is not
+/// asked to remove it.
+#[laravel::test(app = crate::app::testing)]
+async fn role_remove_refuses_while_the_role_serves_records(app: Application) {
+    let state = state(&app).await;
+    // Offline: the one removal this test admits fails at once instead of waiting on NATS.
+    db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
+    let now = Utc::now();
+    for role in ["app-dev", "app-prod", "database", "websocket"] {
+        db::set_role("n", role, "active", now).await.unwrap();
+    }
+    exec(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+          VALUES (1, 'p', 'p', 'PPP', 'laravel', 'public', 't', 't')",
+    )
+    .await;
+    exec(
+        "INSERT INTO instances (project_id, node, name, status, kind, created_at, updated_at)
+          VALUES (1, 'n', 'i', 'active', 'development', 't', 't')",
+    )
+    .await;
+    exec("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
+          VALUES ('pg', 'pgsql', 'n', '18', 5432, 'active', 't', 't')")
+    .await;
+    exec(
+        "INSERT INTO routes (domain, publication, node, status, created_at, updated_at)
+          VALUES ('a.test', 'public', 'n', 'active', 't', 't')",
+    )
+    .await;
+    let remove = async |role: &str| {
+        call(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/nodes/n/roles/{role}"),
+            Some(json!({"force": true, "purge_data": true})),
+        )
+        .await
+    };
+    for (role, code) in [
+        ("app-dev", "instance.host_busy"),
+        ("database", "node.has_database_servers"),
+    ] {
+        let (status, body) = remove(role).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{role}: {body}");
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(
+            db::get_role("n", role).await.unwrap().unwrap().status,
+            "active"
+        );
+    }
+    // app-prod owns no production Instance, and app-dev keeps Caddy for the Routes: it may go.
+    let (status, body) = remove("app-prod").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    // With app-dev gone, websocket is the last Caddy role, and the node serves a Route.
+    exec("DELETE FROM instances").await;
+    db::delete_role("n", "app-dev").await.unwrap();
+    db::delete_role("n", "app-prod").await.unwrap();
+    let (status, body) = remove("websocket").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "node.has_routes");
+    assert_eq!(
+        count("SELECT COUNT(*) FROM operations WHERE kind = 'node.role_remove'").await,
+        1
+    );
+}
+
+/// The Operation checks the role guards again before it contacts the node, and the role keeps its status.
+#[laravel::test(app = crate::app::testing)]
+async fn role_remove_operation_checks_the_guards_before_contact(app: Application) {
+    let state = state(&app).await;
+    online_node(&state).await;
+    db::set_role("n", "database", "removing", Utc::now())
+        .await
+        .unwrap();
+    exec("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
+          VALUES ('pg', 'pgsql', 'n', '18', 5432, 'active', 't', 't')")
+    .await;
+    let err = crate::operations::role_remove(
+        (*state).clone(),
+        "n".into(),
+        "database".into(),
+        true,
+        "active".into(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "node.has_database_servers: Remove the Node Database servers first."
+    );
+    assert_eq!(
+        db::get_role("n", "database").await.unwrap().unwrap().status,
+        "active"
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM database_servers").await, 1);
+}
+
+/// A node whose Instance is the clone source of an Instance elsewhere is refused before anything is contacted, so
+/// the reference cannot make the delete fail after the agent stopped.
+#[laravel::test(app = crate::app::testing)]
+async fn node_remove_refuses_a_node_with_a_clone_source(app: Application) {
+    let state = state(&app).await;
+    online_node(&state).await;
+    db::insert_node("m", "h", &[], Utc::now()).await.unwrap();
+    exec(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+          VALUES (1, 'p', 'p', 'PPP', 'laravel', 'public', 't', 't')",
+    )
+    .await;
+    exec(
+        "INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+          VALUES (1, 1, 'n', 'source', 'active', 't', 't')",
+    )
+    .await;
+    exec("INSERT INTO instances (project_id, node, name, status, source_instance_id, created_at, updated_at)
+          VALUES (1, 'm', 'clone', 'active', 1, 't', 't')")
+    .await;
+    for body in [
+        json!({"force": true}),
+        json!({"offline": true, "force": true}),
+    ] {
+        let (status, res) = call(&state, Method::DELETE, "/api/v1/nodes/n", Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.has_instances");
+    }
+    let err = crate::operations::node_remove((*state).clone(), "n".into(), true)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("node.has_instances"), "{err}");
+    assert!(db::get_node("n").await.unwrap().is_some());
+    assert_eq!(count("SELECT COUNT(*) FROM instances").await, 2);
+    assert!(!db::node_removal::claimed("n").await.unwrap());
+}
+
+/// Orbit's proof case executor-unavailable: a node that runs no agent able to remove Orbit (an operator device) is
+/// refused online with nothing recorded, and removed with offline and force.
+#[laravel::test(app = crate::app::testing)]
+async fn node_remove_without_an_agent_needs_offline(app: Application) {
+    let state = state(&app).await;
+    online_node(&state).await;
+    exec("UPDATE nodes SET platform = 'macos' WHERE name = 'n'").await;
+    let (status, res) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n",
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.executor_unavailable");
+    assert_eq!(node_remove_operations().await, 0);
+    let (status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n",
+        Some(json!({"offline": true, "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["contacted"], false);
 }

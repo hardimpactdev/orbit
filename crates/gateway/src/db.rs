@@ -18,6 +18,7 @@ pub mod firewall;
 pub mod github;
 pub mod idempotency;
 pub mod instances;
+pub mod node_removal;
 pub mod node_settings;
 pub mod processes;
 pub mod projects;
@@ -219,15 +220,6 @@ pub async fn node_last_seens() -> Result<Vec<Option<DateTime<Utc>>>> {
     rows.iter().map(|r| opt_time(r, 0)).collect()
 }
 
-/// Deletes a node and (by cascade) its roles.
-pub async fn delete_node(name: &str) -> Result<bool> {
-    Ok(sql("DELETE FROM nodes WHERE name = ?1")?
-        .bind(name)
-        .delete()
-        .await?
-        > 0)
-}
-
 /// Gives the node a new NATS key (the public half of the nkey just issued) and forgets its seal
 /// key, so its next heartbeat records the key its agent holds now. Returns false for an unknown
 /// node.
@@ -349,13 +341,24 @@ pub async fn fail_pending_roles(node: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a role from a node, with the record the role keeps there: the websocket role's applied registry and
+/// listener (`websocket_nodes`), so no Instance is pointed at a listener that is gone.
 pub async fn delete_role(node: &str, role: &str) -> Result<()> {
-    sql("DELETE FROM node_roles WHERE node = ?1 AND role = ?2")?
-        .bind(node)
-        .bind(role)
-        .delete()
-        .await?;
-    Ok(())
+    laravel::db::transaction(async |_| {
+        sql("DELETE FROM node_roles WHERE node = ?1 AND role = ?2")?
+            .bind(node)
+            .bind(role)
+            .delete()
+            .await?;
+        if role == "websocket" {
+            sql("DELETE FROM websocket_nodes WHERE node = ?1")?
+                .bind(node)
+                .delete()
+                .await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 // ---- operations ----
@@ -690,7 +693,7 @@ mod tests {
         let n = get_node("a").await.unwrap().unwrap();
         assert!(n.last_seen.is_some());
         assert_eq!(n.roles[0].status, "pending");
-        assert!(delete_node("a").await.unwrap());
+        assert!(node_removal::delete("a", false).await.unwrap());
         assert!(list_roles("a").await.unwrap().is_empty());
     }
 

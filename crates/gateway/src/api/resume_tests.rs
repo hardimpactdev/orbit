@@ -779,6 +779,8 @@ fn node_remove_resumed_after_a_long_gap_contacts_the_live_agent() {
     restart_after_gap_during(
         async |agent| {
             lone(agent).await;
+            // The vpn role refuses a node's removal (node.vpn_removal_forbidden).
+            db::delete_role("lone", "vpn").await.unwrap();
             (Method::DELETE, "/api/v1/nodes/lone".into(), None)
         },
         async |done, runs| {
@@ -868,7 +870,22 @@ async fn a_silent_node_is_offline_once_heartbeat_intake_has_run_its_window(app: 
     let role = db::get_role("lone", "vpn").await.unwrap().unwrap();
     assert_eq!(role.status, "active");
 
-    let out = operations::node_remove(live, "lone".into()).await.unwrap();
+    // The vpn role refuses a node's removal; without it, an offline node is removed only with offline (and force,
+    // which admission checks), else nothing changes.
+    let err = operations::node_remove(live.clone(), "lone".into(), true)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("node.vpn_removal_forbidden"), "{err}");
+    db::delete_role("lone", "vpn").await.unwrap();
+    let err = operations::node_remove(live.clone(), "lone".into(), false)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("node.unreachable"), "{err}");
+    assert!(db::get_node("lone").await.unwrap().is_some());
+    assert!(!db::node_removal::claimed("lone").await.unwrap());
+    let out = operations::node_remove(live, "lone".into(), true)
+        .await
+        .unwrap();
     assert_eq!(out["contacted"], false);
     assert!(db::get_node("lone").await.unwrap().is_none());
 }

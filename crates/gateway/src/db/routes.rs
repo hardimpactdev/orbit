@@ -235,8 +235,9 @@ mod tests {
         assert_eq!(served, ["a.orbit", "b.orbit"]);
         assert_eq!(list(None, None, None, 10).await.unwrap()[0].id, c);
         assert_eq!(list(None, None, Some(c), 10).await.unwrap()[0].id, b);
-        // A removed node takes its Routes along.
-        db::delete_node("n1").await.unwrap();
-        assert!(get(a).await.unwrap().is_none());
+        // A node's Routes refuse its removal, and stay.
+        let refused = db::node_removal::delete("n1", true).await;
+        assert!(refused.unwrap_err().to_string().contains("node.has_routes"));
+        assert!(get(a).await.unwrap().is_some());
     }
 }

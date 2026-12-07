@@ -305,9 +305,11 @@ pub async fn record_node(r: &NodeRecord) -> Result<()> {
     Ok(())
 }
 
-/// Every websocket node's record, by node name.
+/// The record of every node whose websocket role is active, by node name.
 pub async fn node_records() -> Result<Vec<NodeRecord>> {
-    sql("SELECT node, epoch, revision, address, bridge_address, certificate, applied_at FROM websocket_nodes ORDER BY node")?
+    sql("SELECT w.node, w.epoch, w.revision, w.address, w.bridge_address, w.certificate, w.applied_at
+         FROM websocket_nodes w JOIN node_roles r ON r.node = w.node AND r.role = 'websocket' AND r.status = 'active'
+         ORDER BY w.node")?
         .select()
         .await?
         .iter()
@@ -367,6 +369,9 @@ mod tests {
         crate::db::insert_node("ws", "10.0.0.7", &[], Utc::now())
             .await
             .unwrap();
+        crate::db::set_role("ws", "websocket", "active", Utc::now())
+            .await
+            .unwrap();
         let mut r = NodeRecord {
             node: "ws".into(),
             epoch: "e1".into(),
@@ -389,6 +394,57 @@ mod tests {
         record_node(&r).await.unwrap();
         let got = node_records().await.unwrap();
         assert_eq!((got[0].epoch.as_str(), got[0].revision), ("e2", 1));
+    }
+
+    /// A node's record counts only while its websocket role is active, and goes with the role, so no Instance is
+    /// pointed at a listener that was removed or moved away.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_node_record_goes_with_its_websocket_role() {
+        for name in ["a", "b"] {
+            crate::db::insert_node(name, "10.0.0.7", &[], Utc::now())
+                .await
+                .unwrap();
+            crate::db::set_role(name, "websocket", "active", Utc::now())
+                .await
+                .unwrap();
+            record_node(&NodeRecord {
+                node: name.into(),
+                epoch: "e1".into(),
+                revision: 1,
+                address: "10.0.0.7".into(),
+                bridge_address: None,
+                certificate: "PEM".into(),
+                applied_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        }
+        let nodes = async || -> Vec<String> {
+            node_records()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.node)
+                .collect()
+        };
+        assert_eq!(nodes().await, ["a", "b"]);
+        crate::db::set_role("b", "websocket", "removing", Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(nodes().await, ["a"]);
+        crate::db::delete_role("a", "websocket").await.unwrap();
+        assert!(nodes().await.is_empty());
+        let left: i64 = sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = 'a'")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(left, 0);
+        // The only websocket node gone, an attach finds no listener.
+        assert!(
+            crate::operations::attach::listener_for("x", &node_records().await.unwrap()).is_none()
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

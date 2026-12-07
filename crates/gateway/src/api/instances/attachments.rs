@@ -1074,7 +1074,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn attachments_go_with_their_instance_and_node() {
+    async fn attachments_stay_with_their_instance_and_node() {
         db::insert_node("dev", "h", &[], Utc::now()).await.unwrap();
         let pid = crate::db::instances::tests::project("shop").await;
         let i = idb::insert(
@@ -1123,9 +1123,9 @@ mod tests {
         // An attached database or app cannot be deleted under the Instance.
         assert!(ddb::delete_database(did).await.is_err());
         assert!(wdb::delete("shop").await.is_err());
-        // Removing the node takes the Instance, the server and the attachments along.
-        assert!(db::delete_node("dev").await.unwrap());
-        assert!(wdb::attached_instance_ids(app.id).await.unwrap().is_empty());
-        assert!(wdb::delete("shop").await.unwrap().is_some());
+        // The node's Instance and server refuse its removal, even offline; they and the attachments stay.
+        assert!(db::node_removal::delete("dev", true).await.is_err());
+        assert_eq!(wdb::attached_instance_ids(app.id).await.unwrap(), [i.id]);
+        assert_eq!(ddb::instance_attachments(did).await.unwrap(), 1);
     }
 }

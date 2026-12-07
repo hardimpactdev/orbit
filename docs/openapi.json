@@ -342,7 +342,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.remove` Operation. Waits while node liveness is unknown, stops the agent if the node is online, then deletes the node and its roles (offline nodes are deleted without contact).",
+        "description": "Starts a `node.remove` Operation. Refuses while the node owns Instances, database servers, Routes, firewall rules or Processes, or has the `gateway` or `vpn` role. Waits while node liveness is unknown, stops the agent unless `offline` is `true`, then deletes the node and its roles.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -351,6 +351,33 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Consent to the removal. Must be `true` when the node has roles or `offline` is `true`."
+                  },
+                  "offline": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Delete the node's records without contacting it, for a node that does not answer. Its own Processes are deleted with it."
+                  }
+                },
+                "example": {
+                  "offline": true,
+                  "force": true
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "Accepted. Returns the running `node.remove` Operation.",
@@ -369,7 +396,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node is already being removed (`node.busy`), or `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`).",
+            "description": "The node is already being removed (`node.busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -379,7 +406,24 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "The body or `Idempotency-Key` is invalid, `offline` is `true` without `force` (`validation.failed`), or the node has roles and `force` is not `true` (`node.confirmation_required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so it cannot judge whether the node is online (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       },
@@ -793,7 +837,7 @@
             }
           },
           "409": {
-            "description": "The role is already changing (`role.busy`), another converge or role change holds this node (`node.busy`), or `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`).",
+            "description": "The role is changing (`role.busy`), another Operation holds the node (`node.busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes`).",
             "content": {
               "application/json": {
                 "schema": {

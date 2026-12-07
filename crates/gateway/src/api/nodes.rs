@@ -380,8 +380,40 @@ async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
     Ok(data(view(&state, n, &tools, true)))
 }
 
-async fn remove(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
-    find_node(&node).await?;
+/// What a node removal asks for, as Orbit's `RemoveNodeRequest` reads its optional body: `offline` removes the
+/// records without contacting the node, and `force` consents to the removal's blast radius. Only those keys, each a
+/// JSON boolean; `offline` needs `force`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Removal {
+    offline: bool,
+    force: bool,
+}
+
+fn removal(body: &[u8]) -> Result<Removal, ApiError> {
+    let flags = bool_flags(body, &["force", "offline"])?;
+    let removal = Removal {
+        force: flags[0],
+        offline: flags[1],
+    };
+    if removal.offline && !removal.force {
+        return Err(ApiError::validation(
+            "force",
+            "The force field must be true when offline removal is requested.",
+        ));
+    }
+    Ok(removal)
+}
+
+/// Orbit's node removal admission: consent, then the records the node still owns, then whether its agent can be
+/// reached. A node with roles needs `force`, since its removal sheds them; a node that does not answer needs
+/// `offline` and `force`. The Operation checks the records again before it contacts the node.
+async fn remove(
+    state: Inject<AppState>,
+    Path(node): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let Removal { offline, force } = removal(&body)?;
+    let n = find_node(&node).await?;
     let busy = db::list_operations(
         &OperationFilter {
             node: Some(&node),
@@ -398,10 +430,38 @@ async fn remove(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<
             format!("node {node} is already being removed"),
         ));
     }
+    if !n.roles.is_empty() && !force {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "node.confirmation_required",
+            "Offline or role-shedding removal requires explicit force confirmation.",
+        ));
+    }
+    if let Some(refused) = db::node_removal::refusal_for(&node, offline).await? {
+        return Err(ApiError::conflict(refused.code, refused.message));
+    }
+    if !offline && n.platform != "linux" {
+        return Err(ApiError::conflict(
+            "node.executor_unavailable",
+            "This Node runs no agent that can remove Orbit from it. Remove it with offline and force.",
+        ));
+    }
+    if !offline {
+        super::require_online_at_request(&state, &n, || {
+            ApiError::conflict(
+                "node.unreachable",
+                "The Node does not answer. Remove it with offline and force.",
+            )
+        })?;
+    }
     let name = node.clone();
-    let op = operations::start(&state, &node, kind::NODE_REMOVE, json!({}), move |s| {
-        operations::node_remove(s, name)
-    })
+    let op = operations::start(
+        &state,
+        &node,
+        kind::NODE_REMOVE,
+        json!({"offline": offline, "force": force}),
+        move |s| operations::node_remove(s, name, offline),
+    )
     .await?;
     Ok(accepted(op))
 }
@@ -450,26 +510,9 @@ async fn role_add(
 /// data the role keeps (the database role's volume and password), and needs `force: true` as consent. Only those keys,
 /// each a JSON boolean.
 fn purge_data(body: &[u8]) -> Result<bool, ApiError> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(false);
-    }
-    let v: Value =
-        serde_json::from_slice(body).map_err(|e| ApiError::validation("body", e.to_string()))?;
-    let Value::Object(v) = v else {
-        return Err(ApiError::validation("body", "must be a JSON object"));
+    let [force, purge] = bool_flags(body, &["force", "purge_data"])?[..] else {
+        unreachable!("two keys give two flags");
     };
-    if v.keys().any(|k| k != "force" && k != "purge_data") {
-        return Err(ApiError::validation(
-            "body",
-            "only force and purge_data are supported",
-        ));
-    }
-    let flag = |key: &str| match v.get(key) {
-        None => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(ApiError::validation(key, "must be true or false")),
-    };
-    let (force, purge) = (flag("force")?, flag("purge_data")?);
     if purge && !force {
         return Err(ApiError::validation(
             "force",
@@ -477,6 +520,31 @@ fn purge_data(body: &[u8]) -> Result<bool, ApiError> {
         ));
     }
     Ok(purge)
+}
+
+/// An optional JSON object body of boolean flags: each of `keys`, false when absent. Any other key is refused.
+fn bool_flags(body: &[u8], keys: &[&str]) -> Result<Vec<bool>, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(vec![false; keys.len()]);
+    }
+    let v: Value =
+        serde_json::from_slice(body).map_err(|e| ApiError::validation("body", e.to_string()))?;
+    let Value::Object(v) = v else {
+        return Err(ApiError::validation("body", "must be a JSON object"));
+    };
+    if v.keys().any(|k| !keys.contains(&k.as_str())) {
+        return Err(ApiError::validation(
+            "body",
+            format!("only {} are supported", keys.join(" and ")),
+        ));
+    }
+    keys.iter()
+        .map(|key| match v.get(*key) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(ApiError::validation(key, "must be true or false")),
+        })
+        .collect()
 }
 
 async fn role_remove(
@@ -494,6 +562,9 @@ async fn role_remove(
             "role.busy",
             format!("role {role} on node {node} is changing"),
         ));
+    }
+    if let Some(refused) = db::node_removal::role_refusal(&node, &role).await? {
+        return Err(ApiError::conflict(refused.code, refused.message));
     }
     let claim = claim(&state, &node)?;
     db::set_role(&node, &role, "removing", Utc::now()).await?;

@@ -320,8 +320,16 @@ mod tests {
         fail_unfinished(Utc::now()).await.unwrap();
         assert_eq!(get_process(q.id).await.unwrap().unwrap().status, "failed");
         assert_eq!(get_process(p.id).await.unwrap().unwrap().status, "active");
-        // Removing the node removes its Process records.
-        crate::db::delete_node("n1").await.unwrap();
+        // The node's Processes refuse its online removal; an offline removal deletes them with the node.
+        let refused = crate::db::node_removal::delete("n1", false).await;
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("node.has_processes")
+        );
+        assert!(get_process(p.id).await.unwrap().is_some());
+        assert!(crate::db::node_removal::delete("n1", true).await.unwrap());
         assert!(get_process(p.id).await.unwrap().is_none());
     }
 }
