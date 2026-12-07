@@ -1,0 +1,56 @@
+sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/instance/auto-deploy.mmd
+  %% command: instance:auto-deploy:enable
+  %% kind: instance.auto_deploy.enable
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: Gateway's own per-minute tick replaces Swamp native schedule publication and vault token sync — enabling updates the Gateway record and resumes after the newest history row
+  %% deviation: returns an optional warning in data when no merge_check is set
+  %% not built yet: Activity entries (auto_deploy.<result>) and release alerts on auto-deploy failure, stalled commit, or pause
+  %% not built yet: NATS authentication and sealed credentials for agent orders started by the tick
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant A as app-prod agent<br/>orbit-agent · Incus
+  C->>G: Enable auto-deploy<br/>POST /api/v1/instances/{instance}/auto-deploy/enable
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/auto-deploy/enable` with a bearer token (no body)
+  %%> What it does:
+  %%> - turns automatic deployment on for an active production Instance and resumes after its newest deployment history row, clearing any pause from a manual deploy or rollback
+  %%> - rolled-away commits stay blocked; deploys nothing now and contacts no node
+  Note over G: Check auth, active production, and merge_check gate<br/>401 · 404 · 409
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
+  %%> - active production Instance with a deployment branch (`409 deployment_config.unavailable`)
+  %%> - if `merge_check` is set, the Project uses `github_app` on `github.com/` (`409 instance.auto_deploy_gate_unreadable`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409
+  else allowed
+    G->>D: Record enabled and resumed_after<br/>newest deployment row ID
+    D-->>G: Updated Instance
+    G-->>C: 200 Instance<br/>data (optional warning if no merge_check)
+    %%> Result:
+    %%> - returns the Instance with `auto_deploy.enabled: true` and `resumed_after` set
+    %%> - includes `warning` when no `merge_check` is configured
+    loop every minute (Gateway tick)
+      Note over G: Evaluate enabled production Instances<br/>history · head · commits · merge_check
+      %%> What it does:
+      %%> - reads deployment history after `resumed_after` (a manual deploy or rollback pauses until re-enabled; rollbacks block the rolled-away commit; `deployment.node_capacity` backs off 10 min)
+      %%> - reads the deployment branch head and, when `merge_check` is set, walks first-parent commits to find the newest passing, unblocked commit descending from `live`
+      alt newer eligible commit
+        G->>A: Start instance.deploy (origin: automatic)<br/>orbit.agent.{node}.orders
+        A-->>G: Journaled receipt<br/>orbit.agent.{node}.receipts
+        G->>D: Record Deployment row and tick state<br/>auto_deploy.last · blocked commits
+        opt Not built yet (Orbit notifications)
+          %% not built yet: Activity entries (auto_deploy.<result>) and release alerts on auto-deploy failure, stalled commit, or pause
+          Note over G: Activity entry and release alert<br/>not built yet
+        end
+      else up to date, paused, gated, busy, or backing off
+        G->>D: Store latest tick state<br/>auto_deploy.last
+      end
+    end
+  end

@@ -1,0 +1,38 @@
+---
+title: "instance:deploy-step:destroy"
+sidebarTitle: "instance:deploy-step:destroy"
+openapi: "/openapi.json DELETE /api/v1/instances/{instance}/deploy-steps/{step}"
+description: "Remove a named deploy step from a production Instance."
+---
+
+Removes a named deploy step from a production Instance. Contacts no node and starts no Operation.
+
+```sh
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  https://gateway.example/api/v1/instances/14/deploy-steps/composer
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
+- **Execution**: Deletes the named step (`404 deploy_step.not_found` if absent) and saves the remaining ordered list in one transaction, returning HTTP `200 OK` with the removed step.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/deploy-step-destroy"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`) and returns `404 deploy_step.not_found` in `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `404` | `deploy_step.not_found` | No deploy step with this name exists on the Instance. |
+| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `500` | `internal` | Internal database error. |

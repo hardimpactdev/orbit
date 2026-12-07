@@ -1,0 +1,37 @@
+---
+title: "instance:deploy-step:list"
+sidebarTitle: "instance:deploy-step:list"
+openapi: "/openapi.json GET /api/v1/instances/{instance}/deploy-steps"
+description: "List a production Instance's deploy steps in run order."
+---
+
+Lists the named bash deploy steps configured on a production Instance. `before_activation` steps appear first, followed by `after_activation` steps, each in execution order. Makes no node contact and starts no Operation.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  https://gateway.example/api/v1/instances/14/deploy-steps
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
+- **Lifecycle**: During [`instance:deploy`](/api/instance/deploy), `before_activation` steps run as `agent` in the application folder inside the preparation container before traffic switches; `after_activation` steps run in the new live release after the switch. Commands may hold secrets, are stored encrypted, and are returned only to authenticated callers.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/deploy-step-list"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Checks that the production Instance is cloning or active with a branch (`409 deployment_config.unavailable`) and returns `before_activation` steps followed by `after_activation` steps from `orbit-gateway` without the PHP/Rust proxy contrast.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `500` | `internal` | Internal database error. |

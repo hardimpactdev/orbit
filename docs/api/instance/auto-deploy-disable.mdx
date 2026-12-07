@@ -1,0 +1,37 @@
+---
+title: "instance:auto-deploy:disable"
+sidebarTitle: "instance:auto-deploy:disable"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/auto-deploy/disable"
+description: "Turn automatic deployment off for a production Instance."
+---
+
+Turns automatic deployment off for a production Instance so the Gateway's per-minute tick no longer deploys new commits until [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) is called again. Contacts no node and starts no Operation.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  https://gateway.example/api/v1/instances/14/auto-deploy/disable
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
+- **Execution**: Sets `auto_deploy.enabled` to `false` while keeping `merge_check` and `resumed_after` unchanged, and returns HTTP `200 OK` with the Instance. Repeating the call on an already disabled Instance is a safe no-op.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/auto-deploy-disable"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Checks that the production Instance is cloning or active with a branch (`409 deployment_config.unavailable`) and clears `auto_deploy.enabled` in `orbit-gateway` without touching any node or Swamp schedule; removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `500` | `internal` | Internal database error. |

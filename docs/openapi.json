@@ -9870,7 +9870,45 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "type": "object",
+                      "required": [
+                        "releases",
+                        "selected_release"
+                      ],
+                      "properties": {
+                        "releases": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "release",
+                              "commit",
+                              "selected"
+                            ],
+                            "properties": {
+                              "release": {
+                                "type": "string",
+                                "description": "First 12 hex characters of the commit."
+                              },
+                              "commit": {
+                                "type": "string",
+                                "description": "Full commit hash."
+                              },
+                              "selected": {
+                                "type": "boolean",
+                                "description": "True for the live release, false for old."
+                              }
+                            }
+                          }
+                        },
+                        "selected_release": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "12-character live release, or null before the first deploy."
+                        }
+                      }
                     }
                   }
                 }
@@ -10033,7 +10071,11 @@
                   "after": {
                     "type": "string"
                   }
-                }
+                },
+                "required": [
+                  "name",
+                  "command"
+                ]
               }
             }
           }
@@ -10103,9 +10145,6 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "name": {
-                    "type": "string"
-                  },
                   "command": {
                     "type": "string"
                   },
@@ -10492,7 +10531,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The Instance.",
+            "description": "The Instance (includes `data.warning` when no `merge_check` is set).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12734,6 +12773,53 @@
               "asleep"
             ],
             "description": "Whether the development Instance's container runs (`awake`) or sleeps after `instance:sleep` (`asleep`). A wake, a visit to its Route or a transfer makes it `awake`."
+          },
+          "deployment_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selected_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shared_paths": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Effective shared paths on production Instances; null on development Instances."
+          },
+          "auto_deploy": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Automatic deployment state on production Instances; null on development Instances.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "merge_check": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resumed_after": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "last": {}
+            }
           }
         }
       },

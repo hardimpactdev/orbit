@@ -1,0 +1,40 @@
+sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/instance/release-list.mmd
+  %% command: instance:release:list
+  %% kind: instance.release_list
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: returns up to two retained release containers (verified live first, then old, each with 12-char release, full commit, and selected flag) from Instance readback columns instead of three directory names sorted by name from deployment history
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: List retained releases<br/>GET /api/v1/instances/{instance}/releases
+  %%> Request:
+  %%> - `GET /api/v1/instances/{instance}/releases` with a bearer token and numeric Instance ID
+  Note over G: Authenticate and check Instance<br/>bearer token · active production or default
+  %%> Guards:
+  %%> - valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
+  %%> - must be an `active` production Instance or a Project's `default` (`409 deployment.identity_invalid`)
+  G->>D: Read Instance release state<br/>release_live · release_old
+  %%> What it does:
+  %%> - reads the verified `live` and `old` commits recorded by the last `instance.release_read` readback
+  %%> Not included:
+  %%> - no node contact, no Operation, no JetStream order
+  D-->>G: Instance row
+  alt active production Instance
+    G-->>C: 200 Releases<br/>releases[] (live first, then old) · selected_release
+    %%> Result:
+    %%> - each item holds `release` (first 12 hex digits of the commit), full `commit`, and `selected` (`true` for `live`, `false` for `old`)
+    %%> - `selected_release` is the 12-char live release, or `null` before the first deploy
+  else development default
+    G-->>C: 200 Empty list<br/>releases: [] · selected_release: null
+    %%> Result:
+    %%> - a development default deploys in place and retains no releases
+  else any other Instance or inactive production
+    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 deployment.identity_invalid`, or `500 internal`
+  end

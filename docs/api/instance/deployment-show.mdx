@@ -1,0 +1,35 @@
+---
+title: "instance:deployment:show"
+sidebarTitle: "instance:deployment:show"
+openapi: "/openapi.json GET /api/v1/deployments/{deployment}"
+description: "Show one recorded deploy or rollback with its phase events."
+---
+
+Shows a single deploy or rollback history row by its numeric Deployment ID, including the phase `events` recorded during the run. Contacts no node and starts no Operation.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  https://gateway.example/api/v1/deployments/81
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Deployment row from the Gateway database by numeric ID (`404 not_found` when absent or non-numeric) and returns HTTP `200 OK` with the same fields as [`instance:deployment:list`](/api/instance/deployment-list) plus `events`, an array of `{ "type": "phase", "phase": "...", "state": "...", "seconds": ... }` records. Holds no command output and no secrets.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/deployment-show"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Looks up the Deployment by numeric `id` and includes its phase `events` array in `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Deployment has this numeric ID. |
+| `500` | `internal` | Internal database error. |

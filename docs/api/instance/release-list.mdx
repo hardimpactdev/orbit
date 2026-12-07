@@ -1,0 +1,38 @@
+---
+title: "instance:release:list"
+sidebarTitle: "instance:release:list"
+openapi: "/openapi.json GET /api/v1/instances/{instance}/releases"
+description: "List the releases a production Instance currently retains."
+---
+
+Lists the retained releases the Gateway recorded for a production Instance from the last [`instance:deploy`](/api/instance/deploy) or [`instance:rollback`](/api/instance/rollback) readback. Contacts no node and starts no Operation.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  https://gateway.example/api/v1/instances/14/releases
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: Accepts an `active` production Instance or a Project's `default` development Instance. Any other Instance (or an inactive production Instance) is refused with `409 deployment.identity_invalid`.
+- **Production Instances**: Returns `data.releases` with the verified `live` release first (`selected: true`) and the retained `old` release second (`selected: false`), each carrying `release` (first 12 hex digits of the commit), full `commit`, and `selected`. `data.selected_release` holds the 12-character live release, or `null` before the first deploy.
+- **Development default**: A Project's `default` deploys in place and retains no releases, so it returns `releases: []` and `selected_release: null`.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/release-list"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
+- Returns up to two retained release containers (`live` first, then `old`, each with 12-character `release`, full `commit`, and `selected` boolean) from the Instance's verified readback columns instead of three release directory names sorted alphabetically from deployment history.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `deployment.identity_invalid` | The Instance is neither an `active` production Instance nor a Project's `default`. |
+| `500` | `internal` | Internal database error. |

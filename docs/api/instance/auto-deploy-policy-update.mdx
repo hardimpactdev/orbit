@@ -1,0 +1,50 @@
+---
+title: "instance:auto-deploy:policy:update"
+sidebarTitle: "instance:auto-deploy:policy:update"
+openapi: "/openapi.json PUT /api/v1/instances/{instance}/auto-deploy/policy"
+description: "Set or clear the merge check that gates automatic deploys on a production Instance."
+---
+
+Sets the GitHub check run name (`merge_check`) whose passing result lets a commit deploy automatically, or clears it (`null`) so every new head on the deployment branch deploys. Contacts no node and starts no Operation.
+
+```sh
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"merge_check": "CI / test"}' \
+  https://gateway.example/api/v1/instances/14/auto-deploy/policy
+```
+
+## Request
+
+Unknown fields are rejected with `422`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `merge_check` | string \| null | Required. Check run name (1 to 255 trimmed characters, no control characters), or `null` to deploy every new head without a check gate. |
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
+- **Gate check**: When `merge_check` is non-null, the Project must use the GitHub App (`source_access: "github_app"`) with a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`).
+- **Execution**: Saves `merge_check` without changing `auto_deploy.enabled` and returns HTTP `200 OK` with the Instance.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/auto-deploy-policy-update"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Accepts only `merge_check` in the request body instead of Swamp tick state fields (`history_version`, `route_operation_id`, `result`, `commit`, `head`, `pause`); the Gateway's own per-minute tick maintains tick state directly.
+- Validates that the Project uses the GitHub App on a `github.com/` repository when `merge_check` is non-null (`409 instance.auto_deploy_gate_unreadable`).
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `409` | `instance.auto_deploy_gate_unreadable` | `merge_check` is set, but the Project does not use the GitHub App on a `github.com/` repository. |
+| `422` | `validation_failed` | `merge_check` is missing, malformed, or the body holds unknown fields. |
+| `500` | `internal` | Internal database error. |

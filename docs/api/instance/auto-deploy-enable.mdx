@@ -1,0 +1,42 @@
+---
+title: "instance:auto-deploy:enable"
+sidebarTitle: "instance:auto-deploy:enable"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/auto-deploy/enable"
+description: "Turn automatic deployment on for a production Instance."
+---
+
+Turns automatic deployment on for an active production Instance and clears any pause left by a manual [`instance:deploy`](/api/instance/deploy) or [`instance:rollback`](/api/instance/rollback). The Gateway evaluates enabled production Instances every minute and starts a release when a newer eligible commit appears on the deployment branch. Enabling deploys nothing right away and contacts no node.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  https://gateway.example/api/v1/instances/14/auto-deploy/enable
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: The numeric Instance ID must name an `active` production Instance with a deployment branch (`409 deployment_config.unavailable`). If `merge_check` is set, the Project must use the GitHub App (`source_access: "github_app"`) with a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`).
+- **Resume and blocks**: Sets `auto_deploy.enabled` to `true` and records `resumed_after` as the Instance's newest deployment history row ID, so an earlier manual deploy or rollback pause ends. Commits blocked by a rollback stay blocked.
+- **Warning without a gate**: When `merge_check` is `null`, the response includes `data.warning`: `"every new commit of the branch deploys without a merge check"`. Set a check run gate with [`instance:auto-deploy:policy:update`](/api/instance/auto-deploy-policy-update).
+- **Per-minute evaluation**: Every minute the Gateway reads the branch head and, when `merge_check` is set, walks first-parent commits to find the newest unblocked commit descending from `live` whose check passed. `deployment.node_capacity` failures back off for 10 minutes without blocking the commit; other failures block the commit after retry limits.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/auto-deploy-enable"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp native schedule publication and vault read-token sync with the Gateway's own per-minute tick (`orbit-gateway` reads branch heads and check runs directly and starts `instance.deploy` over NATS JetStream); NATS authentication and sealed credentials are being built.
+- Returns an optional `warning` field in `data` when no `merge_check` is set.
+- Activity entries (`auto_deploy.<result>`) and release alerts on failure, stalled commits, or pauses are kept in the flow as not built yet.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `deployment_config.unavailable` | The Instance is not an `active` production Instance with a deployment branch. |
+| `409` | `instance.auto_deploy_gate_unreadable` | A `merge_check` is set, but the Project does not use the GitHub App on a `github.com/` repository. |
+| `500` | `internal` | Internal database error. |

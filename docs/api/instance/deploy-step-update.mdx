@@ -1,0 +1,52 @@
+---
+title: "instance:deploy-step:update"
+sidebarTitle: "instance:deploy-step:update"
+openapi: "/openapi.json PATCH /api/v1/instances/{instance}/deploy-steps/{step}"
+description: "Update a named deploy step on a production Instance."
+---
+
+Updates a named deploy step's command, phase, timeout, required flag, or order on a production Instance. Changes take effect on the next [`instance:deploy`](/api/instance/deploy); updating a step contacts no node and starts no Operation.
+
+```sh
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"timeout_seconds":600,"required":false}' \
+  https://gateway.example/api/v1/instances/14/deploy-steps/composer
+```
+
+## Request
+
+Send at least one change. Unknown fields (including `name`) are rejected with `422`. Empty strings for `command`, `phase`, `before`, and `after` are treated as omitted.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `command` | string | Replacement shell command, 1 to 16 KiB (16,384 bytes), non-blank, no NUL bytes. Stored encrypted. |
+| `phase` | string | `before_activation` or `after_activation`. Moving a step to the other phase without `before`/`after` appends it to the end of the new phase. |
+| `timeout_seconds` | integer | Integer from `1` to `900`. All step timeouts combined cannot exceed 3,600 seconds. |
+| `required` | boolean | Whether a failure in this step fails the deploy. |
+| `before` / `after` | string | Name of another step in the target `phase` to move this step before or after (mutually exclusive). |
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
+- **Execution**: Updates the named step (`404 deploy_step.not_found` if absent) and rewrites the ordered list in one transaction, returning HTTP `200 OK` with the updated step.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/deploy-step-update"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), `404 deploy_step.not_found`, same-phase placement on phase change, and the 3,600-second total timeout budget in `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `404` | `deploy_step.not_found` | No deploy step with this name exists on the Instance. |
+| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `422` | `validation_failed` | No change was sent, a field is unknown or invalid, both `before` and `after` are set, a placement target is not in the target phase, or the 3,600-second total timeout is exceeded. |
+| `500` | `internal` | Internal database error. |

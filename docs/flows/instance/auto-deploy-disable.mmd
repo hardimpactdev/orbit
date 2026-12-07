@@ -1,0 +1,31 @@
+sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/auto-deploy-disable.mmd
+  %% command: instance:auto-deploy:disable
+  %% kind: instance.auto_deploy.disable
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: checks production Instance is cloning or active with a branch (409 deployment_config.unavailable) and clears auto_deploy.enabled without PHP/Rust proxy contrast or Swamp schedule removal
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Disable auto-deploy<br/>POST /api/v1/instances/{instance}/auto-deploy/disable
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/auto-deploy/disable` with a bearer token (no body)
+  Note over G: Authenticate and check Instance<br/>bearer token · production with branch
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
+  %%> - requires a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
+  alt allowed
+    G->>D: Set auto_deploy.enabled to false<br/>keeps merge_check and resumed_after
+    %%> What it does:
+    %%> - sets `auto_deploy.enabled` to `false` when currently enabled (idempotent if already disabled)
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    D-->>G: Updated Instance
+    G-->>C: 200 Instance<br/>data
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 500
+  end
