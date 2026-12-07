@@ -1,0 +1,48 @@
+sequenceDiagram
+  %% kind: process.logs
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  C->>G: process:logs<br/>GET /api/v1/processes/{process}/logs
+  %%> Request:
+  %%> - `GET /api/v1/processes/{process}/logs` with optional query parameter `lines` (`1` to `1000`, default `100`)
+  %%> - MCP: `tools/call` with `process-logs`
+  Note over G: Authenticate and validate<br/>bearer token · process · lines
+  %%> Guards:
+  %%> - checks bearer authentication (`401 unauthorized`)
+  %%> - looks up the Process by numeric ID (`404 not_found`) and checks `lines` is between `1` and `1000` (`422 validation_failed`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 422
+    %%> Failure:
+    %%> - contacts no node and starts no Operation
+  else allowed
+    G->>B: Send log-read request<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends a signed synchronous log-read request over NATS to `orbit-agent` with the resolved Process target and bounded `lines` count
+    %%> Not included:
+    %%> - starts no Operation
+    B->>A: Deliver log-read request
+    Note over A: Read trailing log lines<br/>service unit or container
+    %%> What it does:
+    %%> - fetches the last `lines` log lines from the Process's service unit or container
+    alt log read succeeds
+      A-->>B: ActionResult reply<br/>trailing log lines
+      B-->>G: Deliver log lines
+      Note over G: Redact stored secrets<br/>environment values
+      %%> Security:
+      %%> - scrubs every stored environment secret value for this Process before building the response
+      G-->>C: 200 OK<br/>id · name · lines · logs
+      %%> Returns:
+      %%> - HTTP `200 OK` with `id`, `name`, `lines`, and redacted `logs`
+    else agent error or timeout
+      A--xB: Error or timeout
+      B--xG: Deliver failure
+      G--xC: 500 internal<br/>Gateway or agent error
+    end
+  end

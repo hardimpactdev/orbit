@@ -1,0 +1,50 @@
+sequenceDiagram
+  %% kind: process.install_instance_definitions
+  autonumber
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=server pill=host tone=purple
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant H as Instance host<br/>app-dev · app-prod
+  Note over G: Match Project processes<br/>development or production
+  %%> When:
+  %%> - triggered automatically by the Gateway during `instance:create` for installing an Instance's Project processes
+  %%> What it does:
+  %%> - reads the Project's Project processes and selects templates matching the Instance environment (`development` on `app-dev`, `production` on `app-prod`)
+  %%> - records a `process.install_instance_definitions` Operation as `running`
+  alt no matching Project processes
+    Note over G: Finish without node work<br/>status: succeeded
+    %%> Result:
+    %%> - marks `process.install_instance_definitions` as `succeeded` with no node contact
+  else matching Project processes found
+    G->>B: Send install action<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends the matched Project processes and sealed environment values over NATS to `orbit-agent` on the Instance's node
+    B->>A: Deliver install action
+    loop each matching Project process
+      A->>H: Render and install unit<br/>wire Instance environment
+      %%> What it does:
+      %%> - renders one managed service unit per template inside the Instance container with access to the Instance environment
+      A->>H: Verify installed unit<br/>keep desired state
+      %%> What it does:
+      %%> - confirms each unit is installed and matches its desired state; stopped templates remain stopped
+    end
+    alt all Project processes installed
+      H-->>A: All units verified
+      A-->>B: ActionResult reply<br/>status: ok
+      B-->>G: Deliver ActionResult
+      Note over G: Record Instance Processes<br/>status: succeeded
+      %%> Result:
+      %%> - records each installed unit as an independent Process owned by the Instance and marks `process.install_instance_definitions` as `succeeded`
+    else a member fails or times out
+      H--xA: Member install failed
+      A--xB: ActionResult error or timeout
+      B--xG: Deliver failure
+      Note over G: Record failed install<br/>status: failed
+      %%> Result:
+      %%> - marks `process.install_instance_definitions` as `failed` with the failing member and error message so the owner can investigate and retry
+    end
+  end

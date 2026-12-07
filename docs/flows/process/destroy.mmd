@@ -1,53 +1,76 @@
 sequenceDiagram
   %% kind: process.destroy
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Target host<br/>Instance · node
-  Caller->>Gateway: DELETE /api/v1/processes/{process}<br/>instance_id
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=server pill=host tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant H as Target host<br/>Instance · node
+  C->>G: process:destroy<br/>DELETE /api/v1/processes/{process}
   %%> Request:
-  %%> - checks bearer authentication, confirms the Process exists (`404 not_found`), checks `instance_id` matches when destroying a container Instance Process (`409 process.instance_mismatch`), checks no managed database server owns it (`409 process.required_by_database_server`), and confirms it is not busy (`409 operation.target_busy`)
-  Note over Gateway: Record Operation<br/>process.destroy · status: running
-  %%> What it does:
-  %%> - records a `process.destroy` Operation as `running` in SQLite
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Send signed destroy action<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends signed stop and removal actions over NATS to `orbit-agent`
-  NATS->>Agent: Deliver destroy action
-  %%> What it does:
-  %%> - delivers the destroy action to `orbit-agent` on the owning node
-  Agent->>Node: Stop and remove unit or container<br/>systemd · docker
-  %%> What it does:
-  %%> - stops and removes the systemd unit or Docker container on the target Instance or node
-  Node-->>Agent: Process removed
-  %%> Returns:
-  %%> - confirms the unit or container was removed
-  alt destroy succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Delete Process and finish<br/>status: succeeded
-    %%> Result:
-    %%> - deletes the Process record from SQLite and marks `process.destroy` as `succeeded`
-  else destroy fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `process.destroy` as `failed` with the error message
-  end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  %%> - `DELETE /api/v1/processes/{process}` with optional `instance_id` (required when removing a container Instance Process)
+  %%> - MCP: `tools/call` with `process-destroy`
+  Note over G: Validate and check guards<br/>auth · ownership · lock
+  %%> Guards:
+  %%> - checks bearer authentication (`401 unauthorized`) and body validation (`422 validation_failed`)
+  %%> - confirms the Process exists (`404 not_found`), matches `instance_id` when required (`409 process.instance_mismatch`), is not owned by a managed database server (`409 process.required_by_database_server`), and is not held by another Operation (`409 operation.target_busy`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    Note over G: Mark removing and start Operation<br/>process.destroy · status: running
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> - marks the Process `removing` while keeping its record until removal is verified, and starts a `process.destroy` Operation as `running`
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
+    G->>B: Send destroy action<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends a signed destroy action over NATS to `orbit-agent` on the Process's node
+    B->>A: Deliver destroy action
+    alt systemd unit
+      A->>H: Stop and remove unit<br/>verify unit absent
+      %%> What it does:
+      %%> - disables and stops the unit, removes its unit file, reloads the service manager, clears failed state if absent, and verifies no runtime state remains
+    else docker container
+      A->>H: Stop and remove container<br/>keep data volumes
+      %%> What it does:
+      %%> - pins the container by ID and owner label, removes it while keeping named data volumes, and verifies it is gone
+    else Instance container
+      A->>H: Remove unit in Instance<br/>verify unit absent
+      %%> What it does:
+      %%> - disables and stops the unit inside the Instance container, removes its unit and environment folder, and verifies it is gone
+    end
+    opt managed environment
+      A->>H: Prune environment files<br/>Orbit-managed files only
+      %%> What it does:
+      %%> - removes Orbit-managed environment files for this Process
+    end
+    alt all removed
+      H-->>A: Unit or container gone
+      A-->>B: ActionResult reply<br/>status: ok
+      B-->>G: Deliver ActionResult
+      Note over G: Delete Process record<br/>status: succeeded
+      %%> Result:
+      %%> - deletes the Process record and its stored environment secrets from the Gateway database and marks `process.destroy` as `succeeded`
+    else destroy fails or times out
+      H--xA: Removal failed
+      A--xB: ActionResult error or timeout
+      B--xG: Deliver failure
+      Note over G: Keep record and mark failed<br/>status: failed
+      %%> Result:
+      %%> - keeps the Process record marked with the error so repeating `process:destroy` converges, and marks `process.destroy` as `failed`
+    end
+    loop until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
   end

@@ -1,53 +1,71 @@
 sequenceDiagram
   %% kind: process.stop
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Target host<br/>Instance · node
-  Caller->>Gateway: POST /api/v1/processes/{process}/stop
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=server pill=host tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant H as Target host<br/>Instance · node
+  C->>G: process:stop<br/>POST /api/v1/processes/{process}/stop
   %%> Request:
-  %%> - checks bearer authentication, confirms the Process exists (`404 not_found`), checks it is not busy (`409 operation.target_busy`), and verifies no attached Instance service requires it (`409 process.node_service_endpoint_in_use`)
-  Note over Gateway: Record Operation<br/>process.stop · status: running
-  %%> What it does:
-  %%> - records a `process.stop` Operation as `running` in SQLite
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Send signed stop action<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends a signed stop action over NATS to `orbit-agent`
-  NATS->>Agent: Deliver stop action
-  %%> What it does:
-  %%> - delivers the stop action to `orbit-agent` on the owning node
-  Agent->>Node: Stop unit or container<br/>systemd · docker
-  %%> What it does:
-  %%> - stops the Process's systemd unit or Docker container on the target Instance or node
-  Node-->>Agent: Process stopped
-  %%> Returns:
-  %%> - confirms the unit or container stopped
-  alt stop succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Set desired_state stopped<br/>status: succeeded
-    %%> Result:
-    %%> - records `desired_state` as `stopped` in SQLite and marks `process.stop` as `succeeded`
-  else stop fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `process.stop` as `failed` with the error message
-  end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  %%> - `POST /api/v1/processes/{process}/stop` with the numeric Process ID
+  %%> - MCP: `tools/call` with `process-stop`
+  Note over G: Validate and check guards<br/>auth · exists · lock · node service
+  %%> Guards:
+  %%> - checks bearer authentication (`401 unauthorized`)
+  %%> - confirms the Process exists (`404 not_found`), is not held by another Operation (`409 operation.target_busy`), and is not required by an attached Instance service (`409 process.node_service_endpoint_in_use`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    Note over G: Start Operation<br/>process.stop · status: running
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> - records a `process.stop` Operation as `running`; `desired_state` does not change until the agent confirms the Process is inactive
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
+    G->>B: Send stop action<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends a signed stop action over NATS to `orbit-agent` on the Process's node
+    B->>A: Deliver stop action
+    alt systemd unit
+      A->>H: Stop service unit<br/>verify inactive
+      %%> What it does:
+      %%> - stops the managed service unit (including any activating unit) and verifies it reports inactive
+    else docker container
+      A->>H: Stop pinned container<br/>verify exited
+      %%> What it does:
+      %%> - reads the pinned container ID, stops the container, and verifies it is stopped
+    else Instance container
+      A->>H: Stop unit in Instance<br/>verify inactive
+      %%> What it does:
+      %%> - stops the managed service unit inside the Instance container and checks its state
+    end
+    alt Process inactive
+      H-->>A: inactive
+      A-->>B: ActionResult reply<br/>status: ok
+      B-->>G: Deliver ActionResult
+      Note over G: Save stopped state<br/>desired_state: stopped · succeeded
+      %%> Result:
+      %%> - sets `desired_state` to `stopped` in the Gateway database and marks `process.stop` as `succeeded`
+    else stop fails or times out
+      H--xA: Stop or verify failed
+      A--xB: ActionResult error or timeout
+      B--xG: Deliver failure
+      Note over G: Record failure<br/>desired_state unchanged · failed
+      %%> Result:
+      %%> - leaves `desired_state` unchanged and marks `process.stop` as `failed` with the error message
+    end
+    loop until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
   end

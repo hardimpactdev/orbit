@@ -19,6 +19,10 @@ description: "List running Processes for an Instance or node."
 - **Response**: Returns each Process with its `desired_state` (`running` or `stopped`), lifecycle `status`, observed `runtime_status`, resource usage (`cpu`, `memory_bytes`), and `runtime_config`. Values inside `runtime_config.environment` are always redacted as `[REDACTED]`.
 - **Instance templates**: When an Instance is created, Orbit installs matching [Project processes](/concepts/processes#project-processes) onto the Instance (`process.install_instance_definitions`, installing an Instance's Project processes), which then appear here as individual Processes.
 
+## Flow
+
+<div className="flow-at" data-chart="process/list"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

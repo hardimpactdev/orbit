@@ -1,55 +1,88 @@
 sequenceDiagram
   %% kind: process.create
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Target host<br/>Instance · node
-  Caller->>Gateway: POST /api/v1/processes<br/>target · name · runtime · command
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=server pill=host tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant H as Target host<br/>Instance · node
+  C->>G: process:create<br/>POST /api/v1/processes
   %%> Request:
-  %%> - checks bearer authentication and validates `target_type`, `target_id`, `name`, `runtime` (`systemd` or `docker`), `command`, and optional settings such as `environment` and `start`
+  %%> - `POST /api/v1/processes` with `target_type`, `target_id`, `name`, `runtime` (`systemd` or `docker`), and `command`
+  %%> - optional fields: `image`, `working_directory`, `environment`, `ports`, `volumes`, `user`, `preset`, `required_mount_paths`, `start`, and `keep_alive`
+  %%> - MCP: `tools/call` with `process-create`
+  Note over G: Validate and check guards<br/>auth · target · runtime · name · lock
   %%> Guards:
-  %%> - confirms the target exists (`404`), supports the requested runtime (`422 process.target_unsupported`), has no Process with that name (`409 process.name_taken`), and is not busy (`409 operation.target_busy`)
-  Note over Gateway: Save Process and start Operation<br/>process.create · status: running
-  %%> What it does:
-  %%> - stores any `environment` values as encrypted secrets in the Gateway and records a `process.create` Operation as `running`
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Send signed create action<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends signed actions over NATS to `orbit-agent` for the target Instance or node
-  NATS->>Agent: Deliver create action
-  %%> What it does:
-  %%> - delivers the signed Process create action to `orbit-agent`
-  Agent->>Node: Install unit or container<br/>systemd · docker
-  %%> What it does:
-  %%> - installs the service unit or container on the target Instance or node and starts it when `start` is `true`
-  Node-->>Agent: Process ready
-  %%> Returns:
-  %%> - reports the installed Process state back to the agent
-  alt create succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Save state and finish<br/>status: succeeded
-    %%> Result:
-    %%> - saves the Process state in SQLite and marks `process.create` as `succeeded`
-  else create fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `process.create` as `failed` with the error message
-  end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  %%> - checks bearer authentication (`401 unauthorized`) and body validation (`422 validation_failed`)
+  %%> - confirms the target Instance or node exists (`404 not_found`) and supports the requested runtime (`422 process.target_unsupported`)
+  %%> - confirms no Process on this target uses the same name (`409 process.name_taken`) and no other Operation holds the target (`409 operation.target_busy`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    Note over G: Save Process and start Operation<br/>process.create · status: running
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> - stores any `environment` values as encrypted secrets in the Gateway database
+    %%> - saves the Process record and starts a `process.create` Operation as `running`
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
+    G->>B: Send create action<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends the signed create action over NATS to `orbit-agent` for the target Instance or node
+    B->>A: Deliver create action
+    alt systemd runtime
+      opt environment provided
+        A->>H: Write managed environment<br/>sealed values
+        %%> What it does:
+        %%> - writes the Process environment file with the decrypted values from the Gateway
+      end
+      A->>H: Install service unit<br/>owner marker · reload
+      %%> What it does:
+      %%> - checks the unit account, writes the Orbit-managed unit with its owner marker, and reloads the service manager
+      opt start is true
+        A->>H: Start unit and verify<br/>required mounts · active
+        %%> What it does:
+        %%> - checks `required_mount_paths`, starts the unit, and verifies it stays active
+      end
+    else docker runtime
+      A->>H: Pull image and create container<br/>pinned digest · labels
+      %%> What it does:
+      %%> - pulls the image digest and creates the container with Orbit ownership labels and any sealed environment, ports, and volumes
+      opt start is false
+        A->>H: Stop container<br/>desired state: stopped
+        %%> What it does:
+        %%> - leaves the container stopped when `start` is not `true`
+      end
+      A->>H: Verify container state<br/>running or exited
+      %%> What it does:
+      %%> - verifies the container matches its desired state (`running` when started, otherwise `exited`)
+    end
+    alt create succeeds
+      H-->>A: Desired state reached
+      A-->>B: ActionResult reply<br/>status: ok
+      B-->>G: Deliver ActionResult
+      Note over G: Record active Process<br/>status: succeeded
+      %%> Result:
+      %%> - marks the Process active with its desired state in the Gateway database and marks `process.create` as `succeeded`
+    else create fails or times out
+      H--xA: Step failed
+      A--xB: ActionResult error or timeout
+      B--xG: Deliver failure
+      Note over G: Record failure<br/>status: failed
+      %%> Result:
+      %%> - marks the Process and `process.create` as `failed` with the error message
+    end
+    loop until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
   end

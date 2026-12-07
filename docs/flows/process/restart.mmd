@@ -1,0 +1,74 @@
+sequenceDiagram
+  %% kind: process.restart
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=server pill=host tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant H as Target host<br/>Instance · node
+  C->>G: process:restart<br/>POST /api/v1/processes/{process}/restart
+  %%> Request:
+  %%> - `POST /api/v1/processes/{process}/restart` with the numeric Process ID
+  %%> - MCP: `tools/call` with `process-restart`
+  Note over G: Validate and check guards<br/>auth · exists · lock
+  %%> Guards:
+  %%> - checks bearer authentication (`401 unauthorized`) and path validation (`422 validation_failed`)
+  %%> - confirms the Process exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    Note over G: Start Operation<br/>process.restart · status: running
+    %%> What it does:
+    %%> - records a `process.restart` Operation as `running`; `desired_state` does not change until the agent confirms the Process is active
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
+    G->>B: Send process.restart action<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends a signed `process.restart` action over NATS to `orbit-agent` on the Process's node
+    B->>A: Deliver process.restart action
+    A->>H: Read current run<br/>unit invocation or container ID
+    %%> What it does:
+    %%> - captures the active unit invocation ID or container ID before applying `process.restart`
+    alt systemd unit
+      A->>H: Apply process.restart to unit<br/>verify active
+      %%> What it does:
+      %%> - cycles the managed service unit and verifies it reports active; attached node service and custom proxy endpoints stay intact
+    else docker container
+      A->>H: Apply process.restart to container<br/>pinned ID · verify running
+      %%> What it does:
+      %%> - cycles the recorded container ID and verifies it reports running
+    else Instance container
+      A->>H: Apply process.restart in Instance<br/>verify active
+      %%> What it does:
+      %%> - cycles the managed service unit inside the Instance container and checks readiness
+    end
+    alt Process active
+      H-->>A: active
+      A-->>B: ActionResult reply<br/>status: ok
+      B-->>G: Deliver ActionResult
+      Note over G: Save running state<br/>desired_state: running · succeeded
+      %%> Result:
+      %%> - sets `desired_state` to `running` in the Gateway database and marks `process.restart` as `succeeded`
+    else action fails or times out
+      H--xA: Step or verify failed
+      A--xB: ActionResult error or timeout
+      B--xG: Deliver failure
+      Note over G: Record failure<br/>desired_state unchanged · failed
+      %%> Result:
+      %%> - leaves `desired_state` unchanged and marks `process.restart` as `failed` with the error message
+    end
+    loop until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
+  end

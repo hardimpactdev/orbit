@@ -1,0 +1,33 @@
+---
+title: "process:restart"
+sidebarTitle: "process:restart"
+openapi: "/openapi.json POST /api/v1/processes/{process}/restart"
+description: "Run process:restart to cycle a Process and set its desired state to running."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**:
+  1. Checks that the Process exists and no other Operation holds it.
+  2. Starts a `process.restart` Operation and returns HTTP `202 Accepted`.
+  3. Sends a signed `process.restart` action over NATS to `orbit-agent`, cycles the unit or container on the target Instance or node while keeping attached endpoints intact, and records `desired_state` as `running`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="process/restart"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Process has this ID. |
+| `409` | `operation.target_busy` | Another Operation already holds this Process. |
+| `422` | `validation_failed` | The `process` path parameter is invalid. |
+| `500` | `internal` | Internal database error. |

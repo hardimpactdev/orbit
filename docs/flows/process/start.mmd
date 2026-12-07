@@ -1,53 +1,71 @@
 sequenceDiagram
   %% kind: process.start
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Target host<br/>Instance · node
-  Caller->>Gateway: POST /api/v1/processes/{process}/start
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=server pill=host tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant H as Target host<br/>Instance · node
+  C->>G: process:start<br/>POST /api/v1/processes/{process}/start
   %%> Request:
-  %%> - checks bearer authentication, confirms the Process exists (`404 not_found`), and checks no other Operation holds it (`409 operation.target_busy`)
-  Note over Gateway: Record Operation<br/>process.start · status: running
-  %%> What it does:
-  %%> - records a `process.start` Operation as `running` in SQLite
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Send signed start action<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends a signed start action over NATS to `orbit-agent`
-  NATS->>Agent: Deliver start action
-  %%> What it does:
-  %%> - delivers the start action to `orbit-agent` on the owning node
-  Agent->>Node: Start unit or container<br/>systemd · docker
-  %%> What it does:
-  %%> - starts the Process's systemd unit or Docker container on the target Instance or node
-  Node-->>Agent: Process running
-  %%> Returns:
-  %%> - confirms the unit or container started
-  alt start succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Set desired_state running<br/>status: succeeded
-    %%> Result:
-    %%> - records `desired_state` as `running` in SQLite and marks `process.start` as `succeeded`
-  else start fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `process.start` as `failed` with the error message
-  end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  %%> - `POST /api/v1/processes/{process}/start` with the numeric Process ID
+  %%> - MCP: `tools/call` with `process-start`
+  Note over G: Validate and check guards<br/>auth · exists · lock
+  %%> Guards:
+  %%> - checks bearer authentication (`401 unauthorized`)
+  %%> - confirms the Process exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    Note over G: Start Operation<br/>process.start · status: running
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> - records a `process.start` Operation as `running`; `desired_state` does not change until the agent confirms the Process is active
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
+    G->>B: Send start action<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends a signed start action over NATS to `orbit-agent` on the Process's node
+    B->>A: Deliver start action
+    alt systemd unit
+      A->>H: Start service unit<br/>verify active
+      %%> What it does:
+      %%> - starts the managed service unit and verifies it reports active
+    else docker container
+      A->>H: Start container<br/>verify running
+      %%> What it does:
+      %%> - starts the pinned container and verifies it reports running
+    else Instance container
+      A->>H: Start unit in Instance<br/>verify active
+      %%> What it does:
+      %%> - starts the managed service unit inside the Instance container and checks readiness
+    end
+    alt Process active
+      H-->>A: active
+      A-->>B: ActionResult reply<br/>status: ok
+      B-->>G: Deliver ActionResult
+      Note over G: Save running state<br/>desired_state: running · succeeded
+      %%> Result:
+      %%> - sets `desired_state` to `running` in the Gateway database and marks `process.start` as `succeeded`
+    else start fails or times out
+      H--xA: Start or verify failed
+      A--xB: ActionResult error or timeout
+      B--xG: Deliver failure
+      Note over G: Record failure<br/>desired_state unchanged · failed
+      %%> Result:
+      %%> - leaves `desired_state` unchanged and marks `process.start` as `failed` with the error message
+    end
+    loop until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
   end

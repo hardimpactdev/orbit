@@ -65,10 +65,11 @@ Each running Process on an Instance is managed through the `process:*` endpoints
 | [`process:create`](/api/process/create) | `process.create` | Create an individual Process directly on an Instance. |
 | [`process:start`](/api/process/start) | `process.start` | Start a stopped Process and set its desired state to `running`. |
 | [`process:stop`](/api/process/stop) | `process.stop` | Stop a running Process and set its desired state to `stopped`. |
+| [`process:restart`](/api/process/restart) | `process.restart` | Run `process:restart` to cycle a Process and set its desired state to `running`. |
 | [`process:logs`](/api/process/logs) | — | Read recent log lines from a Process without needing SSH access. |
 | [`process:destroy`](/api/process/destroy) | `process.destroy` | Stop the unit, remove it from the Instance, and delete the Process record. |
 
-To pick up new configuration or code changes in a running worker, stop the Process and start it again, or reload it during [`instance:deploy`](/api/instance/deploy).
+To pick up new configuration or code changes in a running worker, call [`process:restart`](/api/process/restart) or reload it during [`instance:deploy`](/api/instance/deploy).
 
 ### Desired state and live status
 

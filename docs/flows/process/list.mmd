@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% kind: process.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=state tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: process:list<br/>GET /api/v1/processes
+  %%> Request:
+  %%> - `GET /api/v1/processes` with required query parameters `target_type` (`instance` or `node`) and `target_id`
+  %%> - MCP: `tools/call` with `process-list`
+  Note over G: Authenticate and validate<br/>bearer token · target_type · target_id
+  %%> Guards:
+  %%> - checks the bearer token (`401 unauthorized`)
+  %%> - validates `target_type` and `target_id` (`422 validation_failed`)
+  alt allowed
+    G->>D: Read Process records<br/>processes for target owner
+    %%> What it does:
+    %%> - checks that the owning Instance or node exists (`404 not_found`)
+    %%> - reads each Process with its `desired_state`, lifecycle `status`, observed `runtime_status`, `cpu`, `memory_bytes`, and `runtime_config`
+    %%> Not included:
+    %%> - no node contact, no Operation, no NATS action
+    D-->>G: Process rows
+    Note over G: Redact environment secrets<br/>[REDACTED]
+    %%> Security:
+    %%> - replaces every value inside `runtime_config.environment` with `[REDACTED]`
+    G-->>C: 200 OK<br/>data[]
+    %%> Returns:
+    %%> - HTTP `200 OK` with the owner's Processes, including any installed from Project processes on Instance creation
+  else refused or failed
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`: missing or invalid bearer token
+    %%> - `404 not_found`: the requested Instance or node does not exist
+    %%> - `422 validation_failed`: `target_type` or `target_id` is missing or invalid
+    %%> - `500 internal`: internal database error
+  end

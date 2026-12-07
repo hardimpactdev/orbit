@@ -19,6 +19,10 @@ description: "Read recent redacted log lines from a Process."
   2. Sends a signed log-read request over NATS to `orbit-agent` on the Process's node to fetch the trailing lines from the service unit or container.
   3. Redacts stored environment secret values before returning HTTP `200 OK` with `id`, `name`, `lines`, and `logs`. Starts no Operation.
 
+## Flow
+
+<div className="flow-at" data-chart="process/logs"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |
