@@ -25,8 +25,18 @@ When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or 
 4. Returns HTTP `202 Accepted` immediately with the Operation record and `poll_after_seconds`.
 
 <Note>
-  **Being built:** Request replay with `Idempotency-Key` and explicit Operation cancellation (`operation:cancel`) are not built yet.
+  **Being built:** Explicit Operation cancellation (`operation:cancel`) is not built yet.
 </Note>
+
+## Safe retries
+
+Every HTTP endpoint under `/api/v1` that starts an Operation accepts an optional `Idempotency-Key` header so callers can recover from dropped connections or lost replies without starting duplicate work:
+
+- **Header format.** Pass a single `Idempotency-Key` header of `1` to `128` case-sensitive ASCII characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, or `-`. A malformed or repeated header fails before target lookup or admission with HTTP `422` `validation.failed`, message `"The request data is invalid."`, and `error.details["Idempotency-Key"]`.
+- **Matching replay.** Repeat the same HTTP request—same key, target, query, and body—to receive HTTP `202 Accepted` with the original Operation (its current view), even after the Operation finishes. Concurrent retries sharing the same caller and key are serialized so a racing retry replays the first admission rather than hitting a target conflict. Use a new `Idempotency-Key` to start a new run or explicitly retry after a failure.
+- **Conflicting reuse.** Reusing a key for the same Operation kind with a different target or input returns HTTP `409` `operation.idempotency_conflict`. For WebSocket registry operations (`websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`, `websocket.sync`), reusing a key across different WebSocket kinds returns HTTP `409` `websocket.idempotency_conflict`.
+- **Scoping and durability.** Keys are scoped per authenticated bearer token (hashed before storage; tokens are never stored) and per Operation kind. Stored keys are persisted in SQLite alongside the Operation, never expire, and survive Gateway downtime. Requests that accept secrets exclude those fields from the plain fingerprint and verify them through an encrypted verifier. Only admissions that return `202 Accepted` store a key.
+- **Endpoints that ignore it.** Endpoints that start no Operation—such as synchronous reads, Gateway-only mutations, MCP (`POST /mcp`), the GitHub webhook (`POST /api/v1/github/webhook`), and [`conn:environment:session`](/api/conn/environment-session) (which deduplicates via its open `conn.session_hold` Operation)—ignore `Idempotency-Key`.
 
 ## Orders, receipts, and the results journal
 

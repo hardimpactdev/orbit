@@ -93,6 +93,10 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 
 Both `202 Accepted` and [`operation:show`](/api/operation/show) return public `input` with internal execution fields removed and secret text redacted; [`operation:show`](/api/operation/show) trims `input` to a compact view (scalars and strings up to 512 bytes) and includes `progress`, the phases a whole action reported in the order they started. [`operation:list`](/api/operation/list) returns compact summary rows (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`), omitting `input`, `result`, and `progress`.
 
+<Note>
+  **Safe retries:** Every Operation-starting HTTP endpoint accepts an optional `Idempotency-Key` header (`1`–`128` characters of `A-Z a-z 0-9 . _ : -`, scoped per bearer token and durable across Gateway downtime). Repeating the same key and request replays the original `202 Accepted` Operation; reusing the key with a different target or input returns `409` (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry kinds); a malformed header returns `422` `validation.failed` with `details["Idempotency-Key"]`. Endpoints that start no Operation (reads, MCP, the GitHub webhook) ignore it. See [Safe retries](/concepts/operations#safe-retries).
+</Note>
+
 ## Errors
 
 Every error response uses one envelope (`details` is included when structured fields apply):
