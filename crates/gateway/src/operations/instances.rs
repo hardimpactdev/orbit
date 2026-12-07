@@ -106,8 +106,11 @@ pub fn processes(
 
 /// The `.env` lines of the rendered values, quoted as phpdotenv reads them. The values are secrets.
 pub fn render_env(values: &Map<String, Value>) -> String {
+    // Keys are sorted so the file is the same however the map was built.
+    let mut entries: Vec<_> = values.iter().collect();
+    entries.sort_by_key(|(k, _)| *k);
     let mut out = String::new();
-    for (k, v) in values {
+    for (k, v) in entries {
         let v = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
         if v.contains([' ', '#', '"', '\'', '$', '\\', '\n']) {
             let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
@@ -123,8 +126,10 @@ pub fn render_env(values: &Map<String, Value>) -> String {
 /// copy's values that name its default's domain move to its own. No attachment exists yet, so nothing is dropped or
 /// guarded; instance:database:add adds the default's connection keys here.
 pub fn merge_names(i: &Instance, default_domain: Option<String>) -> Value {
+    let mut own: Vec<_> = i.environment.keys().collect();
+    own.sort();
     json!({
-        "own": i.environment.keys().collect::<Vec<_>>(),
+        "own": own,
         "drop": [],
         "guard": [],
         "hosts": {"from": default_domain.into_iter().collect::<Vec<_>>(), "to": i.domain},

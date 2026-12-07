@@ -3,6 +3,8 @@
 mod api;
 mod db;
 mod heartbeats;
+#[cfg(test)]
+mod laravel_base;
 mod operations;
 mod redact;
 mod secret;

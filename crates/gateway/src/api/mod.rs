@@ -189,4 +189,12 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl laravel::http::IntoResponse for ApiError {
+    fn into_response(self) -> laravel::http::Response {
+        laravel::http::IntoResponse::into_response(axum::response::IntoResponse::into_response(
+            self,
+        ))
+    }
+}
+
 pub type ApiResult<T = Json<serde_json::Value>> = Result<T, ApiError>;

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 orbit-proto = { path = "../proto" }
 anyhow.workspace = true
+laravel-rust.workspace = true
 async-nats.workspace = true
 axum.workspace = true
 chrono.workspace = true
