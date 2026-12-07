@@ -112,11 +112,11 @@ class Gateway:
             with urllib.request.urlopen(req, timeout=20) as res:
                 text = res.read().decode()
                 status = res.status
-                hdrs = dict(res.headers)
+                hdrs = {k.lower(): v for k, v in res.headers.items()}
         except urllib.error.HTTPError as err:
             text = err.read().decode()
             status = err.code
-            hdrs = dict(err.headers)
+            hdrs = {k.lower(): v for k, v in err.headers.items()}
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError:
@@ -183,7 +183,7 @@ def main() -> int:
     state = body["data"]["url"].split("state=", 1)[1]
     st, _, html, hdrs = gw.call("GET", f"github/app/register?state={state}", token=False)
     check("register serves the manifest page without a token", st == 200 and "settings/apps/new" in html
-          and hdrs.get("Cache-Control") == "no-store")
+          and hdrs.get("cache-control") == "no-store")
     st, body, _, _ = gw.call("GET", "github/app/register?state=wrong", token=False)
     check("register refuses another state", st == 422 and body["error"]["code"] == "github.registration_invalid")
     st, body, text, _ = gw.call("GET", f"github/app/callback?state={state}&code=fixture-code", token=False)
