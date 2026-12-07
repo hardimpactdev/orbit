@@ -412,12 +412,16 @@ pub struct InstancePlan {
     pub removing: Vec<Process>,
 }
 
-/// Plans an Instance's Processes from its Project processes, as Orbit's deploy does: a Process per matching Project
-/// process (a rerun finds the records it made), the Instance's own Processes, and the removal of each Process a
-/// Project process made that no longer matches it (renamed, deleted, or out of the environment).
+/// Plans an Instance's Processes from its Project processes, as Orbit's deploy does
+/// (`InstantiateProjectRuntimeDefinitionsAction`): matches existing copies by `project_process_id`
+/// first (so renames, name reuse, and swaps keep each copy's record), refuses any name held by an
+/// Instance's own Process, lets a new Project process take over an unclaimed retired copy of the
+/// same name, and reserves a `creating` record for every remaining new Project process.
 ///
-/// Planning changes one thing only: each new Process is recorded `creating`, because its id names its unit. Every
-/// other change waits for the action's result ([`apply_instance_plan`], [`abandon_instance_plan`]).
+/// Planning runs inside one transaction (all-or-nothing: a conflict or DB error leaks no `creating`
+/// rows) and changes one thing only: each new Process is recorded `creating`, because its id names
+/// its unit. Every other change waits for the action's result ([`apply_instance_plan`],
+/// [`abandon_instance_plan`]).
 pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<InstancePlan, String> {
     let owner = Owner::Instance(target.instance_id);
     let definitions =
@@ -425,76 +429,94 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
             .await
             .map_err(db_err)?;
     let planned = plan(&definitions, &target.environment, &target.application)?;
-    let planned_ids: Vec<String> = planned
-        .iter()
-        .map(|i| i.project_process_id.clone())
-        .collect();
-    let mut records = Vec::new();
-    for item in planned {
-        let p = match pdb::find_by_name(&owner, &item.name)
-            .await
-            .map_err(db_err)?
-        {
-            Some(p) if p.project_process_id.as_deref() == Some(&item.project_process_id) => {
-                Process {
-                    spec: item.spec,
-                    ..p
-                }
-            }
-            // The copy of a deleted (or no longer matching) Project process of the same name: the new Project
-            // process takes the record over once the plan is applied, and the action replaces its unit.
-            Some(p)
-                if p.project_copy
-                    && !p
-                        .project_process_id
-                        .as_ref()
-                        .is_some_and(|id| planned_ids.contains(id)) =>
+    laravel::db::transaction(async |_| {
+        let existing = pdb::list_processes(&owner, None, usize::MAX >> 1).await?;
+        // Check own-Process name collisions before inserting anything so planning is all-or-nothing.
+        for item in &planned {
+            if existing
+                .iter()
+                .any(|p| !p.project_copy && p.name == item.name)
             {
-                Process {
-                    project_process_id: Some(item.project_process_id),
-                    spec: item.spec,
-                    desired_state: RUNNING.into(),
-                    ..p
-                }
-            }
-            Some(_) => {
-                return Err(format!(
+                return Ok(Err(format!(
                     "process.name_taken: the Instance already has a Process named {}",
                     item.name
-                ));
+                )));
             }
-            None => pdb::insert_process(
-                &NewProcess {
-                    node: target.node.clone(),
-                    instance_id: Some(target.instance_id),
-                    project_process_id: Some(item.project_process_id),
-                    name: item.name,
-                    runtime: "systemd".into(),
-                    spec: item.spec,
-                    desired_state: RUNNING.into(),
-                },
-                Utc::now(),
-            )
-            .await
-            .map_err(db_err)?,
-        };
-        records.push(p);
-    }
-    let mut removing = Vec::new();
-    for p in pdb::list_processes(&owner, None, usize::MAX >> 1)
-        .await
-        .map_err(db_err)?
-    {
-        if records.iter().any(|r| r.id == p.id) {
-            continue;
         }
-        if p.project_copy {
-            removing.push(p);
-        } else {
+        let mut claimed = std::collections::BTreeSet::new();
+        // Pass 1: match by `project_process_id` first (Orbit's `source_definition_id`).
+        let mut matched: Vec<Option<Process>> = Vec::with_capacity(planned.len());
+        for item in &planned {
+            let by_id = existing.iter().find(|p| {
+                !claimed.contains(&p.id)
+                    && p.project_process_id.as_deref() == Some(item.project_process_id.as_str())
+            });
+            if let Some(p) = by_id {
+                claimed.insert(p.id);
+                matched.push(Some(Process {
+                    name: item.name.clone(),
+                    spec: item.spec.clone(),
+                    ..p.clone()
+                }));
+            } else {
+                matched.push(None);
+            }
+        }
+        // Pass 2: for unmatched planned definitions, take over an unclaimed retired project copy of
+        // the same name, or reserve a fresh `creating` row.
+        let now = Utc::now();
+        let mut records = Vec::with_capacity(planned.len());
+        for (item, slot) in planned.into_iter().zip(matched) {
+            let p = match slot {
+                Some(p) => p,
+                None => {
+                    let retired = existing.iter().find(|p| {
+                        !claimed.contains(&p.id) && p.project_copy && p.name == item.name
+                    });
+                    if let Some(p) = retired {
+                        claimed.insert(p.id);
+                        Process {
+                            project_process_id: Some(item.project_process_id),
+                            name: item.name,
+                            spec: item.spec,
+                            desired_state: RUNNING.into(),
+                            ..p.clone()
+                        }
+                    } else {
+                        pdb::insert_process(
+                            &NewProcess {
+                                node: target.node.clone(),
+                                instance_id: Some(target.instance_id),
+                                project_process_id: Some(item.project_process_id),
+                                name: item.name,
+                                runtime: "systemd".into(),
+                                spec: item.spec,
+                                desired_state: RUNNING.into(),
+                            },
+                            now,
+                        )
+                        .await?
+                    }
+                }
+            };
             records.push(p);
         }
-    }
-    Ok(InstancePlan { records, removing })
+        // Pass 3: unclaimed retired project copies go; Instance's own Processes stay.
+        let mut removing = Vec::new();
+        for p in existing {
+            if claimed.contains(&p.id) {
+                continue;
+            }
+            if p.project_copy {
+                removing.push(p);
+            } else {
+                records.push(p);
+            }
+        }
+        Ok(Ok(InstancePlan { records, removing }))
+    })
+    .await
+    .map_err(db_err)?
 }
 
 /// The whole action's params for the Instance's Processes: `process.create` params, with `start` the desired state.
@@ -539,14 +561,26 @@ pub async fn record_result(
     }
 }
 
-/// After the whole action passed (a deploy that moved to a new commit or found none): each planned Process takes its
-/// planned spec and is `active` with the state the agent saw (`started` lists the ones it started), and the removed
-/// records go. Answers the removed names. Run it in the transaction that records the rest of the action's result.
+/// After the whole action passed (a deploy that moved to a new commit or found none): removed
+/// records go first, existing project copies park their names so renames and swaps never collide,
+/// then each planned Process takes its planned name and spec and becomes `active` with the state
+/// the agent saw (`started` lists the ones it started). Answers the removed names. Run it in the
+/// transaction that records the rest of the action's result.
 pub async fn apply_instance_plan(
     plan: &InstancePlan,
     started: &Value,
 ) -> crate::db::Result<Vec<String>> {
     let now = Utc::now();
+    let mut names = Vec::new();
+    for p in &plan.removing {
+        pdb::delete_process(p.id).await?;
+        names.push(p.name.clone());
+    }
+    for p in &plan.records {
+        if p.project_copy && p.status != "creating" {
+            pdb::park_name(p.id).await?;
+        }
+    }
     for p in &plan.records {
         let observed = started.as_array().and_then(|all| {
             all.iter()
@@ -560,11 +594,6 @@ pub async fn apply_instance_plan(
         });
         pdb::set_planned(p, now).await?;
         pdb::set_state(p.id, "active", None, Some(observed), now).await?;
-    }
-    let mut names = Vec::new();
-    for p in &plan.removing {
-        pdb::delete_process(p.id).await?;
-        names.push(p.name.clone());
     }
     Ok(names)
 }
@@ -951,5 +980,174 @@ mod tests {
         // A failed create fails each planned Process.
         fail_instance_plan(&seventh).await.unwrap();
         assert_eq!(get(web_id).await.unwrap().status, "failed");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rename_reuse_and_swap_match_by_project_process_id(app: Application) {
+        let _s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        crate::db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
+             INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
+        )
+        .unwrap()
+        .unprepared()
+        .await
+        .unwrap();
+        let save_def = |id: &str, name: &str, cmd: &str| {
+            let def = ProjectProcess {
+                id: id.into(),
+                project_id: 1,
+                name: name.into(),
+                environments: vec!["development".into()],
+                spec: json!({"runtime": "systemd", "command": [cmd]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            };
+            async move { db::projects::save_project_process(&def, Utc::now()).await.unwrap() }
+        };
+        let target = InstanceTarget {
+            instance_id: 9,
+            node: "n1".into(),
+            project_id: 1,
+            environment: "development".into(),
+            application: "/srv/workspace".into(),
+        };
+
+        // Deploy initial `worker` (uuid-1).
+        save_def("uuid-1", "worker", "/bin/worker-v1").await;
+        let p0 = plan_instance_processes(&target).await.unwrap();
+        apply_instance_plan(&p0, &json!([])).await.unwrap();
+        let worker_id = p0.records[0].id;
+
+        // Rename uuid-1 to `worker-legacy` and create a brand-new `worker` (uuid-2).
+        save_def("uuid-1", "worker-legacy", "/bin/worker-v1").await;
+        save_def("uuid-2", "worker", "/bin/worker-v2").await;
+        let p1 = plan_instance_processes(&target).await.unwrap();
+        assert!(p1.removing.is_empty());
+        let legacy = p1
+            .records
+            .iter()
+            .find(|p| p.project_process_id.as_deref() == Some("uuid-1"))
+            .expect("uuid-1 planned");
+        let fresh = p1
+            .records
+            .iter()
+            .find(|p| p.project_process_id.as_deref() == Some("uuid-2"))
+            .expect("uuid-2 planned");
+        assert_eq!(legacy.id, worker_id);
+        assert_eq!(legacy.name, "worker-legacy");
+        assert_ne!(fresh.id, worker_id);
+        assert_eq!(fresh.name, "worker");
+        // Abandoning removes only the new creating row and keeps Process `worker_id` named `worker`.
+        abandon_instance_plan(&p1).await.unwrap();
+        assert_eq!(pdb::get_process(worker_id).await.unwrap().unwrap().name, "worker");
+        assert!(pdb::get_process(fresh.id).await.unwrap().is_none());
+
+        // Re-plan and apply: both names land cleanly.
+        let p2 = plan_instance_processes(&target).await.unwrap();
+        apply_instance_plan(&p2, &json!([])).await.unwrap();
+        let legacy_db = pdb::get_process(worker_id).await.unwrap().unwrap();
+        assert_eq!(legacy_db.name, "worker-legacy");
+        assert_eq!(legacy_db.project_process_id.as_deref(), Some("uuid-1"));
+        let fresh_id = p2
+            .records
+            .iter()
+            .find(|p| p.project_process_id.as_deref() == Some("uuid-2"))
+            .unwrap()
+            .id;
+        let fresh_db = pdb::get_process(fresh_id).await.unwrap().unwrap();
+        assert_eq!(fresh_db.name, "worker");
+        assert_eq!(fresh_db.status, "active");
+
+        // Swap the two names: uuid-1 -> `worker`, uuid-2 -> `worker-legacy`.
+        // Update uuid-1 to a temporary name first to satisfy project_processes unique (project_id, name).
+        save_def("uuid-1", "worker-tmp", "/bin/worker-v1").await;
+        save_def("uuid-2", "worker-legacy", "/bin/worker-v2").await;
+        save_def("uuid-1", "worker", "/bin/worker-v1").await;
+        let p3 = plan_instance_processes(&target).await.unwrap();
+        assert!(p3.removing.is_empty());
+        // Abandoning keeps the previous DB names untouched.
+        abandon_instance_plan(&p3).await.unwrap();
+        assert_eq!(
+            pdb::get_process(worker_id).await.unwrap().unwrap().name,
+            "worker-legacy"
+        );
+        assert_eq!(
+            pdb::get_process(fresh_id).await.unwrap().unwrap().name,
+            "worker"
+        );
+        // Applying swaps both names in one transaction without unique-index failure.
+        let p4 = plan_instance_processes(&target).await.unwrap();
+        apply_instance_plan(&p4, &json!([])).await.unwrap();
+        assert_eq!(
+            pdb::get_process(worker_id).await.unwrap().unwrap().name,
+            "worker"
+        );
+        assert_eq!(
+            pdb::get_process(fresh_id).await.unwrap().unwrap().name,
+            "worker-legacy"
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_planning_conflict_leaks_no_creating_rows(app: Application) {
+        let _s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        crate::db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
+             INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
+        )
+        .unwrap()
+        .unprepared()
+        .await
+        .unwrap();
+        // Own Process named `zzz` on the Instance.
+        let own = pdb::insert_process(
+            &NewProcess {
+                node: "n1".into(),
+                instance_id: Some(9),
+                project_process_id: None,
+                name: "zzz".into(),
+                runtime: "systemd".into(),
+                spec: Map::from_iter([("command".to_owned(), json!(["/bin/true"]))]),
+                desired_state: RUNNING.into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        for name in ["aaa", "zzz"] {
+            db::projects::save_project_process(
+                &definition(
+                    name,
+                    &["development"],
+                    json!({"runtime": "systemd", "command": ["/bin/true"]}),
+                ),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+        let target = InstanceTarget {
+            instance_id: 9,
+            node: "n1".into(),
+            project_id: 1,
+            environment: "development".into(),
+            application: "/srv/workspace".into(),
+        };
+        let err = plan_instance_processes(&target).await.unwrap_err();
+        assert!(err.starts_with("process.name_taken"), "{err}");
+        // Planning must be all-or-nothing: `aaa` was not left behind as a `creating` row.
+        let remaining = pdb::list_processes(&Owner::Instance(9), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, own.id);
     }
 }

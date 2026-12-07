@@ -178,14 +178,25 @@ pub async fn set_spec(id: i64, spec: &Map<String, Value>, now: DateTime<Utc>) ->
     Ok(())
 }
 
-/// Records what a passed deploy installed for a Project process copy: its Project process, spec and desired state.
-/// The spec is encrypted like on insert.
+/// Moves an existing Process to a temporary unique name inside an apply transaction so renames,
+/// swaps, and name reuse never trip `processes_instance_name` mid-statement.
+pub async fn park_name(id: i64) -> Result<()> {
+    sql("UPDATE processes SET name = '__orbit_rename_' || id WHERE id = ?1")?
+        .bind(id)
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Records what a passed deploy installed for a Project process copy: its name, Project process,
+/// spec and desired state. The spec is encrypted like on insert.
 pub async fn set_planned(p: &Process, now: DateTime<Utc>) -> Result<()> {
     sql(
-        "UPDATE processes SET project_process_id = ?2, spec = ?3, desired_state = ?4, updated_at = ?5
+        "UPDATE processes SET name = ?2, project_process_id = ?3, spec = ?4, desired_state = ?5, updated_at = ?6
          WHERE id = ?1",
     )?
     .bind(p.id)
+    .bind(&p.name)
     .bind(&p.project_process_id)
     .bind(&encrypt(Value::Object(p.spec.clone())).await?)
     .bind(&p.desired_state)
@@ -208,8 +219,21 @@ pub async fn delete_process(id: i64) -> Result<()> {
 const PLANNING_KINDS: &str =
     r#"["instance.create", "instance.deploy", "instance.rollback", "instance.clone"]"#;
 
-/// After a Gateway restart: a Process whose create was cut off is `failed`.
+/// After a Gateway restart: an abandoned deploy's `creating` Project-process reservation on an
+/// active Instance is deleted (as `abandon_instance_plan` does), and any other unfinished
+/// `creating` Process is marked `failed`.
 pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "DELETE FROM processes
+         WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL
+           AND EXISTS (SELECT 1 FROM instances WHERE instances.id = processes.instance_id AND instances.status = 'active')
+           AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+               AND kind IN (SELECT value FROM json_each(?1))
+               AND json_extract(params, '$.instance_id') = processes.instance_id)",
+    )?
+    .bind(PLANNING_KINDS)
+    .update()
+    .await?;
     // A Process whose process.create resumed stays as it is, and so does one of an Instance whose create or deploy
     // resumed: their jobs finish it.
     sql(
