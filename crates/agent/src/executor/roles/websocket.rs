@@ -159,6 +159,10 @@ pub fn install(s: &Settings) -> Vec<Step> {
                     ("cert", &registry_cert(s)),
                     ("key", &registry_key(s)),
                     ("registry_dir", &registry_dir(s)),
+                    (
+                        "runtime_socket",
+                        &crate::observer::websocket_runtime::socket_path(s),
+                    ),
                 ],
             ),
             check: None,
@@ -282,6 +286,12 @@ mod tests {
             "tls /etc/orbit-omega/websocket-registry/registry.crt /etc/orbit-omega/websocket-registry/registry.key"
         ));
         assert!(site.contains("root * /var/lib/orbit-omega/websocket-registry"));
+        // Reverb's boots and reports reach the agent's runtime listener.
+        assert!(
+            site.contains(
+                "reverse_proxy unix//var/lib/orbit-omega/websocket-registry/runtime.sock"
+            )
+        );
         // Caddy serves the registry before Reverb starts and pulls it.
         let service = |name: &str, watched: &str| {
             steps.iter().position(|st| {

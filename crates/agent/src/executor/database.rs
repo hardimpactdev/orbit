@@ -8,6 +8,16 @@
 //! - `database.destroy`: refused while sessions use the database; else the database and its
 //!   logins go.
 //! - `database_user.create`: a login with exact grants on one database, or an update of it.
+//! - `database_server.destroy`: the server container goes; its data volume stays (Orbit's
+//!   `operation-database-server-destroy` workflow).
+//! - `database.import` and `database.import_read` ([`import`]), `database.read` and `database.write` ([`read`]): one
+//!   sqlx session as the connection's own login.
+
+mod dump;
+pub mod import;
+pub mod read;
+mod session;
+mod sql;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
@@ -172,6 +182,45 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         ));
     }
     Ok(json!({"container": container, "port": s.postgres_port, "version": version}))
+}
+
+// ---- database_server.destroy ----
+
+/// Removes the server container and checks it is gone. A container that is already gone counts as removed. The data
+/// volume stays, so a new server on the node finds its data.
+pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let s = &ctx.roles;
+    if params["driver"].as_str() != Some("pgsql") {
+        return Err("params.driver must be pgsql".into());
+    }
+    let container = database::container(s);
+    let inspect = || {
+        process::run(
+            &[
+                "docker",
+                "container",
+                "inspect",
+                "--format",
+                "{{.Id}}",
+                &container,
+            ],
+            b"",
+            &[],
+        )
+    };
+    let present = inspect().is_ok();
+    if present {
+        process::run(&["docker", "rm", "--force", &container], b"", &[])
+            .map_err(|e| format!("database.server_remove_failed: {e}"))?;
+    }
+    if inspect().is_ok() {
+        return Err(format!(
+            "database.server_remove_incomplete: {container} is still there"
+        ));
+    }
+    Ok(
+        json!({"container": container, "removed": present, "volume": database::volume(s), "backend": "absent"}),
+    )
 }
 
 // ---- database.create ----
@@ -459,6 +508,15 @@ mod tests {
         assert!(rw.contains(
             "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLES"
         ));
+    }
+
+    #[test]
+    fn server_destroy_is_for_the_pgsql_server() {
+        let ctx = crate::executor::tests::ctx();
+        assert_eq!(
+            server_destroy(&ctx, &json!({"driver": "mysql"})),
+            Err("params.driver must be pgsql".into())
+        );
     }
 
     #[test]

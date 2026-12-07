@@ -21,6 +21,16 @@ use futures::StreamExt;
 use orbit_proto::{ActionRequest, ActionResult, action};
 use uuid::Uuid;
 
+pub(crate) use websocket::group_id;
+
+/// The agent's NATS connection and the runtime it runs on, for actions that read JetStream (a database import's
+/// dump) from their blocking thread.
+#[derive(Clone)]
+pub struct Nats {
+    pub client: async_nats::Client,
+    pub runtime: tokio::runtime::Handle,
+}
+
 /// What an action may need to know about the agent.
 pub struct Context {
     pub started_at: DateTime<Utc>,
@@ -28,6 +38,7 @@ pub struct Context {
     pub agent_unit: String,
     /// Names, ports and folders the role steps use.
     pub roles: roles::Settings,
+    pub nats: Option<Nats>,
 }
 
 /// Runs one action by its kind.
@@ -42,7 +53,14 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_CREATE => database::create(ctx, &req.params),
         action::DATABASE_DESTROY => database::destroy(ctx, &req.params),
         action::DATABASE_USER_CREATE => database::user_create(ctx, &req.params),
+        action::DATABASE_SERVER_DESTROY => database::server_destroy(ctx, &req.params),
+        action::DATABASE_IMPORT => database::import::start(ctx, &req.params),
+        action::DATABASE_IMPORT_READ => database::import::read(ctx, &req.params),
+        action::DATABASE_READ => database::read::read(ctx, &req.params),
+        action::DATABASE_WRITE => database::read::write(ctx, &req.params),
         action::WEBSOCKET_REGISTRY_APPLY => websocket::registry_apply(ctx, &req.params),
+        action::WEBSOCKET_APP_ROTATE => websocket::app_rotate(ctx, &req.params),
+        action::WEBSOCKET_RUNTIME_READ => websocket::runtime_read(ctx, &req.params),
         action::INSTANCE_CREATE => instance::create(ctx, &req.params),
         action::INSTANCE_RUN_STEPS => instance::run_steps(ctx, &req.params),
         action::INSTANCE_START => instance::start(ctx, &req.params),
@@ -146,6 +164,7 @@ pub(crate) mod tests {
                     .into_owned(),
                 instance_proxy: None,
             },
+            nats: None,
         }
     }
 
@@ -265,6 +284,30 @@ pub(crate) mod tests {
             Some("firewall.input_invalid"),
             "remove takes no id"
         );
+    }
+
+    #[test]
+    fn slice_five_kinds_reach_their_actions() {
+        // Each kind answers its own input check, never "unknown action kind".
+        let ctx = ctx();
+        for (kind, error) in [
+            ("database_server.destroy", "params.driver must be pgsql"),
+            (
+                "database.import",
+                "params must hold import, database, username, password and dump",
+            ),
+            (
+                "database.import_read",
+                "params must hold only the import key",
+            ),
+            ("database.read", "params.database is required"),
+            ("database.write", "params.database is required"),
+            ("websocket.app_rotate", "params.check.app_id is required"),
+        ] {
+            let res = dispatch(&ctx, &req(kind));
+            assert_eq!(res.error.as_deref(), Some(error), "{kind}");
+        }
+        assert!(dispatch(&ctx, &req("websocket.runtime_read")).ok);
     }
 
     #[test]

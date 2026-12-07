@@ -1,4 +1,7 @@
 //! `websocket.registry_apply`: Reverb serves the registry the Gateway sent.
+//! `websocket.app_rotate`: the same, for a registry that holds an app's new secret: Reverb accepts the new secret and
+//! refuses the previous one (Orbit's `websocket:app:rotate`; the Gateway issues the secret and advances the revision).
+//! `websocket.runtime_read`: the boot and report Reverb last gave the node (`observer::websocket_runtime`).
 //!
 //! The agent writes the snapshot where the node's Caddy serves it as Reverb's registry
 //! endpoint, sends Reverb Orbit's revision hint (`/internal/orbit/registry-changed`) so it pulls
@@ -84,7 +87,7 @@ fn notification_token(path: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{path} holds no REVERB_NOTIFICATION_TOKEN"))
 }
 
-fn group_id(name: &str) -> Result<u32, String> {
+pub fn group_id(name: &str) -> Result<u32, String> {
     let c = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
     // SAFETY: getgrnam reads a NUL-terminated name; the gid is copied out at once.
     let gr = unsafe { libc::getgrnam(c.as_ptr()) };
@@ -111,22 +114,49 @@ fn publish(path: &str, content: &[u8], gid: u32) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("publish {path}: {e}"))
 }
 
-pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let s = &ctx.roles;
-    let snapshot = &params["snapshot"];
-    check_snapshot(snapshot)?;
-    let check = &params["check"];
-    let field = |k: &str| {
-        check[k]
-            .as_str()
-            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .ok_or_else(|| format!("params.check.{k} is required"))
-    };
-    let (app_id, key, secret) = (field("app_id")?, field("key")?, field("secret")?);
-    let present = check["present"]
-        .as_bool()
-        .ok_or("params.check.present must be a boolean")?;
+/// One app's credentials for the signed check.
+struct Check<'a> {
+    app_id: &'a str,
+    key: &'a str,
+    secret: &'a str,
+}
 
+fn credential<'a>(check: &'a Value, k: &str) -> Result<&'a str, String> {
+    check[k]
+        .as_str()
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or_else(|| format!("params.check.{k} is required"))
+}
+
+fn check_param(check: &Value) -> Result<Check<'_>, String> {
+    Ok(Check {
+        app_id: credential(check, "app_id")?,
+        key: credential(check, "key")?,
+        secret: credential(check, "secret")?,
+    })
+}
+
+/// Pusher's channel list for the app, signed with `secret`: Reverb answers 200 while it serves the app with that
+/// secret.
+fn signed_status(port: u16, check: &Check, secret: &str) -> std::io::Result<u16> {
+    let path = format!("/apps/{}/channels", check.app_id);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let query = signed_query("GET", &path, check.key, secret, now);
+    http(port, "GET", &format!("{path}?{query}"), &[], "")
+}
+
+/// Writes the snapshot, hints Reverb, and waits until `done` holds for Reverb's answers; `done` gets the status of a
+/// request signed with the check's secret and answers what is still missing, or `None`.
+fn apply(
+    ctx: &Context,
+    snapshot: &Value,
+    mut done: impl FnMut(u16) -> Option<String>,
+) -> Result<u16, String> {
+    let s = &ctx.roles;
+    check_snapshot(snapshot)?;
     let body = serde_json::to_vec(snapshot).map_err(|e| e.to_string())?;
     publish(
         &websocket::snapshot_path(s),
@@ -138,7 +168,6 @@ pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
     let bearer = format!("Bearer {token}");
     let hint = json!({"epoch": snapshot["epoch"], "revision": snapshot["revision"]}).to_string();
     let port = s.websocket_port;
-    let path = format!("/apps/{app_id}/channels");
     let deadline = Instant::now() + APPLY_WAIT;
     loop {
         // Reverb may be restarting (a new epoch restarts it); keep hinting until it serves.
@@ -152,32 +181,127 @@ pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
             ],
             &hint,
         );
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
-        let query = signed_query("GET", &path, key, secret, now);
-        let last = match http(port, "GET", &format!("{path}?{query}"), &[], "") {
-            Ok(status) if (status == 200) == present => {
-                return Ok(json!({
-                    "revision": snapshot["revision"],
-                    "app_id": app_id,
-                    "served": present,
-                    "status": status,
-                }));
-            }
-            Ok(status) => format!("Reverb answered {status}"),
-            Err(e) => format!("Reverb is unreachable: {e}"),
+        let last = match done(0) {
+            None => return Ok(0),
+            Some(missing) => missing,
         };
         if Instant::now() >= deadline {
-            let want = if present { "serve" } else { "drop" };
-            return Err(format!(
-                "Reverb did not {want} app {app_id} within {}s ({last})",
-                APPLY_WAIT.as_secs()
-            ));
+            return Err(format!("{last} within {}s", APPLY_WAIT.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+fn answer(result: std::io::Result<u16>) -> Result<u16, String> {
+    result.map_err(|e| format!("Reverb is unreachable: {e}"))
+}
+
+pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let snapshot = &params["snapshot"];
+    let check_value = &params["check"];
+    let check = check_param(check_value)?;
+    let present = check_value["present"]
+        .as_bool()
+        .ok_or("params.check.present must be a boolean")?;
+    let port = ctx.roles.websocket_port;
+    let mut status = 0;
+    apply(ctx, snapshot, |_| {
+        let want = if present { "serve" } else { "drop" };
+        match answer(signed_status(port, &check, check.secret)) {
+            Ok(code) if (code == 200) == present => {
+                status = code;
+                None
+            }
+            Ok(code) => Some(format!(
+                "Reverb did not {want} app {} (Reverb answered {code})",
+                check.app_id
+            )),
+            Err(e) => Some(format!("Reverb did not {want} app {} ({e})", check.app_id)),
+        }
+    })?;
+    Ok(json!({
+        "revision": snapshot["revision"],
+        "app_id": check.app_id,
+        "served": present,
+        "status": status,
+    }))
+}
+
+/// Whether the snapshot lists the app with the check's key and secret.
+fn holds_secret(snapshot: &Value, check: &Check) -> bool {
+    snapshot["apps"].as_array().is_some_and(|apps| {
+        apps.iter().any(|app| {
+            app["app_id"].as_str() == Some(check.app_id)
+                && app["key"].as_str() == Some(check.key)
+                && app["secret"].as_str() == Some(check.secret)
+        })
+    })
+}
+
+/// `websocket.app_rotate`: the snapshot holds the app's new secret. Reverb must answer a request signed with the new
+/// secret and refuse one signed with the previous secret.
+pub fn app_rotate(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let snapshot = &params["snapshot"];
+    let check_value = &params["check"];
+    let check = check_param(check_value)?;
+    let previous = credential(check_value, "previous_secret")?;
+    if previous == check.secret {
+        return Err("params.check.previous_secret must differ from the new secret".into());
+    }
+    if !holds_secret(snapshot, &check) {
+        return Err(format!(
+            "params.snapshot does not hold app {} with the new secret",
+            check.app_id
+        ));
+    }
+    let port = ctx.roles.websocket_port;
+    let mut statuses = (0, 0);
+    apply(ctx, snapshot, |_| {
+        let new = match answer(signed_status(port, &check, check.secret)) {
+            Ok(code) => code,
+            Err(e) => {
+                return Some(format!(
+                    "Reverb did not take the new secret of app {} ({e})",
+                    check.app_id
+                ));
+            }
+        };
+        let old = match answer(signed_status(port, &check, previous)) {
+            Ok(code) => code,
+            Err(e) => {
+                return Some(format!(
+                    "Reverb did not take the new secret of app {} ({e})",
+                    check.app_id
+                ));
+            }
+        };
+        statuses = (new, old);
+        if new == 200 && old != 200 {
+            None
+        } else {
+            Some(format!(
+                "Reverb did not take the new secret of app {} (new {new}, previous {old})",
+                check.app_id
+            ))
+        }
+    })?;
+    Ok(json!({
+        "revision": snapshot["revision"],
+        "app_id": check.app_id,
+        "rotated": true,
+        "new_secret_status": statuses.0,
+        "previous_secret_status": statuses.1,
+    }))
+}
+
+/// `websocket.runtime_read`: the runtime state the node keeps from Reverb's boots and reports.
+pub fn runtime_read(ctx: &Context, _params: &Value) -> Result<Value, String> {
+    let runtime = crate::observer::websocket_runtime::load(&ctx.roles);
+    let mut value = serde_json::to_value(&runtime).map_err(|e| e.to_string())?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove("boots");
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -199,6 +323,43 @@ mod tests {
             "auth_key=278d425bdf160c739803&auth_timestamp=1353088179&auth_version=1.0\
              &auth_signature=1cafa6382331c976588eb6bd3925a988e4158402be06c4626d0e97d2981f5382"
         );
+    }
+
+    fn rotation(secret: &str, previous: &str) -> Value {
+        json!({
+            "snapshot": {"schema_version": 1, "epoch": "e", "revision": 3,
+                "apps": [{"app_id": "101", "key": "k1", "secret": "s2"}]},
+            "check": {"app_id": "101", "key": "k1", "secret": secret, "previous_secret": previous},
+        })
+    }
+
+    #[test]
+    fn a_rotation_names_the_new_secret_the_snapshot_holds() {
+        let ctx = crate::executor::tests::ctx();
+        assert_eq!(
+            app_rotate(&ctx, &rotation("s3", "s1")).unwrap_err(),
+            "params.snapshot does not hold app 101 with the new secret"
+        );
+        assert_eq!(
+            app_rotate(&ctx, &rotation("s2", "s2")).unwrap_err(),
+            "params.check.previous_secret must differ from the new secret"
+        );
+        assert_eq!(
+            app_rotate(&ctx, &rotation("s2", "")).unwrap_err(),
+            "params.check.previous_secret is required"
+        );
+        assert!(holds_secret(
+            &rotation("s2", "s1")["snapshot"],
+            &check_param(&rotation("s2", "s1")["check"]).unwrap()
+        ));
+    }
+
+    #[test]
+    fn the_runtime_read_answers_no_boot_history() {
+        let ctx = crate::executor::tests::ctx();
+        let runtime = runtime_read(&ctx, &Value::Null).unwrap();
+        assert_eq!(runtime["boot_id"], Value::Null);
+        assert!(runtime.get("boots").is_none());
     }
 
     #[test]

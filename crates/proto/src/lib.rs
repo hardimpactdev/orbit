@@ -48,6 +48,25 @@ pub mod action {
     pub const DATABASE_DESTROY: &str = "database.destroy";
     /// Params `{"database", "owner", "username", "password", "read_only", "replication"}`.
     pub const DATABASE_USER_CREATE: &str = "database_user.create";
+    /// Params `{"driver": "pgsql"}`. Removes the database role's server container; its data volume stays.
+    pub const DATABASE_SERVER_DESTROY: &str = "database_server.destroy";
+    /// Params `{"import", "database", "username", "password", "dump": {"bucket", "name", "size", "sha256"}}`.
+    /// Starts loading a PostgreSQL dump from the JetStream object store into an empty database, as its owner.
+    /// Answers `{"state": "loading"}`, or `{"state": "finished", "result"}` for a refusal before the load.
+    pub const DATABASE_IMPORT: &str = "database.import";
+    /// Params `{"import"}`. Answers `{"state": "running" | "finished" | "lost", "result"?}` for one import.
+    pub const DATABASE_IMPORT_READ: &str = "database.import_read";
+    /// Params `{"mode": "query" | "tables" | "schema" | "describe", "database", "username", "password", "sql"?,
+    /// "table"?}`. One bounded read-only read as the connection's login, in Orbit's result shape.
+    pub const DATABASE_READ: &str = "database.read";
+    /// Params `{"database", "username", "password", "sql"}`. One statement as the connection's login; answers
+    /// `{"row_count", "truncated"}`.
+    pub const DATABASE_WRITE: &str = "database.write";
+    /// Params `{"snapshot", "check": {"app_id", "key", "secret", "previous_secret"}}`. Publishes the registry with an
+    /// app's new secret and checks that Reverb takes the new secret and refuses the previous one.
+    pub const WEBSOCKET_APP_ROTATE: &str = "websocket.app_rotate";
+    /// No params. The boot and report the node's Reverb last gave (`websocket:runtime:boot` and `:report`).
+    pub const WEBSOCKET_RUNTIME_READ: &str = "websocket.runtime_read";
     /// Params `{"snapshot", "check": {"app_id", "key", "secret", "present"}}`. Publishes the
     /// websocket registry to Reverb and checks that Reverb serves (or dropped) the app.
     pub const WEBSOCKET_REGISTRY_APPLY: &str = "websocket.registry_apply";
@@ -131,6 +150,16 @@ pub mod subject {
     pub fn action(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.action")
     }
+
+    /// `<prefix>.agent.<node>.websocket_runtime`: the node's Reverb runtime after each accepted boot or report.
+    pub fn websocket_runtime(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.websocket_runtime")
+    }
+
+    /// Wildcard that matches every node's websocket runtime.
+    pub fn websocket_runtime_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.websocket_runtime")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,6 +223,14 @@ mod tests {
         assert_eq!(subject::action(p, "local"), "orbit.agent.local.action");
         assert_eq!(subject::heartbeat_all(p), "orbit.agent.*.heartbeat");
         assert_eq!(subject::action("next", "local"), "next.agent.local.action");
+        assert_eq!(
+            subject::websocket_runtime("omega", "beast"),
+            "omega.agent.beast.websocket_runtime"
+        );
+        assert_eq!(
+            subject::websocket_runtime_all(p),
+            "orbit.agent.*.websocket_runtime"
+        );
     }
 
     #[test]

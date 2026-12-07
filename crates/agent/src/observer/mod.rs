@@ -1,5 +1,7 @@
 //! Reports node state and events to the Gateway.
 
+pub mod websocket_runtime;
+
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};

@@ -114,10 +114,27 @@ async fn main() -> anyhow::Result<()> {
         config.node.clone(),
         started_at,
     ));
+    // Reverb's boots and reports reach the node through its Caddy; the listener waits for the websocket role.
+    {
+        let (settings, client, subject, runtime) = (
+            config.roles.clone(),
+            client.clone(),
+            subject::websocket_runtime(&config.subject_prefix, &config.node),
+            tokio::runtime::Handle::current(),
+        );
+        std::thread::Builder::new()
+            .name("websocket-runtime".into())
+            .spawn(move || observer::websocket_runtime::serve(settings, client, subject, runtime))
+            .context("start the websocket runtime listener")?;
+    }
     let ctx = executor::Context {
         started_at,
         agent_unit: config.agent_unit,
         roles: config.roles,
+        nats: Some(executor::Nats {
+            client: client.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        }),
     };
     executor::firewall::restore(&ctx);
     let executor = tokio::spawn(executor::run(

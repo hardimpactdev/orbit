@@ -1,5 +1,5 @@
 # Managed by Orbit. role.add rewrites this file. Reverb's registry endpoint on this node (websocket role):
-# GET serves the snapshot the agent writes from the Gateway's registry; boots and reports are accepted.
+# GET serves the snapshot the agent writes from the Gateway's registry; Reverb's boots and reports go to the agent.
 https://127.0.0.1:{{registry_port}} {
 	bind 127.0.0.1
 	tls {{cert}} {{key}}
@@ -13,7 +13,7 @@ https://127.0.0.1:{{registry_port}} {
 			file_server
 		}
 		handle /websocket-registry/processes/* {
-			respond 204
+			reverse_proxy unix/{{runtime_socket}}
 		}
 		respond 404
 	}

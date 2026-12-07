@@ -17,8 +17,13 @@ base64 = "0.22"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 libc.workspace = true
+# database.import, database.read and database.write: one PostgreSQL session over the published port, as the old Orbit agent.
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+flate2 = "1"
+regex = "1"
+zeroize = "1"
