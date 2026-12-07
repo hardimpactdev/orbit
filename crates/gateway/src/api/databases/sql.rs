@@ -20,12 +20,12 @@ use super::{find, kind, settled};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted},
-    db::databases::Database,
+    db::databases::{Database, Server},
     operations,
 };
 
-/// The database, active and on a reachable server: what a read or write needs. Answers its node.
-async fn ready(state: &AppState, slug: &str) -> ApiResult<(Database, String)> {
+/// The database, active and on a reachable server: what a read or write needs. Answers its server.
+async fn ready(state: &AppState, slug: &str) -> ApiResult<(Database, Server)> {
     let d = find(slug).await?;
     let server = settled(state, &d).await?;
     if d.status != "active" {
@@ -34,12 +34,21 @@ async fn ready(state: &AppState, slug: &str) -> ApiResult<(Database, String)> {
             format!("database {slug} is {}", d.status),
         ));
     }
-    Ok((d, server.node))
+    Ok((d, server))
 }
 
-/// The login part of every `database.read` and `database.write`. Secret.
-fn login(d: &Database) -> Value {
-    json!({"database": d.database, "username": d.username, "password": d.password.as_str()})
+/// The login part of every `database.read`, `database.write` and `database.import`: the private address the server
+/// publishes on and the database's owner login. Secret.
+pub(super) fn login(d: &Database, server: &Server) -> ApiResult<Value> {
+    let address = server.address.as_deref().ok_or_else(|| {
+        ApiError::conflict(
+            "database.server_inactive",
+            format!("database server {} has no address yet", server.slug),
+        )
+    })?;
+    Ok(json!({
+        "address": address, "database": d.database, "username": d.username, "password": d.password.as_str(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -61,9 +70,10 @@ pub(super) async fn tables(
         Some("columns") => "schema",
         Some(_) => return Err(ApiError::validation("include must be columns")),
     };
-    let (d, node) = ready(&state, &slug).await?;
-    let mut params = login(&d);
+    let (d, server) = ready(&state, &slug).await?;
+    let mut params = login(&d, &server)?;
     params["mode"] = json!(mode);
+    let node = server.node;
     let input = json!({"slug": d.slug, "database": d.database, "mode": mode});
     let op =
         operations::start(
@@ -109,9 +119,10 @@ pub(super) async fn query(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     let write = write_flag(body.write.as_ref())?;
-    let (d, node) = ready(&state, &slug).await?;
-    let mut params = login(&d);
+    let (d, server) = ready(&state, &slug).await?;
+    let mut params = login(&d, &server)?;
     params["sql"] = json!(body.sql);
+    let node = server.node;
     let (op_kind, action) = if write {
         (kind::WRITE, action::DATABASE_WRITE)
     } else {
@@ -153,7 +164,7 @@ pub(super) mod tests {
             .await
             .unwrap()
             .unwrap();
-        ddb::set_server_status(server, "active", None, Utc::now())
+        ddb::set_server_active(server, "10.0.0.5", None, Utc::now())
             .await
             .unwrap();
         let id = ddb::insert_database(
@@ -211,6 +222,21 @@ pub(super) mod tests {
             assert_eq!(res["data"]["input"]["mode"], mode);
         }
         crate::api::tests::assert_operations_hold_none_of(&["shop-secret"]).await;
+        // The agent dials the address the server publishes on; without one there is nothing to reach.
+        db::sql("UPDATE database_servers SET address = NULL")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::GET,
+            "/api/v1/database-connections/shop/tables",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "database.server_inactive");
     }
 
     #[laravel::test(app = crate::app::testing)]

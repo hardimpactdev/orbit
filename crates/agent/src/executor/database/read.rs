@@ -40,8 +40,9 @@ enum Mode {
     Describe,
 }
 
-/// The login an action uses: the connection's database, user and password.
+/// The login an action uses: the server's address and the connection's database, user and password.
 struct Login {
+    address: std::net::Ipv4Addr,
     database: String,
     user: String,
     password: String,
@@ -61,6 +62,7 @@ fn login(params: &Value) -> Result<Login, String> {
             .ok_or_else(|| format!("params.{key} is required"))
     };
     let login = Login {
+        address: session::address(params)?,
         database: text("database")?,
         user: text("username")?,
         password: text("password")?,
@@ -240,6 +242,7 @@ pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
     let (mode, statement, table) = statement(params)?;
     let options = session::options(
         ctx,
+        login.address,
         &login.user,
         &login.password,
         &login.database,
@@ -389,6 +392,7 @@ pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
     let sql = sql.trim_end_matches(';').trim_end().to_owned();
     let options = session::options(
         ctx,
+        login.address,
         &login.user,
         &login.password,
         &login.database,
@@ -562,7 +566,7 @@ mod tests {
     }
 
     fn base() -> Value {
-        json!({"database": "shop", "username": "shop", "password": "pw"})
+        json!({"address": "10.0.0.5", "database": "shop", "username": "shop", "password": "pw"})
     }
 
     #[test]
@@ -612,6 +616,17 @@ mod tests {
         let mut p = base();
         p["database"] = json!("a;b");
         assert!(login(&p).is_err());
+        // The server never publishes on loopback or a public address.
+        for address in [
+            json!(null),
+            json!("127.0.0.1"),
+            json!("8.8.8.8"),
+            json!("x"),
+        ] {
+            let mut p = base();
+            p["address"] = address;
+            assert!(login(&p).is_err());
+        }
     }
 
     #[test]

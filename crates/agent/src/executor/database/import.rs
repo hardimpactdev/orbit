@@ -69,6 +69,8 @@ struct DumpObject {
 #[serde(deny_unknown_fields)]
 struct StartInput {
     import: String,
+    /// The server's private address (`session::address`).
+    address: String,
     database: String,
     username: String,
     password: String,
@@ -188,6 +190,7 @@ fn check(input: &StartInput) -> Result<(), String> {
     if !valid_key(&input.import) {
         return Err("params.import must be 32 lowercase hex digits".into());
     }
+    session::address(&json!({"address": input.address}))?;
     if !valid_name(&input.database) {
         return Err("params.database is not a valid name".into());
     }
@@ -220,7 +223,7 @@ fn state_file(dir: &Path, key: &str) -> PathBuf {
 /// answers here as a finished result with `database_state: unchanged`; otherwise the answer is `{"state": "loading"}`.
 pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: StartInput = serde_json::from_value(params.clone()).map_err(|_| {
-        "params must hold import, database, username, password and dump".to_string()
+        "params must hold import, address, database, username, password and dump".to_string()
     })?;
     check(&input)?;
     let nats = ctx
@@ -249,7 +252,15 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
         .insert(key.clone(), Arc::clone(&load));
     let (sender, receiver) = mpsc::channel();
     let worker = Arc::clone(&load);
-    let options = session::options(ctx, &input.username, &input.password, &input.database, None);
+    let address = session::address(&json!({"address": input.address}))?;
+    let options = session::options(
+        ctx,
+        address,
+        &input.username,
+        &input.password,
+        &input.database,
+        None,
+    );
     let thread_key = key.clone();
     let spawned = std::thread::Builder::new()
         .name("database-import".to_owned())
@@ -778,7 +789,7 @@ mod tests {
     }
 
     fn params() -> Value {
-        json!({"import": "0123456789abcdef0123456789abcdef", "database": "shop", "username": "shop",
+        json!({"import": "0123456789abcdef0123456789abcdef", "address": "10.0.0.5", "database": "shop", "username": "shop",
             "password": "pw", "dump": {"bucket": "orbit-database-dumps", "name": "shop.sql.gz", "size": 10,
             "sha256": "ab".repeat(32)}})
     }
@@ -788,6 +799,7 @@ mod tests {
         assert_eq!(input(params()), Ok(()));
         let cases = [
             ("/import", json!("0123456789ABCDEF0123456789abcdef")),
+            ("/address", json!("127.0.0.1")),
             ("/username", json!("postgres")),
             ("/database", json!("a-b")),
             ("/password", json!("a\nb")),

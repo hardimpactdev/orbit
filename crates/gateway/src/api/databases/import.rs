@@ -225,6 +225,7 @@ pub(super) async fn import(
             "The connection is not a PostgreSQL database on an active Database server.",
         ));
     }
+    let mut params = super::sql::login(&d, &server)?;
     let hold = Hold::take(&d).ok_or_else(|| {
         ApiError::conflict(
             "operation.target_busy",
@@ -253,12 +254,10 @@ pub(super) async fn import(
     }
     let (size, sha256) = (upload.size, upload.sha256_hex());
     let dump = json!({"bucket": bucket(&state.subject_prefix), "name": object, "size": size, "sha256": sha256});
+    params["import"] = json!(import);
+    params["dump"] = dump.clone();
     let input = json!({
         "slug": d.slug, "server": server.slug, "database": d.database, "import": import, "dump": dump,
-    });
-    let params = json!({
-        "import": import, "database": d.database, "username": d.username,
-        "password": d.password.as_str(), "dump": dump,
     });
     let node = server.node.clone();
     let started = operations::start(&state, &server.node, kind::IMPORT, input, move |s| {
@@ -485,7 +484,12 @@ mod tests {
             .token("t")
             .body(vec![b';'; 3 * 1024 * 1024])
             .await;
-        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{}", res.text());
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            res.text()
+        );
         assert!(res.text().contains("database.import_unsupported"));
     }
 }

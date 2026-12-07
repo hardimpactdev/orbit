@@ -1,7 +1,8 @@
 # Slice 5: agent actions for databases and websockets
 
-The agent side of slice 5 is built and proven. The Gateway endpoints come after the move onto laravel-rust
-(`laravel-rust-move.md`). This page is the contract the Gateway builds against.
+The agent side and the Gateway endpoints of slice 5 are built and proven (`crates/gateway/src/api/databases*` and
+`websockets.rs`; the API pages are under `docs/api/database` and `docs/api/websocket`). This page is the contract between
+them.
 
 Every action goes over `<prefix>.agent.<node>.action` as `{"id", "kind", "params"}` and answers
 `{"id", "ok", "output", "error"}`. A refusal is `ok: false` with `error` = `"<code>: <message>"`. The Gateway takes
@@ -13,8 +14,10 @@ own thread.
 ## Database
 
 The login for `database.import`, `database.read` and `database.write` is the connection's own owner login
-(`username`, `password`). The agent never uses `postgres` for these. It connects to `127.0.0.1:<ORBIT_POSTGRES_PORT>`,
-the port the database role publishes. Names follow `DatabaseStatements::NAME` (`[A-Za-z0-9_]{1,63}`). Passwords are one
+(`username`, `password`). The agent never uses `postgres` for these. It connects to `<address>:<ORBIT_POSTGRES_PORT>`:
+`address` is the node's private IPv4 address the server publishes on, which the Gateway recorded at
+`database_server.create` and sends in every `database.import`, `database.read` and `database.write`. The server never
+publishes on 127.0.0.1. Names follow `DatabaseStatements::NAME` (`[A-Za-z0-9_]{1,63}`). Passwords are one
 line of at most 1024 bytes.
 
 ### `database_server.destroy`
@@ -46,7 +49,7 @@ Limits:
 `database.import` params:
 
 ```json
-{"import": "<32 lowercase hex>", "database": "shop", "username": "shop", "password": "…",
+{"import": "<32 lowercase hex>", "address": "10.0.0.5", "database": "shop", "username": "shop", "password": "…",
  "dump": {"bucket": "<prefix>-database-dumps", "name": "<import>.sql.gz", "size": 198671543, "sha256": "<64 hex>"}}
 ```
 
@@ -89,7 +92,7 @@ longer than 20 s) and `database.import_start_failed`.
 
 ### `database.read`
 
-- Params: `{"mode", "database", "username", "password", "sql"?, "table"?}`. `mode` is `query`, `tables`, `schema` or
+- Params: `{"mode", "address", "database", "username", "password", "sql"?, "table"?}`. `mode` is `query`, `tables`, `schema` or
   `describe`. `sql` is only for `query`; `table` is only for `describe`.
 - Output is Orbit's `DatabaseRead::result`:
   - query: `{"columns", "rows", "row_count", "truncated"}`
@@ -112,7 +115,7 @@ The SQL rules live on the agent only. The Gateway passes the SQL through and doe
 
 ### `database.write`
 
-- Params: `{"database", "username", "password", "sql"}`.
+- Params: `{"address", "database", "username", "password", "sql"}`.
 - Output: `{"row_count", "truncated": false}`. Rows never come back.
 - The statement limit is 25 s.
 - Errors: the same validation codes as a read (no read allowlist), `database.query_failed: ERROR <SQLSTATE>` and

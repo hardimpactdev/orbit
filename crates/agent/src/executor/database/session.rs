@@ -1,4 +1,4 @@
-//! What the sqlx actions share: the login to the database role's server at its published loopback port, the input
+//! What the sqlx actions share: the login to the database role's server at the private address it publishes on, the input
 //! rules, and a small runtime to drive one async session from an action's blocking thread.
 //!
 //! From the old Orbit agent's `sql_read.rs` (`pg_options`) and `database_run.rs` (`validate_password`) on
@@ -7,6 +7,7 @@
 //! long load instead.
 
 use std::future::Future;
+use std::net::Ipv4Addr;
 
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
@@ -21,17 +22,29 @@ pub fn valid_password(password: &str) -> bool {
     !password.is_empty() && password.len() <= PASSWORD_MAX && !password.contains(['\0', '\n', '\r'])
 }
 
-/// The login of `user` to `database` on the node's server. The server publishes only on 127.0.0.1, so the session
-/// needs no TLS. `statement_timeout` is in milliseconds; `None` keeps the server's default.
+/// The server's address from `params.address`: the node's private IPv4 address the server publishes on, as the Gateway
+/// recorded it at `database_server.create`. The server never publishes on 127.0.0.1.
+pub fn address(params: &serde_json::Value) -> Result<Ipv4Addr, String> {
+    params["address"]
+        .as_str()
+        .and_then(|a| a.parse().ok())
+        .filter(Ipv4Addr::is_private)
+        .ok_or_else(|| "params.address must be the server's private IPv4 address".into())
+}
+
+/// The login of `user` to `database` on the node's server at `address`. The server publishes only on the node's private
+/// address and the Instance bridge, so the session needs no TLS. `statement_timeout` is in milliseconds; `None` keeps
+/// the server's default.
 pub fn options(
     ctx: &Context,
+    address: Ipv4Addr,
     user: &str,
     password: &str,
     database: &str,
     statement_timeout: Option<&str>,
 ) -> PgConnectOptions {
     let mut options = PgConnectOptions::new()
-        .host("127.0.0.1")
+        .host(&address.to_string())
         .port(ctx.roles.postgres_port)
         .username(user)
         .password(password)

@@ -304,14 +304,20 @@ pub(crate) mod tests {
             ("database_server.destroy", "params.driver must be pgsql"),
             (
                 "database.import",
-                "params must hold import, database, username, password and dump",
+                "params must hold import, address, database, username, password and dump",
             ),
             (
                 "database.import_read",
                 "params must hold only the import key",
             ),
-            ("database.read", "params.database is required"),
-            ("database.write", "params.database is required"),
+            (
+                "database.read",
+                "params.address must be the server's private IPv4 address",
+            ),
+            (
+                "database.write",
+                "params.address must be the server's private IPv4 address",
+            ),
             ("websocket.app_rotate", "params.check.app_id is required"),
         ] {
             let res = dispatch(&ctx, &req(kind));
