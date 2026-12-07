@@ -3806,7 +3806,15 @@
         "tags": [
           "Websockets"
         ],
-        "description": "Lists WebSocket apps ordered by name with their public metadata and attached Instance IDs. Secrets are never returned.",
+        "description": "Lists WebSocket apps ordered by name with cursor pagination, public metadata, and attached Instance IDs. Secrets are never returned.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
         "responses": {
           "200": {
             "description": "WebSocket apps ordered by name.",
@@ -3815,7 +3823,8 @@
                 "schema": {
                   "type": "object",
                   "required": [
-                    "data"
+                    "data",
+                    "meta"
                   ],
                   "properties": {
                     "data": {
@@ -3823,6 +3832,9 @@
                       "items": {
                         "$ref": "#/components/schemas/WebSocketApp"
                       }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
                     }
                   }
                 }
@@ -3831,6 +3843,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       },
@@ -3840,13 +3855,14 @@
         "tags": [
           "Websockets"
         ],
-        "description": "Generates credentials for a new WebSocket app, starts a `websocket.app_create` Operation, and publishes the app list to `websocket` nodes.",
+        "description": "Generates credentials for a new WebSocket app, starts a `websocket.app_create` Operation, and publishes the registry snapshot to online `websocket` nodes.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": [
                   "name"
                 ],
@@ -3940,7 +3956,7 @@
         "tags": [
           "Websockets"
         ],
-        "description": "Starts a `websocket.app_destroy` Operation to remove an unused WebSocket app and publish the updated app list to `websocket` nodes.",
+        "description": "Starts a `websocket.app_destroy` Operation to remove an unused WebSocket app and publish the updated registry snapshot to online `websocket` nodes.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WebSocketAppName"
@@ -6489,6 +6505,8 @@
           "name",
           "app_id",
           "key",
+          "credential_generation",
+          "created_at",
           "instance_ids"
         ],
         "properties": {
@@ -6507,6 +6525,16 @@
           "key": {
             "type": "string",
             "description": "Public app key used by clients to connect."
+          },
+          "credential_generation": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Credential generation counter for the app secret."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 UTC creation timestamp."
           },
           "instance_ids": {
             "type": "array",

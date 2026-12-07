@@ -29,7 +29,7 @@ sequenceDiagram
     Note over G: Save app, advance revision and start Operation<br/>websocket.app_create · revision + 1
     %%> What it does:
     %%> - generates `app_id` (20 chars), public `key` (20 chars), and private `secret` (40 chars)
-    %%> - inserts the app (`credential_generation: 1`) and increments `websocket_registry.revision` in one SQLite transaction
+    %%> - stores the app (`credential_generation: 1`, secret encrypted in SQLite) and increments `websocket_registry.revision` in one transaction
     %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, and `revision` in `input` (never `secret`)
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
@@ -37,13 +37,13 @@ sequenceDiagram
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     loop every online websocket node
-      G->>A: websocket.registry_apply<br/>orbit.agent.{node}.action
+      G->>A: Order websocket.registry_apply<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and sends it over NATS with a 30 s timeout
+      %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and publishes a JetStream order on `orbit.agent.{node}.orders` (30 s timeout)
       %%> - includes `check` credentials with `present: true` so the agent verifies Reverb serves the new app
       A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
       %%> What it does:
-      %%> - atomically writes the snapshot file served to Reverb and sends `{epoch, revision}` with the notification token
+      %%> - pulls the order from the node consumer, atomically writes the snapshot file served to Reverb, and sends `{epoch, revision}` with the notification token
       %%> - Reverb loads the new revision without dropping existing apps' connections
       A->>R: Verify app over Pusher API<br/>GET /apps/{app_id}/channels
       %%> What it does:
@@ -51,9 +51,9 @@ sequenceDiagram
       R-->>A: 200 OK · app served
       %%> Returns:
       %%> - confirms Reverb accepts signed requests for the new app
-      A-->>G: ActionResult reply<br/>revision · served: true
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · revision · served: true
       %%> Returns:
-      %%> - returns `revision`, `app_id`, `served: true`, and `status: 200`, or an error if Reverb did not serve the app within 25 s
+      %%> - returns `revision`, `app_id`, `served: true`, and `status: 200`, or an error receipt if Reverb did not serve the app within 25 s
     end
     alt every node applied revision
       Note over G: Finish Operation<br/>status: succeeded
