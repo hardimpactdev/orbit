@@ -396,7 +396,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node is already being removed (`node.busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
+            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -625,7 +625,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another converge or a role change holds this node, or one of its roles is being added or removed (`node.busy`).",
+            "description": "Another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), or a target node has a role left `pending` or `removing` with no Operation (`node.busy`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6993,7 +6993,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another converge or a role change holds one of the nodes (`node.busy`). No node is converged.",
+            "description": "Another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), or a target node has a role left `pending` or `removing` with no Operation (`node.busy`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9633,7 +9633,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`), the role on the source is not `active` (`role.busy`), the `ingress` source has no active Caddy adoption (`ingress.sites_unknown`), or another Operation holds either node (`node.busy`).",
+            "description": "`{node}` already has the role (`role.exists`), the role on the source is not `active` (`role.busy`), the `ingress` source has no active Caddy adoption (`ingress.sites_unknown`), or another Operation holds either node (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {

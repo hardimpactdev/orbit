@@ -68,7 +68,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 | `409` | `role.exists` | `{node}` already holds the role. |
 | `409` | `role.busy` | The role on the source is not `active`. |
 | `409` | `ingress.sites_unknown` | For `ingress`, the source node has no active Caddy adoption; adopt its Caddy first. |
-| `409` | `node.busy` | Another Operation holds either node. |
+| `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds either node. |
 | `422` | `validation_failed` | Unknown or non-relocatable role, `force` not true, an unknown field, a source that does not hold the role or is `{node}`, several holders without `from`, or a node that is not Linux. |
 | `500` | `internal` | Internal database error. |
 

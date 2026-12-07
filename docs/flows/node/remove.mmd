@@ -23,7 +23,7 @@ sequenceDiagram
   Note over GW: Validate and record Operation<br/>node.remove · status: running
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
-  %%> - checks that the node exists (`404 not_found`) and has no `node.remove` Operation currently `running` (`409 node.busy`)
+  %%> - checks that the node exists (`404 not_found`) and that no other node lifecycle, role or converge Operation holds it (`409 operation.target_busy`)
   %%> - a node with roles needs `force` (`422 node.confirmation_required`)
   %%> - refuses while the node owns Instances (including as a clone source), Database servers, Routes or firewall rules, or (online) Processes: `409 node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`; a Schedule lives on an Instance
   %%> - the gateway and vpn nodes are protected (`409 node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`)
@@ -34,7 +34,7 @@ sequenceDiagram
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Errors:
-    %%> - `401`, `404`, `409` (`node.busy`, `operation.idempotency_conflict`, or a guard above), `422` (`validation.failed` or `node.confirmation_required`), or `503` (`node.liveness_unknown`); no Operation starts
+    %%> - `401`, `404`, `409` (`operation.target_busy`, `operation.idempotency_conflict`, or a guard above), `422` (`validation.failed` or `node.confirmation_required`), or `503` (`node.liveness_unknown`); no Operation starts
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:

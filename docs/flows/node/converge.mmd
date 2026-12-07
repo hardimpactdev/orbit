@@ -41,9 +41,9 @@ sequenceDiagram
     GW--xC: Refused<br/>422 validation_failed
   else node busy
     %% path: target-busy
-    GW--xC: Refused<br/>409 node.busy
+    GW--xC: Refused<br/>409 operation.target_busy · node.busy
     %%> Result:
-    %%> - another Operation holds a target node, or a role is `pending` or `removing`; no node is held
+    %%> - another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), or a role was left `pending` or `removing` with no Operation (`node.busy`); no node is held
   else admitted
     %% path: admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds

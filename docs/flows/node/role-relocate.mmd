@@ -19,14 +19,14 @@ sequenceDiagram
   %%> - the target node and the role: `gateway`, `websocket`, or `ingress`
   %%> - `from` names the source; without it, the role's only holder is the source
   %% deviation: dropped swamp role refusal (node.role_relocate_swamp_held) and metrics role (operation-metrics-enable and follow_up Metrics reconcile) — Orbit has no swamp role (ADR 0271) and metrics belongs to an extension
-  %% deviation: bearer token auth (401 unauthorized), node names for from, per-node lock (409 node.busy), and adopted-Caddy source guard (409 ingress.sites_unknown) replace WireGuard node_access checks, SSH management checks, Cluster Router/Process admission guards, and cluster-wide Route publication hold — bearer auth, per-node lock, and adopted-Caddy ingress
+  %% deviation: bearer token auth (401 unauthorized), node names for from, per-node lock (409 operation.target_busy), and adopted-Caddy source guard (409 ingress.sites_unknown) replace WireGuard node_access checks, SSH management checks, Cluster Router/Process admission guards, and cluster-wide Route publication hold — bearer auth, per-node lock, and adopted-Caddy ingress
   Note over GW: Validate, hold both nodes
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and consent `force: true` (`422 validation_failed`)
   %%> - the role is relocatable and assigned, `active` on the source (`409 role.busy`), and `from` owns the move (`422 validation_failed`)
   %%> - the target does not hold the role (`409 role.exists`); both nodes run Linux
   %%> - for `ingress`, the source has an active Caddy adoption (`409 ingress.sites_unknown`)
-  %%> - no other Operation holds either node (`409 node.busy`)
+  %%> - no other node lifecycle, role or converge Operation holds either node (`409 operation.target_busy`)
   alt refused
     %% path: refused
     GW--xC: 401 · 404 · 409 · 422

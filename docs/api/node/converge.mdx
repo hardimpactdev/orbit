@@ -37,7 +37,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 | `nodes` | array of node names | every node | The nodes to converge. |
 | `full` | boolean | `false` | Run every role and Tool on every node, even one the node reports as matching. |
 
-The Gateway holds every node or none: when one of them is busy, no node is converged (`409 node.busy`). A node that fails does not stop the others. The Operation then fails, and its error lists each failed node, such as `web-2: role websocket: ...; web-3: node is offline`.
+The Gateway holds every node or none: when another node lifecycle, role or converge Operation holds one of them, no node is converged (`409 operation.target_busy` ("Another Operation owns this target.")). The claim survives a Gateway stop and start. A node that fails does not stop the others. The Operation then fails, and its error lists each failed node, such as `web-2: role websocket: ...; web-3: node is offline`.
 
 ## How Orbit decides what to run
 
@@ -78,7 +78,8 @@ A role that matches or converges becomes `active`, including one that was `faile
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name, or a node in `nodes` does not exist. |
-| `409` | `node.busy` | Another Operation holds a target node, or one of its roles is being added or removed. No node is converged. |
+| `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds a target node. No node is converged. |
+| `409` | `node.busy` | A target node has a role left `pending` or `removing` with no Operation running for it. No node is converged. |
 | `422` | `validation_failed` | The body is invalid, has an unknown field, names a role the node does not have, or there is no node to converge. |
 | `500` | `internal` | Internal database error. |
 
