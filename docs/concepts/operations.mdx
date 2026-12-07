@@ -19,7 +19,7 @@ Not every API call starts a background job:
 
 When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or [`instance:create`](/api/instance/create)—the Gateway follows one admission sequence:
 
-1. Validates authentication, request inputs, and resource guards (returning `401`, `404`, `409` such as `operation.target_busy`, or `422` before recording anything if a check fails).
+1. Validates authentication, request inputs, and resource guards (returning `401`, `404`, `409` such as `operation.target_busy`, `422` `validation.failed` with per-field `details`, or `503` `node.liveness_unknown` before recording anything if a check fails).
 2. Writes a new Operation record with `status: "running"` and a unique UUID (and, for kinds whose job needs a transient secret no resource row holds yet, stores that secret encrypted alongside the running Operation in the same transaction).
 3. Spawns the background job, which sends durable whole-action orders to target node agents and waits for receipts.
 4. Returns HTTP `202 Accepted` immediately with the Operation record and `poll_after_seconds`.
@@ -63,14 +63,14 @@ Every Operation exposes the same structure:
 | `id` | UUID string | Unique identifier of the Operation. |
 | `node` | string | Target node name, or `*` for a `node.converge` over several nodes. |
 | `kind` | string | Dot-separated action type (such as `node.add`, `node.converge`, or `instance.create`). |
-| `input` | object | Recorded request parameters for this Operation. Secrets are never stored here. Omitted on [`operation:list`](/api/operation/list). |
+| `input` | object | Public request parameters for this Operation, with internal execution fields removed and secret text redacted. [`operation:show`](/api/operation/show) returns a compact view keeping only scalar values (`null`, booleans, numbers) and strings up to 512 bytes. Omitted on [`operation:list`](/api/operation/list), which returns compact summary rows. |
 | `status` | string | Lifecycle state: `running`, `succeeded`, or `failed`. |
 | `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`. Omitted on [`operation:list`](/api/operation/list). |
-| `error` | string or `null` | Human-readable error message when `status` is `failed`. |
+| `error` | string or `null` | Human-readable error message when `status` is `failed`, redacted before storage or return. |
 | `progress` | array | Included by [`operation:show`](/api/operation/show) (omitted on [`operation:list`](/api/operation/list)): ordered `{phase, state, seconds}` entries reported by the agent while the Operation runs. A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`. |
 | `created_at` | timestamp | ISO 8601 UTC timestamp when the Operation was admitted. |
 | `finished_at` | timestamp or `null` | ISO 8601 UTC timestamp when the Operation ended, or `null` while `running`. |
-| `poll_after_seconds` | integer or `null` | Suggested seconds to wait before calling [`operation:show`](/api/operation/show) again (`2` while `running`, `null` once finished). |
+| `poll_after_seconds` | integer or `null` | Suggested seconds to wait before calling [`operation:show`](/api/operation/show) again while `running`: starts at `2` seconds for the first 10 seconds, then grows by `1` second every `10` seconds up to `15` seconds. `null` once finished. |
 
 Example of a newly admitted `running` Operation:
 
@@ -99,7 +99,7 @@ An Operation moves through three states:
 
 | Status | `finished_at` | `poll_after_seconds` | Meaning |
 | --- | --- | --- | --- |
-| `running` | `null` | `2` | Admitted and currently executing (including across Gateway downtime when resumed). |
+| `running` | `null` | `2`–`15` | Admitted and currently executing (including across Gateway downtime when resumed). Backs off from `2` to `15` seconds with elapsed time. |
 | `succeeded` | timestamp | `null` | Completed cleanly; inspect `result` for structured output. |
 | `failed` | timestamp | `null` | Ended with an error or interruption; inspect `error` for why it stopped. |
 
@@ -111,7 +111,7 @@ For every resumable kind whose recorded `input` holds the fields its job needs, 
 
 1. **Parameters come from the database.** Each job assembles its action parameters from the Operation's `input`, persisted converge plans, and the Gateway's current database records—the exact same path as its first run.
 2. **Sealed and resent with the same order IDs.** The Gateway seals the parameters again to the target node's seal key and publishes orders with the same deterministic IDs (`<operation>.<n>`). Any step the agent already finished answers immediately from the agent's results journal without running twice; any order still running on the node is waited for until its receipt arrives.
-3. **Liveness from new heartbeats.** The Gateway starts taking heartbeats before it resumes any job. A job checking whether its node is online does not trust a `last_seen` from before the downtime: a node with no heartbeat in the 15-second window counts as offline only after heartbeat intake has run for 15 seconds. Until then the job waits for the node's next heartbeat. A live node is found online within one heartbeat interval; a silent node is marked offline after at most 15 seconds.
+3. **Liveness from new heartbeats.** The Gateway supervises its heartbeat subscription and starts taking heartbeats before resuming jobs. While a node's liveness is `unknown`—during the 15-second settling window after start or recovery, or while the heartbeat subscriber is disconnected or stale (> 30 seconds)—a resumed job checking node liveness waits rather than judging the node offline. A live node is found online as soon as its heartbeat arrives; once the subscriber is current and settled, a silent node is judged offline.
 4. **Kind-specific resume rules.**
    - `node.add` keeps its original enrollment deadline (`created_at` plus the wait timeout) and issues a new NATS key for its idempotent SSH bootstrap step.
    - `node.converge` persists each node's converge plan before sending orders and allocates two order IDs per node up front in node order. If interrupted before plans were saved, the resumed job waits for nodes' next state reports (up to one report interval plus 5 seconds) before planning.
@@ -122,7 +122,7 @@ For every resumable kind whose recorded `input` holds the fields its job needs, 
 
 ### Secrets for in-flight Operations
 
-`Operation.input` never stores passwords, keys, or tokens. When a resumed job builds its order parameters:
+`Operation.input` never stores passwords, keys, or tokens, and both `operation:show` and `202 Accepted` strip internal execution fields and redact secret patterns from text values before returning `input`. One shared key sanitizer also protects recorded Activity properties and action inputs: it redacts values whose key names a secret word (such as password, secret, token, key, credential, cookie, or session), redacts every value inside `environment` maps, flags invalid property names, and keeps explicit public keys (such as `public_key` and `host_key_fingerprint`) and numeric metrics intact. When a resumed job builds its order parameters:
 
 - Persisted secrets—database server admin passwords, database owner passwords, apt repository credentials, websocket app secrets, and Instance `.env` values—are read from their encrypted columns in the Gateway database.
 - A transient secret that no resource record holds yet (or no longer holds) is stored encrypted alongside the running Operation while it is in flight, and deleted in the same transaction when the Operation finishes (`succeeded` or `failed`). Three kinds rely on this:
@@ -191,7 +191,7 @@ These 7 built Operation kinds do not resume after Gateway downtime and are marke
 Whether you are scripting against the HTTP API or calling Orbit from a coding agent, follow every `202 Accepted` response with the same loop:
 
 1. **Read the admission response.** Save `data.id` and `data.poll_after_seconds`.
-2. **Wait.** Sleep for `poll_after_seconds` seconds (`2` seconds while running).
+2. **Wait.** Sleep for `poll_after_seconds` seconds. While `running`, `poll_after_seconds` starts at `2` seconds for the first 10 seconds, then grows by `1` second every `10` seconds up to a maximum of `15` seconds (reached at 140 seconds). Always honor the value returned by the latest response.
 3. **Poll [`operation:show`](/api/operation/show).** Call `GET /api/v1/operations/{id}` with the Operation UUID.
 4. **Check `status`.**
    - While `status` is `running`, wait `poll_after_seconds` and poll again. If the Gateway is briefly unreachable and comes back up, keep polling the same UUID: a resumable Operation stays `running` (or finishes directly once its journaled receipt is read).
@@ -204,7 +204,7 @@ UI and HUD clients can subscribe to `orbit.events.>` over NATS or WebSocket usin
 
 ### Listing and filtering history
 
-Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. Rows leave out `input`, `result`, and `progress`, so a page stays within client reply limits; call [`operation:show`](/api/operation/show) for the whole record. You can filter by:
+Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. Each row is a compact summary (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, and `poll_after_seconds`) that leaves out `input`, `result`, and `progress` so a page stays within client reply limits; call [`operation:show`](/api/operation/show) for the Operation's compact public `input`, `progress`, and `result`. You can filter by:
 
 - `node` — show Operations targeting a specific node (or `*` for a multi-node `node.converge`).
 - `kind` — filter to one Operation kind (for example `node.add`).

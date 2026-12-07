@@ -42,7 +42,16 @@ Enrolling a new machine registers it, runs one pinned SSH bootstrap session from
 
 If `node.add` fails at any step—SSH bootstrap error, no heartbeat within the enrollment timeout (600 seconds by default), `node.setup` error, or a role that fails to apply—roles already installed stay `active` and **every role it did not apply becomes `failed`**, never left stuck in `pending`. Retry any failed role with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
-A node counts as `online` when the Gateway's heartbeat subscriber is connected and current (confirmed within 30 seconds) and the node's last heartbeat is within the 15-second window. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online. If the heartbeat subscriber is disconnected, stale, or still within its 15-second startup or recovery settling window, a node without a recent heartbeat reports `agent.state: "unknown"` and `health: "unknown"` rather than `offline`. In those first 15 seconds after the Gateway starts or recovers, Operations and node-read calls (such as Tool questions and Process or Schedule logs) wait for the node's next heartbeat instead of judging it offline from an older `last_seen`.
+A node counts as `online` when the Gateway's heartbeat subscriber is connected and current (confirmed within 30 seconds) and the node's last heartbeat arrived within the 15-second liveness window (inclusive). The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online.
+
+When the Gateway cannot trust its own heartbeat view, it reports `agent.state: "unknown"` and `health: "unknown"` instead of guessing `offline`:
+
+- **Subscriber disconnected, stopped, or stale (> 30 seconds).** Every node reports `unknown` until the subscriber is connected and current again.
+- **Settling window (15 seconds after start or recovery).** When the Gateway starts or the heartbeat subscriber recovers from a disconnect or stall, nodes that send a new heartbeat become `online` immediately, while silent nodes stay `unknown` for 15 seconds before settling to `offline` (with `agent.since` set to `last_seen`) or `not_seen` (never heard).
+- **Requests that need an online node.** HTTP and MCP requests requiring an online node—including live reads such as Tool scans and Process, Instance, or Schedule logs—return HTTP `503` (`node.liveness_unknown`) whenever the node's liveness is `unknown`.
+- **Resumed and running Operation jobs.** Background Operation jobs checking whether a node is online wait while its liveness is `unknown` rather than judging it offline.
+- **Live events.** While a node's liveness is `unknown`, the Gateway holds its last known state and does not emit `node.updated` events flipping nodes offline.
+- **Subscriber supervision.** The Gateway supervises the heartbeat subscription continuously, confirming its NATS link every 5 seconds while idle, and resubscribes automatically with exponential backoff (1 second up to 30 seconds) if the subscription drops or stalls past 30 seconds. Inspect subscriber state (`healthy`, `settling`, `stale`, `disconnected`, or `stopped`) with [`gateway:status`](/api/gateway/status).
 
 ### Inspecting and removing nodes
 

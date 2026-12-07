@@ -83,34 +83,34 @@ Each committed change publishes to `<prefix>.events.<type>` (for example `orbit.
 | `type` | `<family>.<change>`, matching the subject suffix (such as `process.updated`). |
 | `id` | Record ID: an integer for Instances, Routes, Processes, and Activity; a node name string for nodes; a UUID string for Operations. |
 | `at` | UTC timestamp when the change committed. |
-| `data` | The record as the API returns it when the event is sent, or a short identifying snapshot for `*.deleted` events. |
+| `data` | A fixed, secret-free snapshot of the record captured at commit time, or a short identifying snapshot for `*.deleted` events. |
 
-Changes are queued in the same database transaction as the write, so rolled-back changes send nothing and committed changes go out in order. Repeated writes to the same record within one publish pass coalesce into a single event carrying the current API view. Every string in `data` runs through secret redaction before publish, so no payload carries secrets or `.env` values.
+Changes are captured as fixed JSON snapshots in the same database transaction as the write, so rolled-back changes send nothing and committed changes go out in commit order even if a later write updates or deletes the record before delivery. Snapshots never include Operation `input` or `result`, Process `spec` or runtime configuration, Instance `.env` values, or Activity `properties`. Every string value in `data` also runs through secret redaction before publish.
 
 ## Event types
 
-| Type | `id` | Fires when | `data` |
+| Type | `id` | Fires when | `data` (fixed commit-time snapshot) |
 | --- | --- | --- | --- |
-| `node.created` | Node name | A node is registered. | `node:list` view |
-| `node.updated` | Node name | A node's metadata, keys, or roles change, or the node goes online or offline. | `node:list` view |
+| `node.created` | Node name | A node is registered. | `{ name, host, roles[] { role, status, created_at }, online, health, agent { state, since }, last_seen, version, created_at, platform }` |
+| `node.updated` | Node name | A node's metadata, keys, or roles change, or the node goes online or offline. | `{ name, host, roles[] { role, status, created_at }, online, health, agent { state, since }, last_seen, version, created_at, platform }` |
 | `node.deleted` | Node name | A node is removed. | `{ name }` |
-| `instance.created` | Instance ID | An Instance is created. | `instance:show` view |
-| `instance.updated` | Instance ID | An Instance changes state or metadata. | `instance:show` view |
+| `instance.created` | Instance ID | An Instance is created. | `{ id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at }` (no `.env` values) |
+| `instance.updated` | Instance ID | An Instance changes state or metadata. | `{ id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at }` (no `.env` values) |
 | `instance.deleted` | Instance ID | An Instance is removed. | `{ id, name, project_id, node }` |
-| `route.created` | Route ID | A Route is created. | `route:show` view |
-| `route.updated` | Route ID | A Route changes target or status. | `route:show` view |
+| `route.created` | Route ID | A Route is created. | `{ id, domain, publication, node, instance_id, upstream, web_root, status, targets, updated_at }` |
+| `route.updated` | Route ID | A Route changes target or status. | `{ id, domain, publication, node, instance_id, upstream, web_root, status, targets, updated_at }` |
 | `route.deleted` | Route ID | A Route is removed. | `{ id, domain, node }` |
-| `process.created` | Process ID | A Process is created. | `process:show` view (environment redacted) |
-| `process.updated` | Process ID | A Process changes state or status. | `process:show` view (environment redacted) |
+| `process.created` | Process ID | A Process is created. | `{ id, node, instance_id, name, runtime, desired_state, status, runtime_status, updated_at }` (no `spec` or runtime configuration) |
+| `process.updated` | Process ID | A Process changes state or status. | `{ id, node, instance_id, name, runtime, desired_state, status, runtime_status, updated_at }` (no `spec` or runtime configuration) |
 | `process.deleted` | Process ID | A Process is removed. | `{ id, name, node, instance_id }` |
-| `operation.created` | Operation UUID | An Operation starts. | `operation:show` view with `progress` |
-| `operation.updated` | Operation UUID | An Operation updates status, finishes, or reports a phase. | `operation:show` view with `progress` |
-| `activity.created` | Activity ID | A mutating or failed API call is recorded. | Lean `activity:list` row |
+| `operation.created` | Operation UUID | An Operation starts. | `{ id, node, kind, status, error, created_at, finished_at, progress[] { phase, state, seconds } }` (no `input` or `result`) |
+| `operation.updated` | Operation UUID | An Operation updates status, finishes, or reports a phase. | `{ id, node, kind, status, error, created_at, finished_at, progress[] { phase, state, seconds } }` (no `input` or `result`) |
+| `activity.created` | Activity ID | A mutating or failed API call is recorded. | `{ id, request_id, command, status, error_code, message, caller_node, target_node, target_type, target_id, operation_id, duration_ms, created_at }` (no `properties`) |
 
 Notes on specific families:
 
-- **Node liveness:** A routine heartbeat updates `last_seen` without sending an event. `node.updated` fires only when a node transitions online or offline (or changes metadata, keys, or roles). Compute "seen N seconds ago" in the client from `last_seen`.
-- **Activity:** Successful read calls are excluded from `activity.created`, matching the default [`activity:list`](/api/activity/list) view.
+- **Node liveness:** A routine heartbeat updates `last_seen` without sending an event. `node.updated` fires only when a node transitions online or offline (or changes metadata, keys, or roles). While a node's liveness is `unknown` (the Gateway's heartbeat subscriber is disconnected, stale past 30 seconds, or still in its 15-second settling window), the Gateway holds the node's previous known state and never flips nodes offline in live events. Compute "seen N seconds ago" in the client from `last_seen`.
+- **Activity:** Successful read calls are excluded from `activity.created`, matching the default [`activity:list`](/api/activity/list) view, and `properties` is never included in live events.
 
 ## No replay
 
@@ -131,3 +131,7 @@ Orbit's own live record events stream directly over NATS from the Gateway. Manag
 - Inspect the discovery endpoint in [`realtime:show`](/api/realtime/show).
 - Read how the Gateway drives state changes in [Operations](/concepts/operations).
 - See how NATS connects the Gateway, agents, and live-event clients in [Architecture](/architecture).
+
+---
+
+*Based on Orbit's reference page: Realtime events.*
