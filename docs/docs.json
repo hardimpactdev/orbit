@@ -58,7 +58,11 @@
             "group": "Start here",
             "pages": [
               "index",
-              "concepts"
+              "mission",
+              "architecture",
+              "tech-stack",
+              "concepts",
+              "decisions"
             ]
           }
         ]

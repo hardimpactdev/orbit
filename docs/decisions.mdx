@@ -1,0 +1,31 @@
+---
+title: "Architecture decisions"
+description: "How Orbit records architecture decisions while they are being built and folds them into the documentation once complete."
+---
+
+The documentation is the single source of truth for Orbit's current architecture, components, behavior, and boundaries. An architecture decision record (ADR) holds a decision only while that decision is being built. Once built, the change that completes it moves the decision into the owning documentation page and retires the ADR.
+
+## When to write a record
+
+Write an ADR for a cross-component contract, an architecture boundary, a security or ownership model, or an operational choice that is costly to reverse. Tactical implementation choices belong in code and tests.
+
+Read the [mission](/mission) and the affected documentation pages first. Every ADR names the mission principle it serves. If a decision needs an exception to a principle, state the exception clearly at the top so reviewers see it immediately.
+
+## Lifecycle
+
+An ADR stays active only while the work it describes is in progress.
+
+1. **Write before code.** Draft the ADR alongside the planned documentation edits before implementing the feature, with status `In progress`.
+2. **Keep aligned.** Update the ADR if the design changes during implementation.
+3. **Absorb and retire.** When the decision is built, write the resulting behavior and the key reasons or rejected alternatives into the owning documentation page, remove the ADR file, and update any links to point to the owning section.
+4. **Withdraw if dropped.** If a decision is abandoned before completion, mark its status `Withdrawn` with a short note explaining why.
+
+## Record format
+
+Keep one decision in each record. Store active ADR files under `docs/decisions/` using the next four-digit number and a short kebab-case name. Never reuse a number.
+
+```text
+0001-short-decision-name.mdx
+```
+
+After adding or retiring a record, validate the documentation from `docs/` with `npx mint validate` and `npx mint broken-links`.

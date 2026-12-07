@@ -1,0 +1,70 @@
+---
+title: "Tech stack"
+description: "Languages, Rust crates, runtime services, and verification tools used by Orbit."
+---
+
+Orbit is built as a small Rust workspace paired with proven Linux infrastructure tools. Everything compiles to native binaries with minimal runtime dependencies.
+
+## Rust workspace
+
+The core control plane and node agent live in one Cargo workspace using Rust 2024 edition (`crates/*`).
+
+| Crate | Binary or library | Purpose |
+| --- | --- | --- |
+| `crates/gateway` | `orbit-gateway` | HTTP API, MCP server, bearer auth, SQLite state, and Operation orchestration. |
+| `crates/agent` | `orbit-agent` | Node daemon containing both the `observer` and `executor` modules. |
+| `crates/proto` | `orbit-proto` | Shared message structs, role list, and NATS subject builders. |
+
+### Key crates
+
+The workspace relies on a focused set of crates defined in the root `Cargo.toml`:
+
+- **Async runtime:** `tokio` (multi-threaded runtime, timers, networking, and signals) and `futures`.
+- **HTTP server:** `axum` for routing, extractors, and bearer authentication middleware (with `tower` for router tests).
+- **Messaging:** `async-nats` for NATS publish/subscribe heartbeats and request/reply actions.
+- **Storage:** `rusqlite` with the `bundled` SQLite library, running in WAL mode with foreign keys enabled.
+- **Serialization and types:** `serde`, `serde_json`, `chrono`, and `uuid`.
+- **Observability and errors:** `tracing`, `tracing-subscriber`, and `anyhow` (plus `libc` in the agent for Linux host inspection).
+
+## Runtime infrastructure
+
+Orbit combines the Rust binaries with standard Linux services on managed nodes.
+
+| Tool | Role in Orbit |
+| --- | --- |
+| **NATS** | Message bus carrying heartbeats and request/reply actions between the Gateway and every node agent. |
+| **SQLite (WAL)** | Embedded Gateway database for nodes, roles, and Operations. No external database server is required for fleet state. |
+| **Incus** | Runs isolated Linux containers for development instances on `app-dev` nodes. |
+| **Caddy** | Serves HTTP and HTTPS traffic for hosted applications and routes. |
+| **systemd** | Supervises `orbit-gateway`, NATS, and `orbit-agent` on Linux nodes. |
+| **Swamp** | Runs idempotent SSH workflows (`@swamp/cfgmgmt`) to bootstrap new Linux nodes before the agent connects to NATS. |
+| **Mintlify** | Builds and serves this documentation site from `docs/`. |
+
+## Quality checks
+
+Every change runs formatting, linting, and tests before it lands.
+
+- **Rust workspace:** Run from the repository root:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace
+```
+
+- **Swamp bootstrap:** Run from `swamp/`:
+
+```sh
+swamp workflow validate
+python3 -m unittest -v tests/test_node_bootstrap.py
+```
+
+- **Documentation:** Run from `docs/`:
+
+```sh
+npx mint validate
+npx mint broken-links
+```
+
+Next, read [Concepts](/concepts) for the core terms shared across the API and documentation.

@@ -1,0 +1,53 @@
+---
+title: "Mission"
+description: "Why Orbit exists, the goal of an autonomous coding factory, and the principles behind its design."
+---
+
+Orbit is a self-hosted platform for developing, running, and maintaining software on machines you own. It puts your servers, application environments, and automated agent work under one control plane.
+
+## Why Orbit exists
+
+Developing and running software usually splits a project across disconnected tools: local setups, hosting panels, background job runners, and separate agent workspaces. Orbit connects those pieces on your own hardware so your fleet, applications, and operational history live in one place.
+
+## The goal
+
+Orbit is built toward a fully autonomous coding factory running on hardware you control. Coding agents should be able to pick up work, create an isolated environment, write and verify code, and ship changes with minimal human intervention.
+
+High code quality is what makes that autonomy possible. Automated checks, strict boundaries, and clear contracts let agents move fast without leaving broken software or hidden drift behind. Humans set direction, review outcomes, and steer the system while Orbit manages the machines and environments.
+
+## How Orbit works
+
+One central Rust [Gateway](/architecture#gateway) stores fleet state, checks authorization, and coordinates changes across your servers. Every managed Linux machine runs a Rust [node agent](/architecture#node-agent) that reports live health and carries out whole actions sent over NATS.
+
+Humans, interfaces, and coding agents operate Orbit through the same HTTP API and MCP server. There is no CLI. Every capability is exposed as a structured endpoint or tool call that software and agents can call directly.
+
+## What Orbit manages
+
+Orbit covers three core areas on the machines you register.
+
+- **Machines and roles.** Enrolls Linux nodes, assigns roles, tracks live liveness, and removes nodes cleanly when they leave the fleet.
+- **Applications and environments.** Runs development instances in isolated containers, production instances, domains, databases, background processes, and scheduled jobs.
+- **Tracked operations.** Records every fleet change as a durable [Operation](/concepts#operations) with clear inputs, status, and results.
+
+## Where Orbit stops
+
+Orbit runs machines and environments instead of replacing the tools where you think, plan, and review.
+
+- **No built-in IDE or chat UI.** You plan and review in your own tools or companion panels. Orbit provides the API, MCP server, and runtime environments behind them.
+- **Only what you add.** Orbit manages only the machines and resources you register.
+- **Project-owned workflows.** Each project keeps its own setup, tests, and quality checks in its repository, so Orbit stays independent of your application stack.
+
+## Principles
+
+Every design choice in Orbit follows these principles.
+
+- **Agents operate, humans steer.** Every action is an API endpoint and MCP tool that an agent can run and a human can inspect.
+- **One way, one name.** Each job has one supported path, and each concept uses the same name in the API, database, code, and documentation.
+- **No exceptions or compatibility layers.** Orbit refuses unsupported combinations instead of patching around them, and removes replaced paths cleanly.
+- **Deterministic first.** Use code and automated checks wherever possible. Leave only judgment calls to language models.
+- **High code quality by default.** Every behavior change ships with tests, strict linting, and matching documentation. Fix root causes instead of adding workarounds.
+- **Lean.** Every feature has to earn its place, and unused parts get deleted.
+- **The documentation describes the present.** Docs are the source of truth for how Orbit works today. Completed [architecture decisions](/decisions) fold directly into the owning pages.
+- **Security fits the real threat model.** Orbit defends real trust boundaries and keeps secrets out of logs, errors, and command arguments.
+
+Next, read [Architecture](/architecture) to see how Orbit's components fit together.

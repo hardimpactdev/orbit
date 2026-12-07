@@ -18,9 +18,23 @@ Orbit is a self-hosted platform for managing servers and running software on mac
 - **No CLI**: Orbit has no command-line client. Panels, tools, and coding agents call the HTTP API or MCP directly.
 
 <CardGroup cols={2}>
-  <Card title="Concepts" icon="book-open" href="/concepts">
-    The Gateway, node agent, NATS, nodes, roles, and Operations.
+  <Card title="Mission" icon="compass" href="/mission">
+    Why Orbit exists, the autonomous coding factory goal, and its design principles.
   </Card>
+  <Card title="Architecture" icon="network" href="/architecture">
+    How the Rust Gateway, node agent, NATS, roles, and Swamp bootstrap work together.
+  </Card>
+  <Card title="Tech stack" icon="layers" href="/tech-stack">
+    Rust crates, NATS, SQLite, Incus, Caddy, Swamp, and quality checks.
+  </Card>
+  <Card title="Concepts" icon="book-open" href="/concepts">
+    Core terms: Gateway, node agent, NATS, nodes, roles, and Operations.
+  </Card>
+</CardGroup>
+
+## API reference
+
+<CardGroup cols={3}>
   <Card title="Using the API" icon="code" href="/api/overview">
     Bearer authentication, response envelopes, pagination, Operations, and error codes.
   </Card>

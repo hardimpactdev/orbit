@@ -1,0 +1,92 @@
+---
+title: "Architecture"
+description: "How Orbit's Rust Gateway, node agent, NATS message bus, roles, Operations, and Swamp bootstrap fit together."
+---
+
+One central Rust Gateway owns all fleet state in Orbit. When a caller requests a change through the HTTP API or MCP server, the Gateway records an Operation in SQLite and sends a typed action over NATS to the target node. A Rust agent on that node carries out the whole action and reports the result back.
+
+## Components
+
+Each part of Orbit has one clear responsibility and lives in its own directory in the repository.
+
+| Component | Path | Responsibility |
+| --- | --- | --- |
+| Gateway | `crates/gateway` | Control plane running on the `gateway` node. Serves the HTTP API (`/api/v1`) and MCP server, checks bearer authentication, stores fleet state in SQLite (WAL mode), and drives Operations over NATS. |
+| Node agent | `crates/agent` | Single Rust binary running as a systemd unit on every managed Linux node. Its `observer` reports heartbeats and node state; its `executor` carries out whole actions from the Gateway. |
+| Protocol | `crates/proto` | Shared Rust message types and NATS subject builders used by both the Gateway and the agent. |
+| Bootstrap | `swamp/` | Swamp workflows that prepare a new Linux node over SSH, harden SSH access, and install the agent unit. |
+
+Orbit has no CLI. Panels, scripts, and coding agents talk directly to the Gateway through the HTTP API or MCP server.
+
+## Main flow
+
+Every state change runs asynchronously as an [Operation](/concepts#operations). A caller starts the Operation on the Gateway, the Gateway sends an action over NATS, and the target agent carries it out locally and sends back the result.
+
+```mermaid
+sequenceDiagram
+    participant Caller as Caller (HTTP / MCP)
+    participant Gateway as Rust Gateway
+    participant DB as SQLite (WAL)
+    participant NATS as NATS
+    participant Agent as Node Agent
+
+    Caller->>Gateway: Request change (e.g. add role or create instance)
+    Gateway->>DB: Record Operation (running)
+    Gateway-->>Caller: 202 Accepted (Operation ID)
+    Gateway->>NATS: ActionRequest on orbit.agent.{node}.action
+    NATS->>Agent: Deliver ActionRequest
+    Agent->>Agent: Executor runs whole action on node
+    Agent->>NATS: ActionResult reply
+    NATS->>Gateway: Deliver ActionResult
+    Gateway->>DB: Update state and finish Operation
+    Caller->>Gateway: Poll GET /api/v1/operations/{id}
+    Gateway-->>Caller: 200 OK (succeeded or failed)
+```
+
+Two NATS message patterns connect the Gateway and every agent:
+
+- **Actions (request/reply).** The Gateway sends a JSON `ActionRequest` to `<prefix>.agent.<node>.action` (default prefix `orbit`) with a 30-second timeout. The agent's `executor` runs the whole action on a blocking worker thread and replies with an `ActionResult`.
+- **Heartbeats (publish/subscribe).** Every 5 seconds, each agent's `observer` publishes a `Heartbeat` to `<prefix>.agent.<node>.heartbeat`. The Gateway subscribes to `<prefix>.agent.*.heartbeat`, verifies that the payload node name matches the subject, and records `last_seen` using its own clock.
+
+## Gateway
+
+The Gateway (`orbit-gateway`) runs on the `gateway` node and is the single source of truth for fleet state.
+
+- **HTTP API and MCP.** Serves the versioned HTTP API under `/api/v1`, an unauthenticated `GET /health` endpoint, and an MCP server backed by the same handlers. Every `/api/v1` request requires a bearer token checked in constant time. See [Using the API](/api/overview).
+- **SQLite in WAL mode.** Stores nodes, role assignments, and Operations in SQLite with `journal_mode = WAL`, `synchronous = NORMAL`, and foreign keys enabled.
+- **Durable Operations.** Admits async requests with HTTP `202 Accepted` and a `poll_after_seconds` hint, then updates the Operation to `succeeded` or `failed` when the agent finishes. If the Gateway recovers after downtime, it resumes pending `node.add` waits and marks interrupted in-flight Operations as failed.
+
+## Node agent
+
+Every managed Linux node runs `orbit-agent` as a systemd service (`orbit-agent.service` by default). One binary contains two modules:
+
+- **Observer (`observer/`).** Tracks node liveness and publishes periodic heartbeats to NATS. A node counts as online when its last heartbeat arrived within the last 15 seconds. Heartbeats from unregistered node names are ignored until the node is added with [`node:add`](/api/node/add).
+- **Executor (`executor/`).** Subscribes to the node's action subject and carries out whole, self-contained actions on the machine, such as applying a role, creating an Instance, or disabling its own systemd unit during `node.remove`. The Gateway decides what should happen; the agent owns how to execute it on the node.
+
+## Node bootstrap with Swamp
+
+Before a machine can communicate over NATS, it needs the agent binary and system configuration. Orbit uses Swamp (`swamp/`) over SSH strictly for that initial node bootstrap:
+
+1. Validates all inputs and refuses `root` as the connecting SSH user.
+2. Creates the `orbit` system user and installs its SSH public key.
+3. Hardens SSH by disabling root and password login, verifying with `sshd -t` and `sshd -T` and rolling back automatically if key-based login would break.
+4. Installs the `orbit-agent` binary, writes `/etc/orbit/agent.env` with mode `0600`, and enables `orbit-agent.service`.
+5. Verifies the unit stays active and connects to NATS.
+
+Every bootstrap step is idempotent. Once the agent is active and reporting over NATS, Swamp is no longer in the loop; ongoing node management runs from the Gateway to the agent over NATS.
+
+## Nodes and roles
+
+A node is any Linux machine enrolled in an Orbit fleet. Roles are assigned during [`node:add`](/api/node/add) or changed later with [`node:role:add`](/api/node/role-add) and [`node:role:remove`](/api/node/role-remove).
+
+| Role | Responsibility |
+| --- | --- |
+| `gateway` | Runs the Gateway, NATS, and the Gateway SQLite database. |
+| `app-dev` | Hosts development instances in Incus containers. |
+| `app-prod` | Hosts production instances. |
+| `database` | Runs managed database services. |
+| `websocket` | Runs realtime websocket services. |
+
+Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`.
+
+Next, read [Tech stack](/tech-stack) for the crates and runtime tools Orbit uses, or [Concepts](/concepts) for the core vocabulary.
