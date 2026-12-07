@@ -12,7 +12,7 @@
 //! MySQL and Valkey servers, external registration and test databases are not part of this
 //! Gateway yet. Reads, writes and imports live in `sql` and `import`.
 
-mod import;
+pub(crate) mod import;
 mod sql;
 
 use axum::{

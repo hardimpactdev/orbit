@@ -107,6 +107,13 @@ const OPERATION: Column = Column {
     update: "UPDATE operation_secrets SET payload = ?2 WHERE rowid = ?1",
 };
 
+/// Encrypted idempotency verifiers for endpoints that accept secret fields.
+const IDEMPOTENCY_VERIFIER: Column = Column {
+    name: "operation_idempotency_keys.secret_verifier",
+    select: "SELECT rowid, secret_verifier FROM operation_idempotency_keys WHERE secret_verifier IS NOT NULL",
+    update: "UPDATE operation_idempotency_keys SET secret_verifier = ?2 WHERE rowid = ?1",
+};
+
 /// The JSON columns: Process and Project process specs, which hold environment values.
 const JSON: [Column; 2] = [
     Column {
@@ -126,6 +133,7 @@ const JSON: [Column; 2] = [
 pub async fn reencrypt() -> Result<usize> {
     laravel::db::transaction(async |_| {
         let mut written = ADMIN.reencrypt::<String>().await?;
+        written += IDEMPOTENCY_VERIFIER.reencrypt::<String>().await?;
         written += LATER_JSON.reencrypt::<Value>().await?;
         written += OPERATION.reencrypt::<Value>().await?;
         for column in TEXT.iter().chain(&LATER_TEXT).chain(&GITHUB_APP) {

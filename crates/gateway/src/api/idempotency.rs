@@ -1,0 +1,822 @@
+//! Shared `Idempotency-Key` replay middleware for every Operation-starting endpoint.
+//!
+//! Ported from Orbit's `apps/gateway-rust/src/public_http.rs` (`select_idempotency_key`,
+//! `decode_unique_json`, `operation_fingerprint`, `operation_replay`) and
+//! `apps/gateway/app/Domain/Operations/{OperationIdempotency,OperationRequestFingerprint}.php`:
+//!
+//! - Validates `Idempotency-Key` (exactly one header, 1 to 128 ASCII chars from `A-Za-z0-9._:-`)
+//!   before target lookup or admission.
+//! - Scopes keys per authenticated caller (SHA-256 of the bearer token, never stored in plain text)
+//!   and operation kind. WebSocket registry operations (`websocket.*`) also refuse reusing a key
+//!   across different WebSocket kinds with `409 websocket.idempotency_conflict`.
+//! - Fingerprints the canonicalized request (method, route pattern, sorted target params, sorted
+//!   query params, canonicalized JSON body with duplicate top-level key rejection). Endpoints that
+//!   accept secrets strip those paths from the plain fingerprint and store a full-body verifier
+//!   encrypted with `APP_KEY`.
+//! - Replays the stored Operation (`202 Accepted` with its current view) when the key and
+//!   fingerprint match, and refuses with `409 operation.idempotency_conflict` when they differ.
+//! - Serializes concurrent in-flight requests sharing the same `(caller, key)` so a racing retry
+//!   replays the first admission instead of failing with a target conflict.
+//! - Keyed Operations are never pruned, so stored keys never expire and survive Gateway restarts.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+use axum::body::Body;
+use axum::http::{HeaderMap, StatusCode, header};
+use chrono::Utc;
+use data_encoding::HEXLOWER;
+use futures::StreamExt as _;
+use laravel::http::{IntoResponse as _, Next, Request, middleware};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::OwnedMutexGuard;
+use uuid::Uuid;
+
+use super::{ApiError, ApiResult, accepted, constant_time_eq};
+use crate::api::databases::import::DUMP_MAX;
+use crate::db::{self, idempotency as idb};
+
+/// The HTTP request header carrying an idempotency key.
+pub const HEADER: &str = "idempotency-key";
+
+/// Maximum buffered body size for non-streaming endpoints (matches the framework's 2 MiB limit).
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+const INVALID_KEY_MESSAGE: &str =
+    "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.";
+const CONFLICT_MESSAGE: &str =
+    "This operation kind already has the Idempotency-Key with another target or input.";
+const WEBSOCKET_CONFLICT_MESSAGE: &str =
+    "This Idempotency-Key already belongs to another WebSocket registry change.";
+
+/// How an Operation-starting endpoint selects its idempotency scope (Operation kind).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// One fixed Operation kind for the endpoint.
+    Fixed(&'static str),
+    /// `POST /api/v1/database-connections/{}/query`: `write` truthy -> `database.write`, else `database.read`.
+    DatabaseQuery,
+    /// `POST /api/v1/nodes/{}/firewall-rules`: `action == "deny"` -> `firewall.deny`, else `firewall.allow`.
+    FirewallRule,
+}
+
+impl Scope {
+    fn resolve(self, parsed_body: Option<&Value>) -> &'static str {
+        match self {
+            Self::Fixed(kind) => kind,
+            Self::DatabaseQuery => {
+                let write = parsed_body
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get("write"))
+                    .is_some_and(|w| {
+                        w.as_bool() == Some(true)
+                            || w.as_i64() == Some(1)
+                            || w.as_str() == Some("1")
+                    });
+                if write {
+                    "database.write"
+                } else {
+                    "database.read"
+                }
+            }
+            Self::FirewallRule => {
+                let deny = parsed_body
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get("action"))
+                    .and_then(Value::as_str)
+                    == Some("deny");
+                if deny {
+                    "firewall.deny"
+                } else {
+                    "firewall.allow"
+                }
+            }
+        }
+    }
+}
+
+/// One Operation-starting HTTP endpoint covered by `Idempotency-Key` replay.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Endpoint {
+    pub method: &'static str,
+    /// Route URI with every path parameter normalized to `{}`.
+    pub path: &'static str,
+    pub scope: Scope,
+    /// Dot-separated JSON paths stripped from the plain fingerprint and compared via an encrypted verifier.
+    pub secret_inputs: &'static [&'static str],
+    /// Streaming upload body hashed on the fly instead of buffered in memory (`database:import`).
+    pub streaming: bool,
+}
+
+const fn endpoint(method: &'static str, path: &'static str, kind: &'static str) -> Endpoint {
+    Endpoint {
+        method,
+        path,
+        scope: Scope::Fixed(kind),
+        secret_inputs: &[],
+        streaming: false,
+    }
+}
+
+const fn secret_endpoint(
+    method: &'static str,
+    path: &'static str,
+    kind: &'static str,
+    secret_inputs: &'static [&'static str],
+) -> Endpoint {
+    Endpoint {
+        method,
+        path,
+        scope: Scope::Fixed(kind),
+        secret_inputs,
+        streaming: false,
+    }
+}
+
+/// Every Operation-starting endpoint under `/api/v1`. Verified against `docs/openapi.json` by test.
+pub(crate) const ENDPOINTS: &[Endpoint] = &[
+    // Nodes & roles & converge & Caddy & firewall
+    endpoint("POST", "/api/v1/nodes", "node.add"),
+    endpoint("DELETE", "/api/v1/nodes/{}", "node.remove"),
+    endpoint("POST", "/api/v1/nodes/{}/roles", "node.role_add"),
+    endpoint("DELETE", "/api/v1/nodes/{}/roles/{}", "node.role_remove"),
+    endpoint("POST", "/api/v1/nodes/{}/actions", "node.action"),
+    endpoint(
+        "POST",
+        "/api/v1/nodes/{}/roles/{}/relocate",
+        "node.role_relocate",
+    ),
+    endpoint("POST", "/api/v1/nodes/{}/converge", "node.converge"),
+    endpoint("POST", "/api/v1/nodes/converge", "node.converge"),
+    endpoint("POST", "/api/v1/nodes/{}/caddy/adopt", "caddy.adopt"),
+    endpoint("POST", "/api/v1/nodes/{}/caddy/restore", "caddy.restore"),
+    endpoint(
+        "PUT",
+        "/api/v1/nodes/{}/caddy/sites/{}",
+        "caddy.site_update",
+    ),
+    Endpoint {
+        method: "POST",
+        path: "/api/v1/nodes/{}/firewall-rules",
+        scope: Scope::FirewallRule,
+        secret_inputs: &[],
+        streaming: false,
+    },
+    endpoint(
+        "DELETE",
+        "/api/v1/nodes/{}/firewall-rules/{}",
+        "firewall.remove",
+    ),
+    // Instances
+    endpoint("POST", "/api/v1/instances", "instance.create"),
+    endpoint("DELETE", "/api/v1/instances/{}", "instance.destroy"),
+    endpoint("POST", "/api/v1/instances/{}/deploy", "instance.deploy"),
+    endpoint("POST", "/api/v1/instances/{}/clone", "instance.clone"),
+    endpoint("POST", "/api/v1/instances/{}/rollback", "instance.rollback"),
+    endpoint("POST", "/api/v1/instances/{}/sleep", "instance.sleep"),
+    endpoint("POST", "/api/v1/instances/{}/wake", "instance.wake"),
+    endpoint("POST", "/api/v1/instances/{}/transfer", "instance.transfer"),
+    endpoint("POST", "/api/v1/instances/{}/rename", "route.update"),
+    endpoint(
+        "PUT",
+        "/api/v1/instances/{}/database-connections/{}",
+        "instance.database_add",
+    ),
+    endpoint(
+        "DELETE",
+        "/api/v1/instances/{}/database-connections/{}",
+        "instance.database_remove",
+    ),
+    endpoint(
+        "PUT",
+        "/api/v1/instances/{}/websocket-apps/{}",
+        "instance.websocket_add",
+    ),
+    endpoint(
+        "DELETE",
+        "/api/v1/instances/{}/websocket-apps/{}",
+        "instance.websocket_remove",
+    ),
+    secret_endpoint(
+        "PUT",
+        "/api/v1/instances/{}/environment/{}",
+        "instance.sync_environment",
+        &["value"],
+    ),
+    endpoint(
+        "POST",
+        "/api/v1/instances/{}/environment/sync",
+        "instance.sync_environment",
+    ),
+    // Routes
+    endpoint("POST", "/api/v1/routes", "route.create"),
+    endpoint("POST", "/api/v1/routes/converge", "route.caddy_converge"),
+    endpoint("PATCH", "/api/v1/routes/{}", "route.update"),
+    endpoint("DELETE", "/api/v1/routes/{}", "route.destroy"),
+    endpoint("PUT", "/api/v1/routes/{}/target", "route.target_set"),
+    // Databases
+    endpoint("POST", "/api/v1/database-servers", "database_server.create"),
+    endpoint(
+        "DELETE",
+        "/api/v1/database-servers/{}",
+        "database_server.destroy",
+    ),
+    endpoint("POST", "/api/v1/database-connections", "database.create"),
+    secret_endpoint(
+        "PATCH",
+        "/api/v1/database-connections/{}",
+        "database.update",
+        &["password"],
+    ),
+    endpoint(
+        "DELETE",
+        "/api/v1/database-connections/{}",
+        "database.destroy",
+    ),
+    secret_endpoint(
+        "POST",
+        "/api/v1/database-connections/{}/users",
+        "database_user.create",
+        &["password"],
+    ),
+    endpoint(
+        "GET",
+        "/api/v1/database-connections/{}/tables",
+        "database.read",
+    ),
+    Endpoint {
+        method: "POST",
+        path: "/api/v1/database-connections/{}/query",
+        scope: Scope::DatabaseQuery,
+        secret_inputs: &["sql"],
+        streaming: false,
+    },
+    Endpoint {
+        method: "POST",
+        path: "/api/v1/database-connections/{}/import",
+        scope: Scope::Fixed("database.import"),
+        secret_inputs: &[],
+        streaming: true,
+    },
+    // WebSocket apps
+    endpoint("POST", "/api/v1/websocket-apps", "websocket.app_create"),
+    endpoint(
+        "DELETE",
+        "/api/v1/websocket-apps/{}",
+        "websocket.app_destroy",
+    ),
+    endpoint(
+        "POST",
+        "/api/v1/websocket-apps/{}/rotate",
+        "websocket.app_rotate",
+    ),
+    // Processes
+    secret_endpoint(
+        "POST",
+        "/api/v1/processes",
+        "process.create",
+        &["environment"],
+    ),
+    secret_endpoint(
+        "PATCH",
+        "/api/v1/processes/{}",
+        "process.update",
+        &["environment"],
+    ),
+    endpoint("DELETE", "/api/v1/processes/{}", "process.destroy"),
+    endpoint("POST", "/api/v1/processes/{}/start", "process.start"),
+    endpoint("POST", "/api/v1/processes/{}/stop", "process.stop"),
+    endpoint("POST", "/api/v1/processes/{}/restart", "process.restart"),
+    // Schedules
+    secret_endpoint("POST", "/api/v1/schedules", "schedule.create", &["command"]),
+    endpoint("DELETE", "/api/v1/schedules/{}", "schedule.destroy"),
+    endpoint("POST", "/api/v1/schedules/{}/activate", "schedule.enable"),
+    endpoint("POST", "/api/v1/schedules/{}/disable", "schedule.disable"),
+    endpoint("POST", "/api/v1/schedules/{}/run", "schedule.run"),
+    // Tools & APT repositories
+    endpoint("POST", "/api/v1/tools", "tool.install"),
+    endpoint("POST", "/api/v1/tools/{}/update", "tool.update"),
+    endpoint("DELETE", "/api/v1/tools/{}", "tool.remove"),
+    endpoint("POST", "/api/v1/nodes/{}/tools/converge", "tool.converge"),
+    endpoint(
+        "POST",
+        "/api/v1/apt-repositories",
+        "tool.apt_repository_add",
+    ),
+    endpoint(
+        "DELETE",
+        "/api/v1/apt-repositories/{}",
+        "tool.apt_repository_remove",
+    ),
+];
+
+/// `/api/v1/nodes/{node}` -> `/api/v1/nodes/{}`.
+pub(crate) fn normalize(uri: &str) -> String {
+    uri.split('/')
+        .map(|s| {
+            if s.starts_with('{') && s.ends_with('}') {
+                "{}"
+            } else {
+                s
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn find_endpoint(method: &str, uri: &str) -> Option<&'static Endpoint> {
+    let path = normalize(uri);
+    ENDPOINTS
+        .iter()
+        .find(|e| e.method == method && e.path == path)
+}
+
+/// Validates `Idempotency-Key` header values (ported from Orbit's `select_idempotency_key`).
+pub(crate) fn select_idempotency_key<'a>(
+    mut values: impl Iterator<Item = &'a str>,
+) -> ApiResult<Option<&'a str>> {
+    let Some(key) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_none()
+        && (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+    {
+        return Ok(Some(key));
+    }
+    Err(ApiError::validation(INVALID_KEY_MESSAGE)
+        .with_details(json!({"Idempotency-Key": [INVALID_KEY_MESSAGE]})))
+}
+
+fn header_key(headers: &HeaderMap) -> ApiResult<Option<&str>> {
+    select_idempotency_key(
+        headers
+            .get_all(HEADER)
+            .iter()
+            .map(|value| value.to_str().unwrap_or_default()),
+    )
+}
+
+/// SHA-256 hex digest of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    HEXLOWER.encode(&Sha256::digest(bytes))
+}
+
+/// Caller scope derived from the authenticated bearer token, hashed so no token is ever stored.
+pub(crate) fn caller_scope(headers: &HeaderMap) -> String {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    sha256_hex(token.as_bytes())
+}
+
+/// Decodes JSON while rejecting duplicate top-level keys (ported from Orbit's `decode_unique_json`).
+fn decode_unique_json(content: &[u8]) -> Option<Value> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+
+    struct Fields;
+
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Map<String, Value>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object with unique top-level fields")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut source: A) -> Result<Self::Value, A::Error> {
+            let mut fields = Map::new();
+            while let Some((key, value)) = source.next_entry()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate top-level key"));
+                }
+            }
+            Ok(fields)
+        }
+    }
+
+    let value: Value = serde_json::from_slice(content).ok()?;
+    if value.is_object() {
+        let mut decoder = serde_json::Deserializer::from_slice(content);
+        decoder.deserialize_map(Fields).map(Value::Object).ok()
+    } else {
+        Some(value)
+    }
+}
+
+/// Recursively sorts JSON object keys for canonical serialization.
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), canonical(&map[k])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Removes a dot-separated field path from a JSON object (ported from `OperationRequestFingerprint`).
+fn strip_secret_path(value: &mut Value, path: &str) {
+    let mut keys = path.split('.').peekable();
+    let mut current = value;
+    while let Some(key) = keys.next() {
+        let Value::Object(map) = current else {
+            return;
+        };
+        if keys.peek().is_none() {
+            map.remove(key);
+            return;
+        }
+        let Some(next) = map.get_mut(key) else {
+            return;
+        };
+        current = next;
+    }
+}
+
+fn sorted_query(query: Option<&str>) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (k.to_owned(), v.to_owned())
+        })
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+#[derive(Serialize)]
+struct FingerprintPayload<'a> {
+    method: &'a str,
+    route: &'a str,
+    target: &'a BTreeMap<String, String>,
+    query: &'a [(String, String)],
+    input: &'a str,
+}
+
+fn compute_digest(
+    method: &str,
+    route: &str,
+    target: &BTreeMap<String, String>,
+    query: &[(String, String)],
+    input: &str,
+) -> String {
+    let payload = FingerprintPayload {
+        method,
+        route,
+        target,
+        query,
+        input,
+    };
+    let encoded = serde_json::to_vec(&payload).expect("fingerprint payload serializes");
+    sha256_hex(&encoded)
+}
+
+/// Computes `(public_fingerprint, optional_secret_verifier)` for a buffered request body.
+fn request_fingerprints(
+    endpoint: &Endpoint,
+    target: &BTreeMap<String, String>,
+    query: &[(String, String)],
+    bytes: &[u8],
+    parsed: Option<&Value>,
+) -> (String, Option<String>) {
+    let has_secrets = !endpoint.secret_inputs.is_empty();
+    let empty = bytes.iter().all(u8::is_ascii_whitespace);
+
+    let public_input = if empty {
+        String::new()
+    } else if let Some(value) = parsed {
+        if has_secrets {
+            let mut redacted = value.clone();
+            for path in endpoint.secret_inputs {
+                strip_secret_path(&mut redacted, path);
+            }
+            serde_json::to_string(&canonical(&redacted)).expect("JSON value serializes")
+        } else {
+            serde_json::to_string(&canonical(value)).expect("JSON value serializes")
+        }
+    } else if has_secrets {
+        // Never hash unparsed bytes that may carry secrets into the plain fingerprint column.
+        "invalid-json".to_owned()
+    } else {
+        format!("invalid-json:{}", sha256_hex(bytes))
+    };
+
+    let public = compute_digest(endpoint.method, endpoint.path, target, query, &public_input);
+
+    let verifier = if has_secrets {
+        let full_input = if empty {
+            String::new()
+        } else if let Some(value) = parsed {
+            serde_json::to_string(&canonical(value)).expect("JSON value serializes")
+        } else {
+            format!("invalid-json:{}", sha256_hex(bytes))
+        };
+        Some(compute_digest(
+            endpoint.method,
+            endpoint.path,
+            target,
+            query,
+            &full_input,
+        ))
+    } else {
+        None
+    };
+
+    (public, verifier)
+}
+
+fn stream_fingerprint(
+    endpoint: &Endpoint,
+    target: &BTreeMap<String, String>,
+    query: &[(String, String)],
+    body_sha256: &str,
+) -> String {
+    let input = format!("stream:{body_sha256}");
+    compute_digest(endpoint.method, endpoint.path, target, query, &input)
+}
+
+/// Serializes concurrent in-flight admissions sharing the same `(caller, key)`.
+struct InFlight {
+    locks: Mutex<HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>>,
+}
+
+static IN_FLIGHT: LazyLock<InFlight> = LazyLock::new(|| InFlight {
+    locks: Mutex::new(HashMap::new()),
+});
+
+struct KeyGuard {
+    entry: (String, String),
+    _guard: Option<OwnedMutexGuard<()>>,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl Drop for KeyGuard {
+    fn drop(&mut self) {
+        // Drop the guard and our strong Arc before pruning the weak table entry.
+        drop(self._guard.take());
+        drop(self.mutex.take());
+        let mut locks = IN_FLIGHT.locks.lock().expect("in-flight idempotency locks");
+        if locks
+            .get(&self.entry)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(&self.entry);
+        }
+    }
+}
+
+async fn acquire_key(caller: &str, key: &str) -> KeyGuard {
+    let entry = (caller.to_owned(), key.to_owned());
+    let mutex = {
+        let mut locks = IN_FLIGHT.locks.lock().expect("in-flight idempotency locks");
+        if let Some(existing) = locks.get(&entry).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(entry.clone(), Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    let guard = Arc::clone(&mutex).lock_owned().await;
+    KeyGuard {
+        entry,
+        _guard: Some(guard),
+        mutex: Some(mutex),
+    }
+}
+
+fn conflict_error() -> ApiError {
+    ApiError::conflict("operation.idempotency_conflict", CONFLICT_MESSAGE)
+}
+
+fn websocket_conflict_error() -> ApiError {
+    ApiError::conflict("websocket.idempotency_conflict", WEBSOCKET_CONFLICT_MESSAGE)
+}
+
+fn matches_record(record: &idb::Record, fingerprint: &str, secret_verifier: Option<&str>) -> bool {
+    if record.fingerprint != fingerprint {
+        return false;
+    }
+    match (&record.secret_verifier, secret_verifier) {
+        (Some(saved), Some(given)) => constant_time_eq(saved.as_str().as_bytes(), given.as_bytes()),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+async fn replay_operation(id: Uuid) -> ApiResult<axum::response::Response> {
+    let op = db::get_operation(id).await?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "stored idempotency operation is missing",
+        )
+    })?;
+    Ok(accepted(op))
+}
+
+async fn hash_stream_body(body: Body) -> ApiResult<String> {
+    let mut stream = body.into_data_stream();
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "database.import_upload_failed",
+                "the dump upload ended before the body was complete",
+            )
+        })?;
+        total = total.saturating_add(chunk.len() as u64);
+        if total > DUMP_MAX {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "database.import_too_large",
+                format!("a dump holds 1 to {DUMP_MAX} bytes"),
+            ));
+        }
+        hasher.update(&chunk);
+    }
+    Ok(HEXLOWER.encode(&hasher.finalize()))
+}
+
+#[middleware]
+pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
+    let Some(route) = request
+        .current_route()
+        .map(|r| (r.uri().to_owned(), r.params().to_vec()))
+    else {
+        return next.run(request).await;
+    };
+    let mut http = request.into_http();
+    let Some(endpoint) = find_endpoint(http.method().as_str(), &route.0) else {
+        return next.run(Request::from_http(http)).await;
+    };
+
+    let key = match header_key(http.headers()) {
+        Ok(Some(key)) => key.to_owned(),
+        Ok(None) => return next.run(Request::from_http(http)).await,
+        Err(err) => return err.into_response(),
+    };
+
+    let caller = caller_scope(http.headers());
+    let target: BTreeMap<String, String> = route.1.into_iter().collect();
+    let query = sorted_query(http.uri().query());
+
+    if endpoint.streaming {
+        return handle_streaming(endpoint, http, next, caller, key, target, query).await;
+    }
+
+    let body = std::mem::take(http.body_mut());
+    let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body exceeds limit",
+            )
+            .into_response();
+        }
+    };
+    *http.body_mut() = Body::from(bytes.clone());
+
+    let parsed = if bytes.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        decode_unique_json(&bytes)
+    };
+    let scope = endpoint.scope.resolve(parsed.as_ref());
+    let (fingerprint, secret_verifier) =
+        request_fingerprints(endpoint, &target, &query, &bytes, parsed.as_ref());
+
+    let _guard = acquire_key(&caller, &key).await;
+
+    match idb::find(&caller, scope, &key).await {
+        Ok(Some(existing)) => {
+            if matches_record(&existing, &fingerprint, secret_verifier.as_deref()) {
+                return match replay_operation(existing.operation_id).await {
+                    Ok(res) => laravel::http::Response::from_http(res),
+                    Err(err) => err.into_response(),
+                };
+            }
+            return conflict_error().into_response();
+        }
+        Ok(None) => {
+            if scope.starts_with("websocket.") {
+                match idb::has_other_websocket_key(&caller, &key, scope).await {
+                    Ok(true) => return websocket_conflict_error().into_response(),
+                    Ok(false) => {}
+                    Err(err) => return ApiError::from(err).into_response(),
+                }
+            }
+        }
+        Err(err) => return ApiError::from(err).into_response(),
+    }
+
+    let mut response = next.run(Request::from_http(http)).await.into_http();
+    if response.status() == StatusCode::ACCEPTED {
+        let (parts, stream) = response.into_parts();
+        let resp_bytes = axum::body::to_bytes(stream, usize::MAX)
+            .await
+            .unwrap_or_default();
+        if let Ok(body_json) = serde_json::from_slice::<Value>(&resp_bytes)
+            && let Some(op_id) = body_json["data"]["id"]
+                .as_str()
+                .and_then(|s| s.parse::<Uuid>().ok())
+        {
+            let record = idb::NewRecord {
+                caller: &caller,
+                scope,
+                key: &key,
+                fingerprint: &fingerprint,
+                secret_verifier: secret_verifier.as_deref(),
+                operation_id: op_id,
+            };
+            if let Err(err) = idb::insert(&record, Utc::now()).await {
+                tracing::error!(%err, scope, "store idempotency key");
+            }
+        }
+        response = axum::http::Response::from_parts(parts, Body::from(resp_bytes));
+    }
+
+    laravel::http::Response::from_http(response)
+}
+
+async fn handle_streaming(
+    endpoint: &'static Endpoint,
+    mut http: axum::http::Request<Body>,
+    next: Next,
+    caller: String,
+    key: String,
+    target: BTreeMap<String, String>,
+    query: Vec<(String, String)>,
+) -> laravel::http::Response {
+    let scope = endpoint.scope.resolve(None);
+    let _guard = acquire_key(&caller, &key).await;
+
+    match idb::find(&caller, scope, &key).await {
+        Ok(Some(existing)) => {
+            let body = std::mem::take(http.body_mut());
+            let body_sha256 = match hash_stream_body(body).await {
+                Ok(hash) => hash,
+                Err(err) => return err.into_response(),
+            };
+            let fp = stream_fingerprint(endpoint, &target, &query, &body_sha256);
+            if matches_record(&existing, &fp, None) {
+                return match replay_operation(existing.operation_id).await {
+                    Ok(res) => laravel::http::Response::from_http(res),
+                    Err(err) => err.into_response(),
+                };
+            }
+            return conflict_error().into_response();
+        }
+        Ok(None) => {}
+        Err(err) => return ApiError::from(err).into_response(),
+    }
+
+    let mut response = next.run(Request::from_http(http)).await.into_http();
+    if response.status() == StatusCode::ACCEPTED {
+        let (parts, stream) = response.into_parts();
+        let resp_bytes = axum::body::to_bytes(stream, usize::MAX)
+            .await
+            .unwrap_or_default();
+        if let Ok(body_json) = serde_json::from_slice::<Value>(&resp_bytes)
+            && let Some(op_id) = body_json["data"]["id"]
+                .as_str()
+                .and_then(|s| s.parse::<Uuid>().ok())
+            && let Some(dump_sha256) = body_json["data"]["input"]["dump"]["sha256"].as_str()
+        {
+            let fp = stream_fingerprint(endpoint, &target, &query, dump_sha256);
+            let record = idb::NewRecord {
+                caller: &caller,
+                scope,
+                key: &key,
+                fingerprint: &fp,
+                secret_verifier: None,
+                operation_id: op_id,
+            };
+            if let Err(err) = idb::insert(&record, Utc::now()).await {
+                tracing::error!(%err, scope, "store streaming idempotency key");
+            }
+        }
+        response = axum::http::Response::from_parts(parts, Body::from(resp_bytes));
+    }
+
+    laravel::http::Response::from_http(response)
+}

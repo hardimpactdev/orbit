@@ -1,0 +1,926 @@
+//! Integration and unit tests for `Idempotency-Key` replay across Operation-starting endpoints,
+//! conflicts, secret-bearing inputs, per-caller scoping, OpenAPI parity, and Gateway restarts.
+
+use std::sync::Arc;
+
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use chrono::Utc;
+use laravel::Application;
+use laravel::crypt::{Cipher, Encrypter};
+use laravel::testing::MakesHttpRequests;
+use serde_json::{Value, json};
+
+use super::idempotency::{ENDPOINTS, HEADER, caller_scope, normalize, select_idempotency_key};
+use super::tests::{TestState, call, finished, state};
+use crate::bus::fake::Agent;
+use crate::db::{self, databases as ddb, idempotency as idb, websockets as wdb};
+
+async fn keyed(
+    s: &TestState,
+    method: Method,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = s
+        .app
+        .request(method, uri)
+        .token("t")
+        .header("Idempotency-Key", key);
+    if let Some(body) = body {
+        req = req.json(body);
+    }
+    let res = req.await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+async fn keyed_raw(
+    s: &TestState,
+    method: Method,
+    uri: &str,
+    key: &str,
+    raw_body: &str,
+) -> (StatusCode, Value) {
+    let res = s
+        .app
+        .request(method, uri)
+        .token("t")
+        .header("Idempotency-Key", key)
+        .header("content-type", "application/json")
+        .body(raw_body.to_owned())
+        .await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+async fn operation_count() -> i64 {
+    db::sql("SELECT COUNT(*) FROM operations")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn setup_database_server() -> i64 {
+    db::insert_node("db", "10.0.0.5", &["database".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("db", "database", "active", Utc::now())
+        .await
+        .unwrap();
+    db::test_heartbeat("db", Utc::now()).await.unwrap();
+    let server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    ddb::set_server_active(server, "10.0.0.5", None, Utc::now())
+        .await
+        .unwrap();
+    server
+}
+
+async fn setup_websocket_runtime() {
+    db::insert_node("ws", "10.0.0.7", &["websocket".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("ws", "websocket", "active", Utc::now())
+        .await
+        .unwrap();
+    db::test_heartbeat("ws", Utc::now()).await.unwrap();
+}
+
+async fn setup_app_node(s: &TestState) {
+    db::insert_node("dev", "10.0.0.9", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("dev", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    db::test_heartbeat("dev", Utc::now()).await.unwrap();
+    let (status, res) = call(
+        s,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "shop",
+            "type": "laravel-app",
+            "repository_url": "https://github.com/acme/shop.git",
+            "root": "public",
+            "default_branch": "main",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn database_create_replays_same_operation_and_refuses_changed_body(app: Application) {
+    let s = state(&app).await;
+    setup_database_server().await;
+
+    let body = json!({"slug": "shop", "server": "pg"});
+    let (status, first) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections",
+        "db-create-1",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let op_id = first["data"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(first["data"]["kind"], "database.create");
+
+    // Same key and semantically identical JSON (different key order and whitespace) replays the first Operation
+    // instead of failing with database.slug_conflict.
+    let (status, replay) = keyed_raw(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections",
+        "db-create-1",
+        r#"{ "server" : "pg" , "slug" : "shop" }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], op_id);
+    assert_eq!(operation_count().await, 1);
+
+    // Same key with a changed body is refused with 409 operation.idempotency_conflict.
+    let (status, conflict) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections",
+        "db-create-1",
+        Some(json!({"slug": "other", "server": "pg"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+    assert_eq!(operation_count().await, 1);
+    assert!(ddb::get_database("other").await.unwrap().is_none());
+
+    // Without a key, repeating the same slug still gets slug_conflict.
+    let (status, dup) = call(&s, Method::POST, "/api/v1/database-connections", Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dup}");
+    assert_eq!(dup["error"]["code"], "database.slug_conflict");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn websocket_app_create_replays_and_refuses_conflicts_and_cross_kind_reuse(app: Application) {
+    let s = state(&app).await;
+    setup_websocket_runtime().await;
+
+    let (status, first) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        "ws-create-key",
+        Some(json!({"name": "ws-replay"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let op_id = first["data"]["id"].as_str().unwrap().to_owned();
+    let rev = first["data"]["input"]["revision"].as_i64().unwrap();
+
+    // Replay returns the first Operation and does not advance the registry revision.
+    let (status, replay) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        "ws-create-key",
+        Some(json!({"name": "ws-replay"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], op_id);
+    assert_eq!(wdb::version().await.unwrap().revision, rev);
+    assert_eq!(operation_count().await, 1);
+
+    // Same key with another body returns 409 operation.idempotency_conflict.
+    let (status, conflict) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        "ws-create-key",
+        Some(json!({"name": "ws-other"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+    assert!(wdb::get("ws-other").await.unwrap().is_none());
+
+    // Reusing the create key on destroy or rotate returns 409 websocket.idempotency_conflict and keeps the app.
+    for (method, uri) in [
+        (Method::DELETE, "/api/v1/websocket-apps/ws-replay"),
+        (Method::POST, "/api/v1/websocket-apps/ws-replay/rotate"),
+    ] {
+        let (status, cross) = keyed(&s, method, uri, "ws-create-key", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {cross}");
+        assert_eq!(cross["error"]["code"], "websocket.idempotency_conflict");
+    }
+    assert!(wdb::get("ws-replay").await.unwrap().is_some());
+
+    // Destroy with its own key replays even after the app row is gone, and refuses a different target app.
+    let (status, destroyed) = keyed(
+        &s,
+        Method::DELETE,
+        "/api/v1/websocket-apps/ws-replay",
+        "ws-destroy-key",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{destroyed}");
+    let destroy_op = destroyed["data"]["id"].as_str().unwrap().to_owned();
+    assert!(wdb::get("ws-replay").await.unwrap().is_none());
+
+    let (status, replay_destroy) = keyed(
+        &s,
+        Method::DELETE,
+        "/api/v1/websocket-apps/ws-replay",
+        "ws-destroy-key",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay_destroy}");
+    assert_eq!(replay_destroy["data"]["id"], destroy_op);
+
+    let (status, wrong_app) = keyed(
+        &s,
+        Method::DELETE,
+        "/api/v1/websocket-apps/ws-another",
+        "ws-destroy-key",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{wrong_app}");
+    assert_eq!(wrong_app["error"]["code"], "operation.idempotency_conflict");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn instance_create_replays_same_operation_and_refuses_changed_body(app: Application) {
+    let s = state(&app).await;
+    setup_app_node(&s).await;
+
+    let body = json!({"project": "shop", "node": "dev", "name": "main", "domain": "shop.orbit"});
+    let (status, first) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/instances",
+        "inst-create-1",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let op_id = first["data"]["id"].as_str().unwrap().to_owned();
+
+    // Retry with same key and body returns the original Operation.
+    let (status, replay) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/instances",
+        "inst-create-1",
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], op_id);
+    assert_eq!(operation_count().await, 1);
+
+    // Retry with same key and changed body is refused.
+    let (status, conflict) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/instances",
+        "inst-create-1",
+        Some(json!({"project": "shop", "node": "dev", "name": "main", "domain": "other.orbit"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+    assert_eq!(operation_count().await, 1);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn route_create_replays_same_operation_and_refuses_changed_body(app: Application) {
+    let s = state(&app).await;
+    db::insert_node("web", "10.0.0.10", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("web", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    db::test_heartbeat("web", Utc::now()).await.unwrap();
+
+    let body = json!({
+        "domain": "api.orbit",
+        "node": "web",
+        "upstream": "http://127.0.0.1:8080",
+    });
+    let (status, first) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/routes",
+        "route-create-1",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let op_id = first["data"]["id"].as_str().unwrap().to_owned();
+
+    // Retry with same key returns the original Operation instead of route.domain_conflict.
+    let (status, replay) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/routes",
+        "route-create-1",
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], op_id);
+    assert_eq!(operation_count().await, 1);
+
+    // Retry with same key and changed body is refused.
+    let (status, conflict) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/routes",
+        "route-create-1",
+        Some(json!({
+            "domain": "other.orbit",
+            "node": "web",
+            "upstream": "http://127.0.0.1:8080",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+    assert_eq!(operation_count().await, 1);
+}
+
+#[test]
+fn replay_and_conflict_survive_a_gateway_restart() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-idem-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let app_key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, params| {
+        Ok(match kind {
+            orbit_proto::action::WEBSOCKET_REGISTRY_APPLY => json!({
+                "epoch": "e1",
+                "revision": params["snapshot"]["revision"],
+                "listener": {"bridge_address": "10.253.0.1", "certificate": "CERT"},
+            }),
+            _ => json!({}),
+        })
+    });
+
+    let first = crate::app::testing_on(&path, &app_key, Arc::clone(&agent));
+    let (db_op, ws_op, route_op) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&first).await;
+        let now = Utc::now();
+        for (node, host, role) in [
+            ("db", "10.0.0.5", "database"),
+            ("ws", "10.0.0.7", "websocket"),
+            ("web", "10.0.0.10", "app-dev"),
+        ] {
+            db::insert_node(node, host, &[role.into()], now)
+                .await
+                .unwrap();
+            db::set_role(node, role, "active", now).await.unwrap();
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+            db::record_heartbeat(node, "0.1.0", now).await.unwrap();
+        }
+        let server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, now)
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_active(server, "10.0.0.5", None, now)
+            .await
+            .unwrap();
+
+        let (st, r1) = keyed(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            "restart-db",
+            Some(json!({"slug": "shop", "server": "pg"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{r1}");
+        let db_id = r1["data"]["id"].as_str().unwrap().to_owned();
+        let done = finished(&s, &db_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let (st, r2) = keyed(
+            &s,
+            Method::POST,
+            "/api/v1/websocket-apps",
+            "restart-ws",
+            Some(json!({"name": "chat"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{r2}");
+        let ws_id = r2["data"]["id"].as_str().unwrap().to_owned();
+        let done = finished(&s, &ws_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let (st, r3) = keyed(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            "restart-route",
+            Some(
+                json!({"domain": "app.orbit", "node": "web", "upstream": "http://127.0.0.1:8080"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{r3}");
+        let route_id = r3["data"]["id"].as_str().unwrap().to_owned();
+        let done = finished(&s, &route_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        (db_id, ws_id, route_id)
+    }));
+    let runs_before = agent.runs().len();
+
+    // Second Gateway instance on the exact same SQLite file: simulates a full process restart.
+    let second = crate::app::testing_on(&path, &app_key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let s = state(&second).await;
+
+        let (st, r1) = keyed(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            "restart-db",
+            Some(json!({"slug": "shop", "server": "pg"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{r1}");
+        assert_eq!(r1["data"]["id"], db_op);
+        assert_eq!(r1["data"]["status"], "succeeded");
+
+        let (st, r2) = keyed(
+            &s,
+            Method::POST,
+            "/api/v1/websocket-apps",
+            "restart-ws",
+            Some(json!({"name": "chat"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{r2}");
+        assert_eq!(r2["data"]["id"], ws_op);
+        assert_eq!(r2["data"]["status"], "succeeded");
+
+        let (st, r3) = keyed(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            "restart-route",
+            Some(
+                json!({"domain": "app.orbit", "node": "web", "upstream": "http://127.0.0.1:8080"}),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{r3}");
+        assert_eq!(r3["data"]["id"], route_op);
+        assert_eq!(r3["data"]["status"], "succeeded");
+
+        // Changed body after restart is still refused with 409 operation.idempotency_conflict.
+        let (st, conflict) = keyed(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            "restart-db",
+            Some(json!({"slug": "other", "server": "pg"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+
+        assert_eq!(operation_count().await, 3);
+    }));
+    assert_eq!(
+        agent.runs().len(),
+        runs_before,
+        "replays must not dispatch new agent orders"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn invalid_or_duplicate_header_is_refused_before_target_lookup(app: Application) {
+    let s = state(&app).await;
+    let long_key = "a".repeat(129);
+    for bad in ["", "bad key", "bad/key", long_key.as_str()] {
+        let (status, body) = keyed(
+            &s,
+            Method::DELETE,
+            "/api/v1/database-servers/missing",
+            bad,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "key={bad:?}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_failed");
+        assert!(body["error"]["details"]["Idempotency-Key"][0].is_string());
+    }
+
+    // Duplicate Idempotency-Key headers are refused.
+    assert!(select_idempotency_key(["k1", "k2"].into_iter()).is_err());
+    assert_eq!(
+        select_idempotency_key(["valid.key_1:a-b"].into_iter()).unwrap(),
+        Some("valid.key_1:a-b")
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn failed_request_does_not_reserve_the_idempotency_key(app: Application) {
+    let s = state(&app).await;
+    setup_websocket_runtime().await;
+
+    // Validation error (422) does not store the key.
+    let (status, bad) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        "reusable-after-fail",
+        Some(json!({"name": "Bad_Name"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+
+    // Retrying with a valid body under the same key succeeds.
+    let (status, ok) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        "reusable-after-fail",
+        Some(json!({"name": "good-name"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ok}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn secret_inputs_stay_encrypted_at_rest_and_still_detect_changes(app: Application) {
+    let s = state(&app).await;
+    db::insert_node("dev", "10.0.0.9", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("dev", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    db::test_heartbeat("dev", Utc::now()).await.unwrap();
+    let inst = crate::api::instances::tests::instance_on(
+        "dev",
+        "shop",
+        "laravel-app",
+        crate::db::instances::status::ACTIVE,
+    )
+    .await;
+
+    let uri = format!("/api/v1/instances/{inst}/environment/API_SECRET");
+    let (status, first) = keyed(
+        &s,
+        Method::PUT,
+        &uri,
+        "env-secret-key",
+        Some(json!({"value": "super-secret-value-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let op_id = first["data"]["id"].as_str().unwrap().to_owned();
+
+    // The raw SQLite row never contains the secret or an unencrypted verifier.
+    let raw = db::sql(
+        "SELECT fingerprint, secret_verifier FROM operation_idempotency_keys WHERE key = 'env-secret-key'",
+    )
+    .unwrap()
+    .select_one()
+    .await
+    .unwrap()
+    .unwrap();
+    let fp: String = raw.try_get(0).unwrap();
+    let raw_verifier: String = raw.try_get(1).unwrap();
+    assert!(!fp.contains("super-secret-value-1"));
+    assert!(!raw_verifier.contains("super-secret-value-1"));
+    assert_ne!(
+        raw_verifier.len(),
+        64,
+        "verifier must be encrypted, not raw sha256 hex"
+    );
+
+    // Replaying with the same secret value returns the same Operation.
+    let (status, replay) = keyed(
+        &s,
+        Method::PUT,
+        &uri,
+        "env-secret-key",
+        Some(json!({"value": "super-secret-value-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], op_id);
+
+    // Replaying with a different secret value returns 409 operation.idempotency_conflict.
+    let (status, conflict) = keyed(
+        &s,
+        Method::PUT,
+        &uri,
+        "env-secret-key",
+        Some(json!({"value": "super-secret-value-2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn duplicate_top_level_json_keys_conflict_with_valid_replay(app: Application) {
+    let s = state(&app).await;
+    setup_websocket_runtime().await;
+
+    let (status, first) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        "dup-key",
+        Some(json!({"name": "chat"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+
+    // Duplicate top-level key (plain and unicode-escaped) must not match the canonical JSON fingerprint.
+    for dup in [
+        r#"{"name":"chat","name":"chat"}"#,
+        r#"{"name":"chat","\u006eame":"chat"}"#,
+    ] {
+        let (status, res) =
+            keyed_raw(&s, Method::POST, "/api/v1/websocket-apps", "dup-key", dup).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{dup}: {res}");
+        assert_eq!(res["error"]["code"], "operation.idempotency_conflict");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn query_string_and_dynamic_scopes_are_part_of_key_identity(app: Application) {
+    let s = state(&app).await;
+    setup_database_server().await;
+    let id = ddb::insert_database(
+        &ddb::NewDatabase {
+            slug: "shop",
+            driver: "pgsql",
+            server_id: 1,
+            database: "shop",
+            locale: None,
+            username: "shop",
+            password: "pw",
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ddb::set_database_status(id, "active", Utc::now())
+        .await
+        .unwrap();
+
+    // GET /tables vs GET /tables?include=columns with the same key conflicts.
+    let (st, first) = keyed(
+        &s,
+        Method::GET,
+        "/api/v1/database-connections/shop/tables",
+        "tables-k",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{first}");
+    let (st, replay) = keyed(
+        &s,
+        Method::GET,
+        "/api/v1/database-connections/shop/tables",
+        "tables-k",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], first["data"]["id"]);
+
+    let (st, conflict) = keyed(
+        &s,
+        Method::GET,
+        "/api/v1/database-connections/shop/tables?include=columns",
+        "tables-k",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+
+    // database:query switches scope between database.read and database.write based on `write`.
+    let (st, read_op) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/shop/query",
+        "q-key",
+        Some(json!({"sql": "SELECT 1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{read_op}");
+    assert_eq!(read_op["data"]["kind"], "database.read");
+
+    // Different SQL under the same read key conflicts (secret verifier).
+    let (st, sql_conflict) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/shop/query",
+        "q-key",
+        Some(json!({"sql": "SELECT 2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{sql_conflict}");
+    assert_eq!(
+        sql_conflict["error"]["code"],
+        "operation.idempotency_conflict"
+    );
+
+    // Same key with write: true is a distinct kind (database.write) and admits its own Operation.
+    let (st, write_op) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/shop/query",
+        "q-key",
+        Some(json!({"sql": "DELETE FROM items", "write": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{write_op}");
+    assert_eq!(write_op["data"]["kind"], "database.write");
+    assert_ne!(write_op["data"]["id"], read_op["data"]["id"]);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn keys_are_scoped_per_caller_and_never_store_raw_tokens() {
+    let mut h1 = HeaderMap::new();
+    h1.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer token-alpha"),
+    );
+    let mut h2 = HeaderMap::new();
+    h2.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer token-beta"),
+    );
+    let caller_a = caller_scope(&h1);
+    let caller_b = caller_scope(&h2);
+    assert_ne!(caller_a, caller_b);
+    assert!(!caller_a.contains("token-alpha"));
+    assert_eq!(caller_a.len(), 64);
+
+    let op_a = crate::operations::record("n1", "route.create", json!({}))
+        .await
+        .unwrap();
+    let op_b = crate::operations::record("n1", "route.create", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        idb::insert(
+            &idb::NewRecord {
+                caller: &caller_a,
+                scope: "route.create",
+                key: "shared-key",
+                fingerprint: "fp-a",
+                secret_verifier: None,
+                operation_id: op_a.id,
+            },
+            Utc::now()
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        idb::insert(
+            &idb::NewRecord {
+                caller: &caller_b,
+                scope: "route.create",
+                key: "shared-key",
+                fingerprint: "fp-b",
+                secret_verifier: None,
+                operation_id: op_b.id,
+            },
+            Utc::now()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        idb::find(&caller_a, "route.create", "shared-key")
+            .await
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        op_a.id
+    );
+    assert_eq!(
+        idb::find(&caller_b, "route.create", "shared-key")
+            .await
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        op_b.id
+    );
+}
+
+#[test]
+fn openapi_and_middleware_cover_every_operation_starting_endpoint() {
+    let spec: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/openapi.json"
+        ))
+        .expect("read docs/openapi.json"),
+    )
+    .expect("valid openapi JSON");
+
+    // The reusable Idempotency-Key header parameter exists.
+    let param = &spec["components"]["parameters"]["IdempotencyKey"];
+    assert_eq!(param["name"].as_str(), Some("Idempotency-Key"));
+    assert_eq!(param["in"].as_str(), Some("header"));
+
+    // Non-operation-starting 202 routes (MCP notifications, GitHub webhook, and held-session GET which
+    // explicitly ignores Idempotency-Key in Orbit).
+    let excluded = [
+        ("POST", "/mcp"),
+        ("POST", "/api/v1/github/webhook"),
+        ("GET", "/api/v1/conn/environments/{}/session"),
+    ];
+
+    let mut openapi_endpoints = Vec::new();
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        let norm = normalize(path);
+        for (method, op) in item.as_object().unwrap() {
+            let method_upper = method.to_uppercase();
+            if !matches!(
+                method_upper.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+            ) {
+                continue;
+            }
+            if op["responses"].get("202").is_none() {
+                continue;
+            }
+            if excluded
+                .iter()
+                .any(|(m, p)| *m == method_upper && *p == norm)
+            {
+                continue;
+            }
+            let has_header = op["parameters"].as_array().is_some_and(|params| {
+                params.iter().any(|p| {
+                    p["$ref"].as_str() == Some("#/components/parameters/IdempotencyKey")
+                        || p["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(HEADER))
+                })
+            });
+            assert!(
+                has_header,
+                "docs/openapi.json is missing Idempotency-Key on {method_upper} {path}"
+            );
+            openapi_endpoints.push((method_upper, norm.clone()));
+        }
+    }
+
+    for (method, path) in &openapi_endpoints {
+        assert!(
+            ENDPOINTS
+                .iter()
+                .any(|e| e.method == method && e.path == path),
+            "api::idempotency::ENDPOINTS is missing {method} {path}"
+        );
+    }
+    for e in ENDPOINTS {
+        assert!(
+            openapi_endpoints
+                .iter()
+                .any(|(m, p)| m == e.method && p == e.path),
+            "api::idempotency::ENDPOINTS has {0} {1} which is not a 202 Operation endpoint in docs/openapi.json",
+            e.method,
+            e.path
+        );
+    }
+}

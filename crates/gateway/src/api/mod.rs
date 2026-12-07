@@ -11,6 +11,7 @@ mod firewall_rules;
 mod gateway;
 pub(crate) mod github;
 mod github_token;
+pub(crate) mod idempotency;
 pub(crate) mod instances;
 mod node_settings;
 pub(crate) mod nodes;
@@ -26,6 +27,8 @@ pub(crate) mod websockets;
 
 #[cfg(test)]
 mod conn_tests;
+#[cfg(test)]
+mod idempotency_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
@@ -59,6 +62,7 @@ pub fn routes(route: &mut Router) {
         .prefix("/api/v1")
         .middleware(audit::record_activity)
         .middleware(require_token)
+        .middleware(idempotency::handle)
         .group(|route| {
             activity::routes(route);
             realtime::routes(route);
