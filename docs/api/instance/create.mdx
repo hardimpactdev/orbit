@@ -72,5 +72,6 @@ description: "Create and start a development Instance in an Incus container on a
 | `409` | `route.domain_conflict` | Another Route already serves the requested `domain`. |
 | `409` | `conn.port_unavailable` | The target node has no free Conn Server port in its configured port range. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.create` request. |
+| `409` | `route.publication_held` | Another Route publication or withdrawal is running on the node. Only checked when the Instance gets a domain and Route. |
 | `422` | `validation.failed` | `"The request data is invalid."` — one or more body fields are invalid or unknown, `project` or `node` does not exist, `node` has no private IPv4 address, `seed_archive` was sent for a non-default Instance, `domain` was set on a package Project, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

@@ -61,6 +61,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 | `409` | `instance.exists` | The Project already has an Instance with this name. |
 | `409` | `route.domain_conflict` | Another Route already serves the domain. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.clone` request. |
+| `409` | `route.publication_held` | Another Route publication or withdrawal is running on the `app-prod` node. |
 | `422` | `validation.failed` | `"The request data is invalid."` — a field is missing, unknown, or malformed, the target node does not exist, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 

@@ -1941,7 +1941,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, or `operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node when the Instance gets a Route (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2029,7 +2029,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy`, `instance.default_has_copies`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`operation.target_busy`, `instance.default_has_copies`, or `operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node while the Instance has a Route (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9960,7 +9960,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The candidate is not an active development Instance of a Project that serves web pages (`instance.candidate_unavailable`), the node has no active app-prod role (`instance.host_unavailable`), the Project already has a production Instance on the node (`instance.production_exists`), the name is taken (`instance.exists`), another Route serves the domain (`route.domain_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The candidate is not an active development Instance of a Project that serves web pages (`instance.candidate_unavailable`), the node has no active app-prod role (`instance.host_unavailable`), the Project already has a production Instance on the node (`instance.production_exists`), the name is taken (`instance.exists`), another Route serves the domain (`route.domain_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -11676,7 +11676,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`); or another Route publication or withdrawal is running on the source or destination node (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {

@@ -62,6 +62,7 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active` or has no container. |
 | `409` | `conn.port_unavailable` | The Instance runs a Conn Server and the destination node has no free Conn Server port. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.transfer` request. |
+| `409` | `route.publication_held` | Another Route publication or withdrawal is running on the source or destination node; the transfer holds both. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, names an unknown node, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `503` | `node.liveness_unknown` | The Gateway cannot judge whether the source or destination node is online (for example, while NATS is unreachable or right after Gateway startup). |
 
