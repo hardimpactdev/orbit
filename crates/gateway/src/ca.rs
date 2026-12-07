@@ -94,7 +94,6 @@ async fn fingerprint(certificate: &str) -> Result<String, String> {
         .ok_or_else(|| "the root certificate is not a certificate".to_string())
 }
 
-
 /// The lines of `openssl x509 -noout -text`, trimmed.
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().map(str::trim)
@@ -104,9 +103,9 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 fn root_text_ok(text: &str) -> bool {
     lines(text).any(|l| l == "Public Key Algorithm: rsaEncryption")
         && lines(text).any(|l| l == "Public-Key: (4096 bit)")
-        && lines(text)
-            .zip(lines(text).skip(1))
-            .any(|(label, value)| label.starts_with("X509v3 Basic Constraints:") && value.contains("CA:TRUE"))
+        && lines(text).zip(lines(text).skip(1)).any(|(label, value)| {
+            label.starts_with("X509v3 Basic Constraints:") && value.contains("CA:TRUE")
+        })
 }
 
 /// Checks a root pair as Orbit's `OrbitRootCa::pairIsValid`: an RSA 4096 private key that matches a CA:TRUE
@@ -122,8 +121,16 @@ pub async fn check_pair(certificate: &str, key: &str) -> Result<String, String> 
     if !text.ok || !root_text_ok(&text.stdout) {
         return Err("the root certificate must be an RSA 4096 CA:TRUE certificate".into());
     }
-    let current = openssl(&["x509", "-noout", "-checkend", "0"], certificate.as_bytes()).await?;
-    let started = openssl(&["x509", "-noout", "-startdate", "-dateopt", "iso_8601"], certificate.as_bytes()).await?;
+    let current = openssl(
+        &["x509", "-noout", "-checkend", "0"],
+        certificate.as_bytes(),
+    )
+    .await?;
+    let started = openssl(
+        &["x509", "-noout", "-startdate", "-dateopt", "iso_8601"],
+        certificate.as_bytes(),
+    )
+    .await?;
     let not_before = started
         .stdout
         .trim()
@@ -168,13 +175,17 @@ pub async fn root_certificate() -> db::Result<Option<String>> {
 /// Stores a checked pair. Refuses to replace a different root unless `replace`: every node and machine trusts it.
 pub async fn store(certificate: &str, key: &str, replace: bool) -> Result<String, String> {
     let sha256 = check_pair(certificate, key).await?;
-    let current = db::clusters::authority_sha256().await.map_err(|e| e.to_string())?;
+    let current = db::clusters::authority_sha256()
+        .await
+        .map_err(|e| e.to_string())?;
     if current.as_deref().is_some_and(|c| c != sha256) && !replace {
         return Err(
             "another root CA is stored; every node trusts it. Pass --replace to change it".into(),
         );
     }
-    let key = db::encrypt(key.to_owned()).await.map_err(|e| e.to_string())?;
+    let key = db::encrypt(key.to_owned())
+        .await
+        .map_err(|e| e.to_string())?;
     db::clusters::set_authority(certificate.trim(), &key, &sha256, Utc::now())
         .await
         .map_err(|e| e.to_string())?;
@@ -248,9 +259,23 @@ pub async fn sign(authority: &Authority, domain: &str, request: &str) -> Result<
         (file("request.pem"), file("root.pem"), file("policy.cnf"));
     let signed = openssl(
         &[
-            "x509", "-req", "-in", &request_file, "-CA", &root_file, "-CAkey", "/dev/stdin",
-            "-days", &days, "-sha256", "-set_serial", &serial, "-extfile", &policy_file,
-            "-extensions", "leaf",
+            "x509",
+            "-req",
+            "-in",
+            &request_file,
+            "-CA",
+            &root_file,
+            "-CAkey",
+            "/dev/stdin",
+            "-days",
+            &days,
+            "-sha256",
+            "-set_serial",
+            &serial,
+            "-extfile",
+            &policy_file,
+            "-extensions",
+            "leaf",
         ],
         key.as_bytes(),
     )
@@ -292,7 +317,8 @@ pub async fn import(args: &[String]) -> Result<String, String> {
         }
     }
     let path = path.ok_or(usage)?;
-    let pem = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let pem =
+        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut key = String::new();
     std::io::stdin()
         .take(PEM_LIMIT as u64)
@@ -311,7 +337,17 @@ pub(crate) mod testing {
         let key = dir.path().join("root.key");
         let cert = dir.path().join("root.pem");
         let ok = std::process::Command::new("openssl")
-            .args(["req", "-x509", "-newkey", "rsa:4096", "-nodes", "-days", "30", "-subj", "/CN=Orbit Test Root"])
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:4096",
+                "-nodes",
+                "-days",
+                "30",
+                "-subj",
+                "/CN=Orbit Test Root",
+            ])
             .arg("-keyout")
             .arg(&key)
             .arg("-out")
@@ -319,7 +355,11 @@ pub(crate) mod testing {
             .args(["-addext", "basicConstraints=critical,CA:TRUE"])
             .output()
             .unwrap();
-        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
         (
             std::fs::read_to_string(cert).unwrap(),
             std::fs::read_to_string(key).unwrap(),
@@ -331,13 +371,25 @@ pub(crate) mod testing {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key.pem");
         let out = std::process::Command::new("openssl")
-            .args(["req", "-new", "-newkey", &format!("rsa:{bits}"), "-nodes", "-subj", &format!("/CN={cn}")])
+            .args([
+                "req",
+                "-new",
+                "-newkey",
+                &format!("rsa:{bits}"),
+                "-nodes",
+                "-subj",
+                &format!("/CN={cn}"),
+            ])
             .args(["-addext", &format!("subjectAltName=DNS:{san}")])
             .arg("-keyout")
             .arg(&key)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     }
 }
@@ -349,24 +401,40 @@ mod tests {
 
     #[test]
     fn requests_and_roots_are_single_pem_blocks() {
-        let block = "-----BEGIN CERTIFICATE REQUEST-----\nQUJD\n-----END CERTIFICATE REQUEST-----\n";
+        let block =
+            "-----BEGIN CERTIFICATE REQUEST-----\nQUJD\n-----END CERTIFICATE REQUEST-----\n";
         assert!(one_block(block, &["CERTIFICATE REQUEST"]));
-        assert!(!one_block(&format!("{block}{block}"), &["CERTIFICATE REQUEST"]));
-        assert!(!one_block("-----BEGIN CERTIFICATE REQUEST-----\nQU$D\n-----END CERTIFICATE REQUEST-----", &["CERTIFICATE REQUEST"]));
+        assert!(!one_block(
+            &format!("{block}{block}"),
+            &["CERTIFICATE REQUEST"]
+        ));
+        assert!(!one_block(
+            "-----BEGIN CERTIFICATE REQUEST-----\nQU$D\n-----END CERTIFICATE REQUEST-----",
+            &["CERTIFICATE REQUEST"]
+        ));
         assert!(!one_block(block, &["CERTIFICATE"]));
     }
 
     #[tokio::test]
     async fn import_takes_one_certificate_path_and_never_a_key_argument() {
-        for args in [&[][..], &["a.pem".to_owned(), "b.pem".to_owned()], &["--key=x".to_owned()]] {
-            assert!(import(args).await.unwrap_err().starts_with("usage:"), "{args:?}");
+        for args in [
+            &[][..],
+            &["a.pem".to_owned(), "b.pem".to_owned()],
+            &["--key=x".to_owned()],
+        ] {
+            assert!(
+                import(args).await.unwrap_err().starts_with("usage:"),
+                "{args:?}"
+            );
         }
     }
 
     #[test]
     fn openssl_times_parse() {
         assert_eq!(
-            parse_openssl_time("2027-01-08 10:00:00Z").unwrap().to_rfc3339(),
+            parse_openssl_time("2027-01-08 10:00:00Z")
+                .unwrap()
+                .to_rfc3339(),
             "2027-01-08T10:00:00+00:00"
         );
         assert!(parse_openssl_time("Jan  8 10:00:00 2027 GMT").is_none());
@@ -383,43 +451,90 @@ mod tests {
         let sha256 = store(&certificate, &key, false).await.unwrap();
         assert_eq!(sha256.len(), 64);
         // The key is never plain text in the database.
-        let raw: String = db::sql("SELECT private_key FROM certificate_authority").unwrap().scalar().await.unwrap().unwrap();
+        let raw: String = db::sql("SELECT private_key FROM certificate_authority")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!raw.contains("PRIVATE KEY"), "{raw}");
         // Another root replaces it only when asked.
         let (other, other_key) = testing::root();
-        assert!(store(&other, &other_key, false).await.unwrap_err().contains("--replace"));
-        assert_eq!(root_certificate().await.unwrap().unwrap(), certificate.trim());
+        assert!(
+            store(&other, &other_key, false)
+                .await
+                .unwrap_err()
+                .contains("--replace")
+        );
+        assert_eq!(
+            root_certificate().await.unwrap().unwrap(),
+            certificate.trim()
+        );
 
         let authority = load().await.unwrap().unwrap();
-        let leaf = sign(&authority, "shop.test", &testing::request("shop.test", "shop.test", 2048))
-            .await
-            .unwrap();
+        let leaf = sign(
+            &authority,
+            "shop.test",
+            &testing::request("shop.test", "shop.test", 2048),
+        )
+        .await
+        .unwrap();
         let days = (leaf.not_after - Utc::now()).num_days();
-        assert!((LEAF_VALIDITY_DAYS - 1..=LEAF_VALIDITY_DAYS).contains(&days), "{days}");
+        assert!(
+            (LEAF_VALIDITY_DAYS - 1..=LEAF_VALIDITY_DAYS).contains(&days),
+            "{days}"
+        );
         let text = std::process::Command::new("openssl")
-            .args(["x509", "-noout", "-ext", "subjectAltName,basicConstraints,extendedKeyUsage"])
+            .args([
+                "x509",
+                "-noout",
+                "-ext",
+                "subjectAltName,basicConstraints,extendedKeyUsage",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .and_then(|mut c| {
                 use std::io::Write;
-                c.stdin.take().unwrap().write_all(leaf.certificate.as_bytes())?;
+                c.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(leaf.certificate.as_bytes())?;
                 c.wait_with_output()
             })
             .unwrap();
         let text = String::from_utf8(text.stdout).unwrap();
-        assert!(text.contains("DNS:shop.test") && text.contains("CA:FALSE") && text.contains("TLS Web Server Authentication"), "{text}");
+        assert!(
+            text.contains("DNS:shop.test")
+                && text.contains("CA:FALSE")
+                && text.contains("TLS Web Server Authentication"),
+            "{text}"
+        );
         // Orbit's newer request form names the domain only as its subject name.
-        sign(&authority, "shop.test", &testing::request("Orbit", "shop.test", 2048))
-            .await
-            .unwrap();
+        sign(
+            &authority,
+            "shop.test",
+            &testing::request("Orbit", "shop.test", 2048),
+        )
+        .await
+        .unwrap();
         // The wildcard of the old Orbit's names is one domain too.
-        sign(&authority, "*.old.test", &testing::request("*.old.test", "*.old.test", 2048))
-            .await
-            .unwrap();
+        sign(
+            &authority,
+            "*.old.test",
+            &testing::request("*.old.test", "*.old.test", 2048),
+        )
+        .await
+        .unwrap();
         // A request for another name, with another name beside it, or with a small key is refused.
-        for (cn, san, bits) in [("evil.test", "evil.test", 2048), ("shop.test", "evil.test", 2048), ("shop.test", "shop.test", 1024)] {
-            let err = sign(&authority, "shop.test", &testing::request(cn, san, bits)).await.unwrap_err();
+        for (cn, san, bits) in [
+            ("evil.test", "evil.test", 2048),
+            ("shop.test", "evil.test", 2048),
+            ("shop.test", "shop.test", 1024),
+        ] {
+            let err = sign(&authority, "shop.test", &testing::request(cn, san, bits))
+                .await
+                .unwrap_err();
             assert!(err.starts_with(code::REQUEST_INVALID), "{err}");
         }
     }

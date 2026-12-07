@@ -792,8 +792,14 @@ pub async fn converge(
     retarget: Option<(i64, i64)>,
 ) -> JobResult {
     let scope = clusters::member_scope(node).await.map_err(db_err)?;
-    let mut out =
-        converge_scoped(state, node, publishing, retarget, scope.as_ref().map(|(_, s)| s)).await?;
+    let mut out = converge_scoped(
+        state,
+        node,
+        publishing,
+        retarget,
+        scope.as_ref().map(|(_, s)| s),
+    )
+    .await?;
     if let Some((cluster, _)) = scope {
         out["cluster"] = clusters::republish(state, cluster).await?;
     }

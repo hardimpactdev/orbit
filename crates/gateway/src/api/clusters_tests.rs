@@ -69,10 +69,18 @@ async fn create_validates_and_records_an_inactive_cluster(app: Application) {
         json!({"domain": "*.old.test", "upstream": "192.168.6.20:443"})
     );
     // Names and TLDs are unique; an empty TLD is none.
-    for body in [json!({"name": "lab"}), json!({"name": "edge", "tld": "test"})] {
+    for body in [
+        json!({"name": "lab"}),
+        json!({"name": "edge", "tld": "test"}),
+    ] {
         let (status, res) = create(&s, body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-        assert!(res["error"]["message"].as_str().unwrap().contains("already been taken"));
+        assert!(
+            res["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("already been taken")
+        );
     }
     let (status, res) = create(&s, json!({"name": "edge", "tld": ""})).await;
     assert_eq!(status, StatusCode::CREATED, "{res}");
@@ -90,7 +98,13 @@ async fn create_validates_and_records_an_inactive_cluster(app: Application) {
     let (status, _) = call(&s, Method::GET, &format!("/api/v1/clusters/{id}"), None).await;
     assert_eq!(status, StatusCode::OK);
     for missing in ["999", "x", "0"] {
-        let (status, _) = call(&s, Method::GET, &format!("/api/v1/clusters/{missing}"), None).await;
+        let (status, _) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/clusters/{missing}"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
     }
 }
@@ -110,9 +124,18 @@ async fn an_inactive_cluster_records_changes_at_once(app: Application) {
     let (status, res) = call(&s, Method::PATCH, &uri(""), Some(json!({"name": "lab"}))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res["meta"]["skipped"], "cluster.update_unchanged");
-    let (status, res) = call(&s, Method::PATCH, &uri(""), Some(json!({"name": "edge", "tld": "dev"}))).await;
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &uri(""),
+        Some(json!({"name": "edge", "tld": "dev"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{res}");
-    assert_eq!((res["data"]["name"].as_str(), res["data"]["tld"].as_str()), (Some("edge"), Some("dev")));
+    assert_eq!(
+        (res["data"]["name"].as_str(), res["data"]["tld"].as_str()),
+        (Some("edge"), Some("dev"))
+    );
 
     let (status, res) = call(&s, Method::PUT, &uri("/nodes/a"), None).await;
     assert_eq!(status, StatusCode::OK, "{res}");
@@ -124,7 +147,13 @@ async fn an_inactive_cluster_records_changes_at_once(app: Application) {
     // A node belongs to one Cluster.
     let (_, other) = create(&s, json!({"name": "other"})).await;
     let other = other["data"]["id"].as_i64().unwrap();
-    let (status, res) = call(&s, Method::PUT, &format!("/api/v1/clusters/{other}/nodes/a"), None).await;
+    let (status, res) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/clusters/{other}/nodes/a"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(res["error"]["code"], "cluster.membership_conflict");
     let (status, _) = call(&s, Method::PUT, &uri("/nodes/nope"), None).await;
@@ -136,10 +165,22 @@ async fn an_inactive_cluster_records_changes_at_once(app: Application) {
     assert_eq!(res["error"]["code"], "cluster.not_empty");
     let (status, res) = call(&s, Method::DELETE, &uri("/nodes/a"), None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    let (status, res) = call(&s, Method::DELETE, &uri("/nodes/b"), Some(json!({"force": true}))).await;
+    let (status, res) = call(
+        &s,
+        Method::DELETE,
+        &uri("/nodes/b"),
+        Some(json!({"force": true})),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(res["error"]["code"], "cluster.membership_missing");
-    let (status, res) = call(&s, Method::DELETE, &uri("/nodes/a"), Some(json!({"force": true}))).await;
+    let (status, res) = call(
+        &s,
+        Method::DELETE,
+        &uri("/nodes/a"),
+        Some(json!({"force": true})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["nodes"], json!([]));
     let (status, res) = call(&s, Method::DELETE, &uri(""), None).await;
@@ -166,10 +207,21 @@ async fn activation_needs_a_router_for_a_tld(app: Application) {
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["state"], "active");
     // An active Cluster with a TLD needs a Router; the TLD stays unset.
-    let (status, res) = call(&s, Method::PATCH, &format!("/api/v1/clusters/{plain}"), Some(json!({"tld": "test2"}))).await;
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/clusters/{plain}"),
+        Some(json!({"tld": "test2"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(res["error"]["code"], "cluster.router_required");
-    let (status, res) = post(&s, &format!("/api/v1/clusters/{plain}/deactivate"), json!({})).await;
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/clusters/{plain}/deactivate"),
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["state"], "inactive");
 }
@@ -218,12 +270,20 @@ async fn router_set_checks_the_candidate_and_the_ca(app: Application) {
     assert_eq!(c.router, None);
 
     // A recorded Router that already serves is no change.
-    cdb::set_router(id, Some("r"), Some("active"), Utc::now()).await.unwrap();
+    cdb::set_router(id, Some("r"), Some("active"), Utc::now())
+        .await
+        .unwrap();
     let (status, res) = call(&s, Method::PUT, &set("r"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res["meta"]["skipped"], "cluster.router_unchanged");
     // A Router node cannot leave before the Router is cleared.
-    let (status, res) = call(&s, Method::DELETE, &format!("/api/v1/clusters/{id}/nodes/r"), Some(json!({"force": true}))).await;
+    let (status, res) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/clusters/{id}/nodes/r"),
+        Some(json!({"force": true})),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(res["error"]["code"], "cluster.router_detach_forbidden");
 }
@@ -241,12 +301,18 @@ async fn router_unset_needs_force_and_an_inactive_cluster(app: Application) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res["meta"]["skipped"], "cluster.router_unchanged");
     cdb::add_member(id, "r", Utc::now()).await.unwrap();
-    cdb::set_router(id, Some("r"), Some("active"), Utc::now()).await.unwrap();
-    cdb::set_state(id, cdb::state::ACTIVE, Utc::now()).await.unwrap();
+    cdb::set_router(id, Some("r"), Some("active"), Utc::now())
+        .await
+        .unwrap();
+    cdb::set_state(id, cdb::state::ACTIVE, Utc::now())
+        .await
+        .unwrap();
     let (status, res) = call(&s, Method::DELETE, &unset, Some(json!({"force": true}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(res["error"]["code"], "cluster.active_router_required");
-    cdb::set_state(id, cdb::state::INACTIVE, Utc::now()).await.unwrap();
+    cdb::set_state(id, cdb::state::INACTIVE, Utc::now())
+        .await
+        .unwrap();
     let (status, res) = call(&s, Method::DELETE, &unset, Some(json!({"force": true}))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     assert_eq!(res["data"]["kind"], "cluster.router_unset");
@@ -254,7 +320,10 @@ async fn router_unset_needs_force_and_an_inactive_cluster(app: Application) {
     let op = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(op["status"], "failed", "{op}");
     let c = cdb::get(id).await.unwrap().unwrap();
-    assert_eq!((c.router.as_deref(), c.router_status.as_deref()), (Some("r"), Some("failed")));
+    assert_eq!(
+        (c.router.as_deref(), c.router_status.as_deref()),
+        (Some("r"), Some("failed"))
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -283,7 +352,10 @@ async fn node_update_sets_the_addresses_a_cluster_uses(app: Application) {
     assert_eq!(res["data"]["wireguard_ip"], "10.6.0.8");
     for (body, code) in [
         (json!({"lan_ip": "192.168.6.30"}), "cluster.lan_ip_conflict"),
-        (json!({"wireguard_ip": "10.6.0.9"}), "node.wireguard_ip_taken"),
+        (
+            json!({"wireguard_ip": "10.6.0.9"}),
+            "node.wireguard_ip_taken",
+        ),
         (json!({"wireguard_ip": "10.7.0.9"}), "validation_failed"),
         (json!({"wireguard_ip": "10.6.0.1"}), "validation_failed"),
         (json!({"lan_ip": "nope"}), "validation_failed"),

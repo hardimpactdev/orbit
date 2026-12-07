@@ -200,10 +200,7 @@ pub async fn after_publish(node: &str, res: &JobResult) {
 
 /// The HTTPS port node add recorded for the node.
 async fn https_port(node: &str) -> Result<u16, String> {
-    Ok(
-        NodePorts::from_node_add(&db::firewall::node_add_input(node).await.map_err(db_err)?)
-            .https,
-    )
+    Ok(NodePorts::from_node_add(&db::firewall::node_add_input(node).await.map_err(db_err)?).https)
 }
 
 /// Where the Router reaches a member: its LAN address when it has one, else its WireGuard address (Orbit's rule, no
@@ -236,8 +233,10 @@ async fn router_sites(plan: &Cluster, router: &str) -> Result<(Vec<Value>, Vec<V
         probes.push(json!({"domain": r.domain, "address": local}));
     }
     if let (Some(upstream), Some(tld)) = (&plan.old_orbit_upstream, &plan.tld) {
-        sites.push(json!({"id": plan.id, "domain": format!("*.old.{tld}"), "upstreams": [upstream],
-            "forward_suffix": format!(".{tld}")}));
+        sites.push(
+            json!({"id": plan.id, "domain": format!("*.old.{tld}"), "upstreams": [upstream],
+            "forward_suffix": format!(".{tld}")}),
+        );
         probes.push(json!({"domain": format!("probe.old.{tld}"), "address": local}));
     }
     Ok((sites, probes))
@@ -308,7 +307,11 @@ async fn converge_members(
     };
     let mut out = serde_json::Map::new();
     for node in nodes {
-        if db::routes::served_on(node).await.map_err(db_err)?.is_empty() {
+        if db::routes::served_on(node)
+            .await
+            .map_err(db_err)?
+            .is_empty()
+        {
             continue;
         }
         let scope = match plan {
@@ -446,7 +449,13 @@ pub async fn republish(state: &AppState, id: i64) -> JobResult {
 /// `cluster.router_set`: prepares `candidate`, moves an active Cluster's Routes onto it, then retires the old Router.
 pub async fn router_set(state: AppState, id: i64, candidate: String) -> JobResult {
     let current = load(id).await?;
-    let prepare = send_action(&state, &candidate, action::CLUSTER_ROUTER_PREPARE, json!({})).await?;
+    let prepare = send_action(
+        &state,
+        &candidate,
+        action::CLUSTER_ROUTER_PREPARE,
+        json!({}),
+    )
+    .await?;
     let retire: Vec<String> = current
         .serving_router()
         .into_iter()
@@ -465,7 +474,9 @@ pub async fn router_set(state: AppState, id: i64, candidate: String) -> JobResul
         record().await.map_err(db_err)?;
         let mut out = json!({});
         for old in &retire {
-            cdb::set_retiring_router(id, Some(old)).await.map_err(db_err)?;
+            cdb::set_retiring_router(id, Some(old))
+                .await
+                .map_err(db_err)?;
             withdraw(&state, old).await.map_err(|e| {
                 format!("{e} (the Router is {candidate}; a rerun withdraws {old}'s Router sites)")
             })?;
@@ -603,10 +614,16 @@ pub async fn node_remove(state: AppState, id: i64, node: String) -> JobResult {
     let current = load(id).await?;
     let mut after = current.clone();
     after.nodes.retain(|n| *n != node);
-    unserve(&state, &current, &after, std::slice::from_ref(&node), async || {
-        cdb::remove_member(id, &node).await?;
-        cdb::set_transition(id, None).await
-    })
+    unserve(
+        &state,
+        &current,
+        &after,
+        std::slice::from_ref(&node),
+        async || {
+            cdb::remove_member(id, &node).await?;
+            cdb::set_transition(id, None).await
+        },
+    )
     .await
 }
 

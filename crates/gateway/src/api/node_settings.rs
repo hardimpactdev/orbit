@@ -69,7 +69,9 @@ fn address(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<Strin
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
         Some(Value::String(s)) if s.is_empty() => Ok(Some(None)),
-        Some(Value::String(s)) if s.parse::<std::net::Ipv4Addr>().is_ok() => Ok(Some(Some(s.clone()))),
+        Some(Value::String(s)) if s.parse::<std::net::Ipv4Addr>().is_ok() => {
+            Ok(Some(Some(s.clone())))
+        }
         Some(_) => Err(ApiError::validation(format!(
             "The {key} field must be an IPv4 address, or empty to clear it."
         ))),
@@ -91,7 +93,13 @@ async fn update(
     let current = find_node(&node).await?;
     let body = object(
         &body,
-        &["name", "platform", "wireguard_public_key", "lan_ip", "wireguard_ip"],
+        &[
+            "name",
+            "platform",
+            "wireguard_public_key",
+            "lan_ip",
+            "wireguard_ip",
+        ],
     )?;
     if body.is_empty() {
         return Err(ApiError::validation(
@@ -118,7 +126,12 @@ async fn update(
     if let Some(Some(ip)) = &wireguard_ip {
         let vpn = &state.vpn;
         let inside = ip.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
-            crate::private_dns::VpnSettings { address: ip, ..(**vpn).clone() }.subnet() == vpn.subnet()
+            crate::private_dns::VpnSettings {
+                address: ip,
+                ..(**vpn).clone()
+            }
+            .subnet()
+                == vpn.subnet()
                 && ip != vpn.address
         });
         if !inside {

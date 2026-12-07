@@ -56,9 +56,9 @@ impl Default for VpnSettings {
 
 impl VpnSettings {
     pub fn parse(address: &str, port: &str) -> Result<Self, String> {
-        let (ip, prefix) = address
-            .split_once('/')
-            .ok_or("ORBIT_VPN_ADDRESS must be an IPv4 address with a prefix, such as 10.6.0.1/24")?;
+        let (ip, prefix) = address.split_once('/').ok_or(
+            "ORBIT_VPN_ADDRESS must be an IPv4 address with a prefix, such as 10.6.0.1/24",
+        )?;
         let address: Ipv4Addr = ip
             .parse()
             .map_err(|_| "ORBIT_VPN_ADDRESS must start with an IPv4 address")?;
@@ -94,9 +94,7 @@ impl VpnSettings {
 /// serving Router. Custom proxy Routes take Cluster scope too: the Router forwards to the member's Caddy, which still
 /// proxies to the node-local upstream (Orbit kept them on their node).
 pub fn is_cluster_route(route: &PrivateRoute, cluster: &Cluster) -> bool {
-    cluster.is_active()
-        && cluster.serving_router().is_some()
-        && cluster.nodes.contains(&route.node)
+    cluster.is_active() && cluster.serving_router().is_some() && cluster.nodes.contains(&route.node)
 }
 
 /// What the zone is built from.
@@ -198,9 +196,8 @@ pub fn zone(fleet: &Fleet) -> Value {
     }
     // A record its most specific suffix answers the same way, for everyone, adds nothing.
     let overridden: BTreeSet<&String> = overrides.values().flat_map(BTreeMap::keys).collect();
-    records.retain(|name, ip| {
-        overridden.contains(name) || suffix_answer(name, &suffixes) != Some(ip)
-    });
+    records
+        .retain(|name, ip| overridden.contains(name) || suffix_answer(name, &suffixes) != Some(ip));
     let requesters: BTreeMap<String, String> = fleet
         .nodes
         .iter()
@@ -286,10 +283,20 @@ mod tests {
         Fleet {
             nodes: vec![
                 node("hub", None, Some("10.6.0.1"), &["vpn"]),
-                node("router", Some("192.168.6.20"), Some("10.6.0.7"), &["app-dev"]),
+                node(
+                    "router",
+                    Some("192.168.6.20"),
+                    Some("10.6.0.7"),
+                    &["app-dev"],
+                ),
                 node("m1", Some("192.168.6.30"), Some("10.6.0.8"), &["app-dev"]),
                 node("m2", None, Some("10.6.0.9"), &["app-dev"]),
-                node("other", Some("192.168.6.50"), Some("10.6.0.10"), &["app-dev"]),
+                node(
+                    "other",
+                    Some("192.168.6.50"),
+                    Some("10.6.0.10"),
+                    &["app-dev"],
+                ),
             ],
             routes: vec![
                 route(1, "shop.test", "m1"),
@@ -350,9 +357,11 @@ mod tests {
         assert_eq!(peers, ["router", "m1", "m2", "other"]);
         let mut f = f;
         f.nodes.retain(|n| n.name != "hub");
-        assert!(super::input(&f, &VpnSettings::default())
-            .unwrap_err()
-            .starts_with("private_dns.unavailable"));
+        assert!(
+            super::input(&f, &VpnSettings::default())
+                .unwrap_err()
+                .starts_with("private_dns.unavailable")
+        );
     }
 
     #[test]

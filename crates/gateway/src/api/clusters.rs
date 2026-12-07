@@ -83,11 +83,7 @@ fn skipped(c: &Cluster, code: &str) -> Json<Value> {
 
 async fn find(id: &str) -> ApiResult<Cluster> {
     let missing = || ApiError::not_found(format!("cluster {id} not found"));
-    let id: i64 = id
-        .parse()
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or_else(missing)?;
+    let id: i64 = id.parse().ok().filter(|id| *id > 0).ok_or_else(missing)?;
     cdb::get(id).await?.ok_or_else(missing)
 }
 
@@ -154,17 +150,16 @@ fn valid_upstream(upstream: &str) -> bool {
 }
 
 /// The create or update fields of a body, over `current`.
-async fn fields(
-    body: &Map<String, Value>,
-    current: Option<&Cluster>,
-) -> ApiResult<Fields> {
+async fn fields(body: &Map<String, Value>, current: Option<&Cluster>) -> ApiResult<Fields> {
     let mut f = Fields {
         name: current.map(|c| c.name.clone()).unwrap_or_default(),
         tld: current.and_then(|c| c.tld.clone()),
         old_orbit_upstream: current.and_then(|c| c.old_orbit_upstream.clone()),
     };
     match body.get("name") {
-        None if current.is_none() => return Err(ApiError::validation("The name field is required.")),
+        None if current.is_none() => {
+            return Err(ApiError::validation("The name field is required."));
+        }
         None => {}
         Some(Value::String(name)) if !name.trim().is_empty() && name.chars().count() <= 255 => {
             f.name = name.trim().to_owned();
@@ -210,7 +205,9 @@ async fn fields(
 }
 
 async fn list() -> ApiResult {
-    Ok(data(cdb::list().await?.iter().map(view).collect::<Vec<_>>()))
+    Ok(data(
+        cdb::list().await?.iter().map(view).collect::<Vec<_>>(),
+    ))
 }
 
 async fn show(Path(id): Path<String>) -> ApiResult {
@@ -298,7 +295,11 @@ async fn start(
     Ok(accepted(op))
 }
 
-async fn update(state: Inject<AppState>, Path(id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn update(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
     let c = find(&id).await?;
     let body = object(&body, &["name", "tld", "old_orbit_upstream"])?;
     if body.is_empty() {
@@ -344,7 +345,11 @@ async fn destroy(Path(id): Path<String>) -> ApiResult {
     if !c.nodes.is_empty() {
         return Err(ApiError::conflict(
             "cluster.not_empty",
-            format!("cluster {} still has member nodes: {}", c.id, c.nodes.join(", ")),
+            format!(
+                "cluster {} still has member nodes: {}",
+                c.id,
+                c.nodes.join(", ")
+            ),
         ));
     }
     cdb::delete(c.id).await?;
@@ -437,7 +442,9 @@ async fn node_add(
         if c.is_active() && would_move_routes(&plan).await? {
             return Err(ApiError::conflict(
                 "route.router_required",
-                format!("node {node} serves Routes that would take Cluster scope, and the Cluster has no active Router"),
+                format!(
+                    "node {node} serves Routes that would take Cluster scope, and the Cluster has no active Router"
+                ),
             ));
         }
         cdb::add_member(c.id, &n.name, Utc::now()).await?;
@@ -470,7 +477,9 @@ async fn node_remove(
             format!("node {node} does not belong to cluster {}", c.id),
         ));
     }
-    if c.router.as_deref() == Some(n.name.as_str()) || c.retiring_router.as_deref() == Some(n.name.as_str()) {
+    if c.router.as_deref() == Some(n.name.as_str())
+        || c.retiring_router.as_deref() == Some(n.name.as_str())
+    {
         return Err(ApiError::conflict(
             "cluster.router_detach_forbidden",
             format!("node {node} is the Cluster's Router; clear the Router first"),
@@ -509,7 +518,9 @@ async fn router_set(
     if n.wireguard_ip.is_none() {
         return Err(ApiError::conflict(
             "cluster.router_node_invalid",
-            format!("node {node} has no WireGuard address, which private DNS answers the Cluster's names with"),
+            format!(
+                "node {node} has no WireGuard address, which private DNS answers the Cluster's names with"
+            ),
         ));
     }
     refuse_busy(&c).await?;

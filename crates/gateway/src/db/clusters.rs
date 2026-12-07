@@ -120,22 +120,26 @@ pub async fn cluster_of(node: &str) -> Result<Option<i64>> {
 
 /// Whether another Cluster than `except` has this name.
 pub async fn name_taken(name: &str, except: Option<i64>) -> Result<bool> {
-    Ok(sql("SELECT 1 FROM clusters WHERE name = ?1 AND (?2 IS NULL OR id != ?2)")?
-        .bind(name)
-        .bind(except)
-        .scalar::<i64>()
-        .await?
-        .is_some())
+    Ok(
+        sql("SELECT 1 FROM clusters WHERE name = ?1 AND (?2 IS NULL OR id != ?2)")?
+            .bind(name)
+            .bind(except)
+            .scalar::<i64>()
+            .await?
+            .is_some(),
+    )
 }
 
 /// Whether another Cluster than `except` has this TLD.
 pub async fn tld_taken(tld: &str, except: Option<i64>) -> Result<bool> {
-    Ok(sql("SELECT 1 FROM clusters WHERE tld = ?1 AND (?2 IS NULL OR id != ?2)")?
-        .bind(tld)
-        .bind(except)
-        .scalar::<i64>()
-        .await?
-        .is_some())
+    Ok(
+        sql("SELECT 1 FROM clusters WHERE tld = ?1 AND (?2 IS NULL OR id != ?2)")?
+            .bind(tld)
+            .bind(except)
+            .scalar::<i64>()
+            .await?
+            .is_some(),
+    )
 }
 
 /// What a create or an update records.
@@ -148,8 +152,10 @@ pub struct Fields {
 
 /// Records a new inactive Cluster.
 pub async fn insert(f: &Fields, now: DateTime<Utc>) -> Result<i64> {
-    sql("INSERT INTO clusters (name, tld, old_orbit_upstream, state, created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'inactive', ?4, ?4) RETURNING id")?
+    sql(
+        "INSERT INTO clusters (name, tld, old_orbit_upstream, state, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'inactive', ?4, ?4) RETURNING id",
+    )?
     .bind(&f.name)
     .bind(&f.tld)
     .bind(&f.old_orbit_upstream)
@@ -244,8 +250,10 @@ pub async fn set_transition(id: i64, transition: Option<&str>) -> Result<()> {
 
 /// The kind of a cluster Operation that still runs for this Cluster.
 pub async fn running_operation(id: i64) -> Result<Option<String>> {
-    sql("SELECT kind FROM operations WHERE status = 'running' AND kind LIKE 'cluster.%'
-         AND json_extract(params, '$.cluster_id') = ?1 LIMIT 1")?
+    sql(
+        "SELECT kind FROM operations WHERE status = 'running' AND kind LIKE 'cluster.%'
+         AND json_extract(params, '$.cluster_id') = ?1 LIMIT 1",
+    )?
     .bind(id)
     .scalar::<String>()
     .await
@@ -488,7 +496,12 @@ mod tests {
             .await
             .unwrap();
         assert!(certificate("b", "shop.test", now).await.unwrap().is_some());
-        assert!(certificate("b", "shop.test", now + TimeDelta::days(11)).await.unwrap().is_none());
+        assert!(
+            certificate("b", "shop.test", now + TimeDelta::days(11))
+                .await
+                .unwrap()
+                .is_none()
+        );
         forget_certificates("b").await.unwrap();
         assert!(certificate("b", "shop.test", now).await.unwrap().is_none());
     }

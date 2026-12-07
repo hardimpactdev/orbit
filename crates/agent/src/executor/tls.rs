@@ -670,9 +670,12 @@ mod tests {
             assert_eq!(fs::read(&key).unwrap(), held, "the key stays");
             // The request is for the key in place: openssl reads its public key from both.
             let csr = reqs[0]["csr"].as_str().unwrap();
-            let theirs =
-                process::run(&["openssl", "req", "-noout", "-pubkey"], csr.as_bytes(), &[])
-                    .unwrap();
+            let theirs = process::run(
+                &["openssl", "req", "-noout", "-pubkey"],
+                csr.as_bytes(),
+                &[],
+            )
+            .unwrap();
             let form = if held == PKCS8_DER { "DER" } else { "PEM" };
             let ours = process::run(
                 &["openssl", "pkey", "-pubout", "-inform", form, "-in", &key],
@@ -681,10 +684,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(theirs.trim(), ours.trim());
-            let text =
-                process::run(&["openssl", "req", "-noout", "-text", "-verify"], csr.as_bytes(), &[])
-                    .unwrap();
-            assert!(text.contains("CN=shop.test") || text.contains("CN = shop.test"), "{text}");
+            let text = process::run(
+                &["openssl", "req", "-noout", "-text", "-verify"],
+                csr.as_bytes(),
+                &[],
+            )
+            .unwrap();
+            assert!(
+                text.contains("CN=shop.test") || text.contains("CN = shop.test"),
+                "{text}"
+            );
             assert!(text.contains("DNS:shop.test"), "{text}");
         }
         // A link in the key's place is never followed.
