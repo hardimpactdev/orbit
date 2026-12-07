@@ -19,10 +19,10 @@ sequenceDiagram
   %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) — bearer auth with optional Idempotency-Key
   Note over G: Authenticate and check guards<br/>attachments · settled · online node
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - database exists (`404 not_found`) and is neither attached to nor owned by an Instance (`409 database.connection_attached`)
-  %%> - database status is not `pending` or `removing` (`409 operation.target_busy`)
-  %%> - server exists (`404 not_found`) and its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - database status is not `pending`, `removing`, or importing (`409 operation.target_busy`)
+  %%> - server exists (`404 not_found`) and its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`); database errors return `500` (`internal`)
   alt refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
@@ -44,8 +44,8 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database.destroy<br/>&lt;op&gt;.database.destroy.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a JetStream order with `database`, `owner`, the recorded `users`, the owner's create tag `attempt`, and `strict` (the create succeeded) on `orbit.agent.{node}.orders` (30 s timeout)
-    A->>PG: Classify names and check blockers<br/>tag · owner · sessions · subscriptions
+    %%> - publishes a sealed JetStream order with `address`, `root_password`, `database`, `owner`, the recorded `users`, the owner's create tag `attempt`, and `strict` (the create succeeded) on `orbit.agent.{node}.orders` (30 s timeout)
+    A->>PG: Classify names and check blockers<br/>sqlx · tag · owner · sessions · subscriptions
     %%> What it does:
     %%> - reads each login and the database: the owner is Orbit's only with the create tag and no elevated attribute; the database only when that owner holds it; anything else is foreign and is never dropped
     %%> - counts sessions, replication slots, prepared transactions and subscriptions on the database, and what the logins to drop own outside it

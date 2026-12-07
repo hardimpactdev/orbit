@@ -31,7 +31,7 @@ sequenceDiagram
     %%> - counts hosted rows in `database_connections` for each server (`databases_count`); makes no node contact
     D-->>G: Server rows and database counts
     %%> Returns:
-    %%> - each row holds `id`, `slug`, `driver`, `node`, `tag`, `port`, `status`, `databases_count`, `created_at`, and `updated_at`
+    %%> - each row holds `id`, `slug`, `driver`, `node`, `tag`, `port`, `status`, `address`, `bridge_address`, `databases_count`, `created_at`, and `updated_at`
     G-->>C: 200 OK<br/>data · meta.next_cursor
     %%> Returns:
     %%> - HTTP `200 OK` with `data` and `meta.next_cursor` (`null` on the last page)

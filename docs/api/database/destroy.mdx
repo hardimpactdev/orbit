@@ -16,7 +16,7 @@ description: "Drop a managed PostgreSQL database and its logins from its databas
 - **Execution**:
   1. Marks the database `removing` (saving its previous status for rollback on failure), starts a `database.destroy` Operation, and returns HTTP `202 Accepted`.
   2. Publishes a sealed `database.destroy` order (order ID `<operation>.database.destroy.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
-  3. The order carries the database name, the owner login, the recorded extra logins, the create tag of the owner, and whether the create succeeded.
+  3. The sealed order carries the server's private `address`, `root_password`, the database name, the owner login, the recorded extra logins, the create tag of the owner, and whether the create succeeded. `orbit-agent` connects over `sqlx` on the private address with the admin password.
   4. On the node, `orbit-agent` drops only what Orbit made. The owner login is Orbit's only when it carries the create tag and holds no elevated attribute (`SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS`). An extra login is Orbit's when it holds no elevated attribute, and `REPLICATION` only when its record has it. The database is Orbit's only when that owner holds it. Any other holder of a name is foreign:
      - If the create succeeded, a foreign name refuses the removal with `database.ownership_unproven`, and nothing changes.
      - If the create failed (for example with `database.name_conflict`), the foreign names stay on the server, and the record goes.

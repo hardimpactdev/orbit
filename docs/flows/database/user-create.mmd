@@ -24,10 +24,10 @@ sequenceDiagram
   %% deviation: bearer token check (401 unauthorized) and built admission codes (401, 404, 409, 422) replace WireGuard node-access check — bearer auth only
   Note over G: Authenticate, validate and check conflicts<br/>active database · unique login
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid `username` and `password` with no unknown fields (`422 validation.failed`); reserved roles (`postgres`, `public`, `pg_*`, etc.) are refused (`422 database.user_reserved`)
-  %%> - database exists (`404 not_found`) and is `active` (`409 operation.target_busy`); server node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
-  %%> - `username` is not the owner of any database on this server or a user of another database on this server (`409 database.name_conflict`)
+  %%> - database exists (`404 not_found`) and is `active` with no import running (`409 operation.target_busy`); server node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - `username` is not the owner of any database on this server or a user of another database on this server (`409 database.name_conflict`); database errors return `500` (`internal`)
   %%> - checks whether `username` is already recorded on this database (`known_user`) so reruns update password and privileges
   alt refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
@@ -44,20 +44,20 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database_user.create<br/>&lt;op&gt;.database-user.create.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a sealed JetStream order with `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` on `orbit.agent.{node}.orders` (30 s timeout)
+    %%> - publishes a sealed JetStream order with `address`, `root_password`, `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` on `orbit.agent.{node}.orders` (30 s timeout)
     opt replication enabled
-      A->>PG: Check logical WAL level<br/>SHOW wal_level
+      A->>PG: Check logical WAL level<br/>sqlx · SHOW wal_level
       %%> What it does:
       %%> - checks `wal_level` is `logical`; refuses with `database.wal_level_not_logical` otherwise without changing server configuration
     end
-    A->>PG: Set role, verifier and exact grants<br/>SCRAM-SHA-256 · schema public
+    A->>PG: Set role, verifier and exact grants<br/>sqlx · SCRAM-SHA-256 · schema public
     %%> What it does:
-    %%> - pulls the order from the node consumer and computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
+    %%> - pulls the order from the node consumer, connects over `sqlx` on the server's private address with `root_password`, and computes a SCRAM-SHA-256 verifier installed via `set_config` so the plaintext password never enters SQL
     %%> - when `known_user` is `false`, refuses an existing role whose stored SCRAM verifier does not match the password (`database.name_conflict`); the new verifier reuses the stored salt and iterations, so a retry with the same password passes
     %%> - creates or updates the unprivileged `LOGIN` role (`REPLICATION` or `NOREPLICATION`), revokes prior grants, and grants `CONNECT`, `USAGE` on `public`, and exact `read_only` (`SELECT`, always for a replication user) or read-write table, sequence, and default privileges for `owner`
-    A->>PG: Verify login and grants over TCP<br/>current_user · CONNECT · USAGE
+    A->>PG: Verify login and grants over TCP<br/>sqlx · current_user · CONNECT · USAGE
     %%> What it does:
-    %%> - connects over `127.0.0.1` as the user with the password on stdin and checks `current_user`, database `CONNECT`, and `public` `USAGE`
+    %%> - connects over `sqlx` on the server's private address as the user (preserving leading/trailing blanks in the password) and checks `current_user`, database `CONNECT`, and `public` `USAGE`
     alt login and grants verified
       PG-->>A: Login and grants verified
       %%> Returns:

@@ -23,10 +23,10 @@ sequenceDiagram
   %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) — bearer auth with optional Idempotency-Key
   Note over G: Authenticate, validate and check server<br/>active server · online node · names
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid `slug`, `locale`, and `test_processes` with no unknown fields (`422 validation.failed`); derived database cannot be a system database (`422 database.system_database`) and derived owner login cannot be a reserved role (`422 database.user_reserved`)
   %%> - `server` exists (`404 database.server_missing`) and is `active` (`409 database.server_inactive`); server node exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
-  %%> - `slug` is free (`409 database.slug_conflict`) and derived `database` and `username` are free on the server (`409 database.name_conflict`)
+  %%> - `slug` is free (`409 database.slug_conflict`) and derived `database` and `username` are free on the server (`409 database.name_conflict`); database errors return `500` (`internal`)
   alt refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
@@ -55,14 +55,14 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database.create<br/>&lt;op&gt;.database.create.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a JetStream order with `database`, `username`, `password`, and `locale` on `orbit.agent.{node}.orders` (30 s timeout)
-    A->>PG: Create owner and database<br/>SCRAM-SHA-256 · PUBLIC revoked
+    %%> - publishes a sealed JetStream order with `address`, `root_password`, `database`, `username`, `password`, `locale`, and `attempt` on `orbit.agent.{node}.orders` (30 s timeout)
+    A->>PG: Create owner and database<br/>sqlx · SCRAM-SHA-256 · PUBLIC revoked
     %%> What it does:
-    %%> - pulls the order from the node consumer and computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
-    %%> - runs one `psql` batch as `postgres` over the container's socket: refuses any existing login without this create's tag or with an elevated attribute, and any database another login holds (`database.name_conflict`), creates the owner `NOLOGIN` with no elevated attribute, tags it with the create attempt as its comment, then sets its password and opens it, creates the database (with builtin `locale` on `template0` when set), revokes `PUBLIC` access on the database and schema `public`, and grants schema `public` to the owner
-    A->>PG: Verify owner login over TCP<br/>SELECT current_user
+    %%> - pulls the order from the node consumer, connects over `sqlx` on the server's private address with `root_password`, and computes a SCRAM-SHA-256 verifier installed via `set_config` so the plaintext password never enters SQL
+    %%> - refuses any existing login without this create's tag or with an elevated attribute, and any database another login holds (`database.name_conflict`), creates the owner `NOLOGIN` with no elevated attribute, tags it with the create attempt as its comment, then sets its password and opens it, creates the database (with builtin `locale` on `template0` when set), revokes `PUBLIC` access on the database and schema `public`, and grants schema `public` to the owner with read-back
+    A->>PG: Verify owner login over TCP<br/>sqlx · SELECT current_user
     %%> What it does:
-    %%> - connects over `127.0.0.1` as the new owner with the password on stdin and checks `SELECT current_user;`
+    %%> - connects over `sqlx` on the server's private address as the new owner and checks `SELECT current_user;`
     alt owner login verified
       PG-->>A: Owner login succeeded
       %%> Returns:
