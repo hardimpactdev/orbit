@@ -1,0 +1,46 @@
+# The static PHP build of the runtime folder (docs/tech-stack.mdx (Static PHP build)), ported from hardimpactdev/orbit (66bd35c).
+# build.py fills the @...@ values from definition.json and runs `spc craft` on the result.
+# Its digest is part of the build id, so any change here needs a new build and a new pin.
+php-version: "@PHP_VERSION@"
+
+# The definition's extensions of this PHP version, less `without` and less `cli_extensions`, linked into both binaries.
+# mbstring brings mbregex (build.py spc_names).
+extensions: "@EXTENSIONS@"
+
+# The definition's `cli_extensions`, built as shared extensions that only the PHP CLI loads.
+shared-extensions: "@SHARED_EXTENSIONS@"
+
+# Libraries no listed extension requires, named so that no suggestion adds an extension: gd's image formats,
+# curl's HTTP/2 and HTTP/3, and brotli and watcher for FrankenPHP.
+packages: "brotli,watcher,freetype,libjpeg,libwebp,libavif,nghttp2,nghttp3,ngtcp2,zstd"
+
+# One build gives both binaries the same PHP, extensions and options.
+sapi: "cli,frankenphp"
+
+clean-build: true
+
+build-options:
+  enable-zts: true
+  with-suggests: false
+  with-config-file-path: "/etc/orbit/php"
+  with-config-file-scan-dir: "/etc/orbit/php/conf.d"
+  # The security settings of hardimpactdev/orbit docs/reference/php-runtime.md#production-safe-settings, compiled into the CLI (and `frankenphp
+  # php-cli`), so a CLI without an ini file is still safe. The FrankenPHP server reads them from the container's ini files.
+  with-hardcoded-ini: ["zend.exception_ignore_args=1", "session.upload_progress.enabled=0"]
+  no-strip: false
+  with-upx-pack: false
+  with-frankenphp-app: ""
+
+download-options:
+  parallel: 10
+  retry: 5
+  custom-url: ["php-src:https://www.php.net/distributions/php-@PHP_VERSION@.tar.xz"]
+  custom-local: ["frankenphp:@FRANKENPHP_SOURCE@"]
+
+extra-env:
+  SPC_CMD_VAR_FRANKENPHP_XCADDY_MODULES: "--with github.com/dunglas/caddy-cbrotli"
+  OPENSSLDIR: "/etc/ssl"
+
+craft-options:
+  doctor: true
+  download: true

@@ -50,6 +50,20 @@ Orbit combines its Rust binaries with proven Linux services on managed nodes.
 | **Swamp** | Used only for automated proof workflows in `swamp/`, not for operating nodes. |
 | **Mintlify** | Builds and serves this documentation site from `docs/`. |
 
+## Static PHP build
+
+Development Instances run PHP 8.5 and FrankenPHP 1.13.5 from one static build: `bin/php`, `bin/frankenphp`, the CLI-only `modules/pcov.so` and `php.ini-production`, unpacked into the runtime folder as `php/8.5/`. Only glibc stays shared, so the same binaries run on the node and in every container. mbstring includes its regex functions (`mb_split`, `mb_ereg`), which Laravel 11 and 12 call on every request.
+
+[`tools/static-php/definition.json`](https://github.com/hardimpactdev/orbit-omega/blob/main/tools/static-php/definition.json) names the PHP release, FrankenPHP, the static-php-cli commit and the extensions. The build id is a digest of the definition, `craft.yml` and `build.py`, so any change to them needs a new build. The [Static PHP build workflow](https://github.com/hardimpactdev/orbit-omega/blob/main/.github/workflows/static-php.yml) builds a definition without a release, checks both binaries load exactly its extensions and have `mb_split`, serves fresh Laravel 11 and 12 apps with FrankenPHP, and publishes the tarball with its `SHA256SUMS` as the release `static-php-<php>-<build id prefix>`. A published release is never replaced.
+
+To change the build:
+
+1. Edit `tools/static-php/`, then run `python3 tools/static-php/build.py definition` and record the new `build` and `url` in `definition.json`.
+2. Push to `main`. The workflow builds, proves and publishes the release.
+3. Point `STATIC_PHP` in [`pins.rs`](https://github.com/hardimpactdev/orbit-omega/blob/main/crates/agent/src/executor/roles/pins.rs) at the release URL with the SHA-256 from its `SHA256SUMS`. A test requires the URL to be the definition's.
+
+The build is a port of Orbit's static PHP build, which leaves mbregex out.
+
 ## Quality checks
 
 Every change runs formatting, linting, and tests before it lands.

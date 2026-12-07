@@ -1,0 +1,259 @@
+name: Static PHP build
+
+# Builds the static PHP CLI and FrankenPHP of the runtime folder from tools/static-php/definition.json, proves both with fresh
+# Laravel 11 and 12 apps, and on main, from a push or a manual run, publishes a build that has no release yet.
+# A pull request only validates the pins: compilation is over the five-minute CI budget. A manual run from main with a `ref`
+# builds, proves and publishes that ref's definition.
+# Ported from hardimpactdev/orbit's .github/workflows/static-php.yml (66bd35c); see docs/tech-stack.mdx (Static PHP build).
+on:
+  pull_request:
+    paths:
+      - tools/static-php/**
+      - .github/workflows/static-php.yml
+  push:
+    branches: [main]
+    paths:
+      - tools/static-php/**
+      - .github/workflows/static-php.yml
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch or full commit SHA whose definition to build, prove and publish. Empty builds the run's own commit.
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+# A manual run of a ref has its own group, so it never drops a queued run of main or of another ref.
+concurrency:
+  group: static-php-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  definition:
+    name: Resolve the static PHP builds
+    runs-on: ubuntu-26.04
+    outputs:
+      missing: ${{ steps.missing.outputs.builds }}
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      # Every later job builds, proves and publishes this one commit, even when the ref moves during the run.
+      - name: Resolve the source commit
+        id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Require each pin to name its definition
+        run: python3 tools/static-php/build.py verify-pins
+
+      - name: Test the build and proof scripts
+        run: python3 -m unittest discover -s tools/static-php -p 'test_*.py'
+
+      # A build whose release exists is already proven and published; only a new definition builds.
+      - name: List the builds without a release
+        id: missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tools/static-php/build.py definition --github-output "$RUNNER_TEMP/definition"
+          # Read the list first: a failure inside a process substitution would not stop the step.
+          builds="$(sed -n 's/^builds=//p' "$RUNNER_TEMP/definition" | jq -c '.[]')"
+          missing='[]'
+          while read -r build; do
+            [ -n "$build" ] || continue
+            tag="$(jq -r .tag <<< "$build")"
+            # Only a release that does not exist is missing; any other error stops the run.
+            if ! answer="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1)"; then
+              grep -qx 'release not found' <<< "$answer" || { echo "::error::Cannot read release ${tag}: ${answer}"; exit 1; }
+              missing="$(jq -c --argjson build "$build" '. + [$build]' <<< "$missing")"
+            fi
+          done <<< "$builds"
+          echo "builds=${missing}" >> "$GITHUB_OUTPUT"
+          echo "Builds without a release: $(jq -r 'map(.tag) | join(", ")' <<< "$missing")"
+
+  build:
+    name: Build PHP ${{ matrix.build.php_version }}
+    needs: definition
+    # Compilation exceeds the pull request budget. Pin validation stays automatic; main builds after the merge, or a manual run builds a branch.
+    if: github.event_name != 'pull_request' && needs.definition.outputs.missing != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    strategy:
+      matrix:
+        build: ${{ fromJSON(needs.definition.outputs.missing) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.definition.outputs.sha }}
+          persist-credentials: false
+
+      # The proof job saves an archive under its build id only once it passed, so a cached archive is a proven one.
+      - name: Restore a proven build of this definition
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: static-php-${{ matrix.build.build }}
+          path: |
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
+            ${{ runner.temp }}/static-php/SHA256SUMS
+
+      # static-php-cli runs on PHP; the build itself compiles every library and PHP from source.
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          php-version: '8.5'
+          extensions: bcmath, curl, dom, intl, mbstring, pcntl, pdo_mysql, pdo_pgsql, pdo_sqlite, zip
+          coverage: none
+          tools: composer:2.10.3
+
+      - name: Build php and frankenphp
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/static-php/build.py build --version "${{ matrix.build.version }}" --output "$RUNNER_TEMP/static-php"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.build.tag }}
+          path: |
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
+            ${{ runner.temp }}/static-php/SHA256SUMS
+          if-no-files-found: error
+
+  prove:
+    name: Prove PHP ${{ matrix.build.php_version }}
+    needs: [definition, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        build: ${{ fromJSON(needs.definition.outputs.missing) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.definition.outputs.sha }}
+          persist-credentials: false
+
+      # The proof is the run's own commit, main's on a manual run from main: a branch's change to its proof never proves itself.
+      - name: Check out the proof
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .proof
+          sparse-checkout: tools/static-php
+          persist-credentials: false
+
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.build.tag }}
+          path: ${{ runner.temp }}/static-php
+
+      - name: Unpack the checked archive
+        working-directory: ${{ runner.temp }}/static-php
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS
+          tar -xzf "${{ matrix.build.asset }}"
+          file bin/php bin/frankenphp
+          echo "STATIC=$PWD/bin" >> "$GITHUB_ENV"
+
+      - name: Check both binaries against the definition
+        run: python3 tools/static-php/build.py check --version "${{ matrix.build.version }}" --bin "$STATIC"
+
+      # Only glibc stays shared, and with the container's php-cli.ini only the CLI loads the CLI-only extensions, such as PCOV.
+      - name: Prove the build
+        run: python3 .proof/tools/static-php/prove.py build --bin "$STATIC" --config "$RUNNER_TEMP/php-config"
+
+      - name: Run the PHP command line
+        run: |
+          set -euo pipefail
+          "$STATIC/php" -v
+          "$STATIC/php" -i | grep -E '^(PHP Version|Thread Safety|Zend Extension Build|Multibyte regex)'
+          "$STATIC/php" -m
+          "$STATIC/php" -d memory_limit=1G -r 'echo ini_get("memory_limit"), "\n";' | grep -x 1G
+          "$STATIC/php" -r 'exit(function_exists("opcache_get_status") && extension_loaded("pdo_pgsql") && function_exists("mb_split") ? 0 : 1);'
+          "$STATIC/frankenphp" version
+          "$STATIC/frankenphp" build-info
+
+      # Laravel 11 and 12 call mb_split on every request (Str::studly). Composer, Artisan and FrankenPHP all run on the static PHP.
+      - name: Serve fresh Laravel 11 and 12 apps with FrankenPHP
+        env:
+          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+        run: |
+          set -euo pipefail
+          export PATH="$STATIC:$PATH"
+          [ "$(command -v php)" = "$STATIC/php" ]
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/composer.phar" https://getcomposer.org/download/2.9.5/composer.phar
+          echo "c86ce603fe836bf0861a38c93ac566c8f1e69ac44b2445d9b7a6a17ea2e9972a  $RUNNER_TEMP/composer.phar" | sha256sum --check
+          port=8088
+          for laravel in 11 12; do
+            app="$RUNNER_TEMP/laravel-$laravel"
+            "$STATIC/php" "$RUNNER_TEMP/composer.phar" create-project --no-interaction --prefer-dist "laravel/laravel:^${laravel}.0" "$app"
+            "$STATIC/php" "$app/artisan" --version
+            "$STATIC/frankenphp" php-server --root "$app/public" --listen "127.0.0.1:$port" > "$RUNNER_TEMP/frankenphp-$laravel.log" 2>&1 &
+            server=$!
+            for _ in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
+            status="$(curl -sS -o "$RUNNER_TEMP/laravel-$laravel.html" -w '%{http_code}' "http://127.0.0.1:$port/")"
+            kill "$server"
+            echo "Laravel ${laravel}: GET / answered ${status}"
+            [ "$status" = 200 ] || { cat "$RUNNER_TEMP/frankenphp-$laravel.log"; tail -40 "$app/storage/logs/laravel.log" || true; exit 1; }
+            port=$((port + 1))
+          done
+
+      # Only main's own commits fill main's cache: a manual run of another ref publishes its build, so it needs no cache.
+      - name: Keep the proven build under its build id
+        if: inputs.ref == ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: static-php-${{ matrix.build.build }}
+          path: |
+            ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
+            ${{ runner.temp }}/static-php/SHA256SUMS
+
+  publish:
+    name: Publish PHP ${{ matrix.build.php_version }}
+    needs: [definition, prove]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit-omega'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        build: ${{ fromJSON(needs.definition.outputs.missing) }}
+    steps:
+      - name: Download the proven build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.build.tag }}
+          path: release
+
+      # A published build is never replaced: its SHA-256 may already be pinned. SHA256SUMS names its files without a folder,
+      # so the check runs beside them.
+      - name: Publish the release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.build.tag }}
+          SOURCE: ${{ needs.definition.outputs.sha }}
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} already exists. Published builds are never replaced."
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --latest=false \
+            --title "Static PHP ${{ matrix.build.php_version }} (${TAG})" \
+            --notes "The static PHP CLI (with mbregex) and FrankenPHP of the runtime folder, built from ${SOURCE}. See docs/tech-stack.mdx (Static PHP build)." \
+            ./*
