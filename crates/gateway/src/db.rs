@@ -5,6 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use uuid::Uuid;
 
+pub mod projects;
+
 /// Migrations run in order; `PRAGMA user_version` records how many have run. Only append.
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE nodes (
@@ -42,6 +44,33 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (node, role)
     );
     CREATE INDEX operations_status ON operations (status);",
+    // Projects (found by slug) and their process definitions. A generic Project may name the
+    // node it is about; removing that node clears it.
+    "CREATE TABLE projects (
+        id                  INTEGER PRIMARY KEY,
+        name                TEXT NOT NULL,
+        slug                TEXT NOT NULL UNIQUE,
+        code                TEXT NOT NULL UNIQUE,
+        type                TEXT NOT NULL,
+        repository_url      TEXT,
+        repository_identity TEXT UNIQUE,
+        source_access       TEXT NOT NULL,
+        default_branch      TEXT,
+        root                TEXT,
+        node                TEXT UNIQUE REFERENCES nodes (name) ON DELETE SET NULL,
+        created_at          TEXT NOT NULL,
+        updated_at          TEXT NOT NULL
+    );
+    CREATE TABLE process_definitions (
+        id           TEXT PRIMARY KEY,
+        project_id   INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+        name         TEXT NOT NULL,
+        environments TEXT NOT NULL,
+        spec         TEXT NOT NULL,
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL,
+        UNIQUE (project_id, name)
+    );",
 ];
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {

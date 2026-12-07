@@ -1,0 +1,1025 @@
+//! Process definition routes: a Project's named process specs, found by name.
+//!
+//! Rules follow Orbit's ProcessDefinitionRequest, ProcessDefinitionSpecification,
+//! ProjectDefinitionJsonInspector and the ProjectDefinitions actions. Environment values are
+//! secrets: answers show them as `[REDACTED]`, and an update that sends `[REDACTED]` for a
+//! key keeps the stored value.
+
+use std::fmt;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use chrono::Utc;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::{find_project, rules::Errors};
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit},
+    db::projects::{self as pdb, ProcessDefinition},
+};
+
+pub const REDACTED: &str = "[REDACTED]";
+
+const PRODUCTION: &str = "production";
+const DEVELOPMENT: &str = "development";
+const VITE: &str = "vite";
+const VP_DEV: &str = "vp-dev";
+
+/// The vite preset's command in a definition.
+fn vite_command() -> Value {
+    json!(["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"])
+}
+
+const SPEC_KEYS: &[&str] = &[
+    "runtime",
+    "command",
+    "image",
+    "working_directory",
+    "environment",
+    "ports",
+    "volumes",
+    "restart_policy",
+    "keep_alive",
+    "restart_on_deploy",
+    "environment_file",
+    "required_mount_paths",
+    "preset",
+    "preset_version",
+];
+
+/// Spec members that `null` sets rather than removes.
+const COLLECTIONS: &[&str] = &[
+    "command",
+    "environment",
+    "ports",
+    "volumes",
+    "required_mount_paths",
+];
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/projects/{project}/process-definitions",
+            get(list).post(create),
+        )
+        .route(
+            "/projects/{project}/process-definitions/{definition}",
+            get(show).put(update).delete(destroy),
+        )
+}
+
+/// The definition as the API shows it; `with_command: false` leaves the command out (lists).
+fn view(d: ProcessDefinition, with_command: bool) -> Value {
+    let mut spec = d.spec;
+    if let Some(Value::Object(env)) = spec.get_mut("environment") {
+        for v in env.values_mut() {
+            *v = json!(REDACTED);
+        }
+    }
+    if !with_command {
+        spec.remove("command");
+    }
+    json!({
+        "id": d.id,
+        "project_id": d.project_id,
+        "name": d.name,
+        "environments": d.environments,
+        "spec": spec,
+    })
+}
+
+fn find_definition(state: &AppState, project_id: i64, name: &str) -> ApiResult<ProcessDefinition> {
+    pdb::get_process_definition(&state.db.lock().unwrap(), project_id, name)?
+        .ok_or_else(|| ApiError::not_found(format!("process definition {name} not found")))
+}
+
+// ---- body ----
+
+/// A JSON value whose objects have no duplicate member names.
+pub struct StrictValue(pub Value);
+
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(StrictVisitor).map(StrictValue)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(StrictValue(v)) = seq.next_element()? {
+            items.push(v);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let StrictValue(v) = map.next_value()?;
+            if out.insert(key, v).is_some() {
+                return Err(serde::de::Error::custom(
+                    "the request body contains duplicate object keys",
+                ));
+            }
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// The checked body: the top level and the spec name only known members.
+struct Body {
+    name: Option<Value>,
+    environments: Option<Value>,
+    /// The spec as sent. Its environment values are secrets.
+    spec: Option<Map<String, Value>>,
+}
+
+fn parse_body(v: Value) -> ApiResult<Body> {
+    let Value::Object(mut top) = v else {
+        return Err(ApiError::validation(
+            "body: the request body must be a JSON object",
+        ));
+    };
+    if top
+        .keys()
+        .any(|k| !["name", "environments", "spec"].contains(&k.as_str()))
+    {
+        return Err(ApiError::validation(
+            "body: the top-level object contains unsupported keys",
+        ));
+    }
+    let spec = match top.remove("spec") {
+        None => None,
+        Some(Value::Object(spec)) => {
+            if spec.keys().any(|k| !SPEC_KEYS.contains(&k.as_str())) {
+                return Err(ApiError::validation(
+                    "spec: the process specification object contains unsupported keys",
+                ));
+            }
+            if spec.get("environment").is_some_and(|e| !e.is_object()) {
+                return Err(ApiError::validation(
+                    "spec.environment: must be a JSON object",
+                ));
+            }
+            if let Some(Value::Array(volumes)) = spec.get("volumes") {
+                for v in volumes {
+                    let Value::Object(v) = v else {
+                        return Err(ApiError::validation(
+                            "spec.volumes: each process volume must be a JSON object",
+                        ));
+                    };
+                    if v.keys()
+                        .any(|k| !["source", "target", "read_only"].contains(&k.as_str()))
+                    {
+                        return Err(ApiError::validation(
+                            "spec.volumes: the process volume object contains unsupported keys",
+                        ));
+                    }
+                }
+            }
+            Some(spec)
+        }
+        Some(_) => return Err(ApiError::validation("spec: must be a JSON object")),
+    };
+    Ok(Body {
+        name: top.remove("name"),
+        environments: top.remove("environments"),
+        spec,
+    })
+}
+
+/// Applies sent spec members to the stored spec. A runtime change starts from an empty spec;
+/// `null` removes a scalar member and sets a collection (which validation then refuses).
+pub fn merge_spec(stored: &Map<String, Value>, changes: &Map<String, Value>) -> Map<String, Value> {
+    let mut spec = match changes.get("runtime") {
+        Some(r) if Some(r) != stored.get("runtime") => Map::new(),
+        _ => stored.clone(),
+    };
+    for (k, v) in changes {
+        if v.is_null() && !COLLECTIONS.contains(&k.as_str()) {
+            spec.remove(k);
+        } else {
+            spec.insert(k.clone(), v.clone());
+        }
+    }
+    spec
+}
+
+/// Refuses `[REDACTED]` anywhere in a sent spec except as a whole environment value.
+fn refuse_redacted(v: &Value, path: &str) -> ApiResult<()> {
+    match v {
+        Value::String(s) if s.contains(REDACTED) => Err(ApiError::validation(format!(
+            "{path}: redacted values cannot be submitted; send only the fields you want to change"
+        ))),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, item)| refuse_redacted(item, &format!("{path}.{i}"))),
+        Value::Object(map) => map.iter().try_for_each(|(k, item)| {
+            if path == "spec.environment" && item.as_str() == Some(REDACTED) {
+                Ok(())
+            } else {
+                refuse_redacted(item, &format!("{path}.{k}"))
+            }
+        }),
+        _ => Ok(()),
+    }
+}
+
+// ---- validation ----
+
+fn valid_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    (1..=63).contains(&b.len())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b[0] != b'-'
+        && b[b.len() - 1] != b'-'
+}
+
+fn has_line_break_or_nul(s: &str) -> bool {
+    s.contains(['\0', '\r', '\n'])
+}
+
+/// An absolute path without `..` segments, NUL or line breaks.
+fn valid_absolute_path(s: &str) -> bool {
+    s.starts_with('/') && !has_line_break_or_nul(s) && !s.split('/').any(|seg| seg == "..")
+}
+
+fn valid_env_name(n: &str) -> bool {
+    let mut chars = n.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn valid_image(s: &str) -> bool {
+    s.len() <= 255
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/:@-".contains(&b))
+}
+
+/// `[ip:]host:container[/tcp|udp]` with ports from 1 to 65535.
+fn valid_port(s: &str) -> bool {
+    let (mapping, proto) = match s.split_once('/') {
+        Some((m, p)) => (m, Some(p)),
+        None => (s, None),
+    };
+    if proto.is_some_and(|p| p != "tcp" && p != "udp") {
+        return false;
+    }
+    let parts: Vec<&str> = mapping.split(':').collect();
+    let port = |p: &str| {
+        (1..=5).contains(&p.len())
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u32>().is_ok_and(|n| (1..=65_535).contains(&n))
+    };
+    let ip = |p: &str| {
+        let octets: Vec<&str> = p.split('.').collect();
+        octets.len() == 4
+            && octets
+                .iter()
+                .all(|o| (1..=3).contains(&o.len()) && o.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match parts.as_slice() {
+        [h, c] => port(h) && port(c),
+        [i, h, c] => ip(i) && port(h) && port(c),
+        _ => false,
+    }
+}
+
+fn valid_volume_source(s: &str) -> bool {
+    let path_char = |b: u8| b.is_ascii_alphanumeric() || b"._/ -".contains(&b);
+    s.len() <= 4096
+        && match s.strip_prefix('/') {
+            Some(rest) => !rest.is_empty() && rest.bytes().all(path_char),
+            None => {
+                s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            }
+        }
+}
+
+fn valid_volume_target(s: &str) -> bool {
+    s.len() <= 4096
+        && s.starts_with('/')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/ -".contains(&b))
+}
+
+/// Canonical absolute paths: unique, no `.`/`..`/empty segments, no trailing `/`, no
+/// control characters, at most 4096 bytes each and 64 in all.
+fn check_mount_paths(e: &mut Errors, v: &Value) {
+    let Some(paths) = v.as_array().filter(|p| p.len() <= 64) else {
+        e.add(
+            "spec.required_mount_paths",
+            "must be a list of at most 64 unique absolute paths",
+        );
+        return;
+    };
+    let mut seen = Vec::new();
+    for p in paths {
+        let ok = p.as_str().is_some_and(|p| {
+            p.starts_with('/')
+                && p.len() <= 4096
+                && !p.chars().any(|c| c.is_ascii_control())
+                && !p.contains("//")
+                && (p == "/" || !p.ends_with('/'))
+                && !p.split('/').any(|s| s == "." || s == "..")
+        });
+        if !ok {
+            e.add(
+                "spec.required_mount_paths",
+                "must be canonical absolute paths of at most 4096 bytes without control characters",
+            );
+            return;
+        }
+        if seen.contains(&p) {
+            e.add("spec.required_mount_paths", "must be unique");
+            return;
+        }
+        seen.push(p);
+    }
+}
+
+/// Checks a list member: present, an array, within `max` items.
+fn list_member<'a>(
+    e: &mut Errors,
+    spec: &'a Map<String, Value>,
+    key: &str,
+    max: usize,
+) -> Option<&'a [Value]> {
+    let v = spec.get(key)?;
+    match v.as_array() {
+        Some(a) if a.len() <= max => Some(a),
+        Some(_) => {
+            e.add(
+                format!("spec.{key}"),
+                format!("must have at most {max} items"),
+            );
+            None
+        }
+        None => {
+            e.add(format!("spec.{key}"), "must be a list");
+            None
+        }
+    }
+}
+
+/// Validates the name, environments and effective spec. `stored` is the definition's spec
+/// before an update; `sent` is the spec as sent.
+fn validate(
+    name: &Option<Value>,
+    environments: &Option<Value>,
+    spec: Option<&Map<String, Value>>,
+    stored: Option<&Map<String, Value>>,
+    sent: Option<&Map<String, Value>>,
+) -> Result<(String, Vec<String>), ApiError> {
+    let mut e = Errors::default();
+    let name = e.required_str("name", name);
+    if let Some(n) = name
+        && !valid_name(n)
+    {
+        e.add(
+            "name",
+            "must be 1 to 63 lowercase letters, digits or inner hyphens",
+        );
+    }
+    let mut envs = Vec::new();
+    match environments {
+        None => e.add("environments", "is required"),
+        Some(Value::Array(items)) if (1..=2).contains(&items.len()) => {
+            for v in items {
+                match v.as_str() {
+                    Some(s) if [PRODUCTION, DEVELOPMENT].contains(&s) => {
+                        if envs.iter().any(|x: &String| x == s) {
+                            e.add("environments", "must not repeat an environment");
+                        }
+                        envs.push(s.to_owned());
+                    }
+                    _ => e.add("environments", "each must be production or development"),
+                }
+            }
+        }
+        Some(_) => e.add("environments", "must be a list of 1 or 2 environments"),
+    }
+    let Some(spec) = spec else {
+        e.add("spec", "is required");
+        e.finish()?;
+        unreachable!("an error was added");
+    };
+    validate_spec(&mut e, spec, &envs, stored, sent);
+    e.finish()?;
+    Ok((name.expect("validated").to_owned(), envs))
+}
+
+fn validate_spec(
+    e: &mut Errors,
+    spec: &Map<String, Value>,
+    envs: &[String],
+    stored: Option<&Map<String, Value>>,
+    sent: Option<&Map<String, Value>>,
+) {
+    let runtime = spec.get("runtime").and_then(Value::as_str);
+    let docker = runtime == Some("docker");
+    let systemd = runtime == Some("systemd");
+    if !docker && !systemd {
+        e.add("spec.runtime", "is required and must be systemd or docker");
+    }
+    let development = envs == [DEVELOPMENT] && systemd;
+
+    match spec.get("command").and_then(Value::as_array) {
+        Some(c) if (1..=64).contains(&c.len()) => {
+            if !c.iter().all(|a| {
+                a.as_str()
+                    .is_some_and(|a| a.len() <= 4096 && !has_line_break_or_nul(a))
+            }) {
+                e.add(
+                    "spec.command",
+                    "each argument must be a string of at most 4096 characters without line breaks",
+                );
+            }
+        }
+        _ => e.add("spec.command", "is required: a list of 1 to 64 arguments"),
+    }
+
+    match spec.get("image").filter(|v| !v.is_null()) {
+        None if docker => e.add("spec.image", "is required for docker"),
+        None => {}
+        Some(_) if !docker => e.add("spec.image", "is allowed only for docker"),
+        Some(v) if !v.as_str().is_some_and(valid_image) => e.add(
+            "spec.image",
+            "must be an image reference of at most 255 characters",
+        ),
+        Some(_) => {}
+    }
+
+    for key in ["working_directory", "environment_file"] {
+        if let Some(v) = spec.get(key).filter(|v| !v.is_null())
+            && !v
+                .as_str()
+                .is_some_and(|s| s.len() <= 4096 && valid_absolute_path(s))
+        {
+            e.add(
+                format!("spec.{key}"),
+                "must be an absolute path without .. segments, at most 4096 characters",
+            );
+        }
+    }
+
+    if let Some(env) = spec.get("environment") {
+        match env.as_object() {
+            Some(env) if env.len() <= 100 => {
+                if !env.keys().all(|k| valid_env_name(k)) {
+                    e.add("spec.environment", "contains an invalid variable name");
+                }
+                if !env.values().all(|v| {
+                    v.as_str()
+                        .is_some_and(|v| v.len() <= 4096 && !has_line_break_or_nul(v))
+                }) {
+                    e.add(
+                        "spec.environment",
+                        "each value must be a string of at most 4096 characters without line breaks",
+                    );
+                }
+            }
+            Some(_) => e.add("spec.environment", "must have at most 100 variables"),
+            None => e.add("spec.environment", "must be an object"),
+        }
+        if !development && !docker {
+            e.add(
+                "spec.environment",
+                "environment values require docker or a development-only systemd definition",
+            );
+        }
+    }
+
+    for key in ["ports", "volumes"] {
+        if spec.contains_key(key) && !docker {
+            e.add(format!("spec.{key}"), "is allowed only for docker");
+        }
+    }
+    if let Some(ports) = list_member(e, spec, "ports", 100) {
+        for (i, p) in ports.iter().enumerate() {
+            if !p.as_str().is_some_and(valid_port) {
+                e.add(
+                    format!("spec.ports.{i}"),
+                    "must be [ip:]host:container[/tcp|udp] with ports from 1 to 65535",
+                );
+            }
+        }
+    }
+    if let Some(volumes) = list_member(e, spec, "volumes", 100) {
+        for (i, v) in volumes.iter().enumerate() {
+            let v = v.as_object();
+            if !v
+                .and_then(|v| v.get("source"))
+                .and_then(Value::as_str)
+                .is_some_and(valid_volume_source)
+            {
+                e.add(
+                    format!("spec.volumes.{i}.source"),
+                    "is required: an absolute path or a volume name",
+                );
+            }
+            if !v
+                .and_then(|v| v.get("target"))
+                .and_then(Value::as_str)
+                .is_some_and(valid_volume_target)
+            {
+                e.add(
+                    format!("spec.volumes.{i}.target"),
+                    "is required: an absolute path",
+                );
+            }
+            if v.and_then(|v| v.get("read_only"))
+                .is_some_and(|r| !r.is_boolean())
+            {
+                e.add(
+                    format!("spec.volumes.{i}.read_only"),
+                    "must be true or false",
+                );
+            }
+        }
+    }
+
+    if let Some(p) = spec.get("restart_policy").filter(|v| !v.is_null())
+        && !p
+            .as_str()
+            .is_some_and(|p| ["never", "on-failure", "always", "unless-stopped"].contains(&p))
+    {
+        e.add(
+            "spec.restart_policy",
+            "must be never, on-failure, always or unless-stopped",
+        );
+    }
+    for key in ["keep_alive", "restart_on_deploy"] {
+        if spec
+            .get(key)
+            .is_some_and(|v| !v.is_null() && !v.is_boolean())
+        {
+            e.add(format!("spec.{key}"), "must be true, false or null");
+        }
+    }
+    if let Some(v) = spec.get("required_mount_paths") {
+        check_mount_paths(e, v);
+    }
+    if spec.contains_key("preset_version") && !spec.contains_key("preset") {
+        e.add("spec.preset", "is required with preset_version");
+    }
+    if let Some(p) = spec.get("preset")
+        && !p.as_str().is_some_and(|p| p == VITE || p == VP_DEV)
+    {
+        e.add("spec.preset", "must be vite or vp-dev");
+    }
+    if let Some(v) = spec.get("preset_version")
+        && v.as_i64() != Some(1)
+    {
+        e.add("spec.preset_version", "must be 1");
+    }
+
+    for key in [
+        "restart_on_deploy",
+        "environment_file",
+        "required_mount_paths",
+        "preset",
+        "preset_version",
+    ] {
+        if spec.contains_key(key) && !development {
+            e.add(
+                format!("spec.{key}"),
+                "is supported only by development-only systemd definitions",
+            );
+        }
+    }
+
+    // A systemd command starts with an absolute path. A development-only definition may name
+    // a program on the container's PATH; the vite preset checks its own command below.
+    if systemd && spec.get("preset").and_then(Value::as_str) != Some(VITE) {
+        let first = spec
+            .get("command")
+            .and_then(|c| c.get(0))
+            .and_then(Value::as_str);
+        let ok = first.is_some_and(|f| {
+            f.starts_with('/') || (envs == [DEVELOPMENT] && !f.is_empty() && !f.contains('/'))
+        });
+        if !ok {
+            e.add(
+                "spec.command.0",
+                "the systemd executable must be an absolute path",
+            );
+        }
+    }
+
+    // A new definition may name only the vite preset; an edit keeps the preset it has.
+    let stored_preset = stored.and_then(|s| s.get("preset")).and_then(Value::as_str);
+    if spec.contains_key("preset") || stored_preset.is_some() {
+        let expected = if stored.is_some() {
+            stored_preset
+        } else {
+            Some(VITE)
+        };
+        let version = |s: Option<&Map<String, Value>>| {
+            s.and_then(|s| s.get("preset_version"))
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+        };
+        let sent_null_version = sent
+            .and_then(|s| s.get("preset_version"))
+            .is_some_and(Value::is_null);
+        let canonical = expected == Some(VITE) && spec.get("command") == Some(&vite_command());
+        if !development
+            || expected.is_none()
+            || spec.get("preset").and_then(Value::as_str) != expected
+            || version(Some(spec)) != version(stored)
+            || !canonical
+            || sent_null_version
+        {
+            e.add(
+                "spec.preset",
+                if expected == Some(VITE) {
+                    "a vite definition must be a development-only systemd definition with the canonical vite command"
+                } else {
+                    "only an existing captured vp-dev definition with its canonical command and preset metadata can be edited"
+                },
+            );
+        }
+        if spec
+            .get("required_mount_paths")
+            .and_then(Value::as_array)
+            .is_some_and(|p| !p.is_empty())
+        {
+            e.add(
+                "spec.required_mount_paths",
+                "the preset owns this configuration",
+            );
+        }
+    }
+}
+
+/// Stores each volume's `read_only` as a boolean, false when omitted.
+fn normalize_volumes(spec: &mut Map<String, Value>) {
+    if let Some(Value::Array(volumes)) = spec.get_mut("volumes") {
+        for v in volumes {
+            if let Value::Object(v) = v {
+                let ro = v.get("read_only").and_then(Value::as_bool).unwrap_or(false);
+                v.insert("read_only".into(), Value::Bool(ro));
+            }
+        }
+    }
+}
+
+// ---- handlers ----
+
+#[derive(Deserialize)]
+struct ListQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+/// Definitions ordered by name, without their commands.
+async fn list(
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
+    let Query(q) = query?;
+    let limit = page_limit(q.limit)?;
+    let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
+    let p = find_project(&state, &project)?;
+    let mut defs = pdb::list_process_definitions(
+        &state.db.lock().unwrap(),
+        p.id,
+        after.as_deref(),
+        limit + 1,
+    )?;
+    let next = if defs.len() > limit {
+        defs.truncate(limit);
+        defs.last().map(|d| encode_cursor(&d.name))
+    } else {
+        None
+    };
+    let items: Vec<Value> = defs.into_iter().map(|d| view(d, false)).collect();
+    Ok(page(items, next))
+}
+
+async fn show(
+    State(state): State<AppState>,
+    Path((project, definition)): Path<(String, String)>,
+) -> ApiResult {
+    let p = find_project(&state, &project)?;
+    Ok(data(view(
+        find_definition(&state, p.id, &definition)?,
+        true,
+    )))
+}
+
+fn name_taken() -> ApiError {
+    ApiError::conflict(
+        "process_definition.name_taken",
+        "a process definition of this Project already uses this name",
+    )
+}
+
+async fn create(
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    body: Result<Json<StrictValue>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(StrictValue(body)) = body?;
+    let p = find_project(&state, &project)?;
+    let body = parse_body(body)?;
+    let mut spec = body.spec.as_ref().map(|s| merge_spec(&Map::new(), s));
+    let (name, environments) = validate(
+        &body.name,
+        &body.environments,
+        spec.as_ref(),
+        None,
+        body.spec.as_ref(),
+    )?;
+    let mut spec = spec.take().expect("validated");
+    normalize_volumes(&mut spec);
+    let conn = state.db.lock().unwrap();
+    if pdb::get_process_definition(&conn, p.id, &name)?.is_some() {
+        return Err(name_taken());
+    }
+    let d = ProcessDefinition {
+        id: Uuid::new_v4().to_string(),
+        project_id: p.id,
+        name,
+        environments,
+        spec,
+    };
+    pdb::save_process_definition(&conn, &d, Utc::now())?;
+    Ok((StatusCode::CREATED, data(view(d, true))).into_response())
+}
+
+/// Replaces the name and environments and applies the sent spec members to the stored spec.
+async fn update(
+    State(state): State<AppState>,
+    Path((project, definition)): Path<(String, String)>,
+    body: Result<Json<StrictValue>, JsonRejection>,
+) -> ApiResult {
+    let Json(StrictValue(body)) = body?;
+    let p = find_project(&state, &project)?;
+    if let Some(spec) = body.get("spec") {
+        refuse_redacted(spec, "spec")?;
+    }
+    let body = parse_body(body)?;
+    let conn = state.db.lock().unwrap();
+    let stored = pdb::get_process_definition(&conn, p.id, &definition)?
+        .ok_or_else(|| ApiError::not_found(format!("process definition {definition} not found")))?;
+    let spec = body.spec.as_ref().map(|s| merge_spec(&stored.spec, s));
+    let (name, environments) = validate(
+        &body.name,
+        &body.environments,
+        spec.as_ref(),
+        Some(&stored.spec),
+        body.spec.as_ref(),
+    )?;
+    let mut spec = spec.expect("validated");
+    // A redacted value keeps the stored value of the same key.
+    if let Some(Value::Object(env)) = spec.get_mut("environment") {
+        let old = stored.spec.get("environment").and_then(Value::as_object);
+        for (k, v) in env.iter_mut() {
+            if v.as_str() != Some(REDACTED) {
+                continue;
+            }
+            match old.and_then(|o| o.get(k)).filter(|o| o.is_string()) {
+                Some(o) => *v = o.clone(),
+                None => {
+                    return Err(ApiError::validation(
+                        "spec.environment: a redacted value must name an existing environment key",
+                    ));
+                }
+            }
+        }
+    }
+    normalize_volumes(&mut spec);
+    if name != stored.name && pdb::get_process_definition(&conn, p.id, &name)?.is_some() {
+        return Err(name_taken());
+    }
+    let d = ProcessDefinition {
+        id: stored.id,
+        project_id: p.id,
+        name,
+        environments,
+        spec,
+    };
+    pdb::save_process_definition(&conn, &d, Utc::now())?;
+    Ok(data(view(d, true)))
+}
+
+async fn destroy(
+    State(state): State<AppState>,
+    Path((project, definition)): Path<(String, String)>,
+) -> ApiResult {
+    let p = find_project(&state, &project)?;
+    let d = find_definition(&state, p.id, &definition)?;
+    pdb::delete_process_definition(&state.db.lock().unwrap(), &d.id)?;
+    Ok(data(view(d, true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn check(envs: &[&str], spec: Value) -> Vec<String> {
+        let mut e = Errors::default();
+        let envs: Vec<String> = envs.iter().map(|s| (*s).to_owned()).collect();
+        validate_spec(&mut e, &obj(spec), &envs, None, None);
+        match e.finish() {
+            Ok(()) => vec![],
+            Err(err) => vec![format!("{err:?}")],
+        }
+    }
+
+    #[test]
+    fn accepts_valid_specs() {
+        assert!(
+            check(
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/usr/bin/php", "artisan", "queue:work"]})
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                &["production", "development"],
+                json!({
+                    "runtime": "docker", "command": ["redis-server"], "image": "redis:7",
+                    "ports": ["127.0.0.1:6379:6379/tcp"], "environment": {"A_B": "x"},
+                    "volumes": [{"source": "data", "target": "/data", "read_only": true}],
+                    "restart_policy": "always", "keep_alive": null,
+                })
+            )
+            .is_empty()
+        );
+        assert!(check(&["development"], json!({"runtime": "systemd", "command": ["php", "artisan", "horizon"], "environment": {"X": "1"}, "restart_on_deploy": true, "required_mount_paths": ["/srv/a"]})).is_empty());
+        assert!(check(&["development"], json!({"runtime": "systemd", "command": vite_command(), "preset": "vite", "preset_version": 1})).is_empty());
+    }
+
+    #[test]
+    fn refuses_invalid_specs() {
+        let bad = [
+            (
+                &["production"][..],
+                json!({"runtime": "systemd", "command": ["php"]}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "docker", "command": ["x"]}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x"], "image": "redis"}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": []}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "lxc", "command": ["/x"]}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x"], "ports": ["80:80"]}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "docker", "image": "r", "command": ["x"], "ports": ["0:80"]}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "docker", "image": "r", "command": ["x"], "environment": {"1A": "x"}}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x"], "environment": {"A": "x"}}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x"], "restart_on_deploy": true}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x"], "working_directory": "/a/../b"}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x\n"]}),
+            ),
+            (
+                &["development"],
+                json!({"runtime": "systemd", "command": ["/x"], "required_mount_paths": ["/a/"]}),
+            ),
+            (
+                &["development"],
+                json!({"runtime": "systemd", "command": ["vite"], "preset": "vite"}),
+            ),
+            (
+                &["development"],
+                json!({"runtime": "systemd", "command": vite_command(), "preset": "vp-dev"}),
+            ),
+            (
+                &["development"],
+                json!({"runtime": "systemd", "command": ["/x"], "preset_version": 1}),
+            ),
+        ];
+        for (envs, spec) in bad {
+            assert!(!check(envs, spec.clone()).is_empty(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn merge_keeps_unsent_members_and_resets_on_runtime_change() {
+        let stored = obj(
+            json!({"runtime": "docker", "image": "r", "command": ["x"], "restart_policy": "always"}),
+        );
+        let merged = merge_spec(
+            &stored,
+            &obj(json!({"command": ["y"], "restart_policy": null})),
+        );
+        assert_eq!(
+            Value::Object(merged),
+            json!({"runtime": "docker", "image": "r", "command": ["y"]})
+        );
+        let merged = merge_spec(
+            &stored,
+            &obj(json!({"runtime": "systemd", "command": ["/y"]})),
+        );
+        assert_eq!(
+            Value::Object(merged),
+            json!({"runtime": "systemd", "command": ["/y"]})
+        );
+    }
+
+    #[test]
+    fn redacted_values_only_as_whole_environment_values() {
+        assert!(refuse_redacted(&json!({"environment": {"A": REDACTED}}), "spec").is_ok());
+        assert!(refuse_redacted(&json!({"command": ["/x", REDACTED]}), "spec").is_err());
+        assert!(refuse_redacted(&json!({"environment": {"A": "x[REDACTED]"}}), "spec").is_err());
+    }
+
+    #[test]
+    fn names_and_ports() {
+        assert!(valid_name("queue-worker"));
+        assert!(!valid_name("-a"));
+        assert!(!valid_name("Web"));
+        assert!(valid_port("8080:80"));
+        assert!(valid_port("10.0.0.1:8080:80/udp"));
+        assert!(!valid_port("80"));
+        assert!(!valid_port("8080:80/sctp"));
+        assert!(!valid_port("70000:80"));
+    }
+}

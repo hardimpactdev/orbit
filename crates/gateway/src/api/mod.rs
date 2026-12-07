@@ -3,6 +3,7 @@
 mod gateway;
 mod nodes;
 mod operations;
+mod projects;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ pub fn router(state: AppState) -> Router {
         .merge(gateway::routes())
         .merge(nodes::routes())
         .merge(operations::routes())
+        .merge(projects::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     Router::new()

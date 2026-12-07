@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use super::router;
 use crate::{AppState, db};
 
-async fn state() -> AppState {
+pub(super) async fn state() -> AppState {
     // No server listens here; the client keeps retrying in the background.
     let nats = async_nats::ConnectOptions::new()
         .retry_on_initial_connect()
@@ -31,7 +31,7 @@ async fn state() -> AppState {
     }
 }
 
-async fn call(
+pub(super) async fn call(
     state: &AppState,
     method: Method,
     uri: &str,
