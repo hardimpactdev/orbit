@@ -11990,7 +11990,8 @@
           "uptime_secs",
           "nats_connected",
           "database_ok",
-          "nodes"
+          "nodes",
+          "heartbeat_subscriber"
         ],
         "properties": {
           "version": {
@@ -12025,6 +12026,54 @@
               }
             ],
             "description": "Total and online node counts, or null if the database check failed."
+          },
+          "heartbeat_subscriber": {
+            "type": "object",
+            "required": [
+              "state",
+              "current",
+              "connected",
+              "updated_at",
+              "last_received_at"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "healthy",
+                  "settling",
+                  "stale",
+                  "disconnected",
+                  "stopped"
+                ],
+                "description": "Heartbeat subscriber supervision state."
+              },
+              "current": {
+                "type": "boolean",
+                "description": "True when the subscriber is connected and updated within 30 seconds."
+              },
+              "connected": {
+                "type": "boolean",
+                "description": "True when the NATS heartbeat subscription is active."
+              },
+              "updated_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "Last time a heartbeat arrived or a NATS health check passed."
+              },
+              "last_received_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "Last time a heartbeat message arrived on the subscription."
+              }
+            },
+            "description": "Health snapshot of the Gateway's NATS heartbeat subscriber."
           }
         }
       },
@@ -12068,7 +12117,8 @@
           "created_at",
           "health",
           "nats_key",
-          "seal_key"
+          "seal_key",
+          "agent"
         ],
         "properties": {
           "name": {
@@ -12116,9 +12166,10 @@
               "healthy",
               "drifted",
               "unverified",
-              "offline"
+              "offline",
+              "unknown"
             ],
-            "description": "One word for the node: no heartbeat (`offline`), an item that does not match (`drifted`), an item that cannot be checked (`unverified`), or `healthy`."
+            "description": "One word for the node: heartbeat subscriber unavailable or settling (`unknown`), no recent heartbeat (`offline`), an item that does not match (`drifted`), an item that cannot be checked (`unverified`), or `healthy`."
           },
           "drift": {
             "type": "object",
@@ -12208,6 +12259,34 @@
               "null"
             ],
             "description": "The node's WireGuard public key (base64 of 32 bytes). Set with `node:update` for an operator device."
+          },
+          "agent": {
+            "type": "object",
+            "required": [
+              "state",
+              "since"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "online",
+                  "offline",
+                  "not_seen",
+                  "unknown"
+                ],
+                "description": "Agent liveness state."
+              },
+              "since": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "Last heartbeat timestamp while `offline`; null for every other state."
+              }
+            },
+            "description": "Node agent liveness derived from heartbeats and heartbeat subscriber health."
           }
         }
       },

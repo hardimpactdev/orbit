@@ -9,8 +9,8 @@ description: "List registered nodes ordered by name with cursor pagination."
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads registered nodes and their role assignments from SQLite, ordered by `name`. Makes no node contact and starts no Operation.
-- **Liveness**: Each node reports `online: true` when `last_seen` is within 15 seconds. Before the first heartbeat, `last_seen` and `version` are `null`.
-- **Health**: `health` is one word: `offline` (no heartbeat in 15 seconds), `drifted` (a role or Tool does not match what the node should have), `unverified` (no node state from the last 75 seconds, or a Tool its report does not cover) or `healthy`. It comes from the state the node's agent reports, compared with its assigned roles; see [`node:converge`](/api/node/converge#how-orbit-decides-what-to-run).
+- **Liveness**: Each node reports `online: true` when the Gateway's heartbeat subscriber is current (connected and confirmed within 30 seconds) and `last_seen` is within 15 seconds. `agent` carries `{"state", "since"}` where `state` is `online`, `offline` (with `since` set to `last_seen`), `not_seen`, or `unknown` (when the heartbeat subscriber is unavailable, stale, or still in its 15-second settling window). Before the first heartbeat, `last_seen` and `version` are `null`.
+- **Health**: `health` is one word: `unknown` (heartbeat subscriber unavailable or settling), `offline` (no recent heartbeat once settled), `drifted` (a role or Tool does not match what the node should have), `unverified` (no node state from the last 75 seconds, or a Tool its report does not cover) or `healthy`. It comes from the state the node's agent reports, compared with its assigned roles; see [`node:converge`](/api/node/converge#how-orbit-decides-what-to-run).
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
 ## Flow

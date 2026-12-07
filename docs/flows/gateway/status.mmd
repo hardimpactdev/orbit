@@ -23,15 +23,15 @@ sequenceDiagram
     %% not built yet: release and fleet targets in gateway:status
     G->>D: Read the records<br/>ping · node counts
     %%> What it does:
-    %%> - pings SQLite and counts total and online nodes (`last_seen` within 15 seconds)
-    %%> - reads local `version`, `started_at`, `uptime_secs`, and `nats_connected` state
+    %%> - pings SQLite and counts total and online nodes (heartbeat within 15 seconds while the heartbeat subscriber is current within 30 seconds)
+    %%> - reads local `version`, `started_at`, `uptime_secs`, `nats_connected`, and `heartbeat_subscriber` state
     %%> - if SQLite fails, returns `200` with `database_ok: false` and `nodes: null`
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
     %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Status<br/>data
     %%> Returns:
-    %%> - `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes`
+    %%> - `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, `heartbeat_subscriber`, and `nodes`
   else refused
     G--xC: Error reply<br/>401 unauthorized
     %%> Result:

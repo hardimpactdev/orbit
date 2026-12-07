@@ -45,7 +45,7 @@ sequenceDiagram
       Note over GW: Project recorded state<br/>roles · liveness · health
       %%> What it does:
       %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)
-      %%> - computes `health` (`offline`, `drifted`, `unverified`, or `healthy`) from 15-second heartbeat liveness and the node's latest state report (`orbit.agent.<node>.state`, valid for 75 seconds)
+      %%> - computes `agent` (`online`, `offline`, `not_seen`, or `unknown`) and `health` (`unknown`, `offline`, `drifted`, `unverified`, or `healthy`) from the 15-second heartbeat window, 30-second subscriber health, and the node's latest state report (`orbit.agent.<node>.state`, valid for 75 seconds)
       %%> - uses the same role and health projection as `node:show`
       opt before first heartbeat
         %% path: agent-missing

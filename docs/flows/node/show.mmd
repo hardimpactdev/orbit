@@ -38,7 +38,7 @@ sequenceDiagram
       Note over GW: Compute health and drift<br/>state report · 75 s window
       %%> What it does:
       %%> - compares the node's latest state report (`orbit.agent.<node>.state`, kept in memory) with its desired roles and Tools
-      %%> - projects `health` (`offline`, `drifted`, `unverified`, or `healthy`) and `drift` (`reported_at`, `observed_at`, `items`)
+      %%> - projects `agent` (`online`, `offline`, `not_seen`, or `unknown`), `health` (`unknown`, `offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
       alt agent never seen
         %% path: agent-not-seen
         GW-->>C: 200 Recorded node<br/>online: false · health: offline · drift
