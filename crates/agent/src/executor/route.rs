@@ -313,7 +313,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     }
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let gid = group_id(&caddy::user(s))?;
+    let gid = group_id(&caddy::server(s).group)?;
     let installed = tls::install(s, &certificates, gid)?;
     let mut out = publish(s, ROUTE_FILE_PREFIX, &desired, gid)?;
     // Caddy reads certificate files when it loads its configuration.
@@ -337,8 +337,8 @@ pub(super) fn publish(
 ) -> Result<Value, String> {
     let conf = format!("{}/caddy", s.etc());
     let live_sites = format!("{conf}/sites");
-    let caddyfile = format!("{conf}/Caddyfile");
-    let group = caddy::user(s);
+    let server = caddy::server(s);
+    let caddyfile = server.caddyfile.clone();
     let existing = list_caddy_files(&live_sites)?;
 
     // Stage every site the new configuration has, then validate it as the Caddy user.
@@ -360,7 +360,7 @@ pub(super) fn publish(
             candidate(&live, &live_sites, &staged)?.as_bytes(),
             gid,
         )?;
-        validate(s, &group, &candidate_path)
+        validate(&server, &candidate_path)
     })();
     let _ = fs::remove_dir_all(&staged);
     result?;
@@ -401,7 +401,7 @@ pub(super) fn publish(
 /// Reloads the node's Caddy. Its `ExecReload` forces the reload, so certificate files that changed under an unchanged
 /// configuration are read again.
 pub(super) fn reload(s: &super::roles::Settings) -> Result<(), String> {
-    process::run(&["systemctl", "reload", &caddy::unit(s)], b"", &[]).map(|_| ())
+    process::run(&["systemctl", "reload", &caddy::server(s).unit], b"", &[]).map(|_| ())
 }
 
 /// Every site file name in the node's sites folder.
@@ -411,19 +411,21 @@ pub(super) fn site_files(s: &super::roles::Settings) -> Result<Vec<String>, Stri
 
 /// Validates the node's live Caddy configuration as the Caddy user.
 pub(super) fn validate_live(s: &super::roles::Settings) -> Result<(), String> {
-    validate(s, &caddy::user(s), &format!("{}/caddy/Caddyfile", s.etc()))
+    let server = caddy::server(s);
+    validate(&server, &server.caddyfile)
 }
 
-fn validate(s: &super::roles::Settings, user: &str, config: &str) -> Result<(), String> {
-    let data = format!("{}/caddy", s.lib());
-    let bin = caddy::binary(s);
+/// `caddy validate` of `config` as the Caddy user, with the Caddy user's folders.
+pub(super) fn validate(server: &caddy::Server, config: &str) -> Result<(), String> {
+    let env = server.env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     process::run(
         &[
             "runuser",
             "-u",
-            user,
+            &server.user,
             "--",
-            &bin,
+            &server.binary,
             "validate",
             "--config",
             config,
@@ -431,7 +433,7 @@ fn validate(s: &super::roles::Settings, user: &str, config: &str) -> Result<(), 
             "caddyfile",
         ],
         b"",
-        &[("XDG_CONFIG_HOME", &data), ("XDG_DATA_HOME", &data)],
+        &env,
     )
     .map(|_| ())
     .map_err(|e| format!("caddy validate: {e}"))

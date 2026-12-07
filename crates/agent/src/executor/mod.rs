@@ -3,6 +3,7 @@
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
 
+mod adopt;
 pub mod agent_install;
 pub mod bus;
 mod cluster;
@@ -75,6 +76,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::CLUSTER_ROUTER_PUBLISH => cluster::publish(ctx, &req.params),
         action::CLUSTER_ROUTER_PROBE => cluster::probe(ctx, &req.params),
         action::CLUSTER_ROUTER_WITHDRAW => cluster::withdraw(ctx, &req.params),
+        action::CADDY_ADOPT_INSPECT => adopt::inspect(ctx, &req.params),
+        action::CADDY_ADOPT => adopt::adopt(ctx, &req.params),
+        action::CADDY_ADOPTED_PUBLISH => adopt::publish(ctx, &req.params),
+        action::CADDY_ADOPT_RESTORE => adopt::restore(ctx, &req.params),
         action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
         action::DATABASE_CREATE => database::create(ctx, &req.params),
         action::DATABASE_DESTROY => database::destroy(ctx, &req.params),

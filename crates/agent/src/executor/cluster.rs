@@ -175,7 +175,7 @@ pub fn render(site: &RouterSite, certificates: &str, root: &str, sources: &[Stri
 }
 
 fn caddy_gid(s: &roles::Settings) -> Result<u32, String> {
-    route::group_id(&roles::caddy::user(s))
+    route::group_id(&roles::caddy::server(s).group)
 }
 
 /// `cluster.router_prepare`: no params. Installs the node's Caddy as the roles do (an existing install is left as it

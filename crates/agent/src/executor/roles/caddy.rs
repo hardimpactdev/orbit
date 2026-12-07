@@ -33,6 +33,64 @@ pub fn binary(s: &Settings) -> String {
     format!("{}/caddy/{}/caddy", s.opt(), pins::CADDY_VERSION)
 }
 
+/// The Caddy that serves this node's sites: `<prefix>-caddy`, or the node's own Caddy once Orbit adopted it
+/// (`caddy.adopt`). Both import the same sites folder, `<etc>/caddy/sites`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Server {
+    pub unit: String,
+    pub caddyfile: String,
+    /// The user Caddy runs as; `caddy validate` runs as it too.
+    pub user: String,
+    /// The group that reads the site files and certificates.
+    pub group: String,
+    pub binary: String,
+    /// The Caddy user's home: Caddy's default storage lives under it.
+    pub home: String,
+    pub adopted: bool,
+}
+
+impl Server {
+    /// The environment `caddy validate` and `caddy adapt` run with, so they see the Caddy user's own folders.
+    pub fn env(&self) -> Vec<(&'static str, String)> {
+        if self.adopted {
+            vec![("HOME", self.home.clone())]
+        } else {
+            vec![
+                ("XDG_CONFIG_HOME", self.home.clone()),
+                ("XDG_DATA_HOME", self.home.clone()),
+            ]
+        }
+    }
+}
+
+/// The adoption record: which of the node's own Caddy Orbit took over (`caddy.adopt` writes it).
+pub fn adopted_record(s: &Settings) -> String {
+    format!("{}/adopted-caddy/adopted.json", s.lib())
+}
+
+/// The Caddy that serves the node's sites now.
+pub fn server(s: &Settings) -> Server {
+    std::fs::read(adopted_record(s))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Server>(&b).ok())
+        .filter(|a| a.adopted)
+        .unwrap_or_else(|| Server {
+            unit: unit(s),
+            caddyfile: format!("{}/caddy/Caddyfile", s.etc()),
+            user: user(s),
+            group: user(s),
+            binary: binary(s),
+            home: format!("{}/caddy", s.lib()),
+            adopted: false,
+        })
+}
+
+/// Whether the node serves its sites with an adopted Caddy. Its Caddy role then installs nothing that would run a
+/// second Caddy beside it.
+pub fn adopted(s: &Settings) -> bool {
+    server(s).adopted
+}
+
 fn deb(s: &Settings) -> String {
     format!(
         "{}/caddy/caddy_{}_linux_amd64.deb",
@@ -54,6 +112,9 @@ pub fn caddyfile(s: &Settings) -> String {
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
+    if adopted(s) {
+        return adopted_install(s);
+    }
     let user = user(s);
     let conf = format!("{}/caddy", s.etc());
     let caddyfile_path = format!("{conf}/Caddyfile");
@@ -103,7 +164,36 @@ pub fn install(s: &Settings) -> Vec<Step> {
     ]
 }
 
+/// On a node whose own Caddy Orbit adopted: only the folders Orbit's sites and certificates live in. The adopted Caddy
+/// keeps its own binary, unit and Caddyfile; `caddy.adopt` made that Caddyfile import the sites folder.
+fn adopted_install(s: &Settings) -> Vec<Step> {
+    let server = server(s);
+    let conf = format!("{}/caddy", s.etc());
+    vec![
+        Step::Dir(Owned::root(s.etc(), 0o755)),
+        Step::Dir(Owned::root(conf.clone(), 0o755)),
+        Step::Dir(Owned::root(format!("{conf}/sites"), 0o755)),
+        Step::Dir(Owned::root(s.lib(), 0o755)),
+        Step::Dir(Owned::new(
+            format!("{}/caddy", s.lib()),
+            &server.user,
+            &server.group,
+            0o750,
+        )),
+        Step::Dir(Owned::new(
+            hibernation(s),
+            &server.user,
+            &server.group,
+            0o750,
+        )),
+    ]
+}
+
 pub fn uninstall(s: &Settings) -> Vec<Step> {
+    // An adopted Caddy serves the node's own sites too; only `caddy.adopt_restore` ends the adoption.
+    if adopted(s) {
+        return Vec::new();
+    }
     vec![
         Step::RemoveUnit { unit: unit(s) },
         Step::Remove {

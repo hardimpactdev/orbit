@@ -260,8 +260,9 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     };
     if missing && !nested {
         return Err(format!(
-            "instance.host_unavailable: the node has no Incus pool {}; create a ZFS pool named {} first",
-            host.pool, host.pool
+            "instance.host_unavailable: the node has no Incus pool {}; create it on its own ZFS dataset first: \
+             incus storage create {} zfs source=<zpool>/{}",
+            host.pool, host.pool, host.pool
         ));
     }
     if missing && filesystem(&host.nested_source).as_deref() != Some("btrfs") {

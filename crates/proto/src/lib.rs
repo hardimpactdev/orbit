@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod caddyfile;
 pub mod seal;
 pub mod state;
 pub mod version;
@@ -54,6 +55,7 @@ pub const ROLES: &[&str] = &[
     "database",
     "websocket",
     "vpn",
+    "ingress",
 ];
 
 /// Whether `role` is one of [`ROLES`].
@@ -97,6 +99,16 @@ pub mod action {
     pub const CLUSTER_ROUTER_PROBE: &str = "cluster.router_probe";
     /// No params. Removes every Router site and the certificates no Route of the node still serves.
     pub const CLUSTER_ROUTER_WITHDRAW: &str = "cluster.router_withdraw";
+    /// Params `{"unit"?}`. Read only: the node's own Caddy (unit, Caddyfile split into preamble and sites, the
+    /// certificates in its storage) before or after Orbit adopted it.
+    pub const CADDY_ADOPT_INSPECT: &str = "caddy.adopt_inspect";
+    /// Params `{"sha256", "unit"?}`. Backs up the node's own Caddy and adopts it: each site into its own file, the same
+    /// configuration (checked with `caddy adapt`), one validated reload, the same served certificates.
+    pub const CADDY_ADOPT: &str = "caddy.adopt";
+    /// Params `{"sites": [{"name", "text"}], "mark"?}`. The node serves exactly these adopted sites, in one reload.
+    pub const CADDY_ADOPTED_PUBLISH: &str = "caddy.adopted_publish";
+    /// Params `{"backup"}`. Puts the backed-up Caddyfile back in one validated reload and ends the adoption.
+    pub const CADDY_ADOPT_RESTORE: &str = "caddy.adopt_restore";
     /// Params `{"driver", "tag", "port"}`. Checks the database role's PostgreSQL server.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"database", "username", "password", "locale"}`. Creates a database and its owner.

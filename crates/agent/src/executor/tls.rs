@@ -161,7 +161,7 @@ pub fn request(ctx: &Context, params: &Value) -> Result<Value, String> {
     let domains = domains(&params["domains"])?;
     let s = &ctx.roles;
     let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let owner = Owner::caddy(route::group_id(&super::roles::caddy::user(s))?);
+    let owner = Owner::caddy(route::group_id(&super::roles::caddy::server(s).group)?);
     let requests = requests(&certificates(s), &domains, owner)?;
     Ok(json!({"requests": requests}))
 }
