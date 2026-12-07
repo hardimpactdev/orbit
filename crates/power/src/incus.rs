@@ -19,6 +19,10 @@ pub(crate) struct Instance {
 
 pub(crate) trait Api: Send + Sync {
     fn instance(&self, id: &str) -> io::Result<Option<Instance>>;
+    /// Reads container `name` in `project`. Defaults to `instance(name)` for test fakes.
+    fn instance_at(&self, _project: &str, name: &str) -> io::Result<Option<Instance>> {
+        self.instance(name)
+    }
     fn change(&self, instance: &Instance, action: &str) -> io::Result<()>;
 }
 
@@ -189,6 +193,10 @@ impl Api for Incus {
             }
         }
         Ok(None)
+    }
+
+    fn instance_at(&self, project: &str, name: &str) -> io::Result<Option<Instance>> {
+        self.at(project, name)
     }
 
     fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {

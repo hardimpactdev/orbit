@@ -33,8 +33,91 @@ const READER_BOUND: Duration = Duration::from_secs(10);
 pub const READERS_BUSY: &str = "instance.restore_readers_busy";
 /// The refusal of a discard whose target is not stopped.
 pub const DISCARD_FAILED: &str = "instance.power_discard_failed";
+/// The refusal when swap cannot absorb a container that must stay running on swap full (ADR 0265).
+pub const SWAP_FULL: &str = "instance.container_freeze_failed: swap_full";
 /// The Gateway endpoint a marked visit is sent to; the agent's route check looks for exactly this rewrite.
 pub const ACTIVATION_PATH: &str = "/api/v1/runtime-activations/app-instance";
+
+/// Policy when swap cannot absorb a container's anonymous memory after reclaim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SwapFull {
+    /// Thaw, close swap limits, stop the container, and keep the asleep marker (development and preparation).
+    Stop,
+    /// Thaw, close swap limits, remove the asleep marker, keep the container running, and fail with [`SWAP_FULL`] (production live).
+    KeepRunning,
+}
+
+/// Identifies a specific container for sleep, wake, or discard operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerTarget {
+    /// Directory name under `Power::state` and key in `Power::readers`.
+    pub state_key: String,
+    /// When `Some((project, container))`, look up that exact container instead of searching `projects` for `instance-<id>`.
+    pub location: Option<(String, String)>,
+    /// Instance id for `app-instance-<id>.asleep`, or `None` for containers without a route marker (such as preparation).
+    pub marker_id: Option<String>,
+    /// Behavior when `residual_anon_bytes` exceeds the residual threshold after reclaim.
+    pub swap_full: SwapFull,
+}
+
+impl ContainerTarget {
+    /// A fixed development Instance container (`instance-<id>` searched across `Paths::projects`).
+    #[must_use]
+    pub fn development(id: &str) -> Self {
+        Self {
+            state_key: id.to_owned(),
+            location: None,
+            marker_id: Some(id.to_owned()),
+            swap_full: SwapFull::Stop,
+        }
+    }
+
+    /// A production live release container (`<project>/<container>`) behind Instance `instance_id`'s route marker.
+    #[must_use]
+    pub fn production_live(
+        instance_id: u64,
+        project: impl Into<String>,
+        container: impl Into<String>,
+    ) -> Self {
+        let container = container.into();
+        Self {
+            state_key: format!("release-{container}"),
+            location: Some((project.into(), container)),
+            marker_id: Some(instance_id.to_string()),
+            swap_full: SwapFull::KeepRunning,
+        }
+    }
+
+    /// A production preparation container (`<project>/<container>`) with no route marker; stops on swap full.
+    #[must_use]
+    pub fn preparation(project: impl Into<String>, container: impl Into<String>) -> Self {
+        let container = container.into();
+        Self {
+            state_key: format!("prep-{container}"),
+            location: Some((project.into(), container)),
+            marker_id: None,
+            swap_full: SwapFull::Stop,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        if !valid_state_key(&self.state_key) {
+            return false;
+        }
+        match &self.location {
+            None => valid_id(&self.state_key),
+            Some((project, container)) => valid_state_key(project) && valid_state_key(container),
+        } && self.marker_id.as_deref().is_none_or(valid_id)
+    }
+}
+
+pub(crate) fn lookup(api: &dyn Api, target: &ContainerTarget) -> io::Result<Option<Instance>> {
+    match &target.location {
+        Some((project, container)) => api.instance_at(project, container),
+        None => api.instance(&target.state_key),
+    }
+}
 
 fn invalid(message: &str) -> io::Error {
     io::Error::other(message)
@@ -235,6 +318,17 @@ impl Power {
         self.marker(id)
     }
 
+    /// Removes the asleep marker of Instance `id`, if present.
+    ///
+    /// # Errors
+    /// Returns an I/O error if removal fails for a reason other than `NotFound`.
+    pub fn remove_marker(&self, id: &str) -> io::Result<()> {
+        if !valid_id(id) {
+            return Err(invalid("unknown_target"));
+        }
+        remove(&self.marker(id))
+    }
+
     /// Whether the fixed Instance container exists in the local Incus.
     pub fn target_exists(&self, id: &str) -> bool {
         valid_id(id)
@@ -244,12 +338,30 @@ impl Power {
                 .is_ok_and(|instance| instance.is_some())
     }
 
+    /// Whether a specific container `name` exists in Incus `project`.
+    pub fn target_at_exists(&self, project: &str, name: &str) -> bool {
+        valid_state_key(project)
+            && valid_state_key(name)
+            && self
+                .incus
+                .instance_at(project, name)
+                .is_ok_and(|instance| instance.is_some())
+    }
+
     /// Sleep under the executor's per-target lock, preserving a plan already published while frozen.
     ///
     /// # Errors
     /// Returns a stable power error or a local I/O error. A frozen failure keeps recovery state.
     pub fn sleep(&self, id: &str, operation: &str) -> io::Result<Receipt> {
-        self.sleep_with(&self.incus, id, operation)
+        self.sleep_target(&ContainerTarget::development(id), operation)
+    }
+
+    /// Sleep a specific container target (development, production live, or preparation).
+    ///
+    /// # Errors
+    /// Returns a stable power error or a local I/O error. A frozen failure keeps recovery state.
+    pub fn sleep_target(&self, target: &ContainerTarget, operation: &str) -> io::Result<Receipt> {
+        self.sleep_target_with(&self.incus, target, operation)
     }
 
     /// Check the loaded route before changing swap or freezing a published Instance.
@@ -264,34 +376,49 @@ impl Power {
         }
     }
 
+    #[cfg(test)]
     fn sleep_with(&self, api: &dyn Api, id: &str, operation: &str) -> io::Result<Receipt> {
-        let marker = self.marker(id);
-        let had_marker = marker.exists();
-        let result = self.capture_sleep(api, id, operation);
-        if result.is_err() && !had_marker {
-            self.clear_failed_sleep_marker(api, id, &marker);
+        self.sleep_target_with(api, &ContainerTarget::development(id), operation)
+    }
+
+    fn sleep_target_with(
+        &self,
+        api: &dyn Api,
+        target: &ContainerTarget,
+        operation: &str,
+    ) -> io::Result<Receipt> {
+        let marker = target.marker_id.as_deref().map(|id| self.marker(id));
+        let had_marker = marker.as_ref().is_some_and(|path| path.exists());
+        let result = self.capture_sleep_target(api, target, operation);
+        if result.is_err() && !had_marker
+            && let Some(marker) = &marker
+        {
+            self.clear_failed_sleep_marker(api, target, marker);
         }
-        if result.is_err() && marker.exists() && self.has_frozen_limits(api, id) {
+        if result.is_err()
+            && marker.as_ref().is_none_or(|path| path.exists())
+            && self.has_frozen_limits(api, target)
+        {
             return Err(invalid(SLEEP_INCOMPLETE));
         }
         result
     }
 
     /// Whether a failed sleep left the container frozen with this sleep's limits open: only then must wake finish it.
-    fn has_frozen_limits(&self, api: &dyn Api, id: &str) -> bool {
-        let Ok(Some(instance)) = api.instance(id) else {
+    fn has_frozen_limits(&self, api: &dyn Api, target: &ContainerTarget) -> bool {
+        let Ok(Some(instance)) = lookup(api, target) else {
             return false;
         };
         let Ok(identity) = self.identity(&instance) else {
             return false;
         };
         Self::kernel_frozen(&self.cgroups.join(&identity.cgroup)).unwrap_or(false)
-            && load::<Limits>(&self.state.join(id).join("limits.json"))
+            && load::<Limits>(&self.state.join(&target.state_key).join("limits.json"))
                 .is_ok_and(|limits| limits.identity == identity)
     }
 
-    fn clear_failed_sleep_marker(&self, api: &dyn Api, id: &str, marker: &Path) {
-        if let Ok(Some(instance)) = api.instance(id)
+    fn clear_failed_sleep_marker(&self, api: &dyn Api, target: &ContainerTarget, marker: &Path) {
+        if let Ok(Some(instance)) = lookup(api, target)
             && instance.status == "running"
             && self.identity(&instance).is_ok_and(|identity| {
                 Self::kernel_frozen(&self.cgroups.join(identity.cgroup)).is_ok_and(|frozen| !frozen)
@@ -306,11 +433,19 @@ impl Power {
     /// # Errors
     /// Returns a state I/O error. Discard does not thaw or change a running container's limits.
     pub fn discard(&self, id: &str) -> io::Result<()> {
-        if !valid_id(id) {
+        self.discard_target(&ContainerTarget::development(id))
+    }
+
+    /// Drop the plan and limits record for a specific container target. Safe to repeat.
+    ///
+    /// # Errors
+    /// Returns a state I/O error. Discard does not thaw or change a running container's limits.
+    pub fn discard_target(&self, target: &ContainerTarget) -> io::Result<()> {
+        if !target.is_valid() {
             return Err(invalid("unknown_target"));
         }
-        self.await_readers(id)?;
-        let base = self.state.join(id);
+        self.await_readers(&target.state_key)?;
+        let base = self.state.join(&target.state_key);
         if !base.exists() {
             return Ok(());
         }
@@ -332,19 +467,34 @@ impl Power {
     /// # Errors
     /// Returns a power state or local I/O error. On refusal the saved limits and plan stay intact.
     pub fn discard_stopped(&self, id: &str) -> io::Result<()> {
-        self.discard_stopped_with(&self.incus, id)
+        self.discard_stopped_target(&ContainerTarget::development(id))
     }
 
+    /// Discard a specific container target only after Incus proves it is stopped or absent.
+    ///
+    /// # Errors
+    /// Returns a power state or local I/O error. On refusal the saved limits and plan stay intact.
+    pub fn discard_stopped_target(&self, target: &ContainerTarget) -> io::Result<()> {
+        self.discard_stopped_target_with(&self.incus, target)
+    }
+
+    #[cfg(test)]
     fn discard_stopped_with(&self, api: &dyn Api, id: &str) -> io::Result<()> {
-        Self::require_stopped(api, id)?;
-        self.discard(id)
+        self.discard_stopped_target_with(api, &ContainerTarget::development(id))
     }
 
-    fn require_stopped(api: &dyn Api, id: &str) -> io::Result<()> {
-        if !valid_id(id)
-            || api
-                .instance(id)?
-                .is_some_and(|instance| instance.status != "stopped")
+    fn discard_stopped_target_with(
+        &self,
+        api: &dyn Api,
+        target: &ContainerTarget,
+    ) -> io::Result<()> {
+        Self::require_stopped(api, target)?;
+        self.discard_target(target)
+    }
+
+    fn require_stopped(api: &dyn Api, target: &ContainerTarget) -> io::Result<()> {
+        if !target.is_valid()
+            || lookup(api, target)?.is_some_and(|instance| instance.status != "stopped")
         {
             return Err(invalid(DISCARD_FAILED));
         }
@@ -479,19 +629,29 @@ impl Power {
                 .any(|l| l == "frozen 1"))
     }
 
-    fn capture_sleep(&self, api: &dyn Api, id: &str, operation: &str) -> io::Result<Receipt> {
-        if !valid_id(id) {
+    fn capture_sleep_target(
+        &self,
+        api: &dyn Api,
+        target: &ContainerTarget,
+        operation: &str,
+    ) -> io::Result<Receipt> {
+        if !target.is_valid() {
             return Err(invalid("unknown_target"));
         }
-        self.await_readers(id)?;
+        self.await_readers(&target.state_key)?;
         let started = Instant::now();
-        let instance = api.instance(id)?.ok_or_else(|| invalid("unknown_target"))?;
-        let base = self.state.join(id);
+        let instance = lookup(api, target)?.ok_or_else(|| invalid("unknown_target"))?;
+        let base = self.state.join(&target.state_key);
         private_dir(&base)?;
         if instance.status == "stopped" {
-            self.discard(id)?;
+            self.discard_target(target)?;
+            if target.swap_full == SwapFull::KeepRunning {
+                return Err(invalid("instance.container_stopped"));
+            }
             let receipt = stopped_receipt(started);
-            self.mark_asleep(id)?;
+            if let Some(marker_id) = &target.marker_id {
+                self.mark_asleep(marker_id)?;
+            }
             publish(&base.join("receipt.json"), &receipt)?;
             return Ok(receipt);
         }
@@ -515,7 +675,7 @@ impl Power {
             }
             return Err(error);
         }
-        self.freeze(api, id, &instance, &base, &identity)?;
+        self.freeze(api, target, &instance, &base, &identity)?;
         let mut reason = None;
         let plan_path = base.join("plan.json");
         let plan =
@@ -534,7 +694,7 @@ impl Power {
             .count();
         let mut sleep = "frozen";
         if anon > RESIDUAL_ANON {
-            self.swap_full(api, id, &instance, &base, &identity)?;
+            self.swap_full(api, target, &instance, &base, &identity)?;
             sleep = "stopped";
         }
         let receipt = Receipt {
@@ -573,13 +733,15 @@ impl Power {
     fn freeze(
         &self,
         api: &dyn Api,
-        id: &str,
+        target: &ContainerTarget,
         instance: &Instance,
         base: &Path,
         identity: &Identity,
     ) -> io::Result<()> {
         let root = self.cgroups.join(&identity.cgroup);
-        if let Err(error) = self.mark_asleep(id) {
+        if let Some(marker_id) = &target.marker_id
+            && let Err(error) = self.mark_asleep(marker_id)
+        {
             if instance.status == "running" {
                 self.close_limits(base, identity)?;
             }
@@ -587,9 +749,7 @@ impl Power {
         }
         if instance.status == "running"
             && api.change(instance, "freeze").is_err()
-            && !api
-                .instance(id)?
-                .is_some_and(|live| live.status == "frozen")
+            && !lookup(api, target)?.is_some_and(|live| live.status == "frozen")
         {
             if !Self::kernel_frozen(&root)? {
                 self.close_limits(base, identity)?;
@@ -647,7 +807,7 @@ impl Power {
     fn swap_full(
         &self,
         api: &dyn Api,
-        id: &str,
+        target: &ContainerTarget,
         instance: &Instance,
         base: &Path,
         identity: &Identity,
@@ -665,14 +825,25 @@ impl Power {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.close_limits(base, identity)?;
-        api.change(instance, "stop")?;
-        // Incus can answer a stop that did not stop this container; never discard the state of a live guest.
-        if !api.instance(id)?.is_some_and(|live| {
-            live.status == "stopped" && live.incarnation == instance.incarnation
-        }) {
-            return Err(invalid("instance.container_freeze_failed"));
+        match target.swap_full {
+            SwapFull::KeepRunning => {
+                // Production live never stops when swap is full (ADR 0265): leave it running with no asleep marker.
+                if let Some(marker_id) = &target.marker_id {
+                    remove(&self.marker(marker_id))?;
+                }
+                Err(invalid(SWAP_FULL))
+            }
+            SwapFull::Stop => {
+                api.change(instance, "stop")?;
+                // Incus can answer a stop that did not stop this container; never discard the state of a live guest.
+                if !lookup(api, target)?.is_some_and(|live| {
+                    live.status == "stopped" && live.incarnation == instance.incarnation
+                }) {
+                    return Err(invalid("instance.container_freeze_failed"));
+                }
+                self.discard_target(target)
+            }
         }
-        self.discard(id)
     }
 
     fn capture(
@@ -899,6 +1070,13 @@ fn reached(route: &serde_json::Value, root: &str, file: &str) -> bool {
 fn valid_id(id: &str) -> bool {
     id.parse::<u64>()
         .is_ok_and(|n| n > 0 && n.to_string() == id)
+}
+fn valid_state_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 fn number(path: &Path) -> io::Result<u64> {
     read(path)?.parse().map_err(io::Error::other)

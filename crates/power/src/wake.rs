@@ -4,7 +4,7 @@
 use crate::incus::{Api, Instance};
 use crate::plan::{self, Plan, Range};
 use crate::pool::{Item, Shortfall};
-use crate::{Identity, Power, UNMANAGED, invalid, load, micros, remove, valid_id};
+use crate::{ContainerTarget, Identity, Power, UNMANAGED, invalid, load, lookup, micros, remove};
 use serde::Serialize;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -321,14 +321,33 @@ impl Power {
         probe_web: WebProbe,
         ready: Option<Duration>,
     ) -> io::Result<WakeReceipt> {
-        self.wake_checked(&self.incus, id, probe_web, ready)
+        self.wake_target(&ContainerTarget::development(id), probe_web, ready)
+    }
+
+    /// Wake a specific container target (development, production live, or preparation) under the executor's per-target lock.
+    ///
+    /// # Errors
+    /// Returns a stable power error. A failed wake keeps the asleep marker, so Caddy keeps the visitor away from the app.
+    pub fn wake_target(
+        &self,
+        target: &ContainerTarget,
+        probe_web: WebProbe,
+        ready: Option<Duration>,
+    ) -> io::Result<WakeReceipt> {
+        self.wake_checked_target(&self.incus, target, probe_web, ready)
     }
 
     #[cfg(test)]
     pub(crate) fn wake_with(&self, api: &dyn Api, id: &str) -> io::Result<WakeReceipt> {
-        self.wake_checked(api, id, WebProbe::Required, None)
+        self.wake_checked_target(
+            api,
+            &ContainerTarget::development(id),
+            WebProbe::Required,
+            None,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn wake_checked(
         &self,
         api: &dyn Api,
@@ -336,15 +355,25 @@ impl Power {
         probe_web: WebProbe,
         ready: Option<Duration>,
     ) -> io::Result<WakeReceipt> {
-        if !valid_id(id) {
+        self.wake_checked_target(api, &ContainerTarget::development(id), probe_web, ready)
+    }
+
+    pub(crate) fn wake_checked_target(
+        &self,
+        api: &dyn Api,
+        target: &ContainerTarget,
+        probe_web: WebProbe,
+        ready: Option<Duration>,
+    ) -> io::Result<WakeReceipt> {
+        if !target.is_valid() {
             return Err(invalid("unknown_target"));
         }
         let started = Instant::now();
-        let instance = api.instance(id)?.ok_or_else(|| invalid("unknown_target"))?;
-        let base = self.state.join(id);
+        let instance = lookup(api, target)?.ok_or_else(|| invalid("unknown_target"))?;
+        let base = self.state.join(&target.state_key);
         if instance.status == "stopped" {
             // A boot is the run's work. The plan of a container that stopped is useless.
-            self.discard(id)?;
+            self.discard_target(target)?;
             return Err(invalid("instance.container_stopped"));
         }
         if !["running", "frozen"].contains(&instance.status.as_str()) {
@@ -382,9 +411,11 @@ impl Power {
                     );
                     // A stalled reader outlives this call, harmlessly (see Pool::restore); the target's readers keep a later
                     // sleep or discard of it waiting until the reader returns.
-                    let restored =
-                        self.pool
-                            .restore(work, restoring + self.restore_bound, &self.readers(id));
+                    let restored = self.pool.restore(
+                        work,
+                        restoring + self.restore_bound,
+                        &self.readers(&target.state_key),
+                    );
                     receipt.pages_read = restored.pages;
                     receipt.pages_failed = targets
                         .iter()
@@ -405,23 +436,31 @@ impl Power {
             }
             receipt.restore_us = micros(restoring);
             remove(&base.join("plan.json"))?;
-            Self::unfreeze(api, id, &instance, &root)?;
+            Self::unfreeze(api, target, &instance, &root)?;
         }
         self.close_wake_limits(&base, &identity)?;
         if probe_web == WebProbe::Required
-            && !self.web_ready(api, id, &instance, ready.unwrap_or(self.ready_bound))
+            && !self.web_ready(api, target, &instance, ready.unwrap_or(self.ready_bound))
         {
             return Err(invalid("instance.web_unready"));
         }
-        if probe_web != WebProbe::Lifecycle {
-            remove(&self.markers.join(format!("app-instance-{id}.asleep")))?;
+        if probe_web != WebProbe::Lifecycle
+            && let Some(marker_id) = &target.marker_id
+        {
+            remove(&self.marker(marker_id))?;
         }
         receipt.total_us = micros(started);
         Ok(receipt)
     }
 
     /// Whether the app answers within `bound`. A container without its address yet is read again until the deadline.
-    fn web_ready(&self, api: &dyn Api, id: &str, slept: &Instance, bound: Duration) -> bool {
+    fn web_ready(
+        &self,
+        api: &dyn Api,
+        target: &ContainerTarget,
+        slept: &Instance,
+        bound: Duration,
+    ) -> bool {
         let deadline = Instant::now() + bound;
         let mut address = slept.address;
         loop {
@@ -432,8 +471,7 @@ impl Power {
                 return false;
             };
             std::thread::sleep(Duration::from_millis(100).min(left));
-            address = api
-                .instance(id)
+            address = lookup(api, target)
                 .ok()
                 .flatten()
                 .filter(|live| live.incarnation == slept.incarnation)
@@ -483,8 +521,13 @@ impl Power {
     }
 
     /// Unfreeze through Incus with its short bounds, then wait for the kernel to thaw. A replacement container is never unfrozen.
-    fn unfreeze(api: &dyn Api, id: &str, slept: &Instance, root: &Path) -> io::Result<()> {
-        let live = api.instance(id)?;
+    fn unfreeze(
+        api: &dyn Api,
+        target: &ContainerTarget,
+        slept: &Instance,
+        root: &Path,
+    ) -> io::Result<()> {
+        let live = lookup(api, target)?;
         let Some(live) = live.filter(|l| l.incarnation == slept.incarnation) else {
             return Err(invalid("instance.container_start_failed"));
         };
@@ -492,7 +535,7 @@ impl Power {
             // A lost response is judged by the state read below.
             let _ = api.change(&live, "unfreeze");
         }
-        let resumed = api.instance(id)?;
+        let resumed = lookup(api, target)?;
         if !matches!(&resumed, Some(l) if l.incarnation == slept.incarnation && l.status == "running")
         {
             return Err(invalid("instance.container_start_failed"));

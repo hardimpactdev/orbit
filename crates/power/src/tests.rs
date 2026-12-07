@@ -1489,3 +1489,123 @@ fn a_missing_address_is_read_again_until_the_bound() {
             .expect("the address appears within the bound");
     });
 }
+
+fn release_fixture(project: &str, name: &str) -> (tempfile::TempDir, Power, Fake) {
+    let (dir, power, mut api) = fixture();
+    let root = power.cgroups.join(format!("lxc.payload.{project}_{name}"));
+    fs::create_dir_all(root.join("child")).expect("cgroup");
+    for path in [&root, &root.join("child")] {
+        for (k, v) in [("cgroup.procs", ""), ("memory.swap.max", "0")] {
+            fs::write(path.join(k), v).expect("file");
+        }
+    }
+    for (k, v) in [
+        ("cgroup.freeze", "0"),
+        ("cgroup.events", "frozen 0"),
+        ("memory.current", "1024"),
+        ("memory.swap.current", "4096"),
+        ("memory.max", "max"),
+        ("memory.stat", "anon 0\nfile 0\n"),
+        ("memory.reclaim", ""),
+    ] {
+        fs::write(root.join(k), v).expect("file");
+    }
+    {
+        let mut inst = api.instance.lock().expect("instance");
+        inst.project = project.to_owned();
+        inst.name = name.to_owned();
+        inst.address = Some([127, 0, 0, 1].into());
+    }
+    api.root = root;
+    (dir, power, api)
+}
+
+#[test]
+fn production_live_sleep_and_wake_use_release_container_and_instance_marker() {
+    let (_dir, mut power, api) = release_fixture("orbit-releases", "instance-9-aabbccddee");
+    power.web_port = late_web(Duration::ZERO, Duration::ZERO);
+    let target = ContainerTarget::production_live(9, "orbit-releases", "instance-9-aabbccddee");
+
+    let receipt = power
+        .sleep_target_with(&api, &target, "op-prod-sleep")
+        .expect("prod live sleeps");
+    assert_eq!(receipt.sleep, "frozen");
+    assert!(power.marker_path("9").exists());
+    assert_eq!(api.instance.lock().expect("inst").status, "frozen");
+    assert_eq!(
+        read(&api.root.join("memory.swap.max")).expect("swap open"),
+        "max"
+    );
+
+    let wake = power
+        .wake_checked_target(&api, &target, WebProbe::Required, Some(Duration::from_secs(5)))
+        .expect("prod live wakes");
+    assert_eq!(wake.restore, "complete");
+    assert!(!power.marker_path("9").exists());
+    assert_eq!(api.instance.lock().expect("inst").status, "running");
+    assert_eq!(
+        read(&api.root.join("memory.swap.max")).expect("swap closed"),
+        "0"
+    );
+}
+
+#[test]
+fn production_live_swap_full_stays_running_and_clears_marker() {
+    let (_dir, power, api) = release_fixture("orbit-releases", "instance-9-aabbccddee");
+    // 64 MiB residual anon > 32 MiB threshold.
+    fs::write(api.root.join("memory.stat"), "anon 67108864\nfile 0\n").expect("stat");
+    let target = ContainerTarget::production_live(9, "orbit-releases", "instance-9-aabbccddee");
+
+    let err = power
+        .sleep_target_with(&api, &target, "op-prod-swap-full")
+        .expect_err("swap full must fail for production live");
+    assert_eq!(err.to_string(), SWAP_FULL);
+    assert_eq!(
+        *api.actions.lock().expect("actions"),
+        vec!["freeze".to_owned(), "unfreeze".to_owned()]
+    );
+    assert_eq!(api.instance.lock().expect("inst").status, "running");
+    assert_eq!(
+        read(&api.root.join("memory.swap.max")).expect("swap closed"),
+        "0"
+    );
+    assert!(!power.marker_path("9").exists());
+}
+
+#[test]
+fn production_live_sleep_refuses_stopped_container() {
+    let (_dir, power, api) = release_fixture("orbit-releases", "instance-9-aabbccddee");
+    api.instance.lock().expect("inst").status = "stopped".to_owned();
+    let target = ContainerTarget::production_live(9, "orbit-releases", "instance-9-aabbccddee");
+
+    let err = power
+        .sleep_target_with(&api, &target, "op-prod-stopped")
+        .expect_err("stopped production live refused");
+    assert_eq!(err.to_string(), "instance.container_stopped");
+    assert!(!power.marker_path("9").exists());
+}
+
+#[test]
+fn preparation_freezes_without_marker_and_stops_on_swap_full() {
+    let (_dir, power, api) = release_fixture("orbit-releases", "prepare-instance-9");
+    let target = ContainerTarget::preparation("orbit-releases", "prepare-instance-9");
+
+    let receipt = power
+        .sleep_target_with(&api, &target, "prep-sleep")
+        .expect("prep freezes");
+    assert_eq!(receipt.sleep, "frozen");
+    assert!(!power.marker_path("9").exists());
+
+    let wake = power
+        .wake_checked_target(&api, &target, WebProbe::NotConfigured, None)
+        .expect("prep wakes");
+    assert_eq!(wake.restore, "complete");
+    assert_eq!(api.instance.lock().expect("inst").status, "running");
+
+    fs::write(api.root.join("memory.stat"), "anon 67108864\nfile 0\n").expect("stat");
+    let full = power
+        .sleep_target_with(&api, &target, "prep-swap-full")
+        .expect("prep stops on swap full");
+    assert_eq!(full.sleep, "stopped");
+    assert_eq!(api.instance.lock().expect("inst").status, "stopped");
+}
