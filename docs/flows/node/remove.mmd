@@ -39,7 +39,7 @@ sequenceDiagram
     opt online (last_seen within 15 s)
       GW->>B: Publish node.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a JetStream `Order` (`node.remove`, 30-second timeout) with deterministic order ID `<operation-id>.<step>` when `last_seen` is within 15 seconds
+      %%> - publishes a sealed JetStream `Order` (`node.remove`, 30-second timeout) with deterministic order ID `<operation-id>.<step>` when `last_seen` is within 15 seconds
       %%> - an offline node skips contact and proceeds directly to record deletion
       B->>N: Pull node.remove order
       %% not built yet: revoking Orbit SSH management keys and removing role units/rules on node:remove

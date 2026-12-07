@@ -92,7 +92,8 @@ sequenceDiagram
         B-->>GW: Deliver receipt
         Note over GW: Record role active<br/>role: active · status: succeeded
         %%> Result:
-        %%> - sets the role to `active` in SQLite, releases the node lock, and marks `node.role_add` as `succeeded`
+        %%> - sets the role to `active` in SQLite; for `websocket`, pushes the current app registry (`websocket.registry_apply`) and records `registry` in `result`
+        %%> - releases the node lock and marks `node.role_add` as `succeeded`
       else action fails or times out
         %% path: failed
         N--xB: Error receipt or timeout

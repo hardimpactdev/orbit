@@ -77,6 +77,7 @@ sequenceDiagram
         Note over GW: Record role status<br/>active or failed
         %%> Result:
         %%> - marks the role `active` on success, or `failed` on error and stops applying further roles
+        %%> - when the role is `websocket`, pushes the current app registry (`websocket.registry_apply`) right after `role.add` succeeds
       end
     end
     %% not built yet: private DNS publication during node:add

@@ -46,8 +46,9 @@ Every node's agent reports its state at least every 30 seconds and right after e
 - A role **matches** when it was applied with its current steps and nothing drifted. A new agent version or changed node settings can change a role's steps, so the role runs again.
 - A Tool **matches** when the report lists its package under its manager at its desired version, or at any version when it has none. The agent Tool counts only once [`tool:update`](/api/tool/update) has pinned its version. A Tool being removed, or whose removal failed, is left out.
 - A node with no report from the last 75 seconds matches nothing, so every item runs.
+- A `websocket` node that owes the current app registry revision also receives `websocket.registry_apply` (90-second timeout), even when its roles and Tools all match, so a node that missed an app change catches up.
 
-For the items that differ, Orbit publishes one `node.converge` order over NATS JetStream (`orbit.agent.<node>.orders`, answered by a receipt on `orbit.agent.<node>.receipts`, 30-minute timeout) and, when Tools differ, one `tool.converge` order, as [`tool:converge`](/api/tool/converge#what-happens) sends. The agent checks again under the node's role lock, skips a role that matches by now, and runs the rest in order. Within a role, each step checks first and acts only when its result is not in place, so a role with one changed file rewrites that file and reloads or cycles only the services that depend on it.
+For the items that differ, Orbit publishes one sealed `node.converge` order over NATS JetStream (`orbit.agent.<node>.orders`, answered by a receipt on `orbit.agent.<node>.receipts`, 30-minute timeout) and, when Tools differ, one sealed `tool.converge` order, as [`tool:converge`](/api/tool/converge#what-happens) sends. The Gateway stores each node's plan before sending orders and uses deterministic order IDs, so `node.converge` resumes automatically after Gateway downtime. The agent checks again under the node's role lock, skips a role that matches by now, and runs the rest in order. Within a role, each step checks first and acts only when its result is not in place, so a role with one changed file rewrites that file and reloads or cycles only the services that depend on it.
 
 ### Agent changes go to one node first
 
@@ -63,6 +64,7 @@ The Operation's `result.nodes` has one entry per node, and `result.duration_ms` 
 | `unchanged` | Items that matched and did not run, such as `role:websocket` or `tool:apt/jq`. |
 | `roles` | For each role sent: `status` (`unchanged`, `converged` or `failed`), the `changed` steps, `steps` (how many ran), `duration_ms`, and `error` on failure. |
 | `tools` | Included when Tools were sent: the agent's `tool.converge` answer, with each Tool's result. |
+| `registry` | Included when a `websocket` node owed the current app registry revision: the `websocket.registry_apply` result. |
 | `observed_at` | When the node made the report Orbit compared against, or `null`. |
 | `duration_ms` | Time spent on the node. |
 
