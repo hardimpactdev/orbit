@@ -75,7 +75,7 @@ pub use file::file_ensure;
 pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
-pub use publish::caddy_publish;
+pub use publish::{caddy_publish, file_publish, FileMode};
 pub use read::{file_read, Content, Read};
 pub use swap::{swap_file, Swap};
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};

@@ -4,7 +4,6 @@
 //! from `instance-release-guest.py` (`checkout`, `links`, `digest`).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -97,27 +96,10 @@ fn make_dir(path: &Path, mode: u32) -> Result<(), String> {
         .map_err(|e| format!("chmod {}: {e}", path.display()))
 }
 
-/// Replaces `path` whole: a temporary file beside it, synced, renamed over it, and the folder synced.
+/// Replaces `path` whole through a candidate only this write creates (see [`orbit_host::file_publish`]).
 fn atomic(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
-    let dir = path.parent().ok_or("no parent folder")?;
-    let tmp = dir.join(format!(
-        ".{}.next",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-    ));
-    let _ = fs::remove_file(&tmp);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    f.write_all(content)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("replace {}: {e}", path.display()))?;
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| e.to_string())
+    orbit_host::file_publish(path, content, orbit_host::FileMode { owner: None, mode })
+        .map_err(|e| format!("replace {}: {e}", path.display()))
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {

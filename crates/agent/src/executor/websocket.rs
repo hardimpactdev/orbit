@@ -18,10 +18,11 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
+use orbit_host::{FileLock, FileMode, NodeSystem, file_publish, lock_exclusive};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -107,21 +108,26 @@ pub fn group_id(name: &str) -> Result<u32, String> {
     Ok(unsafe { (*gr).gr_gid })
 }
 
-/// Writes the snapshot (root, readable by the Caddy group) by rename.
-fn publish(path: &str, content: &[u8], gid: u32) -> Result<(), String> {
-    let tmp = format!("{path}.new");
-    let _ = fs::remove_file(&tmp);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o640)
-        .open(&tmp)
-        .map_err(|e| format!("write {tmp}: {e}"))?;
-    f.write_all(content)
-        .map_err(|e| format!("write {tmp}: {e}"))?;
-    std::os::unix::fs::chown(&tmp, Some(0), Some(gid)).map_err(|e| e.to_string())?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o640)).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| format!("publish {path}: {e}"))
+/// How long an apply waits for another apply on the node: that one's Reverb check, with room, below the Gateway's
+/// action timeout.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// The registry lock: one apply at a time on the node, from the check of the held revision through Reverb's check of the
+/// published one. The agent runs several orders at once and the Gateway does not order registry Operations, so without
+/// it an older revision could pass the check before a newer one is written and then overwrite it.
+fn registry_lock(path: &str) -> Result<FileLock, String> {
+    lock_exclusive(&NodeSystem::new(), &format!("{path}.lock"), LOCK_WAIT)
+        .map_err(|e| format!("websocket.registry_busy: {e}"))
+}
+
+/// Takes the registry lock, refuses a snapshot the node's own supersedes, and publishes the snapshot whole. Answers the
+/// lock, which the caller holds until Reverb serves the change.
+fn publish_registry(path: &str, snapshot: &Value, mode: FileMode) -> Result<FileLock, String> {
+    let lock = registry_lock(path)?;
+    refuse_superseded(path, snapshot)?;
+    let body = serde_json::to_vec(snapshot).map_err(|e| e.to_string())?;
+    file_publish(Path::new(path), &body, mode).map_err(|e| format!("publish {path}: {e}"))?;
+    Ok(lock)
 }
 
 /// One app's credentials for the signed check.
@@ -181,7 +187,8 @@ fn refuse_superseded(path: &str, snapshot: &Value) -> Result<(), String> {
 }
 
 /// Writes the snapshot, hints Reverb, and waits until `done` holds for Reverb's answers; `done` gets the status of a
-/// request signed with the check's secret and answers what is still missing, or `None`.
+/// request signed with the check's secret and answers what is still missing, or `None`. The registry lock is held
+/// throughout, so another apply neither writes nor checks between this one's write and its check.
 fn apply(
     ctx: &Context,
     snapshot: &Value,
@@ -190,9 +197,12 @@ fn apply(
     let s = &ctx.roles;
     check_snapshot(snapshot)?;
     let path = websocket::snapshot_path(s);
-    refuse_superseded(&path, snapshot)?;
-    let body = serde_json::to_vec(snapshot).map_err(|e| e.to_string())?;
-    publish(&path, &body, group_id(&caddy::user(s))?)?;
+    // Root's, readable by the Caddy group, which serves it as Reverb's registry endpoint.
+    let mode = FileMode {
+        owner: Some((0, group_id(&caddy::user(s))?)),
+        mode: 0o640,
+    };
+    let _lock = publish_registry(&path, snapshot, mode)?;
 
     let token = notification_token(&websocket::notification_env(s))?;
     let bearer = format!("Bearer {token}");
@@ -495,6 +505,61 @@ mod tests {
         let err = refuse_superseded(path, &sent).unwrap_err();
         assert!(err.starts_with("websocket.registry_superseded:"), "{err}");
         fs::remove_file(path).unwrap();
+    }
+
+    /// A registry of `revision` with enough apps that a partly written snapshot would not parse.
+    fn registry(revision: i64) -> Value {
+        let apps: Vec<Value> = (0..2000)
+            .map(|n| json!({"app_id": format!("{n}"), "key": format!("k{revision}x{n}"), "secret": "s"}))
+            .collect();
+        json!({"schema_version": 1, "epoch": "e1", "revision": revision, "apps": apps})
+    }
+
+    #[test]
+    fn parallel_applies_end_at_the_newest_revision_with_an_intact_snapshot() {
+        let mode = FileMode {
+            owner: None,
+            mode: 0o640,
+        };
+        let (older, newer) = (registry(2), registry(3));
+        for _ in 0..200 {
+            let dir = std::env::temp_dir().join(format!("orbit-registry-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("snapshot.json");
+            let path = path.to_str().unwrap();
+            fs::write(path, serde_json::to_vec(&registry(1)).unwrap()).unwrap();
+            let start = std::sync::Barrier::new(2);
+            let (late, newest) = std::thread::scope(|scope| {
+                let late = scope.spawn(|| {
+                    start.wait();
+                    publish_registry(path, &older, mode).map(drop)
+                });
+                let newest = scope.spawn(|| {
+                    start.wait();
+                    publish_registry(path, &newer, mode).map(drop)
+                });
+                (late.join().unwrap(), newest.join().unwrap())
+            });
+            newest.expect("the newest revision applies");
+            if let Err(refusal) = late {
+                assert!(
+                    refusal.starts_with("websocket.registry_superseded:"),
+                    "{refusal}"
+                );
+            }
+            let held: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                held["revision"], 3,
+                "an older revision overwrote the newest"
+            );
+            assert!(held == newer, "the snapshot is intact");
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                2,
+                "snapshot and lock only"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

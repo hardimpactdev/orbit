@@ -118,9 +118,11 @@ impl Dns {
         if changed {
             let dir = self.file.parent().expect("file has a folder");
             fs::create_dir_all(dir).map_err(|_| "vpn.dns_save_failed")?;
-            let candidate = self.file.with_extension("json.candidate");
-            fs::write(&candidate, &bytes)
-                .and_then(|()| fs::rename(&candidate, &self.file))
+            let mode = orbit_host::FileMode {
+                owner: None,
+                mode: 0o644,
+            };
+            orbit_host::file_publish(&self.file, &bytes, mode)
                 .map_err(|_| "vpn.dns_save_failed")?;
         }
         let records = published.zone.records.len();
