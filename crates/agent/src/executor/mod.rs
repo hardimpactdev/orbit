@@ -80,6 +80,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::CADDY_ADOPT => adopt::adopt(ctx, &req.params),
         action::CADDY_ADOPTED_PUBLISH => adopt::publish(ctx, &req.params),
         action::CADDY_ADOPT_RESTORE => adopt::restore(ctx, &req.params),
+        action::HTTP_PROBE => adopt::http_probe(&req.params),
         action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
         action::DATABASE_CREATE => database::create(ctx, &req.params),
         action::DATABASE_DESTROY => database::destroy(ctx, &req.params),
@@ -451,6 +452,37 @@ pub(crate) mod tests {
             let res = dispatch(&ctx, &req_with("node.setup", params));
             assert_eq!(res.error.as_deref(), Some(error));
         }
+    }
+
+    #[test]
+    fn http_probe_validates_params() {
+        let ctx = ctx();
+        for params in [json!({}), json!({"probes": []})] {
+            let res = dispatch(&ctx, &req_with(action::HTTP_PROBE, params));
+            assert!(!res.ok);
+            assert!(
+                res.error
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("http.input_invalid"),
+                "{res:?}"
+            );
+        }
+        let res = dispatch(
+            &ctx,
+            &req_with(
+                action::HTTP_PROBE,
+                json!({"probes": [{"url": "file:///etc/passwd", "budget_ms": 1000}]}),
+            ),
+        );
+        assert!(!res.ok);
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap()
+                .starts_with("host.input_invalid"),
+            "{res:?}"
+        );
     }
 
     #[test]

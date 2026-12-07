@@ -931,3 +931,42 @@ fn a_resolve_pin_runs_only_when_its_host_and_port_match_the_url() {
     );
     refuses("https://[2001:db8::1]/health", "2001:db8::1:443:192.0.2.10");
 }
+
+#[test]
+fn status_modes_any_and_non5xx_follow_orbit() {
+    let head = json!({"url": URL, "method": "HEAD", "status": "any", "budget_ms": 600});
+    let script = Script::new(vec![
+        Ok((Some(0), b"503".to_vec())),
+        Ok((Some(0), b"404".to_vec())),
+        Ok((Some(0), b"000".to_vec())),
+    ]);
+    assert_eq!(probe(&script, &head), Ok(Probed { output: None }));
+    assert!(script.curls()[0]
+        .windows(2)
+        .any(|w| w == ["--output", "/dev/null"]));
+    assert_eq!(probe(&script, &head), Ok(Probed { output: None }));
+    assert_eq!(
+        probe(&script, &head).expect_err("no status").code,
+        "http.probe_unmet"
+    );
+
+    let non5xx = json!({"url": URL, "status": "non5xx", "budget_ms": 600});
+    let script = Script::new(vec![
+        Ok((Some(0), b"404".to_vec())),
+        Ok((Some(0), b"502".to_vec())),
+    ]);
+    assert_eq!(probe(&script, &non5xx), Ok(Probed { output: None }));
+    assert_eq!(
+        probe(&script, &non5xx).expect_err("5xx").code,
+        "http.probe_unmet"
+    );
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "status": "other", "budget_ms": 600})
+        )
+        .expect_err("invalid mode")
+        .code,
+        "host.input_invalid"
+    );
+}

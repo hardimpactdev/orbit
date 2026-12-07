@@ -281,6 +281,16 @@ pub fn testing_on(
     key: &str,
     agent: Arc<crate::bus::fake::Agent>,
 ) -> Application {
+    testing_on_with(path, key, agent, None)
+}
+
+#[cfg(test)]
+pub fn testing_on_with(
+    path: &std::path::Path,
+    key: &str,
+    agent: Arc<crate::bus::fake::Agent>,
+    relocate_test: Option<Arc<crate::operations::relocate::TestHooks>>,
+) -> Application {
     let env = Env::from_iter([
         ("APP_ENV", "testing".to_owned()),
         ("APP_KEY", key.to_owned()),
@@ -293,12 +303,14 @@ pub fn testing_on(
     .with_services(move |services| {
         services.singleton(move |_| {
             let agent = Arc::clone(&agent);
+            let relocate_test = relocate_test.clone();
             async move {
                 let mut state = AppState::offline().await;
                 state.bus = Arc::new(
                     crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
                         .with_agent(agent),
                 );
+                state.relocate_test = relocate_test;
                 Ok(state)
             }
         });

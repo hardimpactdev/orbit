@@ -120,6 +120,43 @@ pub fn set_upstreams(text: &str, upstreams: &[String]) -> Result<String, String>
     Ok(out)
 }
 
+/// Drops network `bind` directives from a site block so another node can serve it on its own addresses (keeping
+/// `bind unix/...` listeners, comments, and every other line untouched).
+pub fn strip_network_binds(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        let indent = &body[..body.len() - body.trim_start().len()];
+        let mut tokens = body.split_whitespace();
+        if tokens.next() != Some("bind") {
+            out.push_str(line);
+            continue;
+        }
+        let mut unix = Vec::new();
+        let mut network = false;
+        for t in tokens {
+            if t.starts_with('#') {
+                break;
+            }
+            if t.starts_with("unix/") {
+                unix.push(t);
+            } else {
+                network = true;
+            }
+        }
+        if !network {
+            out.push_str(line);
+        } else if !unix.is_empty() {
+            out.push_str(indent);
+            out.push_str("bind ");
+            out.push_str(&unix.join(" "));
+            out.push_str(ending);
+        }
+    }
+    out
+}
+
 /// Inserts `line` as the first directive of a site block's text (after its opening `{`).
 pub fn insert_first(text: &str, line: &str) -> Result<String, String> {
     let open = block_open(text).ok_or("the site has no block")?;
@@ -455,5 +492,31 @@ sync.mealou.app {
         assert_eq!(host("https://A.b:443/x").as_deref(), Some("a.b"));
         assert_eq!(host(":443"), None);
         assert_eq!(host("*.old.test").as_deref(), Some("*.old.test"));
+    }
+
+    #[test]
+    fn strip_network_binds_drops_source_ips_and_keeps_unix_binds() {
+        let c = parse(INGRESS).unwrap();
+        let stripped = strip_network_binds(&c.sites[0].text);
+        assert!(!stripped.contains("bind 0.0.0.0"), "{stripped}");
+        assert!(!stripped.contains("10.44.0.16"), "{stripped}");
+        assert!(stripped.contains("tls force_automate"), "{stripped}");
+        assert!(
+            stripped.contains("reverse_proxy https://10.0.0.4"),
+            "{stripped}"
+        );
+
+        let unix = "http://unix//run/app.sock {
+    bind unix//run/app.sock
+    respond 200
+}
+";
+        assert_eq!(strip_network_binds(unix), unix);
+
+        let mixed = "a.example {\n    bind unix//run/a.sock 10.0.0.8\n    # bind 10.0.0.8\n    respond \"bind 10.0.0.8\" 200\n}\n";
+        assert_eq!(
+            strip_network_binds(mixed),
+            "a.example {\n    bind unix//run/a.sock\n    # bind 10.0.0.8\n    respond \"bind 10.0.0.8\" 200\n}\n"
+        );
     }
 }

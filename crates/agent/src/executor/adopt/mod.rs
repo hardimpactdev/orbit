@@ -798,6 +798,25 @@ pub fn restore(ctx: &Context, params: &Value) -> Result<Value, String> {
     }))
 }
 
+/// `http.probe`: params `{"probes": [<orbit_host::probe request>, ...]}`. Runs each HTTP probe on the node through
+/// `orbit_host::probe` (HEAD activation probes before an ingress relocate switch) and answers `{"probed": [...]}`.
+pub fn http_probe(params: &Value) -> Result<Value, String> {
+    let probes = params["probes"]
+        .as_array()
+        .filter(|p| !p.is_empty() && p.len() <= 256)
+        .ok_or("http.input_invalid: params.probes must list 1 to 256 probes")?;
+    let system = orbit_host::NodeSystem::new();
+    let mut probed = Vec::with_capacity(probes.len());
+    for probe in probes {
+        orbit_host::probe(&system, probe).map_err(|f| {
+            let url = probe["url"].as_str().unwrap_or("<url>");
+            format!("{}: {} ({url})", f.code, f.detail)
+        })?;
+        probed.push(probe["url"].clone());
+    }
+    Ok(json!({"probed": probed}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

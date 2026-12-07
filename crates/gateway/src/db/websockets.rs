@@ -190,6 +190,16 @@ pub async fn attached_instance_ids(app: i64) -> Result<Vec<i64>> {
         .collect()
 }
 
+/// Every Instance that attaches any websocket app, by Instance id.
+pub async fn all_attached_instance_ids() -> Result<Vec<i64>> {
+    sql("SELECT instance_id FROM websocket_app_targets ORDER BY instance_id")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect()
+}
+
 /// The app an Instance attaches; an Instance holds at most one.
 pub async fn target(instance_id: i64) -> Result<Option<App>> {
     sql(
@@ -305,6 +315,15 @@ pub async fn record_node(r: &NodeRecord) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a node's recorded websocket listener (when the websocket role leaves the node).
+pub async fn delete_node(node: &str) -> Result<()> {
+    sql("DELETE FROM websocket_nodes WHERE node = ?1")?
+        .bind(node)
+        .delete()
+        .await?;
+    Ok(())
+}
+
 /// Every websocket node's record, by node name.
 pub async fn node_records() -> Result<Vec<NodeRecord>> {
     sql("SELECT node, epoch, revision, address, bridge_address, certificate, applied_at FROM websocket_nodes ORDER BY node")?
@@ -389,6 +408,8 @@ mod tests {
         record_node(&r).await.unwrap();
         let got = node_records().await.unwrap();
         assert_eq!((got[0].epoch.as_str(), got[0].revision), ("e2", 1));
+        delete_node("ws").await.unwrap();
+        assert!(node_records().await.unwrap().is_empty());
     }
 
     #[laravel::test(app = crate::app::testing)]

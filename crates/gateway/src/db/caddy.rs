@@ -137,8 +137,14 @@ pub async fn record_adopted(
     Ok(())
 }
 
-/// The node serves the sites `source` served, after `node:role:relocate ... ingress`.
-pub async fn record_relocated(node: &str, source: &Adoption, now: DateTime<Utc>) -> Result<()> {
+/// The node serves the relocated sites from the stored plan, after `node:role:relocate ... ingress`.
+pub async fn record_relocated_sites(
+    node: &str,
+    https_port: i64,
+    preamble: &str,
+    sites: &Value,
+    now: DateTime<Utc>,
+) -> Result<()> {
     sql(
         "INSERT INTO caddy_adoptions (node, status, unit, caddyfile, sha256, backup, storage, https_port, preamble, sites,
                 certificates, error_code, created_at, updated_at)
@@ -148,9 +154,9 @@ pub async fn record_relocated(node: &str, source: &Adoption, now: DateTime<Utc>)
     )?
     .bind(node)
     .bind(status::RELOCATED)
-    .bind(source.https_port)
-    .bind(&source.preamble)
-    .bind(source.sites.to_string())
+    .bind(https_port)
+    .bind(preamble)
+    .bind(sites.to_string())
     .bind(ts(now))
     .statement()
     .await?;

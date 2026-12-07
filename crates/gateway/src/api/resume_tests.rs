@@ -1124,3 +1124,747 @@ fn apt_repository_remove_resumes_and_deletes_the_repository() {
         },
     );
 }
+
+// ---- node:role:relocate & role_remove resume and failure tests ----
+
+fn relocate_hooks(
+    watch: impl Fn(&[String], &str) -> Result<Value, String> + Send + Sync + 'static,
+) -> Arc<operations::relocate::TestHooks> {
+    Arc::new(operations::relocate::TestHooks {
+        watch: Box::new(watch),
+        websocket_grace: std::time::Duration::from_millis(20),
+    })
+}
+
+async fn setup_node_with_key(agent: &Agent, name: &str, host: &str, roles: &[&str]) {
+    let role_list: Vec<String> = roles.iter().map(|r| (*r).to_owned()).collect();
+    db::insert_node(name, host, &role_list, Utc::now())
+        .await
+        .unwrap();
+    for r in roles {
+        db::set_role(name, r, "active", Utc::now()).await.unwrap();
+    }
+    db::record_heartbeat(name, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn websocket_role_remove_deletes_websocket_nodes_row() {
+    let dir = std::env::temp_dir().join(format!("orbit-ws-rm-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        setup_node_with_key(&agent, "ws-a", "10.0.0.1", &["websocket"]).await;
+        wdb::record_node(&wdb::NodeRecord {
+            node: "ws-a".into(),
+            epoch: "e1".into(),
+            revision: 2,
+            address: "10.0.0.1".into(),
+            bridge_address: Some("10.253.0.1".into()),
+            certificate: "CERT-A".into(),
+            applied_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/ws-a/roles/websocket",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_role("ws-a", "websocket").await.unwrap().is_none());
+        assert!(wdb::node_records().await.unwrap().is_empty());
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn websocket_relocate_switches_instances_deletes_source_listener_and_resumes_at_every_step() {
+    for suffix in [".role-add", ".registry", ".instance.1", ".role-remove"] {
+        let dir = std::env::temp_dir().join(format!("orbit-ws-reloc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::with_handler(|node, kind, params| {
+            if kind == action::WEBSOCKET_REGISTRY_APPLY {
+                return Ok(json!({
+                    "epoch": params["snapshot"]["epoch"],
+                    "revision": params["snapshot"]["revision"],
+                    "listener": {
+                        "bridge_address": if node == "ws-b" { "10.253.0.2" } else { "10.253.0.1" },
+                        "certificate": format!("CERT-{node}"),
+                    },
+                }));
+            }
+            answer(kind, params)
+        });
+        let hooks = relocate_hooks(|_, _| Ok(json!({})));
+
+        let first =
+            crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Some(hooks.clone()));
+        let op_id = laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&first).await;
+            setup_node_with_key(&agent, "ws-a", "10.0.0.1", &["websocket"]).await;
+            setup_node_with_key(&agent, "ws-b", "10.0.0.2", &[]).await;
+            setup_node_with_key(&agent, "dev", "10.0.0.3", &["app-dev"]).await;
+            wdb::create("chat", "id1", "key1", "sec1", Utc::now())
+                .await
+                .unwrap()
+                .unwrap();
+            let app_row = wdb::get("chat").await.unwrap().unwrap();
+            wdb::record_node(&wdb::NodeRecord {
+                node: "ws-a".into(),
+                epoch: "e1".into(),
+                revision: 2,
+                address: "10.0.0.1".into(),
+                bridge_address: Some("10.253.0.1".into()),
+                certificate: "CERT-ws-a".into(),
+                applied_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+            let inst_id = crate::api::instances::tests::instance_on(
+                "dev",
+                "shop",
+                "laravel-app",
+                idb::status::ACTIVE,
+            )
+            .await;
+            assert_eq!(inst_id, 1);
+            wdb::set_target(inst_id, app_row.id, Utc::now())
+                .await
+                .unwrap();
+
+            agent.hold_on_suffix(Some(suffix));
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/ws-b/roles/websocket/relocate",
+                Some(json!({"force": true})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{suffix}: {res}");
+            let id = res["data"]["id"].as_str().unwrap().to_owned();
+            for _ in 0..300 {
+                if agent.runs().iter().any(|r| r.order.ends_with(suffix)) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                agent.runs().iter().any(|r| r.order.ends_with(suffix)),
+                "step {suffix} never ran: {:?}",
+                agent.runs()
+            );
+            id
+        }));
+
+        agent.hold_on_suffix(None);
+        agent.hold(false);
+
+        let second = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Some(hooks));
+        laravel::testing::__run(second.scope(async || {
+            let state = state(&second).await;
+            let live = (*state).clone();
+            operations::resume(&live).await.unwrap();
+            let done = finished(&state, &op_id).await;
+            assert_eq!(done["status"], "succeeded", "{suffix}: {done}");
+
+            // ws-b holds websocket active; ws-a has neither the role nor a websocket_nodes row.
+            assert_eq!(
+                db::get_role("ws-b", "websocket")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+            assert!(db::get_role("ws-a", "websocket").await.unwrap().is_none());
+            let records = wdb::node_records().await.unwrap();
+            assert_eq!(records.len(), 1, "{suffix}: {records:?}");
+            assert_eq!(records[0].node, "ws-b");
+            assert_eq!(
+                operations::attach::listener_for("dev", &records)
+                    .unwrap()
+                    .node,
+                "ws-b"
+            );
+
+            // The attached Instance received instance.connection_environment pointing at ws-b before ws-a's role.remove.
+            let runs = agent.runs();
+            let mut order_ids: Vec<_> = runs.iter().map(|r| r.order.clone()).collect();
+            let unique: std::collections::BTreeSet<_> = order_ids.iter().cloned().collect();
+            assert_eq!(order_ids.len(), unique.len(), "{suffix}: duplicate runs");
+            let switch_pos = runs
+                .iter()
+                .position(|r| r.kind == action::INSTANCE_CONNECTION_ENVIRONMENT)
+                .expect("instance switched");
+            let remove_pos = runs
+                .iter()
+                .position(|r| r.kind == action::ROLE_REMOVE)
+                .expect("source removed");
+            assert!(
+                switch_pos < remove_pos,
+                "{suffix}: switch must precede remove"
+            );
+            let switch_run = &runs[switch_pos];
+            assert_eq!(switch_run.node, "dev");
+            assert_eq!(
+                switch_run.params["access"]["hosts"],
+                json!([{"address": "10.0.0.2", "name": "reverb.orbit"}])
+            );
+            assert_eq!(
+                switch_run.params["access"]["trust"],
+                json!([{"name": "reverb", "certificate": "CERT-ws-b"}])
+            );
+            assert_eq!(
+                switch_run.params["access"]["endpoints"],
+                json!([{"address": "10.0.0.2", "port": 8443}])
+            );
+            order_ids.clear();
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn websocket_relocate_failure_after_role_add_marks_target_failed_and_allows_retry() {
+    let dir = std::env::temp_dir().join(format!("orbit-ws-fail-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let fail_registry = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = Arc::clone(&fail_registry);
+    let agent = Agent::with_handler(move |node, kind, params| {
+        if kind == action::WEBSOCKET_REGISTRY_APPLY
+            && flag.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("reverb not ready".into());
+        }
+        if kind == action::WEBSOCKET_REGISTRY_APPLY {
+            return Ok(json!({
+                "epoch": params["snapshot"]["epoch"],
+                "revision": params["snapshot"]["revision"],
+                "listener": {"bridge_address": null, "certificate": format!("CERT-{node}")},
+            }));
+        }
+        answer(kind, params)
+    });
+    let hooks = relocate_hooks(|_, _| Ok(json!({})));
+    let app = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Some(hooks));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        setup_node_with_key(&agent, "ws-a", "10.0.0.1", &["websocket"]).await;
+        setup_node_with_key(&agent, "ws-b", "10.0.0.2", &[]).await;
+        wdb::create("chat", "id1", "key1", "sec1", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/ws-b/roles/websocket/relocate",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        // Target role is failed (NOT active), source stays active.
+        assert_eq!(
+            db::get_role("ws-b", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(
+            db::get_role("ws-a", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+
+        // Retry after fixing Reverb succeeds (NOT 409 role.exists).
+        fail_registry.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/ws-b/roles/websocket/relocate",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            db::get_role("ws-b", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert!(db::get_role("ws-a", "websocket").await.unwrap().is_none());
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn adopted_ingress_sites() -> Value {
+    json!([
+        {
+            "name": "route-389",
+            "hosts": ["nckrtl.com"],
+            "upstreams": ["https://10.0.0.4"],
+            "text": "# orbit: ingress route-389\nnckrtl.com {\n    bind 0.0.0.0 10.44.0.16 10.0.0.8\n    tls force_automate\n    reverse_proxy https://10.0.0.4 {\n        header_up Host nckrtl.com\n    }\n}\n"
+        },
+        {
+            "name": "route-277",
+            "hosts": ["sync.mealou.app"],
+            "upstreams": ["http://10.0.0.6:8095"],
+            "text": "# orbit: ingress route-277\nsync.mealou.app {\n    bind 0.0.0.0 10.44.0.16 10.0.0.8\n    tls force_automate\n    reverse_proxy http://10.0.0.6:8095\n}\n"
+        }
+    ])
+}
+
+async fn setup_adopted_ingress(agent: &Agent) {
+    setup_node_with_key(agent, "ing-a", "10.0.0.8", &["ingress"]).await;
+    setup_node_with_key(agent, "ing-b", "10.0.0.9", &[]).await;
+    db::caddy::record_adopted(
+        "ing-a",
+        &json!({
+            "unit": "caddy.service",
+            "caddyfile": "/etc/caddy/Caddyfile",
+            "sha256": "ab",
+            "backup": "20261207T100000Z",
+            "backup_path": "/var/lib/orbit/b",
+            "sites": adopted_ingress_sites(),
+            "certificates": [],
+        }),
+        &json!({"storage": "/var/lib/caddy", "https_port": 443, "preamble": "{\n}\n", "sha256": "cd"}),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+}
+
+#[test]
+fn ingress_relocate_strips_binds_probes_and_resumes_at_every_step_without_wiping_or_hanging() {
+    for suffix in [
+        ".role-add",
+        ".probe",
+        ".mark",
+        ".publish",
+        ".withdraw",
+        ".role-remove",
+    ] {
+        let dir = std::env::temp_dir().join(format!("orbit-ing-reloc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+
+        let target_mark = Arc::new(std::sync::Mutex::new(None::<String>));
+        let mark_for_agent = Arc::clone(&target_mark);
+        let agent = Agent::with_handler(move |node, kind, params| {
+            if kind == action::CADDY_ADOPTED_PUBLISH && node == "ing-b" {
+                for site in params["sites"].as_array().into_iter().flatten() {
+                    let text = site["text"].as_str().unwrap_or_default();
+                    assert!(
+                        !text.contains("bind 0.0.0.0") && !text.contains("10.44.0.16"),
+                        "source bind leaked to target: {text}"
+                    );
+                }
+                *mark_for_agent.lock().unwrap() = params["mark"].as_str().map(str::to_owned);
+            }
+            if kind == action::HTTP_PROBE {
+                return Ok(
+                    json!({"probed": params["probes"].as_array().map(|a| a.len()).unwrap_or(0)}),
+                );
+            }
+            answer(kind, params)
+        });
+        let watch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mark_for_watch = Arc::clone(&target_mark);
+        let calls_for_watch = Arc::clone(&watch_calls);
+        let hooks = relocate_hooks(move |names, to| {
+            calls_for_watch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // If a resumed relocate re-enters watch after `publish` removed the mark, fail as real DNS would!
+            let live_mark = mark_for_watch.lock().unwrap().clone();
+            if live_mark.as_deref() != Some(to) {
+                return Err(format!(
+                    "ingress.dns_unchanged: live mark is {live_mark:?}, expected Some({to:?})"
+                ));
+            }
+            Ok(json!({"names": names, "rounds": 1, "ttl_waited_seconds": 0}))
+        });
+
+        let first =
+            crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Some(hooks.clone()));
+        let op_id = laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&first).await;
+            setup_adopted_ingress(&agent).await;
+
+            agent.hold_on_suffix(Some(suffix));
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/ing-b/roles/ingress/relocate",
+                Some(json!({"force": true})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{suffix}: {res}");
+            let id = res["data"]["id"].as_str().unwrap().to_owned();
+            for _ in 0..300 {
+                if agent.runs().iter().any(|r| r.order.ends_with(suffix)) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                agent.runs().iter().any(|r| r.order.ends_with(suffix)),
+                "step {suffix} never ran: {:?}",
+                agent.runs()
+            );
+            id
+        }));
+
+        agent.hold_on_suffix(None);
+        agent.hold(false);
+
+        let second = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Some(hooks));
+        laravel::testing::__run(second.scope(async || {
+            let state = state(&second).await;
+            let live = (*state).clone();
+            operations::resume(&live).await.unwrap();
+            let done = finished(&state, &op_id).await;
+            assert_eq!(done["status"], "succeeded", "{suffix}: {done}");
+
+            // Target has active ingress and BOTH relocated sites intact (with source binds stripped).
+            assert_eq!(
+                db::get_role("ing-b", "ingress")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+            assert!(db::get_role("ing-a", "ingress").await.unwrap().is_none());
+            let target_adoption = db::caddy::get("ing-b").await.unwrap().unwrap();
+            assert_eq!(target_adoption.status, db::caddy::status::RELOCATED);
+            let target_sites = target_adoption.sites.as_array().unwrap();
+            assert_eq!(target_sites.len(), 2, "{suffix}: target sites wiped!");
+            assert!(
+                !target_sites[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bind 0.0.0.0")
+            );
+            assert_eq!(
+                db::caddy::get("ing-a").await.unwrap().unwrap().sites,
+                json!([])
+            );
+
+            // Watch ran exactly once, never re-entered after `publish` removed the mark.
+            assert_eq!(
+                watch_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{suffix}: watch ran more than once"
+            );
+
+            // Activation HEAD probe ran before `mark`.
+            let runs = agent.runs();
+            let probe_pos = runs
+                .iter()
+                .position(|r| r.kind == action::HTTP_PROBE)
+                .expect("probe ran");
+            let mark_pos = runs
+                .iter()
+                .position(|r| r.order.ends_with(".mark"))
+                .expect("mark ran");
+            assert!(probe_pos < mark_pos, "{suffix}: probe must precede mark");
+            assert_eq!(runs[probe_pos].node, "ing-b");
+            assert_eq!(
+                runs[probe_pos].params["probes"].as_array().unwrap().len(),
+                2
+            );
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn ingress_relocate_failure_cases_fail_target_before_switch_and_restore_source_on_withdraw_error() {
+    // 1. Activation HEAD probe failure -> target failed, source active, no publish on target.
+    {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-ing-probe-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::with_handler(|_node, kind, params| {
+            if kind == action::HTTP_PROBE {
+                return Err("http.probe_unmet: connection refused".into());
+            }
+            answer(kind, params)
+        });
+        let hooks = relocate_hooks(|_, _| Ok(json!({})));
+        let app = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Some(hooks));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&app).await;
+            setup_adopted_ingress(&agent).await;
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/ing-b/roles/ingress/relocate",
+                Some(json!({"force": true})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(
+                db::get_role("ing-b", "ingress")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "failed"
+            );
+            assert_eq!(
+                db::get_role("ing-a", "ingress")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+            assert!(
+                !agent
+                    .runs()
+                    .iter()
+                    .any(|r| r.kind == action::CADDY_ADOPTED_PUBLISH),
+                "no site should be published when the activation probe fails"
+            );
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. DNS watch timeout -> target failed, source active.
+    {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-ing-watch-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::with_handler(|_node, kind, params| {
+            if kind == action::HTTP_PROBE {
+                return Ok(json!({"probed": 2}));
+            }
+            answer(kind, params)
+        });
+        let hooks = relocate_hooks(|_, _| Err("ingress.dns_unchanged: timed out".into()));
+        let app = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Some(hooks));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&app).await;
+            setup_adopted_ingress(&agent).await;
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/ing-b/roles/ingress/relocate",
+                Some(json!({"force": true})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(
+                db::get_role("ing-b", "ingress")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "failed"
+            );
+            assert_eq!(
+                db::get_role("ing-a", "ingress")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Withdraw failure on source -> target stays active, source is restored to active (not wedged in removing).
+    {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-ing-withdraw-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::with_handler(|node, kind, params| {
+            if kind == action::CADDY_ADOPTED_PUBLISH && node == "ing-a" {
+                return Err("caddy.publish_failed: reload error".into());
+            }
+            if kind == action::HTTP_PROBE {
+                return Ok(json!({"probed": 2}));
+            }
+            answer(kind, params)
+        });
+        let hooks = relocate_hooks(|names, _| {
+            Ok(json!({"names": names, "rounds": 1, "ttl_waited_seconds": 0}))
+        });
+        let app = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Some(hooks));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&app).await;
+            setup_adopted_ingress(&agent).await;
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/ing-b/roles/ingress/relocate",
+                Some(json!({"force": true})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            // Target is active and holds the sites; source is restored to active so it can be retried/removed.
+            assert_eq!(
+                db::get_role("ing-b", "ingress")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+            assert_eq!(
+                db::get_role("ing-a", "ingress")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+            assert_eq!(
+                db::caddy::get("ing-b")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .sites
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            let (status, res) = call(
+                &state,
+                Method::DELETE,
+                "/api/v1/nodes/ing-a/roles/ingress",
+                None,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "source must not be wedged: {res}"
+            );
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn resumed_relocate_holds_node_locks_until_finished() {
+    let dir = std::env::temp_dir().join(format!("orbit-reloc-locks-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let op_id = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        setup_node_with_key(&agent, "gw-a", "10.0.0.1", &["gateway"]).await;
+        setup_node_with_key(&agent, "gw-b", "10.0.0.2", &[]).await;
+        agent.hold(true);
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/gw-b/roles/gateway/relocate",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        for _ in 0..200 {
+            if agent.runs().iter().any(|r| r.order.starts_with(&id)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        id
+    }));
+
+    // Keep holding receipts on the second Gateway so the resumed relocate stays in flight while we check locks.
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        let live = (*state).clone();
+        operations::resume(&live).await.unwrap();
+        for busy in ["gw-a", "gw-b"] {
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                &format!("/api/v1/nodes/{busy}/converge"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{busy}: {res}");
+            assert_eq!(res["error"]["code"], "node.busy", "{busy}: {res}");
+        }
+    }));
+
+    // Release receipts and resume on a fresh Gateway: the relocate finishes and frees both locks.
+    agent.hold(false);
+    let third = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(third.scope(async || {
+        let state = state(&third).await;
+        let live = (*state).clone();
+        operations::resume(&live).await.unwrap();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(
+            state
+                .node_locks
+                .claim(&["gw-a".into(), "gw-b".into()])
+                .is_ok()
+        );
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}

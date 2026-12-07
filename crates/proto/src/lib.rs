@@ -63,6 +63,22 @@ pub fn is_role(role: &str) -> bool {
     ROLES.contains(&role)
 }
 
+/// Whether two roles cannot share a node (Orbit's `RoleRegistry::conflicts`, ADR 0157).
+pub fn roles_conflict(first: &str, second: &str) -> bool {
+    let conflicts = |role: &str| -> &'static [&'static str] {
+        match role {
+            "gateway" => &["app-dev", "app-prod", "database", "ingress"],
+            "vpn" => &["database"],
+            "ingress" => &["gateway", "app-dev", "database"],
+            "app-dev" => &["gateway", "app-prod", "ingress"],
+            "app-prod" => &["gateway", "app-dev"],
+            "database" => &["gateway", "vpn", "ingress"],
+            _ => &[],
+        }
+    };
+    conflicts(first).contains(&second) || conflicts(second).contains(&first)
+}
+
 /// Action kinds the Gateway sends to an agent.
 pub mod action {
     /// Answers with the hostname and uptimes.
@@ -109,6 +125,9 @@ pub mod action {
     pub const CADDY_ADOPTED_PUBLISH: &str = "caddy.adopted_publish";
     /// Params `{"backup"}`. Puts the backed-up Caddyfile back in one validated reload and ends the adoption.
     pub const CADDY_ADOPT_RESTORE: &str = "caddy.adopt_restore";
+    /// Params `{"probes": [<orbit_host::probe request>, ...]}`. Runs each HTTP probe on the node (such as HEAD
+    /// activation probes before an ingress relocate switch) and answers `{"probed": [...]}`.
+    pub const HTTP_PROBE: &str = "http.probe";
     /// Params `{"driver", "tag", "port"}`. Checks the database role's PostgreSQL server.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"database", "username", "password", "locale"}`. Creates a database and its owner.
@@ -838,5 +857,33 @@ mod tests {
         let req: ActionRequest =
             serde_json::from_value(json!({"id": Uuid::nil(), "kind": "ping"})).unwrap();
         assert_eq!(req.params, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn role_conflicts_are_symmetric_and_keep_ingress_off_the_gateway() {
+        for (a, b) in [
+            ("ingress", "gateway"),
+            ("ingress", "app-dev"),
+            ("ingress", "database"),
+            ("gateway", "app-dev"),
+            ("gateway", "app-prod"),
+            ("gateway", "database"),
+            ("vpn", "database"),
+            ("app-dev", "app-prod"),
+        ] {
+            assert!(roles_conflict(a, b), "{a} vs {b}");
+            assert!(roles_conflict(b, a), "{b} vs {a}");
+        }
+        for (a, b) in [
+            ("ingress", "app-prod"),
+            ("ingress", "websocket"),
+            ("websocket", "gateway"),
+            ("websocket", "app-dev"),
+            ("websocket", "database"),
+            ("app-prod", "database"),
+        ] {
+            assert!(!roles_conflict(a, b), "{a} vs {b}");
+            assert!(!roles_conflict(b, a), "{b} vs {a}");
+        }
     }
 }

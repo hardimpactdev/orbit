@@ -268,3 +268,122 @@ async fn relocate_keeps_the_role_on_the_source_until_the_target_has_it(app: Appl
         "failed"
     );
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_update_answers_operation_target_busy_when_locked_or_running(app: Application) {
+    let state = state(&app).await;
+    node("ipad", &[]).await;
+
+    // 1. Node lock held -> 409 operation.target_busy.
+    let held = state.node_locks.claim(&["ipad".into()]).unwrap();
+    let (status, res) = patch(&state, "ipad", json!({"name": "ipad-2"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "operation.target_busy");
+    drop(held);
+
+    // 2. Running Operation on the node -> 409 operation.target_busy.
+    let op = db::Operation {
+        id: uuid::Uuid::new_v4(),
+        node: "ipad".into(),
+        kind: "node.converge".into(),
+        input: json!({}),
+        status: db::Status::Running,
+        result: None,
+        error: None,
+        created_at: Utc::now(),
+        finished_at: None,
+    };
+    db::insert_operation(&op).await.unwrap();
+    let (status, res) = patch(&state, "ipad", json!({"name": "ipad-2"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "operation.target_busy");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn relocate_refuses_conflicting_roles_and_public_route_targets(app: Application) {
+    let state = state(&app).await;
+    node("edge-src", &["ingress"]).await;
+    node("gw", &["gateway"]).await;
+    node("dev", &["app-dev"]).await;
+    node("dbn", &["database"]).await;
+    node("prod", &["app-prod"]).await;
+    let now = Utc::now();
+    db::caddy::record_adopted(
+        "edge-src",
+        &json!({
+            "unit": "caddy.service", "caddyfile": "/etc/caddy/Caddyfile", "sha256": "ab",
+            "backup": "20261207T100000Z", "backup_path": "/var/lib/orbit/b",
+            "sites": [{"name": "s1", "hosts": ["a.example"], "upstreams": ["http://10.0.0.6:8095"],
+                "text": "a.example {\n reverse_proxy http://10.0.0.6:8095\n}\n"}],
+            "certificates": [],
+        }),
+        &json!({"storage": "/var/lib/caddy", "https_port": 443, "preamble": "", "sha256": "cd"}),
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Never move ingress to the Gateway node, app-dev, or database.
+    for target in ["gw", "dev", "dbn"] {
+        let (status, res) = relocate(&state, target, "ingress", json!({"force": true})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{target}: {res}");
+        assert_eq!(
+            res["error"]["code"], "node.role_conflict",
+            "{target}: {res}"
+        );
+    }
+    // Never move gateway to app-dev, app-prod, database, or ingress.
+    for target in ["dev", "prod", "dbn", "edge-src"] {
+        let (status, res) = relocate(&state, target, "gateway", json!({"force": true})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{target}: {res}");
+        assert_eq!(
+            res["error"]["code"], "node.role_conflict",
+            "{target}: {res}"
+        );
+    }
+    // Never move ingress to a node running a target of a public Route.
+    db::routes::insert(
+        &db::routes::NewRoute {
+            domain: "shop.example".into(),
+            publication: "public".into(),
+            node: "prod".into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some("http://127.0.0.1:8080".into()),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let (status, res) = relocate(&state, "prod", "ingress", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation_failed", "{res}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn relocate_allows_retrying_a_failed_target_role(app: Application) {
+    let state = state(&app).await;
+    node("a", &["websocket"]).await;
+    node("b", &[]).await;
+    db::set_role("b", "websocket", "failed", Utc::now())
+        .await
+        .unwrap();
+
+    // Implicit source ignores the failed target and admits the retry.
+    let (status, res) = relocate(&state, "b", "websocket", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(
+        res["data"]["input"],
+        json!({"role": "websocket", "from": "a"})
+    );
+    let op = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "failed");
+    assert_eq!(
+        db::get_role("b", "websocket")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+}

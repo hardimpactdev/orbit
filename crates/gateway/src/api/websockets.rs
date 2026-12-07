@@ -557,6 +557,46 @@ pub(crate) async fn apply_on(state: AppState, node: String) -> JobResult {
     apply(state, nodes, Value::Null, &[]).await
 }
 
+/// [`apply_on`] with a caller-chosen fixed `order` id so a resumed `node.role_relocate` replays the same order.
+pub(crate) async fn apply_on_order(state: AppState, node: String, order: String) -> JobResult {
+    operations::require_online(&state, &node).await?;
+    let runtime = runtimes_of(std::slice::from_ref(&node))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("node {node} not found"))?;
+    let snapshot = wdb::snapshot().await.map_err(db_err)?;
+    let revision = snapshot["revision"].clone();
+    let hostname = reverb_hostname(&state.domain_suffix);
+    let params = json!({
+        "snapshot": snapshot,
+        "check": Value::Null,
+        "listener": {"hostname": hostname, "address": runtime.address.to_string()},
+    });
+    let out = operations::send_order(
+        &state,
+        &runtime.node,
+        action::WEBSOCKET_REGISTRY_APPLY,
+        params,
+        order,
+    )
+    .await;
+    match node_outcome(&runtime, out) {
+        Ok(record) => {
+            wdb::record_node(&record).await.map_err(db_err)?;
+            Ok(json!({
+                "revision": revision,
+                "nodes": [{
+                    "node": record.node,
+                    "revision": record.revision,
+                    "addresses": [record.address, record.bridge_address],
+                }],
+            }))
+        }
+        Err(e) => Err(failure(&[(runtime.node, e)])),
+    }
+}
+
 /// `websocket:sync` (Orbit's `websocket.sync`): sends the current registry to every websocket node again, with no app
 /// change and no new revision. Each online node confirms once its Reverb reports the revision; an offline node still
 /// owes it. Refused with `websocket.runtime_unavailable` when no websocket node is online.

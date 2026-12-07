@@ -195,6 +195,19 @@ pub async fn for_instance(instance_id: i64) -> Result<Vec<Route>> {
     .collect()
 }
 
+/// Whether `node` runs a target of a public Route (either as the Route's node or as the node of its target Instance).
+pub async fn node_serves_public_route(node: &str) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM routes r
+         LEFT JOIN instances i ON i.id = r.instance_id
+         WHERE r.publication = 'public' AND r.status NOT IN ('removing', 'failed')
+           AND (r.node = ?1 OR i.node = ?1)
+         LIMIT 1")?
+    .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
 pub async fn delete(id: i64) -> Result<()> {
     sql("DELETE FROM routes WHERE id = ?1")?
         .bind(id)

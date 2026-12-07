@@ -322,11 +322,16 @@ pub mod fake {
     /// Each action's output, or its error.
     pub type Answer = fn(&str, &Value) -> Result<Value, String>;
 
+    /// A handler that also sees the node name an order was sent to.
+    pub type Handler = Box<dyn Fn(&str, &str, &Value) -> Result<Value, String> + Send + Sync>;
+
     pub struct Agent {
-        answer: Answer,
+        answer: Handler,
         keys: Mutex<HashMap<String, SealKey>>,
         /// Carry orders out but send no receipt, as when the Gateway is gone before the receipt arrives.
         hold: AtomicBool,
+        /// When set, hold receipts once this order's suffix matches (e.g. `".publish"`).
+        hold_suffix: Mutex<Option<String>>,
         journal: Mutex<HashMap<String, ActionResult>>,
         runs: Mutex<Vec<Run>>,
         resent: Mutex<Vec<String>>,
@@ -334,14 +339,26 @@ pub mod fake {
 
     impl Agent {
         pub fn new(answer: Answer) -> Arc<Self> {
+            Self::with_handler(move |_node, kind, params| answer(kind, params))
+        }
+
+        pub fn with_handler(
+            answer: impl Fn(&str, &str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+        ) -> Arc<Self> {
             Arc::new(Self {
-                answer,
+                answer: Box::new(answer),
                 keys: Mutex::default(),
                 hold: AtomicBool::new(false),
+                hold_suffix: Mutex::default(),
                 journal: Mutex::default(),
                 runs: Mutex::default(),
                 resent: Mutex::default(),
             })
+        }
+
+        /// Holds receipts starting when an order id ends with `suffix` (None clears).
+        pub fn hold_on_suffix(&self, suffix: Option<&str>) {
+            *self.hold_suffix.lock().unwrap() = suffix.map(str::to_owned);
         }
 
         /// The node's public seal key, made on first use, as the agent's first start makes it.
@@ -382,7 +399,7 @@ pub mod fake {
                         .open(node, key)
                         .expect("the order opens with the node's key")
                 };
-                let outcome = (self.answer)(&order.kind, &params);
+                let outcome = (self.answer)(node, &order.kind, &params);
                 self.runs.lock().unwrap().push(Run {
                     node: node.to_owned(),
                     order: order.id.clone(),
@@ -396,6 +413,15 @@ pub mod fake {
                 journal.insert(order.id.clone(), done.clone());
                 done
             };
+            if self
+                .hold_suffix
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|s| order.id.ends_with(s))
+            {
+                self.hold.store(true, Ordering::SeqCst);
+            }
             (!self.hold.load(Ordering::SeqCst)).then_some(result)
         }
     }

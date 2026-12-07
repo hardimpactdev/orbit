@@ -374,16 +374,92 @@ pub(super) fn publish(
     let _ = fs::remove_dir_all(&staged);
     result?;
 
-    // Swap: write the changed files, drop the ones that went.
+    swap_and_reload(
+        &live_sites,
+        prefix,
+        &existing,
+        desired,
+        |path, content| write(path, content, gid),
+        || reload(s),
+    )
+}
+
+/// Swaps `desired` into `live_sites`, drops stale files with `prefix`, and reloads Caddy. If any write, removal, or
+/// the reload itself fails, rolls back every modified, created, or removed file to the snapshot taken before the swap.
+fn swap_and_reload<W, R>(
+    live_sites: &str,
+    prefix: &str,
+    existing: &[String],
+    desired: &BTreeMap<String, String>,
+    write_file: W,
+    do_reload: R,
+) -> Result<Value, String>
+where
+    W: Fn(&str, &[u8]) -> Result<(), String>,
+    R: FnOnce() -> Result<(), String>,
+{
+    let mut previous: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    for name in desired.keys() {
+        let path = format!("{live_sites}/{name}");
+        previous.insert(name.clone(), fs::read(&path).ok());
+    }
+    for name in existing
+        .iter()
+        .filter(|n| n.starts_with(prefix) && !desired.contains_key(*n))
+    {
+        let path = format!("{live_sites}/{name}");
+        let old = fs::read(&path).map_err(|e| format!("read {name}: {e}"))?;
+        previous.insert(name.clone(), Some(old));
+    }
+
+    let rollback = |err: String| -> String {
+        let mut problems = Vec::new();
+        for (name, old) in &previous {
+            let path = format!("{live_sites}/{name}");
+            let tmp = format!("{live_sites}/.{name}.new");
+            let _ = fs::remove_file(&tmp);
+            match old {
+                Some(bytes) => {
+                    let rb = format!("{live_sites}/.{name}.rollback");
+                    if let Err(e) = write_file(&rb, bytes).and_then(|()| {
+                        fs::rename(&rb, &path).map_err(|e| format!("restore {name}: {e}"))
+                    }) {
+                        let _ = fs::remove_file(&rb);
+                        problems.push(e);
+                    }
+                }
+                None => {
+                    if let Err(e) = fs::remove_file(&path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        problems.push(format!("remove {name}: {e}"));
+                    }
+                }
+            }
+        }
+        if problems.is_empty() {
+            err
+        } else {
+            format!("{err} (rollback issues: {})", problems.join("; "))
+        }
+    };
+
     let mut changed = Vec::new();
     for (name, content) in desired {
         let path = format!("{live_sites}/{name}");
-        if fs::read(&path).is_ok_and(|old| old == content.as_bytes()) {
+        if previous
+            .get(name)
+            .and_then(|o| o.as_deref())
+            .is_some_and(|old| old == content.as_bytes())
+        {
             continue;
         }
         let tmp = format!("{live_sites}/.{name}.new");
-        write(&tmp, content.as_bytes(), gid)?;
-        fs::rename(&tmp, &path).map_err(|e| format!("publish {name}: {e}"))?;
+        if let Err(e) = write_file(&tmp, content.as_bytes())
+            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| format!("publish {name}: {e}")))
+        {
+            return Err(rollback(e));
+        }
         changed.push(name.clone());
     }
     let mut removed = Vec::new();
@@ -391,13 +467,16 @@ pub(super) fn publish(
         .iter()
         .filter(|n| n.starts_with(prefix) && !desired.contains_key(*n))
     {
-        fs::remove_file(format!("{live_sites}/{name}"))
-            .map_err(|e| format!("remove {name}: {e}"))?;
+        if let Err(e) = fs::remove_file(format!("{live_sites}/{name}"))
+            .map_err(|e| format!("remove {name}: {e}"))
+        {
+            return Err(rollback(e));
+        }
         removed.push(name.clone());
     }
     let reloaded = !(changed.is_empty() && removed.is_empty());
-    if reloaded {
-        reload(s)?;
+    if reloaded && let Err(e) = do_reload() {
+        return Err(rollback(e));
     }
     Ok(json!({
         "sites": desired.keys().collect::<Vec<_>>(),
@@ -681,5 +760,58 @@ mod tests {
             "{\n\tadmin off\n}\n\nimport /etc/orbit/caddy/.staged-1/*.caddy\n"
         );
         assert!(candidate("{}", "/etc/orbit/caddy/sites", "/x").is_err());
+    }
+
+    #[test]
+    fn publish_rolls_back_all_site_files_when_reload_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let sites = dir.path().to_str().unwrap();
+        // Existing files: one modified, one removed, one unrelated prefix.
+        fs::write(dir.path().join("adopted-000-keep.caddy"), "old keep").unwrap();
+        fs::write(dir.path().join("adopted-001-drop.caddy"), "old drop").unwrap();
+        fs::write(dir.path().join("route-other.caddy"), "untouched").unwrap();
+        let existing = list_caddy_files(sites).unwrap();
+        let mut desired = BTreeMap::new();
+        desired.insert("adopted-000-keep.caddy".into(), "new keep".into());
+        desired.insert("adopted-002-added.caddy".into(), "new added".into());
+
+        let write_plain = |path: &str, bytes: &[u8]| {
+            fs::write(path, bytes).map_err(|e| format!("write {path}: {e}"))
+        };
+        let err = swap_and_reload(sites, "adopted-", &existing, &desired, write_plain, || {
+            Err("bind: cannot assign requested address".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("cannot assign requested address"), "{err}");
+        // Every modified, removed, and added file is back to its exact pre-swap state.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("adopted-000-keep.caddy")).unwrap(),
+            "old keep"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("adopted-001-drop.caddy")).unwrap(),
+            "old drop"
+        );
+        assert!(!dir.path().join("adopted-002-added.caddy").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("route-other.caddy")).unwrap(),
+            "untouched"
+        );
+
+        // When reload succeeds, the new files stay and the old dropped file is gone.
+        let out = swap_and_reload(sites, "adopted-", &existing, &desired, write_plain, || {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out["reloaded"], true);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("adopted-000-keep.caddy")).unwrap(),
+            "new keep"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("adopted-002-added.caddy")).unwrap(),
+            "new added"
+        );
+        assert!(!dir.path().join("adopted-001-drop.caddy").exists());
     }
 }

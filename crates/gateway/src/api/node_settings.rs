@@ -10,14 +10,14 @@
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
 //! features: `lan_ip`, `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 
-use axum::{Json, body::Bytes, extract::Path, response::Response};
+use axum::{Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::{container::Inject, routing::Router};
 use serde_json::{Map, Value, json};
 
 use super::{
     ApiError, ApiResult, accepted,
-    nodes::{check_role, claim, find_node, valid_name, view},
+    nodes::{check_role, find_node, valid_name, view},
 };
 use crate::{
     AppState,
@@ -166,10 +166,18 @@ async fn update(
                     "The name [{new}] is already registered."
                 )));
             }
-            let held = claim(&state, &node)?;
+            let held = state
+                .node_locks
+                .claim(std::slice::from_ref(&node))
+                .map_err(|_| {
+                    ApiError::conflict(
+                        "operation.target_busy",
+                        format!("another Operation holds node {node}"),
+                    )
+                })?;
             if sdb::has_running_operation(&node).await? {
                 return Err(ApiError::conflict(
-                    "node.busy",
+                    "operation.target_busy",
                     format!("an Operation still runs on node {node}"),
                 ));
             }
@@ -247,24 +255,63 @@ async fn relocate(
             }
             f.to_owned()
         }
-        None => match holders.as_slice() {
-            [(only, _)] => only.clone(),
-            _ => {
-                return Err(ApiError::validation(format!(
-                    "Role [{role}] is on several nodes; name the one it leaves with from."
-                )));
+        None => {
+            // A failed retry attempt on the target does not make the implicit source ambiguous.
+            let candidates: Vec<&str> = holders
+                .iter()
+                .filter(|(n, s)| !(*n == target.name && s == "failed"))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            match candidates.as_slice() {
+                [only] => (*only).to_owned(),
+                [] => target.name.clone(),
+                _ => {
+                    return Err(ApiError::validation(format!(
+                        "Role [{role}] is on several nodes; name the one it leaves with from."
+                    )));
+                }
             }
-        },
+        }
     };
     if source == target.name {
         return Err(ApiError::validation(
             "The source does not own this transfer: the role is already on this node.",
         ));
     }
-    if target.roles.iter().any(|r| r.role == role) {
-        return Err(ApiError::conflict(
-            "role.exists",
-            format!("node {node} already has role {role}"),
+    match target
+        .roles
+        .iter()
+        .find(|r| r.role == role)
+        .map(|r| r.status.as_str())
+    {
+        Some("active") => {
+            return Err(ApiError::conflict(
+                "role.exists",
+                format!("node {node} already has role {role}"),
+            ));
+        }
+        Some("pending" | "removing") => {
+            return Err(ApiError::conflict(
+                "role.busy",
+                format!("role {role} on node {node} is changing"),
+            ));
+        }
+        _ => {}
+    }
+    // Orbit's `AssignRoleAction::preflightTransfer` and `RoleRegistry::conflicts`: never move ingress to the Gateway
+    // node or any role onto a target that holds a conflicting role.
+    if let Some(conflict) = target
+        .roles
+        .iter()
+        .find(|r| r.role != role && orbit_proto::roles_conflict(&role, &r.role))
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "node.role_conflict",
+            format!(
+                "Role [{role}] conflicts with assigned role [{}].",
+                conflict.role
+            ),
         ));
     }
     let status = holders
@@ -280,15 +327,21 @@ async fn relocate(
             ),
         ));
     }
-    if role == "ingress"
-        && !crate::db::caddy::get(&source)
+    if role == "ingress" {
+        if crate::db::routes::node_serves_public_route(&target.name).await? {
+            return Err(ApiError::validation(
+                "Role [ingress] relocates only to a Node that runs no target of a public Route.",
+            ));
+        }
+        if !crate::db::caddy::get(&source)
             .await?
             .is_some_and(|a| a.status != crate::db::caddy::status::RESTORED)
-    {
-        return Err(ApiError::conflict(
-            "ingress.sites_unknown",
-            format!("Orbit does not serve node {source}'s public sites; adopt its Caddy first"),
-        ));
+        {
+            return Err(ApiError::conflict(
+                "ingress.sites_unknown",
+                format!("Orbit does not serve node {source}'s public sites; adopt its Caddy first"),
+            ));
+        }
     }
     let source_node = find_node(&source).await?;
     if target.platform != "linux" || source_node.platform != "linux" {
