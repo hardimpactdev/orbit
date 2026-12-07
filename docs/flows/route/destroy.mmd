@@ -1,5 +1,5 @@
-%% source: hardimpactdev/orbit:main:docs/cli/route/destroy.mmd
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/route/destroy.mmd
   %% command: route:destroy
   %% kind: route.destroy
   autonumber
@@ -23,9 +23,9 @@ sequenceDiagram
   %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise), valid JSON body with no unknown fields (`422 validation.failed`), and Route and serving node exist (`404 not_found`)
   %%> - an empty body means the defaults; the Route's Instance is not `active` (`409 route.target_conflict`, also with `force`: destroy the Instance first, which withdraws its Routes)
   %%> - Route is not already being removed and no other Route Operation runs on the serving node (`409 route.publication_held`)
-  %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable` when unavailable and `force` is `false`)
+  %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable` when unavailable and `force` is `false`); database errors return `500` (`internal`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500 · 503
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

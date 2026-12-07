@@ -20,7 +20,7 @@ description: "Run a web proxy converge for every Route served by a node."
 - **Result**: The Operation `result` contains `sites`, `changed`, `removed`, `reloaded`, `certificates_changed`, and `skipped` (Route IDs).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
-Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:destroy`](/api/route/destroy), and [`route:target:set`](/api/route/target-set)) runs this same web proxy converge on the serving node. Use `route:converge` to render a node's Routes again after a failure or drift.
+Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:update`](/api/route/update), [`route:destroy`](/api/route/destroy), and [`route:target:set`](/api/route/target-set)) runs this same web proxy converge on the serving node and resumes automatically under the same order ID after Gateway downtime. Use `route:converge` to render a node's Routes again after a failure or drift.
 
 ## Flow
 

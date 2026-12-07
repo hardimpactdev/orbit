@@ -1,5 +1,5 @@
-%% source: hardimpactdev/orbit:main:docs/cli/route/create.mmd
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/route/create.mmd
   %% command: route:create
   %% kind: route.create
   autonumber
@@ -23,9 +23,9 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise); valid domain, suffix, and target shape with no unknown or unsupported fields (`422 validation.failed`, `422 route.upstream_invalid`)
   %%> - target Instance or serving node exists (`404 not_found`); Instance is `active` (`409 route.target_inactive`) and serves web pages (`409 route.target_conflict`)
-  %%> - serving node holds an active `app-dev`, `app-prod`, or `websocket` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), domain is free (`409 route.domain_conflict`), and an app Route's Instance has no other Route (`409 route.target_conflict`)
+  %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), domain is free (`409 route.domain_conflict`), and an app Route's Instance has no other Route (`409 route.target_conflict`); database errors return `500` (`internal`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500 · 503
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
