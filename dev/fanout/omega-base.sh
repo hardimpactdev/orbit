@@ -14,7 +14,8 @@
 #   refresh    skip it all when idle: stopped, and the newest snapshot's record names main's head, these scripts, the inner base
 #              snapshots, a runtime and a healthy Gateway. Otherwise: set the base's memory limit, start it (capacity rule and
 #              guard), wait for the inner Gateway (lifting the inner orbit-gateway unit's start limit), keep the inner
-#              gateway.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=omega) and the inner guests' limits, bring /srv/workspace to main at
+#              gateway.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=omega), its egress proxy drop-in (<prefix>-egress-proxy.conf),
+#              and the inner guests' limits, bring /srv/workspace to main at
 #              origin/main, build the runtime (gateway and agent, release, under the host's cargo slots) when it does not fit
 #              HEAD and switch the inner fleet to it (omega-runtime-refresh), check the inner Gateway, keep the inner fleet
 #              joined (fanout-fleet.py join: app-dev and app-prod online through node:add, re-joined only when needed, with the
@@ -176,6 +177,7 @@ bring_current() {
   t=$SECONDS; wait_fleet "$BASE" 300; timings+=("boot $((SECONDS - t))s")
   gateway_unit_fix "$BASE"
   gateway_env_ensure "$BASE"
+  gateway_proxy_ensure "$BASE"
   inner_limits "$BASE"
   guard_phase
   t=$SECONDS; sync_workspace "$BASE"; timings+=("sources $((SECONDS - t))s")
@@ -210,7 +212,8 @@ cmd_refresh() {
   if [ "$DRY_RUN" = 1 ]; then
     cat <<EOF
   1. limits.memory $BASE_MEMORY on $BASE; start it (capacity rule and guard); wait for the inner Gateway's health;
-     ORBIT_DOMAIN_SUFFIX=$INNER_DOMAIN_SUFFIX in the inner gateway.env; the inner guests' limits (inner-setup.sh limits)
+     ORBIT_DOMAIN_SUFFIX=$INNER_DOMAIN_SUFFIX in the inner gateway.env; <prefix>-egress-proxy.conf drop-in on the inner
+     Gateway (proxy from the inner fleet, NO_PROXY $INNER_NO_PROXY); the inner guests' limits (inner-setup.sh limits)
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files)
   3. cargo build --locked --release -p orbit-gateway -p orbit-agent as agent, when the runtime does not fit HEAD; omega-runtime-refresh
   4. the inner Gateway's health; the inner fleet joined (fanout-fleet.py join: node:add only when needed, the agent, every role active);

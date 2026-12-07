@@ -88,6 +88,22 @@ write_files:
   content: |
     $PUB
 CI
+  if [ "$6" = gw ]; then
+    cat >> "/tmp/ci-$n.yaml" <<CI
+# Explicit Gateway egress drop-in (same file omega-base.sh refresh maintains).
+- path: /etc/systemd/system/orbit-gateway.service.d/orbit-egress-proxy.conf
+  permissions: '0644'
+  content: |
+    # Managed by Orbit fan-out: inner Gateway egress through the fleet proxy.
+    [Service]
+    Environment="HTTP_PROXY=$PROXY"
+    Environment="HTTPS_PROXY=$PROXY"
+    Environment="NO_PROXY=$NOPROXY"
+    Environment="http_proxy=$PROXY"
+    Environment="https_proxy=$PROXY"
+    Environment="no_proxy=$NOPROXY"
+CI
+  fi
   incus init images:ubuntu/26.04/cloud $n -s inner --no-profiles \
     -c boot.autostart=true -c security.nesting=true \
     -c limits.cpu=$3 -c limits.memory=$4 -c limits.memory.swap=$5 \

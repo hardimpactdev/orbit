@@ -106,7 +106,7 @@ if [ -n "$RUNTIME_FROM" ]; then
   on "$dst_host" "set -e; incus exec --project $PROJECT $dst_ct -- runuser -u agent -- mkdir -p /srv/workspace/target/release </dev/null
     incus exec --project $PROJECT $dst_ct -- runuser -u agent -- tar -C /srv/workspace/target/release -xf - < /tmp/fanout-runtime-$dst_ct.tar
     rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
-  on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; nats_auth_ensure $dst_ct; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120; fleet_join $dst_ct'"
+  on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; gateway_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; nats_auth_ensure $dst_ct; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120; fleet_join $dst_ct'"
   say "$dst_host:$dst_ct runs the runtime of ${commit:0:12}"
   exit 0
 fi
@@ -184,6 +184,7 @@ rebind_inner() {
   say "rebinding $BEAST_BRIDGE to $INNER_PROXY (the container's own fleet address) in the inner fleet, then retaking its base snapshots"
   # shellcheck disable=SC2086 # one word per guest
   inc_on "$HOST" exec "$NAME" -- sh -c "$INNER_REBIND" rebind "${BEAST_BRIDGE//./\\.}" "$INNER_PROXY" $INNER_GUESTS || die "the inner rebind in $HOST's $NAME failed"
+  on_fanout "gateway_proxy_ensure $NAME"
   # No service restarts in place: restarting nftables in the container flushes the ruleset, Incus's NAT for the inner bridge
   # with it. The inner base is retaken with the guests stopped, then the container reboots and comes up as a clone would.
   on_fanout "inner_retake_base $NAME"
@@ -191,10 +192,9 @@ rebind_inner() {
   inc_on "$HOST" stop "$NAME" --timeout 90 || inc_on "$HOST" stop "$NAME" --force || die "$HOST's $NAME did not stop"
   start_destination_base
   on_fanout "wait_fleet $NAME"
-  # shellcheck disable=SC2016
-  inc_on "$HOST" exec "$NAME" -- incus exec gateway -- sh -c 'curl -sS -o /dev/null -m 30 -w "%{http_code}" -x "$HTTPS_PROXY" https://github.com' | grep -qx 200 \
-    || die "the inner gateway in $HOST's $NAME has no egress through its proxy after the rebind"
-  say "the inner gateway reaches https://github.com through $INNER_PROXY:3128 (to $bridge_ip:3128)"
+  on_fanout "gateway_github_check $NAME" \
+    || die "the inner gateway in $HOST's $NAME cannot reach api.github.com through its proxy after the rebind"
+  say "the inner gateway reaches https://api.github.com through $INNER_PROXY:3128 (to $bridge_ip:3128)"
 }
 
 if [ "$REBIND_ONLY" = 1 ]; then

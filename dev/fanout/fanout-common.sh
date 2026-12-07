@@ -104,8 +104,10 @@ BASE="${FANOUT_BASE:-omega-base}"
 # shared with the host, not reservations: the guard's memory floor keeps the host safe.
 BASE_MEMORY=32GiB
 BASE_SWAP=12GiB
-# The domain every private Route of the inner Gateway ends in.
+# The install prefix, domain suffix and no-proxy list of the inner fleet (inner-setup.sh).
+INNER_NAME_PREFIX="${FANOUT_INNER_PREFIX:-orbit}"
 INNER_DOMAIN_SUFFIX=omega
+INNER_NO_PROXY=localhost,127.0.0.1,::1,10.232.2.0/24
 # The Orbit Instance the Beast base is seeded from. Read only: an export, never a snapshot, stop or config change.
 SOURCE_INSTANCE="${FANOUT_SOURCE:-instance-4401}"
 OMEGA_REPO="${FANOUT_OMEGA_REPO:-https://github.com/hardimpactdev/orbit-omega.git}"
@@ -345,6 +347,7 @@ runtime_install() { # runtime_install <ct> [force]
     cargo build --locked --release -p orbit-gateway -p orbit-agent || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
   gateway_env_ensure "$ct"
+  gateway_proxy_ensure "$ct"
   tooling_push "$ct"
   cx "$ct" "$RUNTIME_REFRESH" || die "omega-runtime-refresh failed in $ct"
   nats_auth_ensure "$ct"
@@ -367,6 +370,99 @@ fi
 [ "$changed" = 0 ] || systemctl try-restart orbit-gateway'
 gateway_env_ensure() {
   ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" | sed "s/^/[$PROG] $1 inner gateway: /"
+}
+
+# Reads the inner fleet's egress proxy from the inner guests' container environment (the same place inner-setup.sh sets it,
+# omega-host-copy.sh rebinds it, and fanout-fleet.py reads it for node:add's instance_proxy).
+# shellcheck disable=SC2016 # expanded in the container
+INNER_PROXY_LOOKUP_SH='set -e
+for g in "$@"; do
+  for k in HTTPS_PROXY HTTP_PROXY https_proxy http_proxy; do
+    v=$(incus config get "$g" "environment.$k" 2>/dev/null || true)
+    [ -n "$v" ] && { printf "%s\n" "$v"; exit 0; }
+  done
+done
+exit 1'
+inner_proxy_of() { cx "$1" sh -c "$INNER_PROXY_LOOKUP_SH" proxy "$INNER_GATEWAY" app-dev app-prod; }
+
+# The install prefix of the inner Gateway (ORBIT_NAME_PREFIX in gateway.env, defaulting to INNER_NAME_PREFIX).
+inner_gateway_prefix() { # inner_gateway_prefix <ct>
+  local p
+  p=$(ig "$1" "$INNER_GATEWAY" sed -n 's/^ORBIT_NAME_PREFIX=//p' /etc/orbit/gateway.env 2>/dev/null | tail -n 1 || true)
+  p=${p//$'\r'/}
+  printf '%s\n' "${p:-$INNER_NAME_PREFIX}"
+}
+
+# The inner Gateway's egress proxy drop-in: the inner fleet has no DNS, and systemd does not pass the container's
+# environment.* keys on to services, so orbit-gateway needs the fleet's proxy in a unit drop-in to reach GitHub
+# (api.github.com), with NO_PROXY for the inner fleet addresses. Reloads and restarts only when the file changed.
+# Arguments: $1 drop-in folder, $2 prefix, $3 proxy URL, $4 NO_PROXY list, $5 unit (default <prefix>-gateway).
+# shellcheck disable=SC2016 # expanded in the inner guest
+GATEWAY_PROXY_SH='set -e
+dir=$1; prefix=$2; proxy=$3; noproxy=$4; unit=${5:-${prefix}-gateway}
+case "$prefix" in ""|*[!a-z0-9-]*|-*|*-) echo "invalid prefix: $prefix" >&2; exit 1 ;; esac
+rest=${proxy#http://}
+[ "$rest" != "$proxy" ] || { echo "invalid proxy URL (want http://<host>:<port>): $proxy" >&2; exit 1; }
+rest=${rest%/}
+host=${rest%:*}
+port=${rest##*:}
+case "$host" in ""|*[!A-Za-z0-9.-]*) echo "invalid proxy host: $proxy" >&2; exit 1 ;; esac
+case "$port" in ""|0|*[!0-9]*) echo "invalid proxy port: $proxy" >&2; exit 1 ;; esac
+[ "$rest" = "$host:$port" ] || { echo "invalid proxy URL: $proxy" >&2; exit 1; }
+case "$noproxy" in ""|*[!A-Za-z0-9.,:/_-]*) echo "invalid NO_PROXY: $noproxy" >&2; exit 1 ;; esac
+proxy="http://$host:$port"
+f="$dir/${prefix}-egress-proxy.conf"
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.${prefix}-egress-proxy.conf.XXXXXX")
+trap '\''rm -f "$tmp"'\'' EXIT
+printf '\''# Managed by Orbit fan-out: inner Gateway egress through the fleet proxy.\n[Service]\nEnvironment="HTTP_PROXY=%s"\nEnvironment="HTTPS_PROXY=%s"\nEnvironment="NO_PROXY=%s"\nEnvironment="http_proxy=%s"\nEnvironment="https_proxy=%s"\nEnvironment="no_proxy=%s"\n'\'' \
+  "$proxy" "$proxy" "$noproxy" "$proxy" "$proxy" "$noproxy" > "$tmp"
+chmod 0644 "$tmp"
+if [ -f "$f" ] && cmp -s "$f" "$tmp"; then
+  exit 0
+fi
+mv -f "$tmp" "$f"
+trap - EXIT
+systemctl daemon-reload
+systemctl try-restart "$unit"
+echo "${prefix}-egress-proxy.conf updated ($proxy)"'
+gateway_proxy_ensure() {
+  local ct=$1 proxy prefix unit
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would ensure the inner Gateway egress proxy drop-in in $ct"; return 0; fi
+  proxy=$(inner_proxy_of "$ct") || die "cannot read the inner egress proxy in $ct (environment.HTTPS_PROXY on $INNER_GATEWAY or app-dev)"
+  prefix=$(inner_gateway_prefix "$ct")
+  unit="${prefix}-gateway"
+  ig "$ct" "$INNER_GATEWAY" sh -c "$GATEWAY_PROXY_SH" proxy "/etc/systemd/system/${unit}.service.d" "$prefix" "$proxy" "$INNER_NO_PROXY" "$unit" \
+    | sed "s/^/[$PROG] $ct inner gateway: /"
+}
+
+# Verifies that the running inner Gateway process has HTTPS_PROXY (and NO_PROXY covering the inner fleet) in its live
+# environment and can reach https://api.github.com through that proxy. Never reads or prints secrets from environ.
+# Arguments: $1 unit (default orbit-gateway), $2 expected NO_PROXY entry (default 10.232.2.0/24), $3 proc root (default /proc).
+# shellcheck disable=SC2016 # expanded in the inner guest
+GATEWAY_GITHUB_CHECK_SH='set -e
+unit=${1:-orbit-gateway}; fleet_cidr=${2:-10.232.2.0/24}; proc_root=${3:-/proc}
+pid=$(systemctl show -p MainPID --value "$unit")
+case "$pid" in ""|0|*[!0-9]*) echo "$unit is not running (MainPID=${pid:-none})"; exit 1 ;; esac
+env_file="$proc_root/$pid/environ"
+[ -r "$env_file" ] || { echo "cannot read $env_file"; exit 1; }
+proxy=$(tr "\0" "\n" < "$env_file" | sed -n "s/^HTTPS_PROXY=//p" | tail -n 1)
+[ -n "$proxy" ] || proxy=$(tr "\0" "\n" < "$env_file" | sed -n "s/^https_proxy=//p" | tail -n 1)
+[ -n "$proxy" ] || { echo "$unit (pid $pid) has no HTTPS_PROXY in its environment"; exit 1; }
+noproxy=$(tr "\0" "\n" < "$env_file" | sed -n "s/^NO_PROXY=//p" | tail -n 1)
+[ -n "$noproxy" ] || noproxy=$(tr "\0" "\n" < "$env_file" | sed -n "s/^no_proxy=//p" | tail -n 1)
+case ",$noproxy," in *",$fleet_cidr,"*) ;; *) echo "$unit (pid $pid) NO_PROXY missing $fleet_cidr (${noproxy:-unset})"; exit 1 ;; esac
+code=$(env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy \
+  HTTPS_PROXY="$proxy" NO_PROXY="$noproxy" \
+  curl -sS -o /dev/null -m 20 -H "User-Agent: orbit-gateway" -w "%{http_code}" https://api.github.com/rate_limit 2>&1) \
+  || { echo "https://api.github.com/rate_limit via $proxy failed: $code"; exit 1; }
+[ "$code" = 200 ] || { echo "https://api.github.com/rate_limit via $proxy returned HTTP $code"; exit 1; }
+echo "api.github.com $code via $proxy (NO_PROXY=$noproxy)"'
+gateway_github_check() {
+  local ct=$1 prefix unit
+  prefix=$(inner_gateway_prefix "$ct")
+  unit="${prefix}-gateway"
+  ig "$ct" "$INNER_GATEWAY" sh -c "$GATEWAY_GITHUB_CHECK_SH" github "$unit" "10.232.2.0/24"
 }
 
 # NATS authentication (main d541cb9, "Move to NATS authentication and sealed orders" in dev/standing-gateway.md), applied in

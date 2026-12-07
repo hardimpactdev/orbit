@@ -67,6 +67,8 @@ served Orbit's PHP fleet and proof jobs.
   LRU cap, 6h max age), `~/omega-builds` (20 GB cap, 24h mirror age) and dead `/tmp/*-target` dirs bounded without touching active builds.
 - **Tests:** `bash dev/fanout/tests/hosts.test.sh` checks the host table and the WireGuard refusal; `bash
   dev/fanout/tests/inner.test.sh` checks the inner guests' limits and the inner `gateway.env`; `bash
+  dev/fanout/tests/gateway-proxy.test.sh` checks the inner Gateway egress proxy lookup, `<prefix>-egress-proxy.conf`
+  drop-in rendering/idempotency and `api.github.com` check; `bash
   dev/fanout/tests/disk-guard.test.sh` checks the disk/tmpfs guard, stale-target pruner and `dev/cargo.sh` tmpfs check;
   `bash dev/fanout/tests/fleet.test.sh` checks `fanout-fleet.py`'s `node:remove` request bodies, Operation polling and
   guard refusal handling.
@@ -152,10 +154,15 @@ restarts the inner Gateway and NATS, and gives every inner node the new agent an
 - **Refresh:** main at origin/main replaces the Orbit and omega branch sync. The runtime build (`cargo build --release -p
   orbit-gateway -p orbit-agent` as agent, under a cargo slot) and `omega-runtime-refresh` replace the PHP migrate, converge,
   firewall repair, fixture probe, Rust install and Doctor. Health is the inner Gateway's `/health` and authenticated status.
-- **Inner Gateway on main:** three idempotent steps keep the inner Gateway starting. They add `APP_KEY` to `gateway.env` when
-  it is missing (laravel-rust needs it; generated in the guest, never printed). They move a rusqlite-era `gateway.db` aside, the
-  one-time step from `dev/dev-instance.md`. They lift the `orbit-gateway` unit's start limit: the unit restarts every 2 s, and the
-  default limit of 5 starts in 10 s gave up when NATS needed longer on a cold boot.
+- **Inner Gateway on main:** four idempotent steps keep the inner Gateway starting and reaching GitHub. They add `APP_KEY`
+  to `gateway.env` when it is missing (laravel-rust needs it; generated in the guest, never printed) and keep
+  `ORBIT_DOMAIN_SUFFIX=omega`. They move a rusqlite-era `gateway.db` aside, the one-time step from `dev/dev-instance.md`.
+  They lift the `orbit-gateway` unit's start limit: the unit restarts every 2 s, and the default limit of 5 starts in 10 s
+  gave up when NATS needed longer on a cold boot. They write `/etc/systemd/system/<prefix>-gateway.service.d/<prefix>-egress-proxy.conf`
+  with the inner fleet's proxy (read from the inner guests' `environment.HTTPS_PROXY`, so Shark/Sabre keep their rebound
+  `10.232.2.1:3128`) and `NO_PROXY` for the inner fleet (`localhost,127.0.0.1,::1,10.232.2.0/24`), reloading and restarting
+  only when the file changed. `omega-clone.sh check` verifies the running Gateway process has that proxy in its environment
+  and reaches `api.github.com` through it (`gateway-github`).
 - **NATS authentication (main d541cb9):** when the runtime has `orbit-gateway nats-config`, the runtime step follows
   "Move to NATS authentication and sealed orders" in `dev/standing-gateway.md` inside the inner `gateway`: an
   `ORBIT_NATS_SEED` in `gateway.env` (never printed), the rendered `/etc/nats/nats-auth.conf` included by `nats.conf`, the old

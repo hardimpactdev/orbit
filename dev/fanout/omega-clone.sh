@@ -17,7 +17,7 @@
 #                     the inner Gateway and NATS restart, and every inner node gets the new agent and restarts it.
 #   reset <name>      restore the clone's inner guests to their base snapshots and start them (a clean inner fleet).
 #   check <name>      shell, Rust toolchain, checkout at origin/main with its remote, nested Incus, egress (apt, GitHub) from
-#                     the clone and from an inner guest, and the inner Gateway's health.
+#                     the clone and from an inner guest, the inner Gateway's health and its GitHub API egress through the proxy.
 #   destroy <name>    stop and delete a clone this script made, with its inner volume and ACL, and drop it from the registry.
 #   list              the clones: registry and Incus state.
 #   capacity          running bases and clones against this host's cap.
@@ -308,8 +308,8 @@ cmd_reset() {
 }
 
 # The clone checks: shell, Rust toolchain, the checkout at origin/main with a working remote, nested Incus, egress through
-# the host's proxy (apt and GitHub, from the clone and from an inner guest), and the inner Gateway's health. Prints one line
-# per check; exits 1 when any fails.
+# the host's proxy (apt and GitHub, from the clone and from an inner guest), and the inner Gateway's health and GitHub API
+# egress through its configured proxy. Prints one line per check; exits 1 when any fails.
 CHECK_SH='set -u; fail=0
 ok() { printf "ok    %-14s %s\n" "$1" "$2"; }
 bad() { printf "FAIL  %-14s %s\n" "$1" "$2"; fail=1; }
@@ -337,6 +337,7 @@ cmd_check() {
   say "checks in $name ($FANOUT_HOST)"
   cx "$name" bash -lc "$CHECK_SH" || rc=1
   if out=$(gateway_health "$name" 2>&1); then printf 'ok    %-14s %s\n' gateway "$out"; else printf 'FAIL  %-14s %s\n' gateway "$out"; rc=1; fi
+  if out=$(gateway_github_check "$name" 2>&1); then printf 'ok    %-14s %s\n' gateway-github "$out"; else printf 'FAIL  %-14s %s\n' gateway-github "$out"; rc=1; fi
   fleet_check "$name" || rc=1
   printf '%-20s %s\n' "runtime" "$(runtime_id "$name") (build of $(runtime_commit "$name" | cut -c1-12))"
   return $rc
