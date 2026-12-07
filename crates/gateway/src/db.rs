@@ -429,7 +429,8 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     Ok(())
 }
 
-/// Records an Operation's outcome and forgets its secret ([`put_operation_secret`]) and plan ([`put_operation_plan`]).
+/// Records an Operation's outcome and forgets its secret ([`put_operation_secret`]), plan ([`put_operation_plan`]) and
+/// steps ([`put_operation_step`]).
 pub async fn finish_operation(op: &Operation) -> Result<()> {
     laravel::db::transaction(async |_| {
         sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
@@ -452,6 +453,7 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
         for forget in [
             "DELETE FROM operation_secrets WHERE operation = ?1",
             "DELETE FROM operation_plans WHERE operation = ?1",
+            "DELETE FROM operation_steps WHERE operation = ?1",
         ] {
             sql(forget)?.bind(op.id.to_string()).delete().await?;
         }
@@ -501,6 +503,34 @@ pub async fn put_operation_plan(operation: Uuid, plan: &serde_json::Value) -> Re
     Ok(())
 }
 
+/// One step a running Operation finished: its result and when it was done.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationStep {
+    pub result: serde_json::Value,
+    pub done_at: DateTime<Utc>,
+}
+
+/// Records that a running Operation finished `step`, so a resumed job skips it. A step is recorded once; a second
+/// record keeps the first.
+pub async fn put_operation_step(
+    operation: Uuid,
+    step: &str,
+    result: &serde_json::Value,
+    done_at: DateTime<Utc>,
+) -> Result<()> {
+    sql(
+        "INSERT INTO operation_steps (operation, step, result, done_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (operation, step) DO NOTHING",
+    )?
+    .bind(operation.to_string())
+    .bind(step)
+    .bind(result.to_string())
+    .bind(ts(done_at))
+    .insert()
+    .await?;
+    Ok(())
+}
+
 /// The plan [`put_operation_plan`] kept for a running Operation.
 pub async fn operation_plan(operation: Uuid) -> Result<Option<serde_json::Value>> {
     sql("SELECT plan FROM operation_plans WHERE operation = ?1")?
@@ -511,6 +541,22 @@ pub async fn operation_plan(operation: Uuid) -> Result<Option<serde_json::Value>
             let text: String = r.try_get(0)?;
             serde_json::from_str(&text)
                 .map_err(|e| laravel::Error::msg(format!("stored operation plan: {e}")))
+        })
+        .transpose()
+}
+
+/// The step [`put_operation_step`] recorded for a running Operation.
+pub async fn operation_step(operation: Uuid, step: &str) -> Result<Option<OperationStep>> {
+    sql("SELECT result, done_at FROM operation_steps WHERE operation = ?1 AND step = ?2")?
+        .bind(operation.to_string())
+        .bind(step)
+        .select_one()
+        .await?
+        .map(|r| {
+            Ok(OperationStep {
+                result: json(&r, 0)?,
+                done_at: time(&r, 1)?,
+            })
         })
         .transpose()
 }

@@ -18,12 +18,7 @@ pub mod schedules;
 pub mod tools;
 pub mod transfer;
 
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
-};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use chrono::{DateTime, Utc};
 use orbit_proto::{Order, action};
@@ -73,7 +68,9 @@ pub const POWER_ACTION_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
     match kind {
-        action::ROLE_ADD
+        // node.setup waits for the role lock (60 s), apt's dpkg lock and install (up to 900 s) and the sshd lock (60 s).
+        action::NODE_SETUP
+        | action::ROLE_ADD
         | action::ROLE_REMOVE
         | action::NODE_SETUP
         | action::NODE_CONVERGE
@@ -141,12 +138,14 @@ pub type JobResult = Result<Value, String>;
 /// A job, boxed so a resumed Operation can pick its kind's job at run time.
 pub type Job = Pin<Box<dyn Future<Output = JobResult> + Send>>;
 
-/// The orders of the Operation a job runs for: the nth action it sends is order `<operation>.<n>`.
-/// A job that runs again after a Gateway restart sends the same ids, so the agent's journal answers
-/// what already ran and the action in flight is waited for, not run twice.
+/// The orders of the Operation a job runs for. Each order's id names its Operation, its action kind and its step:
+/// `<operation>.<kind>.<step>`. A job that sends one kind more than once in a varying set names each send's step
+/// ([`send_step`]); otherwise the step is the count of that kind's earlier sends in the run ([`send_action`]). A job
+/// that runs again after a Gateway restart sends the same ids, so the agent's journal answers what already ran, the
+/// action in flight is waited for, not run twice, and a journal answer is never another action's result.
 struct Steps {
     operation: Uuid,
-    next: AtomicU32,
+    sent: Mutex<HashMap<String, u32>>,
 }
 
 tokio::task_local! {
@@ -158,10 +157,21 @@ pub fn current_operation() -> Option<Uuid> {
     STEPS.try_with(|s| s.operation).ok()
 }
 
-/// The id of the next order the current job sends; a random one outside an Operation.
-fn next_order_id() -> String {
+/// The order id of `kind`'s send named `step`, or of its next counted send; a random one outside an Operation.
+fn order_id(kind: &str, step: Option<&str>) -> String {
     STEPS
-        .try_with(|s| format!("{}.{}", s.operation, s.next.fetch_add(1, Ordering::SeqCst)))
+        .try_with(|s| {
+            let step = step.map_or_else(
+                || {
+                    let mut sent = s.sent.lock().expect("sent orders");
+                    let n = sent.entry(kind.to_owned()).or_default();
+                    *n += 1;
+                    (*n - 1).to_string()
+                },
+                str::to_owned,
+            );
+            format!("{}.{}.{step}", s.operation, kind.replace('_', "-"))
+        })
         .unwrap_or_else(|_| Uuid::new_v4().to_string())
 }
 
@@ -251,7 +261,7 @@ where
 fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'static) {
     let steps = Steps {
         operation: op.id,
-        next: AtomicU32::new(0),
+        sent: Mutex::default(),
     };
     // laravel's task carries the application context, so the job's queries reach the database.
     // A stop does not wait for the job: the next start resumes it from the orders it sent.
@@ -440,10 +450,14 @@ async fn load_node(name: &str) -> Result<Option<db::Node>, String> {
     db::get_node(name).await.map_err(db_err)
 }
 
-/// node.add: bootstraps the node over SSH (login user, agent unit), waits for the agent's first heartbeat, sends
-/// `node.setup`, then `role.add` for each pending role. The SSH step is idempotent, so a resumed node.add runs it again.
-/// When it fails, every role it did not install is marked `failed`, as Orbit marks the roles of a failed enrollment: a
-/// failed role takes `role add` again or `role remove`, a pending one neither.
+/// node.add: bootstraps the node over SSH (NATS key, login user, agent unit), waits for the agent's first heartbeat
+/// with its seal key, sends `node.setup`, then `role.add` for each role not yet active. It is one whole action in
+/// steps, as Orbit's enrollment: the bootstrap and `node.setup` are recorded when they finish, and a node.add that
+/// runs again after a Gateway restart skips them. So it never logs in over SSH again once the bootstrap finished (after
+/// `node.setup` with `harden_ssh` root may no longer log in), never replaces the NATS key the agent runs with, and
+/// waits for the role install in flight under the order id it had. When it fails, every role it did not install is
+/// marked `failed`, as Orbit marks the roles of a failed enrollment: a failed role takes `role add` again or `role
+/// remove`, a pending one neither.
 pub async fn node_add(
     state: AppState,
     target: Target,
@@ -458,6 +472,10 @@ pub async fn node_add(
     res
 }
 
+/// The node.add steps a resumed node.add skips.
+const BOOTSTRAP_STEP: &str = "bootstrap";
+const SETUP_STEP: &str = "setup";
+
 async fn add_node(
     state: &AppState,
     target: Target,
@@ -465,20 +483,26 @@ async fn add_node(
     deadline: DateTime<Utc>,
 ) -> JobResult {
     let name = target.name.clone();
-    // A new key on every run: the seed lives only in this job's memory and the node's file, so a resumed node.add
-    // cannot send the old one again.
-    let (nats_key, nats_seed) = crate::nats_auth::issue_node_key();
-    db::set_nats_key(&name, &nats_key).await.map_err(db_err)?;
-    let bootstrap = state
-        .bootstrap
-        .run(&target, &nats_seed)
+    let operation = current_operation().ok_or("node.add runs inside an Operation")?;
+    let bootstrap = match db::operation_step(operation, BOOTSTRAP_STEP)
         .await
-        .map_err(|e| format!("bootstrap over SSH: {e}"))?;
-    let bootstrapped = Utc::now();
+        .map_err(db_err)?
+    {
+        Some(done) => done,
+        None => bootstrap_node(state, &target, operation).await?,
+    };
+    let keyed_at = bootstrap.result["keyed_at"]
+        .as_str()
+        .and_then(|t| t.parse::<DateTime<Utc>>().ok())
+        .ok_or("node.add: the recorded bootstrap has no key time")?;
+    // The agent counts as joined at its first heartbeat after it got this node.add's key: that heartbeat records the
+    // seal key every order needs.
     let node = loop {
         match load_node(&name).await? {
             None => return Err(format!("node {name} was removed")),
-            Some(n) if n.last_seen.is_some() => break n,
+            Some(n) if n.seal_key.is_some() && n.last_seen.is_some_and(|t| t >= keyed_at) => {
+                break n;
+            }
             Some(_) => {}
         }
         if Utc::now() >= deadline {
@@ -490,31 +514,68 @@ async fn add_node(
         tokio::time::sleep(HEARTBEAT_POLL).await;
     };
     let heartbeat = Utc::now();
-    let setup = send_action(
-        state,
-        &name,
-        action::NODE_SETUP,
-        node_setup_params(
-            &target.login_user,
-            state.bootstrap.login_key(),
-            target.harden_ssh,
-        ),
-    )
-    .await
-    .map_err(|e| format!("node.setup: {e}"))?;
-    let mut roles = Vec::new();
+    let setup = match db::operation_step(operation, SETUP_STEP)
+        .await
+        .map_err(db_err)?
+    {
+        Some(done) => done.result,
+        None => {
+            let params = node_setup_params(
+                &target.login_user,
+                state.bootstrap.login_key(),
+                target.harden_ssh,
+            );
+            let out = send_action(state, &name, action::NODE_SETUP, params)
+                .await
+                .map_err(|e| format!("node.setup: {e}"))?;
+            db::put_operation_step(operation, SETUP_STEP, &out, Utc::now())
+                .await
+                .map_err(db_err)?;
+            out
+        }
+    };
+    // An active role finished before a restart; each other one is sent under its own step, so a role install still in
+    // flight is waited for and never answered with another role's result.
     for role in node.roles.iter().filter(|r| r.status != "active") {
         apply_role(state, &name, &role.role).await?;
-        roles.push(role.role.clone());
     }
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
     Ok(json!({
         "version": node.version,
-        "bootstrap": bootstrap,
+        "bootstrap": bootstrap.result["output"],
         "setup": setup,
-        "roles_added": roles,
-        "timings_ms": {"bootstrap": ms(bootstrapped), "first_heartbeat": ms(heartbeat)},
+        "roles_added": target.roles,
+        "timings_ms": {"bootstrap": ms(bootstrap.done_at), "first_heartbeat": ms(heartbeat)},
     }))
+}
+
+/// The SSH step: issues the node's NATS key (the seed lives only in this call and the node's file) and runs the
+/// bootstrap. Only a bootstrap that finished stores the key, in one transaction with the step's record: a refused
+/// bootstrap leaves the key the node's agent runs with, and a recorded bootstrap is never run again, so the key never
+/// changes after it. Until the key is stored, NATS refuses the new agent, which systemd starts again every 2 s.
+async fn bootstrap_node(
+    state: &AppState,
+    target: &Target,
+    operation: Uuid,
+) -> Result<db::OperationStep, String> {
+    let (nats_key, nats_seed) = crate::nats_auth::issue_node_key();
+    let output = state
+        .bootstrap
+        .run(target, &nats_seed)
+        .await
+        .map_err(|e| format!("bootstrap over SSH: {e}"))?;
+    let keyed_at = Utc::now();
+    let done = db::OperationStep {
+        result: json!({"output": output, "keyed_at": keyed_at.to_rfc3339()}),
+        done_at: keyed_at,
+    };
+    laravel::db::transaction(async |_| {
+        db::set_nats_key(&target.name, &nats_key).await?;
+        db::put_operation_step(operation, BOOTSTRAP_STEP, &done.result, done.done_at).await
+    })
+    .await
+    .map_err(db_err)?;
+    Ok(done)
 }
 
 /// The `node.setup` params: the login user must still hold the Gateway's key before root login closes.
@@ -531,7 +592,7 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
 /// agent installs Reverb with an empty one, so without it Reverb serves no app until the next app change.
 async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
     let res = match require_online(state, node).await {
-        Ok(()) => send_action(state, node, action::ROLE_ADD, json!({"role": role})).await,
+        Ok(()) => send_step(state, node, action::ROLE_ADD, role, json!({"role": role})).await,
         Err(e) => Err(e),
     };
     let status = if res.is_ok() { "active" } else { "failed" };
@@ -628,7 +689,19 @@ pub(crate) async fn require_online(state: &AppState, node: &str) -> Result<(), S
 
 /// Sends one action to a node over NATS and returns its output.
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
-    send_order(state, node, kind, params, next_order_id()).await
+    send_order(state, node, kind, params, order_id(kind, None)).await
+}
+
+/// Sends one action as the job's step `step` (letters, digits and `-`): its order id stays the same however many sends
+/// of `kind` the job skips on a later run.
+pub async fn send_step(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    step: &str,
+    params: Value,
+) -> JobResult {
+    send_order(state, node, kind, params, order_id(kind, Some(step))).await
 }
 
 /// Sends one action of `kind` to each node at once and answers in the same order. The order ids are taken in the
@@ -641,7 +714,7 @@ pub async fn send_actions(
 ) -> Vec<JobResult> {
     let orders: Vec<_> = sends
         .into_iter()
-        .map(|(node, params)| (node, params, next_order_id()))
+        .map(|(node, params)| (node, params, order_id(kind, None)))
         .collect();
     futures::future::join_all(
         orders.into_iter().map(|(node, params, id)| async move {
@@ -763,6 +836,9 @@ mod tests {
     #[test]
     fn role_actions_wait_longer() {
         assert_eq!(action_timeout(action::ROLE_ADD), ROLE_ACTION_TIMEOUT);
+        // The agent's own waits in node.setup: the role lock, `apt-get install` (dpkg lock included) and the sshd lock.
+        assert_eq!(action_timeout(action::NODE_SETUP), ROLE_ACTION_TIMEOUT);
+        assert!(action_timeout(action::NODE_SETUP) > Duration::from_secs(60 + 900 + 60));
         assert_eq!(action_timeout(action::ROLE_REMOVE), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_SETUP), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_CONVERGE), ROLE_ACTION_TIMEOUT);
@@ -839,22 +915,45 @@ mod resume_tests {
     #[tokio::test]
     async fn a_job_sends_the_same_order_ids_each_time_it_runs() {
         let operation = Uuid::new_v4();
-        let ids = || async {
+        let run = |skip_first_role: bool| async move {
             STEPS
                 .scope(
                     Steps {
                         operation,
-                        next: AtomicU32::new(0),
+                        sent: Mutex::default(),
                     },
-                    async { (next_order_id(), next_order_id()) },
+                    async move {
+                        let mut ids = vec![order_id(action::NODE_SETUP, None)];
+                        if !skip_first_role {
+                            ids.push(order_id(action::ROLE_ADD, Some("app-dev")));
+                        }
+                        ids.push(order_id(action::ROLE_ADD, Some("database")));
+                        ids.push(order_id(action::PROCESS_INSTALL_INSTANCE_DEFINITIONS, None));
+                        ids.push(order_id(action::PROCESS_INSTALL_INSTANCE_DEFINITIONS, None));
+                        ids
+                    },
                 )
                 .await
         };
-        let first = ids().await;
-        assert_eq!(first, (format!("{operation}.0"), format!("{operation}.1")));
-        assert_eq!(ids().await, first);
+        let first = run(false).await;
+        assert_eq!(
+            first,
+            [
+                format!("{operation}.node.setup.0"),
+                format!("{operation}.role.add.app-dev"),
+                format!("{operation}.role.add.database"),
+                format!("{operation}.process.install-instance-definitions.0"),
+                format!("{operation}.process.install-instance-definitions.1"),
+            ]
+        );
+        assert!(first.iter().all(|id| orbit_proto::is_order_id(id)));
+        assert_eq!(run(false).await, first);
+        // A run that skips a step it finished gives every later step the id it had before.
+        let mut resumed = first.clone();
+        resumed.remove(1);
+        assert_eq!(run(true).await, resumed);
         // Outside an Operation every order is new.
-        assert_ne!(next_order_id(), next_order_id());
+        assert_ne!(order_id("ping", None), order_id("ping", None));
     }
 
     #[tokio::test]

@@ -275,6 +275,23 @@ pub fn testing_on(
     key: &str,
     agent: Arc<crate::bus::fake::Agent>,
 ) -> Application {
+    testing_on_with(
+        path,
+        key,
+        agent,
+        Arc::new(crate::bootstrap::testing::FakeBootstrap::default()),
+    )
+}
+
+/// [`testing_on`] with the SSH step `bootstrap` takes, so one stand-in sees the SSH steps of a Gateway and of the same
+/// Gateway after a restart.
+#[cfg(test)]
+pub fn testing_on_with(
+    path: &std::path::Path,
+    key: &str,
+    agent: Arc<crate::bus::fake::Agent>,
+    bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
+) -> Application {
     let env = Env::from_iter([
         ("APP_ENV", "testing".to_owned()),
         ("APP_KEY", key.to_owned()),
@@ -287,12 +304,14 @@ pub fn testing_on(
     .with_services(move |services| {
         services.singleton(move |_| {
             let agent = Arc::clone(&agent);
+            let bootstrap = Arc::clone(&bootstrap);
             async move {
                 let mut state = AppState::offline().await;
                 state.bus = Arc::new(
                     crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
                         .with_agent(agent),
                 );
+                state.bootstrap = bootstrap;
                 Ok(state)
             }
         });

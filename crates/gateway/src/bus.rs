@@ -327,7 +327,10 @@ pub mod fake {
         keys: Mutex<HashMap<String, SealKey>>,
         /// Carry orders out but send no receipt, as when the Gateway is gone before the receipt arrives.
         hold: AtomicBool,
-        journal: Mutex<HashMap<String, ActionResult>>,
+        /// As `hold`, for orders of these kinds only.
+        hold_kinds: Mutex<Vec<String>>,
+        /// Each order's kind and result, by id.
+        journal: Mutex<HashMap<String, (String, ActionResult)>>,
         runs: Mutex<Vec<Run>>,
         resent: Mutex<Vec<String>>,
     }
@@ -338,6 +341,7 @@ pub mod fake {
                 answer,
                 keys: Mutex::default(),
                 hold: AtomicBool::new(false),
+                hold_kinds: Mutex::default(),
                 journal: Mutex::default(),
                 runs: Mutex::default(),
                 resent: Mutex::default(),
@@ -354,8 +358,17 @@ pub mod fake {
                 .public()
         }
 
+        /// Holds every receipt, or (false) none.
         pub fn hold(&self, hold: bool) {
             self.hold.store(hold, Ordering::SeqCst);
+            if !hold {
+                self.hold_kinds.lock().unwrap().clear();
+            }
+        }
+
+        /// Holds the receipts of orders of `kind`, until `hold(false)`.
+        pub fn hold_kind(&self, kind: &str) {
+            self.hold_kinds.lock().unwrap().push(kind.to_owned());
         }
 
         /// Every order carried out, once each.
@@ -371,9 +384,20 @@ pub mod fake {
         /// Takes one order; answers its result unless the agent holds receipts.
         pub(super) fn take(&self, node: &str, order: &Order) -> Option<ActionResult> {
             let mut journal = self.journal.lock().unwrap();
-            let result = if let Some(done) = journal.get(&order.id) {
+            let result = if let Some((kind, done)) = journal.get(&order.id) {
                 self.resent.lock().unwrap().push(order.id.clone());
-                done.clone()
+                // As the agent: an id that ran as another kind is refused, never answered with that result.
+                if *kind == order.kind {
+                    done.clone()
+                } else {
+                    ActionResult::failure(
+                        uuid::Uuid::nil(),
+                        format!(
+                            "order {} already ran as {kind}; refused as {}",
+                            order.id, order.kind
+                        ),
+                    )
+                }
             } else {
                 let params = {
                     let keys = self.keys.lock().unwrap();
@@ -393,10 +417,12 @@ pub mod fake {
                     Ok(output) => ActionResult::success(uuid::Uuid::nil(), output),
                     Err(error) => ActionResult::failure(uuid::Uuid::nil(), error),
                 };
-                journal.insert(order.id.clone(), done.clone());
+                journal.insert(order.id.clone(), (order.kind.clone(), done.clone()));
                 done
             };
-            (!self.hold.load(Ordering::SeqCst)).then_some(result)
+            let held = self.hold.load(Ordering::SeqCst)
+                || self.hold_kinds.lock().unwrap().contains(&order.kind);
+            (!held).then_some(result)
         }
     }
 }

@@ -19,7 +19,11 @@ use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionRequest, ActionResult, Order, Progress, Receipt, action, stream, subject};
 use uuid::Uuid;
 
-use super::{Context, agent_install, dispatch, journal::Journal, node_remove, progress};
+use super::{
+    Context, agent_install, dispatch,
+    journal::{Entry, Journal},
+    node_remove, progress,
+};
 
 /// How often a running action tells JetStream it still works on the order.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
@@ -125,8 +129,7 @@ async fn handle(
         return;
     }
     let (result, fresh, swap) = if let Some(stored) = bus.journal.get(&order.id) {
-        tracing::info!(id = %order.id, kind = %order.kind, "order answered from the journal");
-        (stored, false, None)
+        (journal_answer(&order, stored), false, None)
     } else if Utc::now() > order.expires_at {
         tracing::info!(id = %order.id, kind = %order.kind, "expired order refused");
         let refused = ActionResult::failure(Uuid::nil(), "order expired before the node ran it");
@@ -151,7 +154,7 @@ async fn handle(
             Ok(params) => {
                 tracing::info!(id = %order.id, kind = %order.kind, "order");
                 let (result, swap) = execute(bus, ctx, &message, &order, params).await;
-                let stored = bus.journal.put(&order.id, &result);
+                let stored = bus.journal.put(&order.id, &order.kind, &result);
                 bus.running.release(&order.id);
                 if let Err(err) = stored {
                     // Without the journal a resend would run the action again; leave the order unacknowledged.
@@ -188,6 +191,23 @@ async fn handle(
 
 /// Starts the agent Tool's swap an action prepared, after its answer is in the journal and its receipt was sent. The swap
 /// restarts the agent; an order that comes back after that gets the journal's answer, never a second swap.
+/// The answer to an order the journal holds a result for: that result when the journal ran the same kind under the id;
+/// otherwise a refusal, so an id reused for another action never gets that action's result and nothing runs.
+fn journal_answer(order: &Order, stored: Entry) -> ActionResult {
+    if stored.kind == order.kind {
+        tracing::info!(id = %order.id, kind = %order.kind, "order answered from the journal");
+        return stored.result;
+    }
+    tracing::warn!(id = %order.id, kind = %order.kind, ran = %stored.kind, "order refused: its id ran as another kind");
+    ActionResult::failure(
+        Uuid::nil(),
+        format!(
+            "order {} already ran as {}; refused as {}",
+            order.id, stored.kind, order.kind
+        ),
+    )
+}
+
 async fn start_swap(bus: &Bus, ctx: &Arc<Context>, swap: Option<agent_install::swap::Plan>) {
     if let Some(plan) = swap {
         let _ = bus.client.flush().await;
@@ -297,5 +317,38 @@ mod tests {
         assert!(running.claim("op.1"));
         running.release("op.0");
         assert!(running.claim("op.0"));
+    }
+
+    #[test]
+    fn a_journal_hit_answers_only_an_order_of_the_same_kind() {
+        let key = SealKey::generate();
+        let order = |kind: &str| {
+            Order::sealed(
+                "op.instance.destroy.0".into(),
+                kind.into(),
+                "n",
+                &serde_json::json!({}),
+                Utc::now() + chrono::TimeDelta::minutes(1),
+                &key.public(),
+            )
+            .unwrap()
+        };
+        let ran = ActionResult::success(Uuid::nil(), serde_json::json!({"destroyed": true}));
+        let stored = Entry {
+            kind: action::INSTANCE_DESTROY.into(),
+            result: ran.clone(),
+        };
+        assert_eq!(
+            journal_answer(&order(action::INSTANCE_DESTROY), stored.clone()),
+            ran
+        );
+        let refused = journal_answer(&order(action::ROUTE_CADDY_CONVERGE), stored);
+        assert!(!refused.ok);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some(
+                "order op.instance.destroy.0 already ran as instance.destroy; refused as route.caddy_converge"
+            )
+        );
     }
 }

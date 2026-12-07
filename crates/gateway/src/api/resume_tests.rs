@@ -11,7 +11,7 @@ use laravel::crypt::{Cipher, Encrypter};
 use orbit_proto::{ONLINE_WINDOW_SECS, action};
 use serde_json::{Map, Value, json};
 
-use crate::api::tests::{TestState, assert_operations_hold_none_of, call, finished, state};
+use crate::api::tests::{FP, TestState, assert_operations_hold_none_of, call, finished, state};
 use crate::bus::fake::{Agent, Run};
 use crate::db::{
     self, databases as ddb, instances as idb, routes as rdb, tools as tdb, websockets as wdb,
@@ -75,6 +75,7 @@ fn restart_during(
 ) {
     restart(
         false,
+        None,
         async |agent, _| setup(agent).await,
         async |_| {},
         check,
@@ -90,6 +91,7 @@ fn restart_after_gap_during(
 ) {
     restart(
         true,
+        None,
         async |agent, _| setup(agent).await,
         async |_| {},
         check,
@@ -103,11 +105,14 @@ fn restart_with(
     between: impl AsyncFnOnce(&TestState),
     check: impl AsyncFnOnce(Value, Vec<Run>),
 ) {
-    restart(false, setup, between, check);
+    restart(false, None, setup, between, check);
 }
 
+/// The agent holds the receipts of orders of `held` (every receipt when `None`): the first Gateway stops once the
+/// agent carried out an order of that kind.
 fn restart(
     gap: bool,
+    held: Option<&str>,
     setup: impl AsyncFnOnce(&Agent, &TestState) -> (Method, String, Option<Value>),
     between: impl AsyncFnOnce(&TestState),
     check: impl AsyncFnOnce(Value, Vec<Run>),
@@ -123,17 +128,26 @@ fn restart(
         crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         let (method, uri, body) = setup(&agent, &state).await;
-        agent.hold(true);
+        match held {
+            Some(kind) => agent.hold_kind(kind),
+            None => agent.hold(true),
+        }
         let (status, res) = call(&state, method, &uri, body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         let id = res["data"]["id"].as_str().unwrap().to_owned();
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.order.starts_with(&id) && held.is_none_or(|k| r.kind == k))
+        };
         for _ in 0..200 {
-            if agent.runs().iter().any(|r| r.order.starts_with(&id)) {
+            if reached() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(!agent.runs().is_empty(), "the agent got no order");
+        assert!(reached(), "the agent got no order");
         let (_, op) = call(
             &state,
             Method::GET,
@@ -775,6 +789,47 @@ fn node_remove_resumed_after_a_long_gap_contacts_the_live_agent() {
     );
 }
 
+/// The restart comes after the Routes were withdrawn and deleted, while the agent destroys the container: the resumed
+/// job finds no Route and sends no `route.caddy_converge`, and its `instance.destroy` still gets its own result.
+#[test]
+fn instance_destroy_resumes_after_its_routes_went() {
+    restart(
+        false,
+        Some(action::INSTANCE_DESTROY),
+        async |agent, _| {
+            let i = fleet(agent).await;
+            let route = rdb::insert(
+                &rdb::NewRoute {
+                    domain: "shop.orbit".into(),
+                    publication: "private".into(),
+                    node: "n".into(),
+                    instance_id: Some(i),
+                    web_root: None,
+                    upstream: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            rdb::set_status(route, "active", Utc::now()).await.unwrap();
+            (Method::DELETE, format!("/api/v1/instances/{i}"), None)
+        },
+        async |_| {},
+        async |done, runs| {
+            let i = done["input"]["instance_id"].as_i64().unwrap();
+            assert_eq!(of(&runs, action::ROUTE_CADDY_CONVERGE).len(), 1);
+            let destroyed: Vec<_> = runs
+                .iter()
+                .filter(|r| r.kind == action::INSTANCE_DESTROY)
+                .collect();
+            assert_eq!(destroyed.len(), 1, "{runs:?}");
+            assert_eq!(destroyed[0].params["instance_id"], i);
+            assert!(idb::get(i).await.unwrap().is_none());
+        },
+    );
+}
+
 /// A node that stays silent is offline once heartbeat intake has run the online window, and not before.
 #[laravel::test(app = crate::app::testing)]
 async fn a_silent_node_is_offline_once_heartbeat_intake_has_run_its_window(app: Application) {
@@ -1174,4 +1229,226 @@ fn apt_repository_remove_resumes_and_deletes_the_repository() {
             );
         },
     );
+}
+
+/// What a node.add across a Gateway restart came to.
+struct NodeAdd {
+    id: String,
+    done: Value,
+    runs: Vec<Run>,
+    resent: Vec<String>,
+    /// The SSH steps both Gateways ran.
+    bootstraps: usize,
+    /// Each role of `n` with its status, after the Operation.
+    roles: Vec<(String, String)>,
+    /// The NATS key the SSH step installed, and the one the Gateway holds at the end.
+    installed_key: String,
+    stored_key: Option<String>,
+}
+
+/// The agent of node `n` heartbeats with its seal key, as it does once it runs with node.add's NATS key.
+async fn agent_heartbeat(agent: &Agent) {
+    db::record_seal_key("n", &agent.seal_key("n"))
+        .await
+        .unwrap();
+    db::record_heartbeat("n", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+}
+
+/// Adds node `n` with `roles` on a Gateway whose agent holds the receipts of `held` and heartbeats when
+/// `heartbeat_first` is set; stops that Gateway once `stopped` holds for the Operation, then starts it again on the same
+/// file, where the agent heartbeats and answers every order.
+fn node_add_across_a_restart(
+    roles: &[&str],
+    held: Option<&'static str>,
+    heartbeat_first: bool,
+    stopped: impl AsyncFn(&Agent, uuid::Uuid) -> bool,
+) -> NodeAdd {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, params| {
+        Ok(match kind {
+            action::ROLE_ADD => json!({"role": params["role"]}),
+            _ => json!({}),
+        })
+    });
+    let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let app =
+        || crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Arc::clone(&bootstrap));
+
+    let first = app();
+    let id = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        if let Some(kind) = held {
+            agent.hold_kind(kind);
+        }
+        let body =
+            json!({"name": "n", "host": "10.0.0.9", "ssh_host_fingerprint": FP, "roles": roles});
+        let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        let op: uuid::Uuid = id.parse().unwrap();
+        let mut beat = false;
+        for _ in 0..500 {
+            // The agent runs with node.add's key once the Gateway issued it.
+            if heartbeat_first
+                && !beat
+                && db::get_node("n").await.unwrap().unwrap().nats_key.is_some()
+            {
+                agent_heartbeat(&agent).await;
+                beat = true;
+            }
+            if stopped(&agent, op).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            stopped(&agent, op).await,
+            "the first Gateway never reached the stop"
+        );
+        let (_, res) = call(
+            &state,
+            Method::GET,
+            &format!("/api/v1/operations/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(res["data"]["status"], "running");
+        id
+    }));
+    // The first Gateway's runtime is gone, and its job with it.
+    agent.hold(false);
+
+    let second = app();
+    let (done, roles, stored_key) = laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        agent_heartbeat(&agent).await;
+        let done = finished(&state, &id).await;
+        let stored = db::get_node("n").await.unwrap().unwrap().nats_key;
+        (done, roles_of_n().await, stored)
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut orders: Vec<_> = agent.runs().iter().map(|r| r.order.clone()).collect();
+    orders.sort();
+    orders.dedup();
+    assert_eq!(
+        orders.len(),
+        agent.runs().len(),
+        "an order ran twice: {:?}",
+        agent.runs()
+    );
+    let bootstraps = bootstrap.targets.lock().unwrap().len();
+    let seed = bootstrap.seeds.lock().unwrap()[0].clone();
+    let installed_key = nkeys::KeyPair::from_seed(&seed).unwrap().public_key();
+    NodeAdd {
+        id,
+        done,
+        runs: agent.runs(),
+        resent: agent.resent(),
+        bootstraps,
+        roles,
+        installed_key,
+        stored_key,
+    }
+}
+
+/// The resumed node.add succeeded once: one SSH step, one `node.setup` (with `harden_ssh`), one `role.add` per role,
+/// each for its own role, and every role active.
+fn assert_added_once(add: &NodeAdd, roles: &[&str]) {
+    assert_eq!(add.done["status"], "succeeded", "{}", add.done);
+    assert_eq!(
+        add.bootstraps, 1,
+        "the resumed node.add logged in over SSH again"
+    );
+    assert_eq!(add.done["result"]["roles_added"], json!(roles));
+    // The key the agent runs with is the one the Gateway holds: no second key after the SSH step.
+    assert_eq!(add.stored_key.as_deref(), Some(add.installed_key.as_str()));
+    let setup = of(&add.runs, action::NODE_SETUP);
+    assert_eq!(setup.len(), 1);
+    assert_eq!(setup[0]["harden_ssh"], true);
+    let added: Vec<_> = of(&add.runs, action::ROLE_ADD)
+        .iter()
+        .map(|p| p["role"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(added, roles);
+    let active: Vec<_> = roles
+        .iter()
+        .map(|r| (r.to_string(), "active".to_string()))
+        .collect();
+    assert_eq!(add.roles, active);
+    for run in add.runs.iter().filter(|r| r.kind == action::ROLE_ADD) {
+        assert_eq!(
+            run.order,
+            format!(
+                "{}.role.add.{}",
+                add.id,
+                run.params["role"].as_str().unwrap()
+            )
+        );
+    }
+}
+
+async fn roles_of_n() -> Vec<(String, String)> {
+    db::list_roles("n")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.role, r.status))
+        .collect()
+}
+
+#[test]
+fn node_add_resumes_after_its_bootstrap_without_a_second_ssh_step_or_key() {
+    let add = node_add_across_a_restart(&["app-dev"], None, false, async |_, op| {
+        db::operation_step(op, "bootstrap").await.unwrap().is_some()
+    });
+    assert_added_once(&add, &["app-dev"]);
+}
+
+#[test]
+fn node_add_resumes_after_node_setup_closed_root_login() {
+    let add =
+        node_add_across_a_restart(&["app-dev"], Some(action::ROLE_ADD), true, async |_, op| {
+            db::operation_step(op, "setup").await.unwrap().is_some()
+        });
+    assert_added_once(&add, &["app-dev"]);
+    // node.setup finished before the restart: it was not sent again.
+    assert!(
+        add.resent.iter().all(|o| !o.contains(".node.setup.")),
+        "{:?}",
+        add.resent
+    );
+}
+
+/// A node.setup that runs long (apt waits for the dpkg lock on a fresh node) and is still running at the restart is
+/// waited for under its own id, not failed and not sent again as a new order.
+#[test]
+fn node_add_resumes_a_node_setup_in_flight() {
+    let add = node_add_across_a_restart(
+        &["app-dev"],
+        Some(action::NODE_SETUP),
+        true,
+        async |agent, _| agent.runs().iter().any(|r| r.kind == action::NODE_SETUP),
+    );
+    assert_added_once(&add, &["app-dev"]);
+    assert_eq!(add.resent, [format!("{}.node.setup.0", add.id)]);
+}
+
+#[test]
+fn node_add_resumes_a_role_install_in_flight_and_sends_the_next_role_under_its_own_id() {
+    let add = node_add_across_a_restart(
+        &["app-dev", "database"],
+        Some(action::ROLE_ADD),
+        true,
+        async |agent, _| agent.runs().iter().any(|r| r.kind == action::ROLE_ADD),
+    );
+    assert_added_once(&add, &["app-dev", "database"]);
+    // The install in flight was waited for under its own id; database got its own order.
+    assert_eq!(add.resent, [format!("{}.role.add.app-dev", add.id)]);
 }

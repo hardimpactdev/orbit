@@ -325,6 +325,8 @@ async fn node_add_fails_when_the_ssh_step_fails(app: Application) {
         done["error"],
         "bootstrap over SSH: host key SHA256:x does not match the pinned fingerprint"
     );
+    // A refused SSH step stores no key: the node keeps the one its agent runs with (here none).
+    assert_eq!(db::get_node("n").await.unwrap().unwrap().nats_key, None);
 }
 
 /// Each secret shape a failed step's output can carry, with the secret it holds.
@@ -1086,6 +1088,10 @@ async fn node_add_hands_the_nats_seed_to_the_ssh_step_and_keeps_only_its_public_
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
     let public = nkeys::KeyPair::from_seed(&seed).unwrap().public_key();
+    // The key is stored once the SSH step finished.
+    while db::get_node("a").await.unwrap().unwrap().nats_key.is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 
     let (_, node) = call(&state, Method::GET, "/api/v1/nodes/a", None).await;
     assert_eq!(node["data"]["nats_key"], public);
