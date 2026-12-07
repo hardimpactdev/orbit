@@ -7487,6 +7487,298 @@
           }
         }
       }
+    },
+    "/api/v1/projects/{project}/teardown-steps": {
+      "get": {
+        "operationId": "instance-teardown-step-list",
+        "summary": "List teardown steps",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Lists a Project's teardown steps in run order.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered teardown steps for the Project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/TeardownStep"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "instance-teardown-step-create",
+        "summary": "Add a teardown step",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Adds a named teardown step to a Project.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "command"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "description": "Unique step name within the Project.",
+                    "example": "drop"
+                  },
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16384,
+                    "description": "Shell command (1 to 16 KiB, no NUL bytes).",
+                    "example": "php artisan db:wipe"
+                  },
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 540,
+                    "default": 240,
+                    "description": "Step timeout in seconds (1 to 540, default 240)."
+                  },
+                  "before": {
+                    "type": "string",
+                    "description": "Place this step before the named existing step (mutually exclusive with `after`)."
+                  },
+                  "after": {
+                    "type": "string",
+                    "description": "Place this step after the named existing step (mutually exclusive with `before`)."
+                  },
+                  "rebalance": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "$ref": "#/components/schemas/TeardownStepRebalance"
+                    },
+                    "description": "Other existing teardown steps whose timeouts are adjusted in the same write."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The created teardown step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/TeardownStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/teardown-steps/{step}": {
+      "patch": {
+        "operationId": "instance-teardown-step-update",
+        "summary": "Update a teardown step",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Updates one or more fields, moves, or rebalances a named teardown step on a Project.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/TeardownStepName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16384,
+                    "description": "New shell command (1 to 16 KiB, no NUL bytes)."
+                  },
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 540,
+                    "description": "New timeout in seconds (1 to 540)."
+                  },
+                  "before": {
+                    "type": "string",
+                    "description": "Move this step before another existing step (mutually exclusive with `after`)."
+                  },
+                  "after": {
+                    "type": "string",
+                    "description": "Move this step after another existing step (mutually exclusive with `before`)."
+                  },
+                  "rebalance": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "$ref": "#/components/schemas/TeardownStepRebalance"
+                    },
+                    "description": "Other existing teardown steps whose timeouts are adjusted in the same write."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated teardown step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/TeardownStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Project not found (`not_found`) or teardown step not found (`teardown_step.not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No change provided (`teardown_step.update_required`) or validation failed (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "instance-teardown-step-destroy",
+        "summary": "Delete a teardown step",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Deletes a named teardown step from a Project and returns the deleted step.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/TeardownStepName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deleted teardown step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/TeardownStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Project not found (`not_found`) or teardown step not found (`teardown_step.not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7780,6 +8072,19 @@
           "maxLength": 63,
           "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
           "example": "composer"
+        }
+      },
+      "TeardownStepName": {
+        "name": "step",
+        "in": "path",
+        "required": true,
+        "description": "Teardown step name.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+          "example": "drop"
         }
       }
     },
@@ -10917,6 +11222,58 @@
             "example": [
               "composer.lock"
             ]
+          }
+        }
+      },
+      "TeardownStep": {
+        "type": "object",
+        "required": [
+          "name",
+          "command",
+          "timeout_seconds"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+            "description": "Unique step name within the Project.",
+            "example": "drop"
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384,
+            "description": "Shell command run as `agent` in `/srv/workspace` during `instance:destroy`. Stored encrypted at rest.",
+            "example": "php artisan db:wipe"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 540,
+            "description": "Step timeout in seconds (1 to 540).",
+            "example": 240
+          }
+        }
+      },
+      "TeardownStepRebalance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "timeout_seconds"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Another existing teardown step name to rebalance."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 540,
+            "description": "New timeout in seconds (1 to 540) for the referenced step."
           }
         }
       }

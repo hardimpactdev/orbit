@@ -1,20 +1,28 @@
 ---
 title: "instance:teardown-step:update"
 sidebarTitle: "instance:teardown-step:update"
+openapi: "/openapi.json PATCH /api/v1/projects/{project}/teardown-steps/{step}"
 description: "Change a teardown step."
 ---
-
-`PATCH /api/v1/projects/{project}/teardown-steps/{step}`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Changes only the fields sent.
-- **Validation**:
-  - `command`: 1 to 16 KiB, no NUL. A secret: stored encrypted, shown in full only to callers with the token.
-  - `timeout_seconds`: 1 to 540, default `240`. A list holds at most 32 steps whose timeouts total at most 540 seconds, unless an older list was over that already and the write does not raise its total.
-  - `before` / `after`: the name of a step to place this one before or after; only one of them. Without either, the step goes last.
-  - `rebalance`: up to 32 `{"name", "timeout_seconds"}` objects that set other steps' timeouts in the same write, so a full list can make room.
+- **Execution**: Updates only the fields sent in the Gateway database and returns `200 OK` with the updated step. At least one change is required (`422 teardown_step.update_required` on an empty update). Makes no node contact and starts no Operation.
+- **Validation** (unknown JSON fields, including `inputs`, are refused with `422 validation_failed`):
+  - `command`: optional, 1 to 16 KiB (16,384 bytes), no NUL bytes. Stored encrypted with `APP_KEY` and shown in full only to authenticated callers.
+  - `timeout_seconds`: optional integer from `1` to `540`. A list holds at most 32 steps whose timeouts total at most 540 seconds, unless an earlier list was already over 540 seconds and this write does not raise its total.
+  - `before` / `after`: optional name of another existing step to move this step before or after (mutually exclusive). When both are omitted, the step keeps its current position.
+  - `rebalance`: optional array of up to 32 `{"name", "timeout_seconds"}` objects that adjust other existing steps' timeouts in the same write. Each rebalanced step must be another step in the list, named once.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/teardown-step-update"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Aligned `rebalance` (`[{name, timeout_seconds}]`), `404 teardown_step.not_found`, and `422 teardown_step.update_required` with `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
 
 ## Error codes
 
@@ -24,5 +32,5 @@ description: "Change a teardown step."
 | `404` | `not_found` | No Project has this slug. |
 | `404` | `teardown_step.not_found` | The Project has no teardown step of this name. |
 | `422` | `teardown_step.update_required` | No change was sent. |
-| `422` | `validation_failed` | A field is invalid or unknown, or the list breaks a limit. |
+| `422` | `validation_failed` | A field is invalid or unknown, `before` and `after` are both set, a referenced placement or rebalance step is unknown, or the 540-second budget is exceeded. |
 | `500` | `internal` | Internal database error. |

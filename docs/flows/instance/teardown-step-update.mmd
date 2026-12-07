@@ -1,0 +1,41 @@
+sequenceDiagram
+  %% command: instance:teardown-step:update
+  %% kind: instance.teardown_step.update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: instance:teardown-step:update<br/>PATCH /api/v1/projects/{project}/teardown-steps/{step}
+  %%> Request:
+  %%> - `PATCH /api/v1/projects/{project}/teardown-steps/{step}` with a bearer token
+  %%> - body: at least one of `command`, `timeout_seconds`, `before`, `after`, or `rebalance` (`[{name, timeout_seconds}]`)
+  %%> - MCP: `tools/call instance-teardown-step-update`
+  Note over G: Authenticate and validate fields<br/>token · change required · rules
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires at least one change (`422 teardown_step.update_required`)
+  %%> - rejects unknown JSON fields (including `inputs`) and validates `command` and `timeout_seconds` (`422 validation_failed`)
+  G->>D: Load Project and current steps<br/>projects · project_teardown_steps
+  %%> What it does:
+  %%> - looks up the Project by `slug` (`404 not_found`) and finds the step by `name` (`404 teardown_step.not_found`) in one transaction
+  D-->>G: Project and step list
+  Note over G: Apply changes, move if requested, rebalance, check budget<br/>max 32 steps · max 540 s total
+  %%> Checks:
+  %%> - keeps the step's current position when both `before` and `after` are omitted; otherwise enforces mutually exclusive `before`/`after` naming another existing step
+  %%> - applies `rebalance` adjustments and checks total timeout stays within 540 s (or does not raise an existing larger total) (`422 validation_failed`)
+  alt valid
+    G->>D: Save ordered teardown steps<br/>project_teardown_steps (command encrypted)
+    %%> What it does:
+    %%> - encrypts commands with `APP_KEY` and saves the updated ordered list in one transaction
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    D-->>G: Saved
+    G-->>C: 200 OK<br/>data
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `404 teardown_step.not_found`, `422 teardown_step.update_required`, `422 validation_failed`, or `500 internal`
+  end

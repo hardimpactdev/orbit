@@ -1,22 +1,29 @@
 ---
 title: "instance:teardown-step:create"
 sidebarTitle: "instance:teardown-step:create"
+openapi: "/openapi.json POST /api/v1/projects/{project}/teardown-steps"
 description: "Add a step that runs before an Instance is removed."
 ---
-
-`POST /api/v1/projects/{project}/teardown-steps`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Adds the step and answers `201 Created`. No node contact. [`instance:destroy`](/api/instance/destroy) runs the teardown steps in order, as `agent` in `/srv/workspace`, after the Routes are withdrawn and before the container goes. A failed step stops the removal and leaves the Instance `failed`; destroy it again to retry.
-- **Validation**:
-  - `name`: required, 1 to 63 lowercase letters, digits or inner hyphens, unique in the list.
-  - `command`: required.
-  - `command`: 1 to 16 KiB, no NUL. A secret: stored encrypted, shown in full only to callers with the token.
-  - `timeout_seconds`: 1 to 540, default `240`. A list holds at most 32 steps whose timeouts total at most 540 seconds, unless an older list was over that already and the write does not raise its total.
-  - `before` / `after`: the name of a step to place this one before or after; only one of them. Without either, the step goes last.
-  - `rebalance`: up to 32 `{"name", "timeout_seconds"}` objects that set other steps' timeouts in the same write, so a full list can make room.
+- **Execution**: Adds the teardown step to the Project in the Gateway database and returns `201 Created` with the created step. Makes no node contact and starts no Operation. [`instance:destroy`](/api/instance/destroy) runs the teardown steps in order, as `agent` in `/srv/workspace`, after Routes are withdrawn and before the container is deleted. A failed step stops the removal and leaves the Instance `failed`; run `instance:destroy` again to retry.
+- **Validation** (unknown JSON fields, including `inputs`, are refused with `422 validation_failed`):
+  - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens (`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`), unique in the list.
+  - `command`: required, 1 to 16 KiB (16,384 bytes), no NUL bytes. Stored encrypted with `APP_KEY` and shown in full only to authenticated callers.
+  - `timeout_seconds`: optional integer from `1` to `540` (default `240`). A list holds at most 32 steps whose timeouts total at most 540 seconds, unless an earlier list was already over 540 seconds and this write does not raise its total.
+  - `before` / `after`: optional name of an existing step to place this step before or after (mutually exclusive). When both are omitted, the step is appended to the end.
+  - `rebalance`: optional array of up to 32 `{"name", "timeout_seconds"}` objects that adjust other existing steps' timeouts in the same write so the total stays within 540 seconds. Each rebalanced step must be another step in the list, named once.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/teardown-step-create"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Aligned `rebalance` (`[{name, timeout_seconds}]`), encrypted storage in `project_teardown_steps`, and validation errors (`422 validation_failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
 
 ## Error codes
 
@@ -24,5 +31,5 @@ description: "Add a step that runs before an Instance is removed."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
-| `422` | `validation_failed` | A field is invalid or unknown, the name is taken, a placement or rebalance step is unknown, or the list breaks a limit. |
+| `422` | `validation_failed` | A field is invalid or unknown, the name is taken, `before` and `after` are both set, a referenced placement or rebalance step is unknown, or the 32-step or 540-second limit is exceeded. |
 | `500` | `internal` | Internal database error. |

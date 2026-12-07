@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% command: instance:teardown-step:create
+  %% kind: instance.teardown_step.create
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: instance:teardown-step:create<br/>POST /api/v1/projects/{project}/teardown-steps
+  %%> Request:
+  %%> - `POST /api/v1/projects/{project}/teardown-steps` with a bearer token
+  %%> - body: `name`, `command`, optional `timeout_seconds` (`1` to `540`, default `240`), `before` or `after`, and `rebalance` (`[{name, timeout_seconds}]`)
+  %%> - MCP: `tools/call instance-teardown-step-create`
+  Note over G: Authenticate and validate fields<br/>token · name · command · timeout
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - rejects unknown JSON fields (including `inputs`) and validates `name`, `command` (1 to 16 KiB, no NUL), and `timeout_seconds` (`1` to `540`) (`422 validation_failed`)
+  G->>D: Load Project and current steps<br/>projects · project_teardown_steps
+  %%> What it does:
+  %%> - looks up the Project by `slug` (`404 not_found`) and reads the ordered teardown step list in one transaction
+  D-->>G: Project and step list
+  Note over G: Place step, rebalance, check budget<br/>max 32 steps · max 540 s total
+  %%> Checks:
+  %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step (otherwise appended last), valid `rebalance` targets, at most 32 steps, and total timeout within 540 s (or not raising an existing larger total) (`422 validation_failed`)
+  alt valid
+    G->>D: Save ordered teardown steps<br/>project_teardown_steps (command encrypted)
+    %%> What it does:
+    %%> - encrypts commands with `APP_KEY` and saves the updated ordered list in one transaction
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    D-->>G: Saved
+    G-->>C: 201 Created<br/>data
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `422 validation_failed`, or `500 internal`
+  end

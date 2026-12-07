@@ -1,15 +1,24 @@
 ---
 title: "instance:teardown-step:list"
 sidebarTitle: "instance:teardown-step:list"
+openapi: "/openapi.json GET /api/v1/projects/{project}/teardown-steps"
 description: "List a Project's teardown steps in run order."
 ---
-
-`GET /api/v1/projects/{project}/teardown-steps`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the Gateway database. Each step has `name`, `command` and `timeout_seconds`.
+- **Execution**: Reads the Gateway database and returns `200 OK` with the Project's ordered teardown steps. Makes no node contact and starts no Operation. Each step has `name`, `command`, and `timeout_seconds`. Commands may hold secrets and are shown in full only to authenticated callers.
+- **Lifecycle**: Teardown steps run in order as `agent` in `/srv/workspace` during [`instance:destroy`](/api/instance/destroy), after Routes are withdrawn and before the container is deleted.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/teardown-step-list"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Stored steps in `project_teardown_steps` with commands encrypted at rest; removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
 
 ## Error codes
 

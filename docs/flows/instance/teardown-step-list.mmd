@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% command: instance:teardown-step:list
+  %% kind: instance.teardown_step.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: instance:teardown-step:list<br/>GET /api/v1/projects/{project}/teardown-steps
+  %%> Request:
+  %%> - `GET /api/v1/projects/{project}/teardown-steps` with a bearer token
+  %%> - path parameter: `project` (slug)
+  %%> - MCP: `tools/call instance-teardown-step-list`
+  Note over G: Authenticate<br/>bearer token
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  G->>D: Load Project and teardown steps<br/>projects · project_teardown_steps
+  %%> What it does:
+  %%> - looks up the Project by `slug` (`404 not_found` if absent)
+  %%> - reads the ordered teardown steps and decrypts each step's `command`
+  %%> Not included:
+  %%> - no node contact, no Operation, no JetStream order
+  alt allowed
+    D-->>G: Ordered teardown steps
+    G-->>C: 200 OK<br/>data[]
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+  end
