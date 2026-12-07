@@ -203,27 +203,29 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
 
 ## Built code compared
 
-Omega (`executor/database.rs`, `roles/database.rs`, `roles/access.rs`, `executor/instance/attach.rs`; Gateway
-`api/databases.rs`, `api/instances/attachments.rs`, `operations/attach.rs`):
+`origin/main` (`crates/agent/src/executor/database.rs`, `roles/database.rs`, `roles/access.rs`,
+`executor/instance/attach.rs`; Gateway `api/databases.rs`, `api/instances/attachments.rs`, `operations/attach.rs`):
 
-- **Matches:** the `database` role installs Docker only; `database:server:create` runs the server. The Gateway generates the
-  admin password and keeps it encrypted (`database_servers.root_password`); the node gets it for the first start in a 0600
-  file on its tmpfs that the agent removes once the container exists, then checks an admin login over TCP, makes the
-  container again without the password and checks again. The server publishes on the node's private address (its `host`,
-  which must be a private IPv4 address) and on the Instance bridge's address, never on `127.0.0.1`.
-  `instance:database:add` writes the Instance's own network ACL with an `allow` rule to the server's address and port and
-  puts it on the container's NIC; `instance:database:remove` drops the rule, and the ACL with the last one. Every
-  container NIC also carries the guard ACL, which keeps the node's server ports closed to it otherwise. `database.create`
-  creates the owner (upsert), the database (guarded), revokes `PUBLIC`, then checks the owner login, in one repeatable
-  action; `database_user.create` needs `wal_level=logical` for replication, sets exact grants and default privileges, then
-  checks login and grants. The first start uses `--auth-local=peer --auth-host=scram-sha-256`.
+- **Matches:** the `database` role installs Docker only; `database:server:create` runs the server. Every order's
+  credentials are sealed to the target node's X25519 seal key (`Order::sealed`) over the auth-callout NATS bus (open
+  question 4 is resolved). The Gateway generates the admin password and keeps it encrypted (`database_servers.root_password`);
+  the node gets it for the first start in a 0600 file on its tmpfs that the agent removes once the container exists, then
+  checks an admin login over TCP, makes the container again without the password and checks again. The server publishes on
+  the node's private address (its `host`, which must be a private IPv4 address) and on the Instance bridge's address, never
+  on `127.0.0.1`. `instance:database:add` writes the Instance's own network ACL with an `allow` rule to the server's address
+  and port and puts it on the container's NIC; `instance:database:remove` drops the rule, and the ACL with the last one.
+  Every container NIC also carries the guard ACL, which keeps the node's server ports closed to it otherwise.
+  `database.create` refuses a database owned by another role or a privileged role (`database.name_conflict`), creates the
+  owner and database, revokes `PUBLIC`, and checks the owner login in one repeatable action; `database_user.create` checks
+  `pg_authid` for unknown users (`database.name_conflict`), needs `wal_level=logical` for replication, sets exact grants and
+  default privileges, and checks login and grants. The first start uses `--auth-local=peer --auth-host=scram-sha-256`.
+  `database_server.create`, `database_server.destroy`, `database.create`, `database.destroy`, and `database_user.create`
+  resume across Gateway restarts (`database_user.create` stores its password in `operation_secrets` while in flight).
 - **Differs:**
-  - The admin password and database passwords still travel in plain text in orders until Orbit's per-node sealing is
-    ported (open question 4).
   - `DB_HOST` is the Instance bridge's address when the server runs on the Instance's node, else the server node's private
     address. Orbit always uses the server's WireGuard address.
   - The guard ACL allows all other egress (there is no egress proxy yet); Orbit's NICs reject all egress but the proxy.
-  - No name check before the owner create (`database.owner.read`); the batch upserts, so a foreign role of the same name is
-    adopted, which Orbit's review forbids.
-  - No test databases for an Instance owner.
-  - No restore of the old password on a failed rotation.
+  - `database.create` runs its guard and owner upsert in one SQL batch without a separate `database.owner.read` check for
+    an existing non-privileged foreign role.
+  - No pre-created test databases for an Instance owner.
+  - No restore of the old password on a failed `database_user.create` rotation.

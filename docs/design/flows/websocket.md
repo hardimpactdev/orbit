@@ -119,21 +119,28 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
 
 ## Built code compared
 
-Omega (`roles/websocket.rs`, `executor/websocket.rs`, `roles/access.rs`; Gateway `api/websockets.rs`,
-`db/websockets.rs`, `api/instances/attachments.rs`):
+`origin/main` (`crates/agent/src/executor/roles/websocket.rs`, `executor/websocket.rs`, `observer/websocket_runtime.rs`,
+`roles/access.rs`; Gateway `api/websockets.rs`, `db/websockets.rs`, `api/instances/attachments.rs`):
 
 - **Matches:** the role installs `orbit-reverb` at a pinned commit and runs `orbit:reverb:start` against a registry URL, so
   Reverb still pulls a snapshot as in Orbit, from a local bearer-checked HTTPS endpoint that serves the file the agent writes.
-  The Gateway sends `websocket.registry_apply` to every websocket node at once and records each node's applied epoch and
-  revision (`websocket_nodes`, shown by `GET /websocket-registry`). A node refuses a snapshot of the same epoch with a
-  lower revision than it holds, and the Operation fails `websocket.registry_superseded`; a node that did not apply fails
-  it with that node's error. `registry_apply` writes atomically, notifies Reverb and checks with a signed request within
-  25 s. It also keeps Reverb's listener for Instances: `reverb.<suffix>:8443` on the node's private address and the
-  Instance bridge, `tls internal`, guarded by the container ACL. `instance:websocket:add` writes `REVERB_*`, an ACL rule to
-  the listener, the hosts line `reverb.<suffix>` and the listener's authority into the container's trust store. Create
-  generates ID, key and secret and bumps the revision; `gateway` is reserved; an attached app cannot be destroyed.
+  The Gateway seals every order to each node's X25519 seal key, sends `websocket.registry_apply` (and `websocket.app_rotate`)
+  to every websocket node in parallel with deterministic order IDs, and records each node's applied epoch and revision
+  (`websocket_nodes`, shown by `GET /websocket-registry`). Per-node registry applies are serialized by an exclusive file
+  lock (`websocket.registry_busy`); a node refuses a snapshot of the same epoch with a lower revision
+  (`websocket.registry_superseded`). `registry_apply` writes atomically, notifies Reverb, checks with a Pusher-signed
+  request within 25 s, and keeps Reverb's Instance listener (`reverb.<suffix>:8443` on the node's private address and
+  Instance bridge, `tls internal`, guarded by the container ACL). `instance:websocket:add` writes `REVERB_*`, an ACL rule
+  to the listener, the hosts line `reverb.<suffix>`, and the listener's authority into the container's trust store. Create
+  generates ID, key, and secret and bumps the revision; `gateway` is reserved; an attached app cannot be destroyed;
+  `websocket.app_create`, `websocket.app_destroy`, and `websocket.app_rotate` resume across Gateway restarts. On the agent
+  side, `observer::websocket_runtime` now accepts Reverb boot (`POST /processes/<id>/boots`) and runtime report
+  (`PUT /processes/<id>`) requests proxied by Caddy over a Unix socket, persists `<state>/websocket-runtime.json`,
+  publishes `<prefix>.agent.<node>.websocket_runtime`, and answers `websocket.runtime_read`.
 - **Differs:**
-  - No runtime reports yet: the node's check over Pusher's HTTP API stands in for them (open question 1).
+  - The Gateway does not yet subscribe to `<prefix>.agent.*.websocket_runtime` or wait on Reverb runtime reports to confirm
+    `websocket.registry_apply`; the agent's Pusher HTTP API check still stands in for confirmation (open question 1
+    partially built: agent collection and publish are built, Gateway consumer is pending).
   - The listener's certificate comes from each node's Caddy local authority, not Orbit's CA; each Instance trusts the
     authority of the websocket node it uses (its own node when that serves Reverb, else the first by name).
   - The listener binds the bridge only when the node has it when the registry is applied.

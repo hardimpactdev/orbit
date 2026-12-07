@@ -189,15 +189,25 @@ waits for everything.
 
 ## Built code compared
 
-Omega working tree (`crates/agent/src/executor/instance/mod.rs`, `crates/gateway/src/operations/instances.rs`; uncommitted):
+`origin/main` (`crates/agent/src/executor/instance/{mod.rs,machine.rs,phases.rs}`, `crates/gateway/src/operations/instances.rs`):
 
-- **Matches:** the order of work: container, checkout and `.env`, setup steps, FrankenPHP and Process units, then for the
-  default only `instance.seed`. The seed stops units, snapshots `seed-<commit>`, restarts them and deletes older seeds.
-  `instance.start` is repeatable and waits for units and port 8080. The checkout pushes a bundle and runs as `agent`.
+- **Matches:** `instance.create` runs phases in order (`container`, `checkout`, `environment`, `mail`, `steps`, `processes`,
+  `start`, and for a default `seed`) and skips already-completed work on resend (existing container, checkout mark at
+  `/var/lib/<prefix>/workspace-checkout`, matching step records under `/srv/workspace/.git/orbit-deploy-steps/done/<name>`,
+  existing `seed-<commit>` or unfinished `next-<commit>`). The checkout pushes a bundle and runs as `agent`; `mail` wires
+  Mailpit before setup steps; `start` installs FrankenPHP and Process units and waits for them and port 8080. The seed
+  writes `/etc/<prefix>/seed-manifest.json`, stops active units, takes `next-<commit>`, removes any existing
+  `seed-<commit>`, renames `next-<commit>` to `seed-<commit>`, restarts the units and waits until they are active, and
+  deletes older `seed-*` snapshots. After `instance.create`, the Gateway installs Project schedules (disabled) and
+  publishes the reserved Route via `route.caddy_converge`; on failure, active Routes are withdrawn and the Instance is
+  marked `failed`. `instance.create` resumes across Gateway restarts via JetStream orders, receipts, and the agent's
+  results journal.
 - **Differs:**
-  - `instance.create` is one action for orders 1–8 and refuses when the container exists, so a retry cannot resume.
-  - `instance.run_steps` runs all steps in one action.
-  - The seed is taken directly as `seed-<commit>`, not through `next-`; no seed files or manifest.
-  - No NIC ACL limiting port 8080 to Caddy; no hostname files before the first start.
-  - Database and Route are only "check point" comments in the Gateway sequence.
-  - No compensation and no retry; a Gateway restart marks the create failed.
+  - Runs as one whole `instance.create` action on the agent (followed by schedules and Route orders from the Gateway), not
+    one order per primitive or per setup step (as decided).
+  - No per-container NIC ACL limiting port 8080 to Caddy (containers use the profile's guard ACL) and no `/etc/hostname`,
+    `/etc/machine-info`, or `/etc/hosts` files written before the first start.
+  - No automatic database creation inside `instance.create` (databases are created and attached separately) and no GitHub
+    App read token passed into `git.fetch` yet.
+  - No `php_index` (Phpactor index) phase yet.
+  - Failure withdraws active Routes and marks the Instance `failed`, without stopping the container automatically.

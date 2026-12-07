@@ -65,12 +65,24 @@ picks the slice; only real design choices go to him.
 
 ## Built code: the largest gaps
 
-- Built: `instance.create` and the dev default's `instance.deploy` are whole actions whose phases skip what already exists,
-  so a resent order continues; the seed goes through `next-<commit>` with a seed manifest. Still missing: the container's
-  NIC ACL and hostname files before the first start, the Phpactor index (slice 4) and the automatic deploy policy
-  (slice 4).
-- Built: production Instances (`instance:clone`, the release deploy, rollback and readback) in release containers; see
-  [production.md](production.md#built-code-compared) for what differs.
-- Database and websocket credentials travel in orders in plain text until per-node sealing is ported.
-- No `node.role_converge`; one action per role.
-- Built: JetStream orders, receipts and the agent's results journal; phase progress on `<prefix>.agent.<node>.progress`.
+- Built: `instance.create` and dev default `instance.deploy` are whole resumable actions whose phases skip what already
+  exists (container, checkout mark, `.git/orbit-deploy-steps/done` step records, seed); the seed writes
+  `/etc/<prefix>/seed-manifest.json` and snapshots through `next-<commit>` renamed atomically to `seed-<commit>`, and
+  clones during a deploy are refused with `instance.default_seed_in_flight`. Still missing: per-container NIC ACL
+  limiting port 8080 to Caddy, hostname files before the first start, the Phpactor index (`php_index`), and automatic
+  every-minute deploys for dev defaults (automatic deploys are built for production Instances).
+- Built: production Instances (`instance:clone`, release `instance:deploy` with `before_activation` and
+  `after_activation` steps and branch-head resolution, `env:sync`, `instance:rollback`, readback, automatic every-minute
+  deploys, and production attachments) in release containers; see [production.md](production.md#built-code-compared) for
+  remaining differences (preparation stops rather than freezing into swap; parallel capacity reservations and Schedules
+  handover are not built).
+- Built: per-node X25519 order sealing (`Order::sealed`) and NATS auth callout (per-node nkeys, 1-hour scoped JWTs), so
+  no credentials travel in plain text on NATS.
+- Built: `node.converge` with plan-digest skip of unchanged roles and Tools, parallel per-node dispatch, and startup
+  resume (`operation_plans`). There is no separate `node.role_converge` kind (`node.converge` with a `roles` scope covers
+  single-role convergence).
+- Built: JetStream orders, per-send message IDs, receipts, the agent's results journal, phase progress on
+  `<prefix>.agent.<node>.progress`, and startup resume across 53 Operation kinds.
+- Partial: the agent collects Reverb boots and runtime reports (`observer::websocket_runtime`,
+  `<prefix>.agent.<node>.websocket_runtime`, `websocket.runtime_read`), but the Gateway still confirms
+  `websocket.registry_apply` through the agent's Pusher HTTP check rather than waiting on runtime reports.

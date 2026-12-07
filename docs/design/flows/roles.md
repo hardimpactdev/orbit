@@ -169,17 +169,28 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
 
 ## Built code compared
 
-Omega (`crates/agent/src/executor/roles/` from 5c025d2, plus the uncommitted `instances.rs` and registry parts):
+`origin/main` (`crates/agent/src/executor/{role.rs,converge.rs}`, `crates/agent/src/executor/roles/`,
+`crates/gateway/src/operations/{converge.rs,relocate.rs}`, `crates/gateway/src/operations.rs`):
 
-- **Matches:** role add and remove install and remove what each role needs, idempotently, with every name prefixed; each
-  step reports whether it changed. Shared parts stay while another role uses them. Removal keeps data unless `purge`. The
-  app-dev and app-prod host part matches Orbit's: pinned Incus 7.0.2, pool, bridge, a restricted project, default profile with
-  port isolation and the read-only runtime folder, a stock image built in a build container and published under an alias.
-  Removal refuses `instance.host_busy` while containers exist.
+- **Matches:** role add, converge, relocate, and remove install and remove what each role needs, idempotently, with every
+  name prefixed and serialized by `/var/lib/<prefix>/agent/roles.lock`; each step reports whether it changed. Shared parts
+  stay while another role uses them, and removal keeps data unless `purge`. The `database` role installs Docker only
+  (`database:server:create` runs the PostgreSQL container). The `app-dev` and `app-prod` host parts match Orbit's: pinned
+  Incus, pool (created and removed automatically on nested btrfs nodes under `nested_pool_source` with ownership key
+  `user.<prefix>.instance-host`), bridge, restricted project, default profile with port isolation, the common guard NIC ACL
+  (`<prefix>-instances`, blocking PostgreSQL and Reverb ports on the node's own addresses while admitting bridge ingress),
+  read-only runtime folder, and stock image built in a build container and published under an alias. Removal refuses
+  `instance.host_busy` while containers exist. Each role's SHA-256 plan digest is stored in
+  `/var/lib/<prefix>/agent/roles/<role>` and checked continuously by the observer (`roles::check`: packages, unit states,
+  watched paths); `node.converge` (including a `roles`-scoped converge) skips roles whose plan digest matches and have no
+  drift unless `full` is set. `node.role_add`, `node.role_remove`, `node.role_relocate`, and `node.converge` all resume
+  across Gateway restarts (`node.converge` persists its per-node plans in `operation_plans`).
 - **Differs:**
-  - One `role.add` action per role, no phases; no digest skip; no separate end check (`WaitHttp` steps check inside).
-  - No `node.role_converge` kind; a repeat `role.add` converges.
-  - A real node must already have the pool; Orbit (and slice 2's Beast plan) creates it on a new dataset (open question 2).
-  - No common NIC ACL, no egress proxy, no ZFS ARC cap, no OS release check.
-  - The database role starts PostgreSQL itself (see [database](database.md), open question 1).
-  - The Gateway marks a running role Operation failed on restart; there is no retry.
+  - One `role.add` action per role (and one `node.converge` action per node for a role batch) without separate
+    prerequisites/sites/firewall/end-check phase orders (`WaitHttp` and service checks run inside the role's steps).
+  - No separate `node.role_converge` Operation kind; `node.converge` with a `roles` scope converges specific roles (and a
+    repeat `role.add` converges a failed role).
+  - A non-nested ZFS node must already have its Incus pool; the Gateway does not yet pass a parent dataset for the agent to
+    create (open question 2).
+  - While `ORBIT_INSTANCE_PROXY` can wire containers to an existing proxy, the role does not install an egress proxy
+    service, ZFS ARC cap, or OS release check.

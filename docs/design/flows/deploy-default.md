@@ -160,9 +160,25 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
 
 ## Built code compared
 
-- **Matches:** `instance.seed` keeps one seed per commit and deletes older ones; `instance.start` re-installs and restarts
-  Process units and removes stale ones; `instance.run_steps` runs steps as `agent`.
+`origin/main` (`crates/agent/src/executor/instance/{machine.rs,phases.rs}`, `crates/gateway/src/operations/instances.rs`,
+`crates/gateway/src/api/instances.rs`):
+
+- **Matches:** `instance.deploy` is built for dev defaults, tracked in deployment history, and resumes across Gateway
+  restarts. Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). The
+  agent runs `start`, `fetch` (verifying the branch's first-parent chain; `deployment.commit_not_on_branch`), `probe`
+  (dirty -> `deployment.checkout_dirty`, wrong branch or diverged -> `deployment.branch_diverged`, ahead ->
+  `deployment.commit_behind_checkout`; skips with `deployed: false` when already at `commit` with `seed-<commit>` and no
+  `next-<commit>`), `checkout` (delta bundle, checkout as `agent`, `git clean -f -d` keeping `.env` and ignored files,
+  bounded 30 s geometric repack), `steps` (Project dev deploy steps, skipping unchanged steps via SHA-256 of Instance,
+  command, and `inputs` object IDs in `/srv/workspace/.git/orbit-deploy-steps/done/<name>`, supporting `required: false`
+  best-effort steps), `processes` (reconciling matching Project processes, marking removed ones `removing` and deleting
+  them on success), `start_units`, `check` (runs before the seed retake so broken units never replace the seed, adopting
+  review note #3), and `seed` (always retakes `seed-<commit>` through `next-<commit>` with `/etc/<prefix>/seed-manifest.json`,
+  restarts units and waits active, deletes older seeds).
 - **Differs:**
-  - No dev deploy exists: no `instance.deploy` kind in the Gateway, no fetch, checkout or check of an existing container.
-  - The seed is skipped when `seed-<commit>` exists; Orbit retakes it every deploy, through `next-<commit>`.
-  - No step `inputs` skip and no `.git/orbit-deploy-steps` record.
+  - Runs as one whole `instance.deploy` action on the agent rather than one order per phase or step (as decided).
+  - Automatic every-minute deployment (`operations/auto_deploy.rs`) is built for production Instances, not yet for dev
+    defaults.
+  - No `php_index` phase yet and no `php` link/settings phase (the runtime folder holds one PHP build).
+  - `start` starts a stopped container directly rather than waking through the power helper (`instance.sleep` and
+    `instance.wake` exist as separate Operations).

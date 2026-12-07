@@ -237,28 +237,30 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
 
 ## Built code compared
 
-Built in slice 2 (`crates/agent/src/executor/instance/release/`, `crates/gateway/src/operations/production.rs`,
-`crates/gateway/src/api/instances/production.rs`):
+`origin/main` (`crates/agent/src/executor/instance/release/`, `crates/gateway/src/operations/{production.rs,auto_deploy.rs}`,
+`crates/gateway/src/api/instances/{production.rs,deploy_steps.rs,deployments.rs,deployment_source.rs,environment.rs}`):
 
-- **Matches:** `instance:clone` from a candidate (source check, volume, 503 upstream file, Route); the deploy's capacity
-  check (the agent reads, the Gateway does Orbit's arithmetic), build, seal, clone with the digest check, readiness
-  (3× exact 200 with each Route's `Host`), switch under the routing lock with `upstream.caddy` as the switch's own file
-  (the Route render only imports it), handover of Processes and timers, public check, switch back, drain (600 s bound) and
-  retire, release-unused after every Operation, and the readback after every deploy and rollback; the rollback over the
-  same switch, checks and retire. Each phase resumes from the node's `operation.json`; a later Operation recovers an
-  abandoned one first, as Orbit's `recover`.
+- **Matches:** `instance:clone` from a candidate (source check, volume, 503 `upstream.caddy`, Route); `instance:deploy`
+  with capacity check (the agent reads figures, the Gateway runs Orbit's arithmetic), branch-head resolution in the
+  Gateway when `commit` is omitted on later deploys (`crate::source::head`), build with `before_activation` deploy steps,
+  seal, clone with digest check, attachment access (`access` hosts lines, ACLs, and trust store), readiness (3× exact 200
+  with each Route's `Host`), switch under the routing lock with `upstream.caddy` as the switch's own file (the Route
+  render only imports it), handover of Processes, public check, switch back, `after_activation` deploy steps in live
+  (tracked in `started_steps` so an interrupted step never runs twice), drain (600 s bound) and retire, `release_unused`
+  after every Operation, and readback after every deploy and rollback; `instance:rollback` over the same switch,
+  `config:cache` refresh, checks, and retire (pausing automatic deployment and blocking the rolled-away commit);
+  production `env:sync` (`env.sync`); automatic every-minute deployment (`operations/auto_deploy.rs`); resumable
+  `operation.json` journal with abandoned-Operation recovery, and Gateway startup resume for `instance.clone`,
+  `instance.deploy`, `instance.rollback`, and `env.sync`.
 - **Differs:**
-  - The phases are one whole action (`instance.deploy` / `instance.rollback` with `"flavor": "production"`), not one
-    order per phase.
-  - Preparation stops between deploys (Orbit's swapless path); freezing it into swap comes with the production power
-    family in slice 6 (ADR 0265), so the capacity check demands no swap. The attach point is `park_preparation` in
-    `release/node.rs` and the Route render's `Upstream::Release` arm in `route.rs`.
-  - The shared volume goes through `orbit-incus`'s `volume_ensure`, ported from `feat/gateway-rust-migration` with a new
-    empty-volume branch (the chart's `incus.volume.ensure` **(new: empty fs volume)**).
-  - Release containers share the default unprivileged ID map, as Orbit's do, so every release mounts the one shared
-    volume; the `<prefix>-releases` project admits `unprivileged` containers instead of only `isolated` ones.
-  - The setup steps are the build steps (`before_activation`); after-activation steps, the SQL listeners and checks,
-    Vite+, the capacity reservations of parallel deploys and Schedules' handover are not built.
-  - A production deploy without `commit` builds the clone's commit the first time and is refused later
-    (`deployment.commit_required`); Orbit resolved the branch head in the Gateway.
-  - An interrupted build step runs again (it is off traffic), as the development deploy does; Orbit refused it.
+  - The phases run inside one whole action (`instance.deploy` / `instance.rollback` with `"flavor": "production"`), not
+    one order per phase (as decided).
+  - Preparation still stops between deploys (`park_preparation` in `release/node.rs`, Orbit's swapless path) rather than
+    freezing into swap, so the capacity check demands no swap.
+  - The shared volume uses `orbit-incus`'s `volume_ensure` with an empty-volume branch, and release containers share the
+    default unprivileged ID map (`<prefix>-releases` admits `unprivileged` containers) so every release mounts the one
+    shared volume.
+  - Parallel deploy capacity reservations, SQL listeners/checks, Vite+, and Schedules timer handover during release
+    switches are not built yet.
+  - An interrupted `before_activation` build step runs again (off traffic), as the development deploy does; Orbit refused
+    it. (`after_activation` steps tracked in `started_steps` are never repeated.)
