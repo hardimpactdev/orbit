@@ -94,14 +94,6 @@ impl Settings {
     }
 }
 
-/// Installs Debian packages the node needs outside any role (a held package counts as installed). The caller holds the
-/// role lock, as apt is shared. Answers whether it installed anything.
-pub fn install_packages(names: &[&str]) -> Result<bool, String> {
-    let step = Step::Packages(names.iter().map(|n| (*n).to_owned()).collect());
-    let report = runner::run(std::slice::from_ref(&step))?;
-    Ok(report.iter().any(|r| r["changed"] == true))
-}
-
 /// One idempotent change on the node. Each step reports whether it changed anything.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {

@@ -75,6 +75,7 @@ pub fn action_timeout(kind: &str) -> Duration {
     match kind {
         action::ROLE_ADD
         | action::ROLE_REMOVE
+        | action::NODE_SETUP
         | action::NODE_CONVERGE
         | action::TOOL_CONVERGE
         | action::TOOL_INSTALL
@@ -763,6 +764,7 @@ mod tests {
     fn role_actions_wait_longer() {
         assert_eq!(action_timeout(action::ROLE_ADD), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::ROLE_REMOVE), ROLE_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::NODE_SETUP), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_CONVERGE), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::TOOL_CONVERGE), ROLE_ACTION_TIMEOUT);
         for kind in [
