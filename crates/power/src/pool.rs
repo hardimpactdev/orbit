@@ -484,6 +484,11 @@ mod tests {
     }
 
     /// An item that says it entered and then blocks until the gate opens.
+    /// The deadline of a restore whose items must all start before it. A worker skips an item it reaches after the deadline,
+    /// and a loaded test host (the whole workspace's tests in parallel) may take far more than a few milliseconds to schedule
+    /// the thread that calls `restore` and the worker that claims the item. A shorter bound made those tests fail at random.
+    const START_BOUND: Duration = Duration::from_secs(1);
+
     fn gated(
         gate: &Arc<(Mutex<bool>, Condvar)>,
         entered: mpsc::Sender<()>,
@@ -596,15 +601,12 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
         let (returned_tx, returned_rx) = mpsc::channel();
+        let deadline = Instant::now() + START_BOUND;
         let wake = {
             let pool = Arc::clone(&pool);
             let item = gated(&gate, entered_tx, Some(finished_tx));
             std::thread::spawn(move || {
-                let restored = restore(
-                    &pool,
-                    vec![item],
-                    Instant::now() + Duration::from_millis(50),
-                );
+                let restored = restore(&pool, vec![item], deadline);
                 returned_tx.send(()).expect("returned");
                 restored
             })
@@ -612,7 +614,12 @@ mod tests {
         entered_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("item entered");
-        let returned_early = returned_rx.recv_timeout(Duration::from_millis(150)).is_ok();
+        // Past the deadline, within the grace: the restore still waits for its running item.
+        let returned_early = returned_rx
+            .recv_timeout(
+                (deadline + Duration::from_millis(150)).saturating_duration_since(Instant::now()),
+            )
+            .is_ok();
         open(&gate);
         finished_rx
             .recv_timeout(Duration::from_secs(1))
@@ -635,7 +642,7 @@ mod tests {
         let readers = pool.readers();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (returned_tx, returned_rx) = mpsc::channel();
-        let deadline = Instant::now() + Duration::from_millis(20);
+        let deadline = Instant::now() + START_BOUND;
         let wake = {
             let pool = Arc::clone(&pool);
             let readers = Arc::clone(&readers);
@@ -650,7 +657,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("item entered");
         let returned = returned_rx
-            .recv_timeout(STALL_GRACE + Duration::from_secs(1))
+            .recv_timeout(START_BOUND + STALL_GRACE + Duration::from_secs(1))
             .expect("the restore returns while its item is still stalled");
         let restored = wake.join().expect("wake");
         assert_eq!(restored.shortfall, Some("stalled"));
@@ -770,9 +777,7 @@ mod tests {
         let restore = {
             let pool = Arc::clone(pool);
             let readers = Arc::clone(&readers);
-            std::thread::spawn(move || {
-                pool.restore(items, Instant::now() + Duration::from_millis(50), &readers)
-            })
+            std::thread::spawn(move || pool.restore(items, Instant::now() + START_BOUND, &readers))
         };
         for _ in 0..count {
             entered
@@ -892,9 +897,7 @@ mod tests {
         let restored = {
             let pool = Arc::clone(&pool);
             let readers = Arc::clone(&readers);
-            std::thread::spawn(move || {
-                pool.restore(items, Instant::now() + Duration::from_millis(50), &readers)
-            })
+            std::thread::spawn(move || pool.restore(items, Instant::now() + START_BOUND, &readers))
         };
         entered
             .recv_timeout(Duration::from_secs(1))
@@ -920,9 +923,7 @@ mod tests {
         let first = {
             let pool = Arc::clone(&pool);
             let readers = Arc::clone(&readers);
-            std::thread::spawn(move || {
-                pool.restore(items, Instant::now() + Duration::from_millis(50), &readers)
-            })
+            std::thread::spawn(move || pool.restore(items, Instant::now() + START_BOUND, &readers))
         };
         for _ in 0..size {
             entered
@@ -975,18 +976,14 @@ mod tests {
             let pool = Arc::clone(&pool);
             let readers = Arc::clone(&a_readers);
             std::thread::spawn(move || {
-                pool.restore(
-                    a_items,
-                    Instant::now() + Duration::from_millis(50),
-                    &readers,
-                )
+                pool.restore(a_items, Instant::now() + START_BOUND, &readers)
             })
         };
         a_entered
             .recv_timeout(Duration::from_secs(1))
             .expect("first entered");
         paused_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(START_BOUND + STALL_GRACE + Duration::from_secs(1))
             .expect("first batch paused before its spawn");
         let (b_items, b_gate, b_entered) = stalling(size - 1);
         let b_readers = pool.readers();
@@ -994,11 +991,7 @@ mod tests {
             let pool = Arc::clone(&pool);
             let readers = Arc::clone(&b_readers);
             std::thread::spawn(move || {
-                pool.restore(
-                    b_items,
-                    Instant::now() + Duration::from_millis(50),
-                    &readers,
-                )
+                pool.restore(b_items, Instant::now() + START_BOUND, &readers)
             })
         };
         for _ in 0..size - 1 {
