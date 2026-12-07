@@ -403,8 +403,8 @@ mod rule_tests {
             assert!(valid_branch(ok), "{ok}");
         }
         for bad in [
-            "", "HEAD", "-x", "a..b", "a b", "a~1", "x.lock", "x.LOCK", "a/.b", "a//b", "@",
-            "a:b", "a\\b",
+            "", "HEAD", "-x", "a..b", "a b", "a~1", "x.lock", "x.LOCK", "a/.b", "a//b", "@", "a:b",
+            "a\\b",
         ] {
             assert!(!valid_branch(bad), "{bad:?}");
         }

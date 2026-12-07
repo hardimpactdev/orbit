@@ -299,7 +299,10 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     pdb::delete_process(id).await.map_err(db_err)?;
     if had_dev_server
         && let Some(instance_id) = p.instance_id
-        && pdb::dev_server_port(instance_id).await.map_err(db_err)?.is_none()
+        && pdb::dev_server_port(instance_id)
+            .await
+            .map_err(db_err)?
+            .is_none()
         && db::routes::for_instance(instance_id)
             .await
             .map_err(db_err)?
@@ -1138,7 +1141,11 @@ mod tests {
                     .unwrap()
                     .clone(),
             };
-            async move { db::projects::save_project_process(&def, Utc::now()).await.unwrap() }
+            async move {
+                db::projects::save_project_process(&def, Utc::now())
+                    .await
+                    .unwrap()
+            }
         };
         let target = InstanceTarget {
             instance_id: 9,
@@ -1177,7 +1184,10 @@ mod tests {
         assert_eq!(fresh.name, "worker");
         // Abandoning removes only the new creating row and keeps Process `worker_id` named `worker`.
         abandon_instance_plan(&p1).await.unwrap();
-        assert_eq!(pdb::get_process(worker_id).await.unwrap().unwrap().name, "worker");
+        assert_eq!(
+            pdb::get_process(worker_id).await.unwrap().unwrap().name,
+            "worker"
+        );
         assert!(pdb::get_process(fresh.id).await.unwrap().is_none());
 
         // Re-plan and apply: both names land cleanly.

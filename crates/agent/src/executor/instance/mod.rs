@@ -982,26 +982,8 @@ mod tests {
             assert!(valid_branch(ok), "{ok}");
         }
         for bad in [
-            "",
-            "HEAD",
-            "@",
-            "-x",
-            "a..b",
-            "a b",
-            "x.lock",
-            "x.LOCK",
-            "a.lock/b",
-            "a/.b",
-            "a@{1}",
-            "/a",
-            "a/",
-            "a~1",
-            "a^1",
-            "a:b",
-            "a?b",
-            "a*b",
-            "a[b",
-            "a\\b",
+            "", "HEAD", "@", "-x", "a..b", "a b", "x.lock", "x.LOCK", "a.lock/b", "a/.b", "a@{1}",
+            "/a", "a/", "a~1", "a^1", "a:b", "a?b", "a*b", "a[b", "a\\b",
         ] {
             assert!(!valid_branch(bad), "{bad}");
         }

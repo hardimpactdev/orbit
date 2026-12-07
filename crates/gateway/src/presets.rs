@@ -232,7 +232,10 @@ mod tests {
             &["nckrtl.orbit".into(), "alt.nckrtl.orbit".into()],
             &mut vp_env,
         );
-        assert_eq!(vp_env["DEV_SERVER_ORIGIN"], "https://nckrtl.orbit/__orbit/vite");
+        assert_eq!(
+            vp_env["DEV_SERVER_ORIGIN"],
+            "https://nckrtl.orbit/__orbit/vite"
+        );
         assert_eq!(
             vp_env["ORBIT_DEV_SERVER_ORIGIN"],
             "https://nckrtl.orbit/__orbit/vite"
@@ -260,6 +263,9 @@ mod tests {
         // Without a Route domain, vp-dev still gets ORBIT_DEV_SERVER_PORT.
         let mut no_route = Map::new();
         project_environment(Some(VP_DEV), true, None, &[], &mut no_route);
-        assert_eq!(no_route, Map::from_iter([(ORBIT_DEV_SERVER_PORT.into(), json!("5173"))]));
+        assert_eq!(
+            no_route,
+            Map::from_iter([(ORBIT_DEV_SERVER_PORT.into(), json!("5173"))])
+        );
     }
 }

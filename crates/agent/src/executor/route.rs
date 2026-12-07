@@ -179,9 +179,7 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
                     Some(u.clone())
                 }
                 _ => {
-                    return Err(
-                        "site.vite_upstream must be an http or https upstream".into(),
-                    );
+                    return Err("site.vite_upstream must be an http or https upstream".into());
                 }
             };
             if vite_upstream.is_some() && matches!(upstream, Upstream::Release(_)) {
@@ -762,10 +760,19 @@ mod tests {
         let site = parse(&params).unwrap().remove(0);
         let text = render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD);
         assert!(text.contains("@orbit_vite {\n"), "{text}");
-        assert!(text.contains("path /__orbit/vite /__orbit/vite/*\n"), "{text}");
+        assert!(
+            text.contains("path /__orbit/vite /__orbit/vite/*\n"),
+            "{text}"
+        );
         assert!(text.contains("handle @orbit_vite {\n"), "{text}");
-        assert!(text.contains("reverse_proxy http://10.0.3.7:5173 {"), "{text}");
-        assert!(text.contains("reverse_proxy http://10.0.3.7:8080 {"), "{text}");
+        assert!(
+            text.contains("reverse_proxy http://10.0.3.7:5173 {"),
+            "{text}"
+        );
+        assert!(
+            text.contains("reverse_proxy http://10.0.3.7:8080 {"),
+            "{text}"
+        );
         assert!(text.contains("forward_auth @orbit_asleep"), "{text}");
         for bad in [
             json!({"id": 6, "domain": "a.orbit", "publication": "private", "upstream": "http://x:8080", "vite_upstream": "ftp://x:5173"}),

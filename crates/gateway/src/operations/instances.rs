@@ -1284,7 +1284,10 @@ mod tests {
         )
         .await
         .unwrap();
-        for (inst, domain) in [(&def_inst, "shop.orbit"), (&copy_inst, "feature.shop.orbit")] {
+        for (inst, domain) in [
+            (&def_inst, "shop.orbit"),
+            (&copy_inst, "feature.shop.orbit"),
+        ] {
             rdb::insert(
                 &rdb::NewRoute {
                     domain: domain.into(),
@@ -1342,7 +1345,10 @@ mod tests {
         let def_names: Vec<&str> = def_plan.records.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(def_names, vec!["vp-dev"]);
         let vp_env = &def_plan.records[0].spec["environment"];
-        assert_eq!(vp_env["DEV_SERVER_ORIGIN"], "https://shop.orbit/__orbit/vite");
+        assert_eq!(
+            vp_env["DEV_SERVER_ORIGIN"],
+            "https://shop.orbit/__orbit/vite"
+        );
         assert_eq!(
             vp_env["ORBIT_DEV_SERVER_ORIGIN"],
             "https://shop.orbit/__orbit/vite"
@@ -1350,9 +1356,14 @@ mod tests {
         assert_eq!(vp_env["ORBIT_DEV_SERVER_HOST"], "shop.orbit");
         assert_eq!(vp_env["ORBIT_DEV_SERVER_PATH"], "/__orbit/vite");
         assert_eq!(vp_env["ORBIT_DEV_SERVER_PORT"], "5173");
-        assert_eq!(vp_env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"], "shop.orbit");
+        assert_eq!(
+            vp_env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
+            "shop.orbit"
+        );
         // Applied: db::routes::instance_target now reports vite_port = 5173.
-        jobs::apply_instance_plan(&def_plan, &json!([])).await.unwrap();
+        jobs::apply_instance_plan(&def_plan, &json!([]))
+            .await
+            .unwrap();
         assert_eq!(
             rdb::instance_target(def_inst.id)
                 .await
@@ -1395,10 +1406,11 @@ mod tests {
                 project_process_id: Some("pp-vite".into()),
                 name: "vite".into(),
                 runtime: "systemd".into(),
-                spec: json!({"command": ["/srv/workspace/node_modules/.bin/vite"], "preset": "vite"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
+                spec:
+                    json!({"command": ["/srv/workspace/node_modules/.bin/vite"], "preset": "vite"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
                 desired_state: jobs::RUNNING.into(),
             },
             now,
@@ -1412,7 +1424,14 @@ mod tests {
             next_def.removing.iter().map(|r| r.id).collect::<Vec<_>>(),
             vec![stale_vite.id]
         );
-        jobs::apply_instance_plan(&next_def, &json!([])).await.unwrap();
-        assert!(crate::db::processes::get_process(stale_vite.id).await.unwrap().is_none());
+        jobs::apply_instance_plan(&next_def, &json!([]))
+            .await
+            .unwrap();
+        assert!(
+            crate::db::processes::get_process(stale_vite.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

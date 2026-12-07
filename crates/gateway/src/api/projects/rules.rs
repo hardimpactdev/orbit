@@ -443,20 +443,8 @@ mod tests {
             assert!(valid_branch(ok), "{ok}");
         }
         for bad in [
-            "",
-            "HEAD",
-            "@",
-            "-x",
-            "a..b",
-            "a@{1}",
-            "a.",
-            "a b",
-            "a~1",
-            "a/.b",
-            "a.lock",
-            "a.LOCK",
-            "a.lock/b",
-            "a//b",
+            "", "HEAD", "@", "-x", "a..b", "a@{1}", "a.", "a b", "a~1", "a/.b", "a.lock", "a.LOCK",
+            "a.lock/b", "a//b",
         ] {
             assert!(!valid_branch(bad), "{bad}");
         }

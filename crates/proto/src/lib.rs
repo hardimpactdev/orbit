@@ -59,7 +59,8 @@ pub fn is_valid_branch(branch: &str) -> bool {
         && branch.split('/').all(|part| {
             !part.is_empty()
                 && !part.starts_with('.')
-                && !(part.len() >= 5 && part.as_bytes()[part.len() - 5..].eq_ignore_ascii_case(b".lock"))
+                && !(part.len() >= 5
+                    && part.as_bytes()[part.len() - 5..].eq_ignore_ascii_case(b".lock"))
         })
 }
 
