@@ -25,7 +25,7 @@ sequenceDiagram
   %%> - a named repository exists and is `ready` (`422 tool.repository_missing`, `409 tool.repository_not_ready`)
   Note over GW: Check the newest report<br/>younger than 75 s
   %%> Requirements:
-  %%> - a fresh report lists the manager (`409 tool.not_observed`) and the package (`409 tool.package_absent`)
+  %%> - a recent report lists the manager (`409 tool.not_observed`) and the package (`409 tool.package_absent`)
   %%> - the installed version equals `desired_version` when set (`409 tool.installed_version_mismatch`)
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused

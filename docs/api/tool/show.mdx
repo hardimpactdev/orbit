@@ -24,7 +24,7 @@ curl -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/tools/7
 <div className="flow-at" data-chart="tool/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit showed the Tool with its `node_id`. Orbit Omega shows the node name.
+- Orbit showed the Tool with its `node_id`; this endpoint shows the node name in `node`.
 - Added `processes`, the Processes that run the Tool.
 - Removed `version_constraint`.
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).

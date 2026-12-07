@@ -26,7 +26,7 @@ Without `tool_ids`, the node's Tools are chosen except a Tool being removed, a T
 
 1. The Gateway checks the node and the selection, holds the node, records a `tool.converge` Operation with input `{tool_ids}`, and answers `202 Accepted`.
 2. It checks that the node is online. With no Tool chosen, the Operation then succeeds with `changed: 0`. Otherwise it marks each chosen Tool `installing` (a Tool not yet installed) or `updating`.
-3. It publishes one `tool.converge` order (`orbit.agent.{node}.orders`). Each apt repository the Tools use goes first, with its login and owned packages. The agent publishes the repositories, then applies each Tool, the agent Tool last.
+3. It publishes one `tool.converge` order (`orbit.agent.{node}.orders`), with its params sealed to the node's key. Each apt repository the Tools use goes first, with its login and owned packages, and each Tool carries the Processes that run it (`processes`). The agent publishes the repositories, then applies each Tool, the agent Tool last.
 4. When the agent Tool swaps to a new version, the Gateway waits for the heartbeat that reports the swap, as in [`tool:update`](/api/tool/update#updating-the-agent).
 5. Each Tool is recorded from its own result: `installed`, or `failed` with its `error_code`. The Operation fails when any Tool failed, and its error lists each one, such as `tool apt/jq: tool.package_held: jq is held at 1.7`.
 
@@ -37,7 +37,7 @@ On success, `result` is the agent's answer: `repositories` (`name`, `status`, op
 <div className="flow-at" data-chart="tool/converge"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit took `node_id` in the body. Orbit Omega names the node in the path.
+- Orbit took `node_id` in the body; this endpoint names the node in the path.
 - Replaced Swamp and SSH phases with one whole-action `tool.converge` order over NATS JetStream.
 - The agent Tool converges with the other Tools, last, and its swap is confirmed by the node's heartbeat.
 - [`node:converge`](/api/node/converge) now converges Tools too, and sends only the ones that differ.

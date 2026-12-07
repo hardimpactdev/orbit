@@ -32,7 +32,7 @@ sequenceDiagram
     %%> What it does:
     %%> - checks the node is online (`tool.node_offline`), then sends the definition with its login and the repository's owned packages
     A->>N: Check key, write files, read index<br/>keyring · preference · sources · login
-    %%> The downloaded key must hold the recorded fingerprint (`tool.repository_key_mismatch`); the package index must be readable (`tool.repository_unavailable`). The login is written to a root-only file and never to arguments or logs.
+    %%> The downloaded key must hold the recorded fingerprint (`tool.repository_key_mismatch`); a failed key download or unreadable package index returns `tool.repository_unavailable`. The login travels in the sealed order and is written to a root-only file, never to arguments or logs.
     alt published
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Record result<br/>repository: ready

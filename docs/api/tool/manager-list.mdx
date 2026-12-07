@@ -35,7 +35,7 @@ The `agent` manager is not listed: it writes only `orbit-agent`, which every nod
 <div className="flow-at" data-chart="tool/manager-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
+- Orbit took `node_id`; this endpoint takes the node name in `node`.
 - The Gateway asks the agent directly on each call, so the node must be online.
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 </Accordion>

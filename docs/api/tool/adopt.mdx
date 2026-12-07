@@ -50,8 +50,8 @@ When the node already has a Tool for this package, adopt updates that record and
 <div className="flow-at" data-chart="tool/adopt"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
-- Orbit read the package and repository files on the node. Orbit Omega reads the agent's newest state report and checks no repository file.
+- Orbit took `node_id`; this endpoint takes the node name in `node`.
+- Orbit read the package and repository files on the node; this endpoint reads the agent's newest state report and checks no repository file.
 - Removed Orbit's checks for role-owned and host-protected packages.
 - Removed `version_constraint`.
 </Accordion>
@@ -64,7 +64,7 @@ When the node already has a Tool for this package, adopt updates that record and
 | `404` | `not_found` | No node has this name. |
 | `409` | `tool.core` | `manager` is `agent`. |
 | `409` | `tool.adoption_unsupported` | `manager` is `release`. |
-| `409` | `tool.not_observed` | No fresh report covers the node's apt packages. |
+| `409` | `tool.not_observed` | No recent report covers the node's apt packages. |
 | `409` | `tool.package_absent` | The report does not list the package. |
 | `409` | `tool.installed_version_mismatch` | The package is installed at another version than `desired_version`. |
 | `409` | `tool.repository_not_ready` | The named repository is not `ready`. |

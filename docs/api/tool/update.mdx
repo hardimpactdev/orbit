@@ -31,7 +31,7 @@ The body is optional. A field you leave out keeps its stored value, so an empty 
 | --- | --- |
 | `desired_version` | The new version, with the rules of [`tool:install`](/api/tool/install#request-body). `null` clears an apt pin, so any version matches. `release` and `agent` Tools always need one. |
 | `repository` | apt only. The name of a `ready` apt repository on the Tool's node, or `null` to take the package from the node's other sources. |
-| `release` | A new [release pin](/api/tool/install#release-pin) for a `release` or `agent` Tool. It replaces the stored pin. The agent Tool's pin has no `unit`. |
+| `release` | A new [release pin](/api/tool/install#release-pin) for a `release` or `agent` Tool. It replaces the stored pin. Omitting it or passing `null` keeps the stored pin. The agent Tool's pin has no `unit`. |
 
 ## When an update is allowed
 
@@ -41,13 +41,13 @@ An update moves a package Orbit owns and has installed. It is refused with `409 
 
 1. The Gateway merges the body with the stored intent, validates the result, and holds the node.
 2. It stores the new intent, marks the Tool `updating`, records a `tool.update` Operation, and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, `package`, `desired_version`, and `repository`.
-3. The Gateway checks that the node is online and publishes a `tool.update` order (`orbit.agent.{node}.orders`).
+3. The Gateway checks that the node is online and publishes a `tool.update` order (`orbit.agent.{node}.orders`), with its params sealed to the node's key.
 4. For apt and release Tools, the agent installs the new version as [`tool:install`](/api/tool/install#what-happens) does and answers with a receipt.
-5. On success the Tool becomes `installed` with its `installed_version`. On failure it becomes `failed` with `failed_operation: "update"`. The new intent stays recorded, so the next [`node:converge`](/api/node/converge) tries it again. The order also lists the Processes that run the Tool (`processes`); the agent restarts and checks them after a change. When one fails and the agent rolls the Tool back (`tool.upgrade_rolled_back`), the previous version runs again, so the Gateway puts back the previous intent: the Tool is `installed` at its old version and pin, with `error_code: "tool.upgrade_rolled_back"`.
+5. On success the Tool becomes `installed` with its `installed_version`. On failure it becomes `failed` with `failed_operation: "update"`. The new intent stays recorded, so the next [`node:converge`](/api/node/converge) tries it again. The order also lists the Processes that run the Tool (`processes`); the agent cycles and checks them after a change. When one fails and the agent rolls the Tool back (`tool.upgrade_rolled_back`), the previous version runs again, so the Gateway puts back the previous intent: the Tool is `installed` at its old version and pin, with `error_code: "tool.upgrade_rolled_back"`.
 
 ### Updating the agent
 
-The agent cannot replace itself while it answers, so the update takes two steps. The agent builds the next version folder and answers with `status: "swapping"` and an `install_id`. A transient unit then flips `current` to the new version and restarts the agent, which must publish a heartbeat within 30 seconds and stay active 5 seconds more. Otherwise the swap flips back. [The agent Tool](/concepts/tools#the-agent-tool) has the full steps.
+The agent cannot replace itself while it answers, so the update takes two steps. The agent builds the next version folder and answers with `status: "swapping"` and an `install_id`. A transient unit then flips `current` to the new version and cycles the agent, which must publish a heartbeat within 30 seconds and stay active 5 seconds more. Otherwise the swap flips back. [The agent Tool](/concepts/tools#the-agent-tool) has the full steps.
 
 The Gateway waits up to 80 seconds for the heartbeat that reports this swap. The update succeeds only when the heartbeat reports `installed` and the agent runs the desired version.
 

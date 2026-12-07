@@ -32,19 +32,24 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     GW->>A: Publish tool.install order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - checks the node is online (`tool.node_offline`), then sends the Tool with its repository, the login, and the repository's owned packages
+    %%> - checks the node is online (`tool.node_offline`), then sends the sealed order with the Tool, its repository and login, the repository's owned packages, and any Processes that run the Tool
     alt apt Tool
       A->>N: Read candidate, simulate, install<br/>apt-get install package=version
-      %%> Refuses a package Orbit does not own (`tool.package_already_installed`), a held package at another version (`tool.package_held`), and a transaction that upgrades or removes another package (`tool.transaction_unsafe`).
+      %%> Refuses a package Orbit does not own (`tool.package_already_installed`), a held package at another version (`tool.package_held`), and a transaction that upgrades or removes another package (`tool.transaction_unsafe`). After a change, cycles and checks dependent Processes and rolls back on failure (`tool.upgrade_rolled_back`).
     else release Tool
       A->>N: Download, check, link, cycle unit<br/>sha256 · version folder · bin link
-      %%> Checks the tarball digest (`tool.release_checksum_mismatch`) and the binary (`tool.release_layout_mismatch`), moves the link in one rename, and cycles `unit` when set; restores the old link when the unit fails.
+      %%> Checks the tarball digest (`tool.release_checksum_mismatch`) and the binary (`tool.release_layout_mismatch`), moves the link in one rename, cycles `unit` when set, and checks dependent Processes; restores the old link on failure.
     end
     alt install succeeds
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Record result<br/>Tool: installed · owned
       %%> Result:
       %%> - records `installed_version`, marks the package owned, and clears any earlier failure
+    else Process check rolled back
+      A--xGW: Publish receipt (tool.upgrade_rolled_back)<br/>orbit.agent.{node}.receipts
+      Note over GW: Restore previous intent<br/>Tool: installed · error_code
+      %%> Result:
+      %%> - when installing over an installed owned Tool, puts back the previous version and pin with `error_code: tool.upgrade_rolled_back`
     else node offline, agent error, or timeout
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Record failure<br/>Tool: failed · install

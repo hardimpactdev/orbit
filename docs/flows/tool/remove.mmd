@@ -28,7 +28,7 @@ sequenceDiagram
     %%> - checks the node is online (`tool.node_offline`), then sends the Tool and the repository's other owned packages
     alt Orbit owns the package
       A->>N: Remove the package<br/>simulate · dpkg --remove · or drop link
-      %%> An apt removal that would remove another package is refused (`tool.removal_plan_unsafe`). A release removal drops the link and Orbit's version folders.
+      %%> A held apt package (`tool.package_held`) or a removal that would remove another package (`tool.removal_plan_unsafe`) is refused. A release removal drops the link and Orbit's version folders.
     else Orbit does not own it
       A->>N: Repin the repository only<br/>outcome: record_only
     end

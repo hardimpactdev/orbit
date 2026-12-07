@@ -30,7 +30,7 @@ sequenceDiagram
     GW->>A: Publish tool.converge order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - checks the node is online (`tool.node_offline`), marks each Tool `installing` or `updating`, and sends every chosen Tool whatever the node reports
-    %%> - each repository the Tools use goes first, with its login and owned packages
+    %%> - each repository the Tools use goes first, with its login and owned packages, and each Tool carries its dependent Processes in the sealed order
     A->>N: Publish repositories, then each Tool<br/>agent Tool last
     A-->>GW: Publish receipt<br/>one result per Tool
     opt the agent Tool swaps

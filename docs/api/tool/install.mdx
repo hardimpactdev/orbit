@@ -51,9 +51,9 @@ The body is a JSON object. Unknown fields are refused (`422 validation_failed`).
 1. The Gateway validates the body, checks the node and any named repository, and holds the node.
 2. It records the Tool as `installing`. When the node already has a Tool with this manager and package, it stores the new intent on that record instead; an `installed` Tool becomes `updating`.
 3. It records a `tool.install` Operation and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, `package`, `desired_version`, and `repository`.
-4. The Gateway checks that the node is online and publishes a `tool.install` order on NATS JetStream (`orbit.agent.{node}.orders`). The order carries the Tool, its repository with the login, and the repository's owned packages.
-5. The agent installs the package as described in [apt Tools](/concepts/tools#apt-tools) or [Release Tools](/concepts/tools#release-tools) and answers with a receipt on `orbit.agent.{node}.receipts`.
-6. On success the Tool becomes `installed` with its `installed_version`, and Orbit owns the package. On failure it becomes `failed` with `failed_operation: "install"` and the `error_code`. Run `tool:install` again to retry.
+4. The Gateway checks that the node is online and publishes a `tool.install` order on NATS JetStream (`orbit.agent.{node}.orders`), with its params sealed to the node's key. The order carries the Tool, its repository with the login, the repository's owned packages, and the Processes that run the Tool (`processes`).
+5. The agent installs the package as described in [apt Tools](/concepts/tools#apt-tools) or [Release Tools](/concepts/tools#release-tools), cycles and checks any dependent Processes after a change, and answers with a receipt on `orbit.agent.{node}.receipts`.
+6. On success the Tool becomes `installed` with its `installed_version`, and Orbit owns the package. On failure it becomes `failed` with `failed_operation: "install"` and the `error_code`. When installing over an already `installed` owned Tool and a Process check rolls it back (`tool.upgrade_rolled_back`), the Gateway restores the previous intent: the Tool stays `installed` at its old version and pin, with `error_code: "tool.upgrade_rolled_back"`. Run `tool:install` again to retry.
 
 The agent never takes over a package Orbit does not own: a package that is already present fails with `tool.package_already_installed`. Use [`tool:adopt`](/api/tool/adopt) for it instead.
 
@@ -64,7 +64,7 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 <div className="flow-at" data-chart="tool/install"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
+- Orbit took `node_id`; this endpoint takes the node name in `node`.
 - Removed `version_constraint`; a Tool pins one exact `desired_version` or none.
 - Removed Orbit's checks for role-owned and host-protected packages.
 - Replaced Swamp and SSH steps with one whole-action `tool.install` order over NATS JetStream and a journaled receipt.
@@ -97,8 +97,13 @@ The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored
 | `tool.package_already_installed` | The package is present and Orbit does not own it. |
 | `tool.package_held` | The package is held at another version. |
 | `tool.desired_version_unavailable` | apt does not list the desired version. |
+| `tool.candidate_version_unavailable` | apt offers no candidate for the package. |
 | `tool.transaction_unsafe` | The install would upgrade or remove another package. |
+| `tool.release_download_failed` | The release tarball could not be downloaded. |
 | `tool.release_checksum_mismatch` | The tarball is not the pinned digest. Nothing changed. |
 | `tool.release_layout_mismatch` | The tarball has no executable `source`. Nothing changed. |
 | `tool.release_destination_unmanaged` | The link exists and Orbit did not make it. |
+| `tool.upgrade_rolled_back` | A Process that runs the Tool failed its check; the previous version runs again. |
+| `tool.rollback_unavailable` | A Process failed its check and the previous version is no longer offered. |
+| `tool.rollback_failed` | Rolling back the Tool or bringing its Processes back up failed. The node needs a person. |
 | `tool.manager_failed` | The order timed out or failed without a Tool code. |

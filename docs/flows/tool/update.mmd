@@ -12,7 +12,7 @@ sequenceDiagram
   participant N as Target node<br/>apt · release · runtime folder
   C->>GW: tool:update<br/>POST /api/v1/tools/{tool}/update
   %%> Request:
-  %%> - optional `desired_version`, `repository` and `release`; a field left out keeps its stored value, `null` clears it
+  %%> - optional `desired_version`, `repository` and `release`; a field left out keeps its stored value, and `null` clears `desired_version` or `repository`
   %%> - MCP: `tools/call tool-update`
   Note over GW: Validate and record<br/>Tool: updating · tool.update
   %%> Requirements:
@@ -27,14 +27,14 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     GW->>A: Publish tool.update order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - checks the node is online (`tool.node_offline`), then sends the Tool
+    %%> - checks the node is online (`tool.node_offline`), then sends the sealed order with the Tool and any Processes that run it
     alt apt or release Tool
       A->>N: Install the new version<br/>same steps as tool:install
       A-->>GW: Publish receipt<br/>orbit.agent.{node}.receipts
     else agent Tool
       A->>N: Build next version folder<br/>/opt/{prefix}-runtime/{version}
       A-->>GW: Publish receipt<br/>status: swapping · install_id
-      Note over N: Swap in transient unit<br/>flip current · restart agent
+      Note over N: Swap in transient unit<br/>flip current · cycle agent
       %%> The new agent must publish a heartbeat within 30 s and stay active 5 s more; on failure the swap flips `current` back.
       N-->>GW: Heartbeat<br/>install.id · outcome · runtime_version
       %%> What it does:
@@ -43,6 +43,10 @@ sequenceDiagram
     end
     alt update succeeds
       Note over GW: Record result<br/>Tool: installed
+    else Process check rolled back
+      Note over GW: Restore previous intent<br/>Tool: installed · error_code
+      %%> Result:
+      %%> - on `tool.upgrade_rolled_back`, the previous version runs again, so the Gateway puts back the old version and pin with `error_code: tool.upgrade_rolled_back`
     else node offline, agent error, swap failure, or timeout
       Note over GW: Record failure<br/>Tool: failed · update
       %%> Result:

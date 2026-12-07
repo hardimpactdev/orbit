@@ -4962,7 +4962,10 @@
                 "additionalProperties": false,
                 "properties": {
                   "tool_ids": {
-                    "type": "array",
+                    "type": [
+                      "array",
+                      "null"
+                    ],
                     "minItems": 1,
                     "items": {
                       "type": "integer",
@@ -5048,7 +5051,8 @@
                   "package": {
                     "type": "string",
                     "minLength": 2,
-                    "maxLength": 128
+                    "maxLength": 128,
+                    "pattern": "^[a-z0-9][a-z0-9+.-]+$"
                   },
                   "desired_version": {
                     "type": [
@@ -5399,8 +5403,15 @@
                     "description": "apt only: name of a `ready` apt repository, or `null`."
                   },
                   "release": {
-                    "$ref": "#/components/schemas/ToolRelease",
-                    "description": "New release pin; the agent Tool's pin has no `unit`."
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ToolRelease"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "New release pin; the agent Tool's pin has no `unit`. Omitting it or passing `null` keeps the stored pin."
                   }
                 }
               }
@@ -5621,7 +5632,14 @@
                     "description": "apt only: name of a `ready` apt repository on the node."
                   },
                   "release": {
-                    "$ref": "#/components/schemas/ToolRelease",
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ToolRelease"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
                     "description": "Required for `release`; refused for `apt`."
                   }
                 }
@@ -9052,7 +9070,8 @@
               "url": {
                 "type": "string",
                 "pattern": "^https://",
-                "description": "`https` URL of the signing key."
+                "description": "`https` URL of the signing key.",
+                "maxLength": 2048
               },
               "fingerprint": {
                 "type": "string",

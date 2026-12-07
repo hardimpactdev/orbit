@@ -37,7 +37,7 @@ curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/apt-repos
 <div className="flow-at" data-chart="tool/apt-repository-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit filtered by `node_id`. Orbit Omega takes the node name in `node`.
+- Orbit filtered by `node_id`; this endpoint takes the node name in `node`.
 - A repository may hold an `auth` login. It is stored encrypted and never shown.
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 </Accordion>

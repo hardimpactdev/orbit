@@ -44,4 +44,4 @@ On success, `result` is the agent's answer: `package`, `manager`, `status: "remo
 | `422` | `validation_failed` | `tool` is not a positive integer. |
 | `500` | `internal` | Internal database error. |
 
-The Operation fails with `tool.node_offline` when the node is offline, `tool.removal_plan_unsafe` when apt would remove another package, `tool.remove_failed` when the removal itself fails, or `tool.manager_failed` when the order times out.
+The Operation fails with `tool.node_offline` when the node is offline, `tool.package_held` when an apt package is held, `tool.removal_plan_unsafe` when apt would remove another package, `tool.remove_failed` when the removal itself fails, or `tool.manager_failed` when the order times out.

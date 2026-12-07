@@ -38,7 +38,7 @@ The agent reads each manager's own state files: dpkg's status database, Composer
 <div className="flow-at" data-chart="tool/scan"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
+- Orbit took `node_id`; this endpoint takes the node name in `node`.
 - The Gateway asks the agent directly on each call, so the answer is current and the node must be online.
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 </Accordion>
