@@ -179,7 +179,8 @@
               "api/route/show",
               "api/route/create",
               "api/route/target-set",
-              "api/route/destroy"
+              "api/route/destroy",
+              "api/route/converge"
             ]
           },
           {

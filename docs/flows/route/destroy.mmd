@@ -16,9 +16,9 @@ sequenceDiagram
   %%> - MCP: `tools/call route-destroy`
   Note over GW: Guard, check hold and node<br/>Route: removing
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid JSON body (`422 validation_failed`), and Route exists (`404 not_found`)
-  %%> - Route is not already being removed or held (`409 route.publication_held`) and is not the primary Route of an active Instance (`409 route.target_conflict`)
-  %%> - serving node is online (`409 route.executor_unavailable` when offline and `force` is `false`)
+  %%> - valid bearer token (`401 unauthorized`), valid JSON body with no unknown fields (`422 validation_failed`), and Route and serving node exist (`404 not_found`)
+  %%> - Route is not already being removed and no other Route Operation runs on the serving node (`409 route.publication_held`)
+  %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable` when unavailable and `force` is `false`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
@@ -26,36 +26,36 @@ sequenceDiagram
   else admitted
     Note over GW: Mark removing, start Operation<br/>route.destroy · status: running
     %%> What it does:
-    %%> - sets the Route status to `removing` in SQLite and starts a `route.destroy` Operation as `running`
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> - saves the Route's previous status, sets status to `removing` in SQLite, and starts a `route.destroy` Operation as `running`
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     alt serving node online
-      GW->>A: Send web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
+      GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - dispatches web proxy converge (`route.caddy_converge`) omitting `removing` Routes so the domain is withdrawn
+      %%> - publishes a JetStream order (`route.caddy_converge`, 30 s timeout) omitting `removing` Routes so the domain is withdrawn
       A->>N: Validate, remove site, reload<br/>withdraw domain
       %%> What it does:
       %%> - validates the remaining Route set, removes this Route's site file, and reloads the web proxy
       alt every step succeeds
         N-->>A: Domain withdrawn
-        A-->>GW: ActionResult reply<br/>status: ok
+        A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · ok
         Note over GW: Delete the Route record<br/>status: succeeded
         %%> Result:
         %%> - deletes the Route record from SQLite and marks `route.destroy` as `succeeded`
       else a step fails
         N--xA: Converge failed
-        A--xGW: ActionResult error or timeout
+        A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
         Note over GW: Record the failure<br/>restore previous Route status
         %%> Result:
         %%> - restores the Route's previous status in SQLite and marks `route.destroy` as `failed`
         %%> Retry:
         %%> - run `route:destroy` again after fixing the cause
       end
-    else force is true and node offline
+    else force is true and node unavailable
       Note over GW: Delete Route without contact<br/>status: succeeded
       %%> What it does:
-      %%> - skips node contact and deletes the Route record immediately; the node drops the site on its next web proxy converge
+      %%> - skips node contact and deletes the Route record immediately (`contacted: false`); the node drops the site on its next web proxy converge
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

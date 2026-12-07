@@ -5,25 +5,26 @@ openapi: "/openapi.json POST /api/v1/routes"
 description: "Create a Route and publish it through the node's web proxy."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**:
-  - `domain`: required fleet-unique hostname (at most 253 characters, normalized to lowercase), such as `acme-dev.orbit`.
+  - `domain`: required fleet-unique hostname (at most 253 characters, normalized to lowercase; a leading `*.` wildcard is allowed). Private domains must end in the Gateway's domain suffix (default `.orbit`).
   - `publication`: optional, `private` (default) or `public`.
   - Choose one target shape:
-    - **Instance app Route**: `instance_id` (required). The Instance must be `active` and its Project must serve web pages. The Route forwards to the Instance's FrankenPHP on port 8080 at its container address; `web_root` is refused, because that FrankenPHP serves the Instance's own root.
-    - **Private custom proxy**: `node_id` (required) with either `upstream` (`http://` or `https://` URL) or `process_id`.
-    - **Public custom proxy**: `publication: "public"` with `process_id` (required) and optional `ingress_node_id`.
+    - **Instance app Route**: `instance_id` (required positive integer). The Instance must exist, be `active`, and belong to a Project that serves web pages. The serving node comes from the Instance, and the Route forwards to the Instance's FrankenPHP on port `8080` at its container address. `web_root` is refused because that FrankenPHP serves the Instance's own root.
+    - **Custom proxy**: `node` (required serving node name) and `upstream` (required `http://` or `https://` URL with a host and optional port, at most 253 characters, with no path).
+  - `process_id` and `ingress_node_id` are not supported yet (`422 validation_failed`). Unknown fields are rejected.
 - **Execution**:
-  1. Validates the domain, target shape, and placement guards.
-  2. Records the Route as `pending`, starts a `route.create` Operation, and returns HTTP `202 Accepted`.
-  3. Sends a web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent` on the serving node. The agent renders the full proxy configuration from Gateway state, validates it, swaps it into place, and reloads the web proxy before marking the Route `active`.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+  1. Validates the domain, target shape, Instance state (for app Routes), and serving node guards: the node must exist, hold an active `app-dev`, `app-prod`, or `websocket` role, be online (heartbeat within 15 seconds), and have no other running Route Operation.
+  2. Inserts the Route as `pending` (refusing duplicate domains), starts a `route.create` Operation, and returns HTTP `202 Accepted`.
+  3. Runs a web proxy converge ([`route:converge`](/api/route/converge), action `route.caddy_converge`) by publishing an order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waiting for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` renders one site file per `pending` or `active` Route on the node, validates the staged configuration, swaps changed files atomically, and reloads the web proxy.
+  4. Marks the Route `active` on success or `failed` on failure.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+<Note>
+  NATS authentication and sealed credentials for agent orders are being built.
+</Note>
 
 ## Flow
 
@@ -31,19 +32,8 @@ description: "Create a Route and publish it through the node's web proxy."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp, Ansible, CSR signing (`operation:direct:certificate-sign`), LAN firewall rules, TLS probing, and the private DNS lane with a single web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent`.
+- Replaced Swamp, Ansible, CSR signing (`operation:direct:certificate-sign`), LAN firewall rules, TLS probing, and the private DNS lane with a single web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Refuses concurrent Route changes on a held node (`409 route.publication_held`) instead of queueing waiting Operations, and added the admission refusal branch (`401`, `404`, `409`, `422`).
-</Accordion>
-
-### route.caddy_converge
-
-Every mutating Route Operation (`route.create`, `route.destroy`, `route.target_set`) runs web proxy converge (`route.caddy_converge`) on the serving node so the live web proxy always matches full Gateway state.
-
-<div className="flow-at" data-chart="route/caddy-converge"></div>
-
-<Accordion title="Changes from Orbit">
-- Replaced Swamp, `cfgmgmt`, and ssh steps with an `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
-- Stages one site file per Route alongside non-route site files, atomically swaps changed files, removes stale Route files, and reloads the web proxy only when files changed or were removed (matching `orbit-agent`).
 </Accordion>
 
 ## Error codes
@@ -51,11 +41,11 @@ Every mutating Route Operation (`route.create`, `route.destroy`, `route.target_s
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | The named Instance, node, or Process does not exist. |
-| `409` | `route.target_conflict` | Another Route already serves this domain, or the target Instance serves no web pages. |
-| `409` | `route.publication_held` | Another Route change already holds the serving node. |
-| `409` | `route.executor_unavailable` | The serving node's agent is offline or missing Route support. |
-| `422` | `validation_failed` | One or more fields are invalid or conflicting target fields were combined. |
-| `422` | `route.upstream_invalid` | `upstream` is not a valid `http` or `https` URL. |
+| `404` | `not_found` | The named Instance or serving node does not exist. |
 | `409` | `route.target_inactive` | The target Instance is not `active`. |
+| `409` | `route.target_conflict` | Another Route already serves this domain, or the target Instance serves no web pages. |
+| `409` | `route.publication_held` | Another Route change already runs on the serving node. |
+| `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, or `websocket` role. |
+| `422` | `validation_failed` | One or more fields are missing, invalid, unsupported, unknown, or combined incompatibly. |
+| `422` | `route.upstream_invalid` | `upstream` is not a valid `http://` or `https://` URL with a host and optional port. |
 | `500` | `internal` | Internal database error. |

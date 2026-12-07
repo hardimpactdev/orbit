@@ -2823,7 +2823,15 @@
         "tags": [
           "Routes"
         ],
-        "description": "Lists Routes across the fleet newest first, including their ordered targets.",
+        "description": "Lists Routes across the fleet newest first with cursor pagination.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
         "responses": {
           "200": {
             "description": "Routes newest first.",
@@ -2832,7 +2840,8 @@
                 "schema": {
                   "type": "object",
                   "required": [
-                    "data"
+                    "data",
+                    "meta"
                   ],
                   "properties": {
                     "data": {
@@ -2840,6 +2849,9 @@
                       "items": {
                         "$ref": "#/components/schemas/Route"
                       }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
                     }
                   }
                 }
@@ -2848,6 +2860,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       },
@@ -2864,6 +2879,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": [
                   "domain"
                 ],
@@ -2871,8 +2887,8 @@
                   "domain": {
                     "type": "string",
                     "maxLength": 253,
-                    "pattern": "^[A-Za-z0-9.*-]{1,253}$",
-                    "description": "Fleet-unique hostname normalized to lowercase.",
+                    "pattern": "^(\\*\\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$",
+                    "description": "Fleet-unique hostname normalized to lowercase (optional leading `*.`). Private domains must end in the Gateway's domain suffix (default `.orbit`).",
                     "example": "acme-dev.orbit"
                   },
                   "publication": {
@@ -2882,45 +2898,26 @@
                       "public"
                     ],
                     "default": "private",
-                    "description": "Whether the Route is served on the private fleet network or public ingress."
+                    "description": "Whether the Route uses a private certificate or public ACME automation."
                   },
                   "instance_id": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Target Instance ID for an app Route.",
+                    "description": "Active web-serving Instance ID for an app Route. Cannot be combined with `node` or `upstream`.",
                     "example": 12
                   },
-                  "web_root": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "maxLength": 255,
-                    "description": "Optional relative web root inside the checkout (requires `instance_id`).",
-                    "example": "docs/public"
-                  },
-                  "node_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Node ID serving a private custom proxy.",
-                    "example": 2
+                  "node": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Serving node name for a custom proxy Route. Requires `upstream`.",
+                    "example": "web-1"
                   },
                   "upstream": {
                     "type": "string",
                     "maxLength": 253,
                     "pattern": "^https?://",
-                    "description": "HTTP or HTTPS upstream URL for a private custom proxy (requires `node_id`).",
+                    "description": "HTTP or HTTPS upstream URL (host and optional port, no path) for a custom proxy Route. Requires `node`.",
                     "example": "http://127.0.0.1:8081"
-                  },
-                  "process_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Managed Process ID for a custom proxy."
-                  },
-                  "ingress_node_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional ingress node ID for a public custom proxy (requires `process_id`)."
                   }
                 }
               }
@@ -2945,7 +2942,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict`, `route.publication_held`, or `route.executor_unavailable`).",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict`, `route.publication_held`, or `route.executor_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2955,7 +2952,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed`, `route.upstream_invalid`, or `route.target_web_root_unsupported`).",
+            "description": "Validation failed (`validation_failed` or `route.upstream_invalid`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2967,6 +2964,69 @@
         }
       }
     },
+    "/api/v1/routes/converge": {
+      "post": {
+        "operationId": "route-converge",
+        "summary": "Converge a node's Routes",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Starts a `route.caddy_converge` Operation (web proxy converge) to render and reload every `pending` and `active` Route served by a node.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "node"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Name of an online node with an active `app-dev`, `app-prod`, or `websocket` role.",
+                    "example": "web-1"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `route.caddy_converge` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`route.executor_unavailable` or `route.publication_held`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/routes/{route}": {
       "get": {
         "operationId": "route-show",
@@ -2974,7 +3034,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Returns one Route record with its domain, targets, and status.",
+        "description": "Returns one Route record with its domain, target, and status.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
@@ -3025,11 +3085,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                   "force": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Remove the Route record even if a serving node is offline."
+                    "description": "Delete the Route record without contacting the node when the serving node is unavailable."
                   }
                 }
               }
@@ -3054,7 +3115,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict`, `route.publication_held`, or `route.executor_unavailable`).",
+            "description": "Conflict (`route.publication_held` or `route.executor_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3076,7 +3137,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.target_set` Operation to point an existing Route at another Instance of its Project and run a web proxy converge (`route.caddy_converge`).",
+        "description": "Starts a `route.target_set` Operation to point an existing Instance Route at another active Instance of its Project on the same node and run a web proxy converge (`route.caddy_converge`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
@@ -3088,6 +3149,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": [
                   "instance_id"
                 ],
@@ -3095,7 +3157,7 @@
                   "instance_id": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Active Instance ID belonging to the Route's Project.",
+                    "description": "Active Instance ID belonging to the Route's Project on the same node.",
                     "example": 11
                   }
                 }
@@ -3131,14 +3193,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed` or `route.web_root_unsupported`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -6063,84 +6118,29 @@
           }
         }
       },
-      "RouteTarget": {
-        "type": "object",
-        "required": [
-          "id",
-          "instance_id",
-          "position"
-        ],
-        "properties": {
-          "id": {
-            "type": "integer",
-            "description": "Route target row ID."
-          },
-          "instance_id": {
-            "type": "integer",
-            "description": "Target Instance ID."
-          },
-          "position": {
-            "type": "integer",
-            "description": "Target position order, starting from 0."
-          }
-        }
-      },
       "Route": {
         "type": "object",
         "required": [
           "id",
-          "kind",
-          "project_id",
-          "node_id",
           "domain",
-          "provenance",
           "publication",
-          "status",
-          "failed_step",
-          "error_code",
-          "targets",
-          "process_id",
+          "node",
+          "instance_id",
+          "web_root",
           "upstream",
-          "web_root"
+          "status",
+          "created_at",
+          "updated_at",
+          "targets"
         ],
         "properties": {
           "id": {
             "type": "integer",
             "description": "Numeric Route ID."
           },
-          "kind": {
-            "type": "string",
-            "enum": [
-              "app",
-              "custom_proxy"
-            ],
-            "description": "Route kind."
-          },
-          "project_id": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "Owning Project ID for an app Route, or null."
-          },
-          "node_id": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "Serving node ID, or null."
-          },
           "domain": {
             "type": "string",
             "description": "Published hostname, such as `acme-dev.orbit`."
-          },
-          "provenance": {
-            "type": "string",
-            "enum": [
-              "explicit",
-              "generated"
-            ],
-            "description": "Whether the Route was created explicitly or generated with an Instance."
           },
           "publication": {
             "type": "string",
@@ -6148,60 +6148,59 @@
               "private",
               "public"
             ],
-            "description": "Private fleet network or public ingress publication."
+            "description": "Private or public certificate publication mode."
           },
-          "status": {
+          "node": {
             "type": "string",
-            "enum": [
-              "pending",
-              "activating",
-              "active",
-              "retiring",
-              "failed"
-            ],
-            "description": "Route lifecycle status."
+            "description": "Name of the node whose web proxy serves the Route."
           },
-          "failed_step": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Failed step when `status` is `failed`, or null."
-          },
-          "error_code": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Failure error code, or null."
-          },
-          "targets": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/RouteTarget"
-            },
-            "description": "Ordered Instances served by an app Route."
-          },
-          "process_id": {
+          "instance_id": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "Target Process ID for a custom proxy, or null."
-          },
-          "upstream": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Upstream URL for a custom proxy, or null."
+            "description": "Target Instance ID for an app Route, or null for a custom proxy."
           },
           "web_root": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Relative web root inside the checkout, or null for the Instance default."
+            "description": "Optional relative web root, or null."
+          },
+          "upstream": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Upstream URL for a custom proxy, or null for an app Route."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "active",
+              "removing",
+              "failed"
+            ],
+            "description": "Route lifecycle status."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 UTC creation timestamp."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 UTC last update timestamp."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Target Instance IDs served by an app Route (`[instance_id]`), or empty for a custom proxy."
           }
         }
       },

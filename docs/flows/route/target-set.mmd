@@ -16,16 +16,16 @@ sequenceDiagram
   %%> - MCP: `tools/call route-target-set`
   Note over GW: Guard, check hold and target<br/>targets unchanged
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `instance_id` (`422 validation_failed`), and Route and Instance exist (`404 not_found`)
-  %%> - target is an active Instance (`409 route.target_inactive`) of the Route's Project (`409 route.target_app_conflict`) that supports the Route's `web_root` (`422 route.web_root_unsupported`) and causes no primary-Route or node conflict (`409 route.target_conflict`)
-  %%> - serving node is online (`409 route.executor_unavailable`) and not held by another Route change (`409 route.publication_held`)
+  %%> - valid bearer token (`401 unauthorized`), valid `instance_id` with no unknown fields (`422 validation_failed`), and Route, Instance, and serving node exist (`404 not_found`)
+  %%> - Route serves an Instance (not a custom proxy), target Instance belongs to the same Project (`409 route.target_app_conflict`), is `active` (`409 route.target_inactive`), serves web pages and runs on the Route's node (`409 route.target_conflict`)
+  %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable`) and is not held by another Route change (`409 route.publication_held`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
     Note over GW: Start Operation<br/>route.target_set · status: running
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     alt target already matches instance_id
@@ -33,21 +33,21 @@ sequenceDiagram
       %%> Result:
       %%> - completes `route.target_set` immediately as `succeeded` with no web proxy converge
     else target changes
-      GW->>A: Send web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
+      GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - dispatches web proxy converge (`route.caddy_converge`) with the Route pointed at the new Instance
+      %%> - publishes a JetStream order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080
       A->>N: Stage, validate, swap, reload<br/>cut over traffic
       %%> What it does:
       %%> - renders the site for the new Instance, validates the full node configuration, swaps it in, and reloads the web proxy without removing the domain
       alt every step succeeds
         N-->>A: Traffic cut over
-        A-->>GW: ActionResult reply<br/>status: ok
+        A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · ok
         Note over GW: Save new target<br/>status: succeeded
         %%> Result:
-        %%> - updates the Route's `instance_id` in SQLite and marks `route.target_set` as `succeeded`
+        %%> - updates the Route's `instance_id` in SQLite and marks `route.target_set` as `succeeded` with `changed: true`
       else a step fails
         N--xA: Converge failed
-        A--xGW: ActionResult error or timeout
+        A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
         Note over GW: Keep previous target<br/>status: failed
         %%> Result:
         %%> - keeps the previous Instance target serving and marks `route.target_set` as `failed`

@@ -1,46 +1,68 @@
 sequenceDiagram
+  %% command: route:converge
   %% kind: route.caddy_converge
   autonumber
+  %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
   participant N as Serving node<br/>web proxy
-  Note over GW: Build node Route set<br/>pending · active Routes
-  %%> When:
-  %%> - invoked as web proxy converge (`route.caddy_converge`) by `route:create`, `route:destroy`, `route:target:set`, or a node converge request
-  %%> Refused before an Operation starts:
-  %%> - node is unknown (`404 not_found`), has no active web proxy role or is offline (`409 route.executor_unavailable`), or already runs another Route change (`409 route.publication_held`)
-  GW->>A: Send web proxy converge<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends every `pending` and `active` Route served by the node (omitting `removing` and `failed` Routes) over NATS to `orbit-agent`
-  Note over A: Lock and render site files<br/>one file per Route
-  %%> What it does:
-  %%> - acquires the node's converge lock so only one web proxy converge runs at a time
-  %%> - renders one managed site file per Route and keeps non-route site files on the node
-  A->>N: Stage candidate files<br/>Routes and non-route sites
-  %%> What it does:
-  %%> - writes the full candidate site set into a temporary staging directory beside the live configuration
-  A->>N: Validate configuration<br/>before touching live files
-  %%> Why:
-  %%> - validates the candidate configuration before publishing; failure removes the staged directory, leaves live files unchanged, and skips reload
-  alt validation passes
-    A->>N: Swap changed files and prune<br/>atomic publish
+  C->>GW: route:converge<br/>POST /api/v1/routes/converge
+  %%> Request:
+  %%> - `POST /api/v1/routes/converge` with `{"node": "<node>"}` (also run internally by `route:create`, `route:destroy`, and `route:target:set`)
+  %%> - MCP: `tools/call route-converge`
+  Note over GW: Authenticate and check serving node<br/>role · online · hold check
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid `node` with no unknown fields (`422 validation_failed`)
+  %%> - node exists (`404 not_found`), holds an active `app-dev`, `app-prod`, or `websocket` role and is online (`409 route.executor_unavailable`), and runs no other Route Operation (`409 route.publication_held`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - starts no Operation and changes no node
+  else admitted
+    Note over GW: Start Operation and build Route set<br/>route.caddy_converge · pending · active Routes
     %%> What it does:
-    %%> - atomically publishes changed Route site files and removes stale managed Route files no longer in Gateway state
-    opt files changed or removed
-      A->>N: Reload web proxy
+    %%> - starts a `route.caddy_converge` Operation as `running`
+    %%> - loads every `pending` and `active` Route on the node (omitting `removing` and `failed` Routes), resolving Instance Routes to their container's port 8080
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once
+    GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - publishes the full site set as a JetStream order (`orbit.agent.{node}.orders`, 30 s timeout)
+    Note over A: Lock and render site files<br/>one file per Route
+    %%> What it does:
+    %%> - pulls the order from the node consumer, acquires the web proxy lock, and renders one managed site file (`route-<domain>.caddy`) per Route while keeping non-route site files
+    A->>N: Stage candidate files<br/>Routes and non-route sites
+    %%> What it does:
+    %%> - writes the full candidate site set into a temporary staging directory beside the live configuration
+    A->>N: Validate configuration<br/>before touching live files
+    %%> Why:
+    %%> - validates the candidate configuration as the web proxy user; failure removes the staged directory, leaves live files unchanged, and skips reload
+    alt validation passes
+      A->>N: Swap changed files and prune<br/>atomic publish
       %%> What it does:
-      %%> - reloads the web proxy only when at least one Route site file changed or was removed
+      %%> - atomically publishes changed Route site files and removes stale managed Route files no longer in Gateway state
+      opt files or certificates changed
+        A->>N: Reload web proxy
+        %%> What it does:
+        %%> - reloads the web proxy only when at least one Route site file changed or was removed, or certificates changed
+      end
+      N-->>A: Web proxy converged
+      A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · sites · changed · removed · reloaded
+      Note over GW: Record converge result<br/>status: succeeded
+    else validation or reload fails
+      N--xA: Validation or reload error
+      A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Record the failure<br/>status: failed
+      %%> On the node:
+      %%> - validation failure removes the staged candidate and keeps live files unchanged; reload failure leaves the validated configuration in place
     end
-    N-->>A: Web proxy converged
-    A-->>GW: ActionResult reply<br/>sites · changed · removed · reloaded
-    Note over GW: Record converge result<br/>status: succeeded
-  else validation or reload fails
-    N--xA: Validation or reload error
-    A--xGW: ActionResult error
-    Note over GW: Record the failure<br/>status: failed
-    %%> On the node:
-    %%> - validation failure removes the staged candidate and keeps live files unchanged; reload failure leaves the validated configuration in place
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
   end

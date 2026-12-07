@@ -12,12 +12,13 @@ sequenceDiagram
   participant N as Serving node<br/>web proxy
   C->>GW: route:create<br/>POST /api/v1/routes
   %%> Request:
-  %%> - `POST /api/v1/routes` with `domain`, optional `publication` (`private` or `public`), and target fields (Instance app Route, private custom proxy, or public custom proxy)
+  %%> - `POST /api/v1/routes` with `domain`, optional `publication` (`private` or `public`), and either `instance_id` (Instance app Route) or `node` + `upstream` (custom proxy)
   %%> - MCP: `tools/call route-create`
   Note over GW: Validate, check guards, reserve domain<br/>Route: pending · hold check
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid domain and target shape (`422 validation_failed`, `422 route.upstream_invalid`, `422 route.target_web_root_unsupported`)
-  %%> - target exists (`404 not_found`), serving node has an active web proxy role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), and domain is free (`409 route.target_conflict`)
+  %%> - valid bearer token (`401 unauthorized`); valid domain, suffix, and target shape with no unknown or unsupported fields (`422 validation_failed`, `422 route.upstream_invalid`)
+  %%> - target Instance or serving node exists (`404 not_found`); Instance is `active` (`409 route.target_inactive`) and serves web pages (`409 route.target_conflict`)
+  %%> - serving node holds an active `app-dev`, `app-prod`, or `websocket` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), and domain is free (`409 route.target_conflict`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
@@ -26,26 +27,26 @@ sequenceDiagram
     Note over GW: Record pending Route, start Operation<br/>route.create · status: running
     %%> What it does:
     %%> - inserts the Route as `pending` in SQLite and starts a `route.create` Operation as `running`
-    GW->>A: Send web proxy converge<br/>orbit.agent.{node}.action · route.caddy_converge
-    %%> What it does:
-    %%> - loads every `pending` and `active` Route on the serving node and dispatches web proxy converge (`route.caddy_converge`) over NATS to `orbit-agent`
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
+    GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - loads every `pending` and `active` Route on the serving node (resolving app Routes to the Instance container's port 8080) and publishes a JetStream order (`route.caddy_converge`, 30 s timeout)
     A->>N: Stage, validate, swap, reload<br/>full node Route set
     %%> What it does:
-    %%> - acquires the node converge lock, renders one site file per Route, validates the full staged configuration, atomically swaps changed files, and reloads the web proxy
+    %%> - pulls the order from the node consumer, acquires the web proxy lock, renders one site file per Route, validates the full staged configuration, atomically swaps changed files, and reloads the web proxy
     alt web proxy converge succeeds
       N-->>A: Web proxy reloaded
-      A-->>GW: ActionResult reply<br/>sites · changed · removed · reloaded
+      A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · sites · changed · removed · reloaded
       Note over GW: Mark Route active<br/>status: succeeded
       %%> Result:
       %%> - marks the Route `active` in SQLite and marks `route.create` as `succeeded`
     else a step fails
       N--xA: Validation or reload failed
-      A--xGW: ActionResult error or timeout
+      A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Mark Route failed<br/>status: failed
       %%> Result:
       %%> - marks the Route `failed` in SQLite and marks `route.create` as `failed`; validation failure leaves live sites untouched

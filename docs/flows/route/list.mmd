@@ -17,14 +17,14 @@ sequenceDiagram
   %%> - requires a valid bearer token (`401 unauthorized`)
   %%> - validates `limit` and `cursor` (`422 validation_failed`)
   alt allowed
-    G->>D: Read the Routes<br/>id descending · targets
+    G->>D: Read the Routes<br/>id descending
     %%> What it does:
-    %%> - reads Route records from SQLite ordered by `id` descending, including each Route's `targets` in position order
+    %%> - reads Route records from SQLite ordered by `id` descending and includes `targets` (`[instance_id]` for an Instance Route, or `[]` for a custom proxy)
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS action
+    %%> - no node contact, no Operation, no JetStream order
     G-->>C: 200 Routes<br/>data[] · meta.next_cursor
     %%> Result:
-    %%> - the Route rows with `targets` and cursor pagination metadata
+    %%> - the Route rows with `targets` and cursor pagination metadata (`null` on the last page)
   else refused or failed
     G--xC: Error reply<br/>401 · 422 · 500
     %%> Errors:
