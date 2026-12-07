@@ -11,10 +11,10 @@ description: "Stop an online node's agent and delete the node record."
 - **Execution**:
   1. Checks that the node exists and has no `node.remove` Operation currently `running`.
   2. Starts a `node.remove` Operation with `input: {}` and returns HTTP `202 Accepted`.
-  3. If the node is online (`last_seen` within 15 seconds), publishes a `node.remove` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for its receipt (`orbit.agent.<node>.receipts`). `orbit-agent` journals the result, publishes the receipt, acknowledges the order, and then stops and disables its systemd unit.
-  4. Deletes the node and its role assignments from SQLite, and sets `node` to `null` on any generic Project referencing it. If the node is offline, its records are deleted without contacting it.
+  3. Waits while node liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling) rather than falsely judging the node offline. If the node is online (`last_seen` within 15 seconds while the subscriber is current), publishes a sealed `node.remove` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for its receipt (`orbit.agent.<node>.receipts`). `orbit-agent` journals the result, publishes the receipt, acknowledges the order, and then stops and disables its systemd unit.
+  4. Deletes the node and its role assignments from SQLite, and sets `node` to `null` on any generic Project referencing it. If the node is offline or has never sent a heartbeat, its records are deleted without contacting it (no `force` flag is required yet).
   5. On success, the Operation `result` contains `contacted` (`true` or `false`) and `agent` (agent output or `null`).
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -23,7 +23,7 @@ description: "Stop an online node's agent and delete the node record."
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed `--force` / `--offline` CLI flags.
 - Replaced WireGuard node access grants and per-primitive planner steps with bearer token authentication (`401 unauthorized`) and a whole-action `node.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) that stops and disables `orbit-agent` when the node is online.
-- Kept Orbit's protected-node and dependent-resource guards, SSH management key revocation, VPN hub peer removal, private DNS withdrawal, and Conn held-session withdrawal in the chart as not built yet.
+- Kept Orbit's protected-node and dependent-resource guards, requiring `force` for offline removal or nodes with roles, SSH management key revocation, VPN hub peer removal, private DNS withdrawal, and Conn held-session withdrawal in the chart as not built yet.
 - Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `500 internal`, clearing `node` on generic Projects referencing the removed node).
 </Accordion>
 

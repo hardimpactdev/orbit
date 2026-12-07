@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/node/role-add.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/role-add.mmd
   %% command: node:role:add
   %% kind: node.role_add
   autonumber
@@ -18,12 +18,12 @@ sequenceDiagram
   %% path: main
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
-  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, or `vpn`)
+  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`)
   %% deviation: bearer token check (401 unauthorized) and node lock (409 node.busy) replace WireGuard authority checks (node_access.required) and idempotency keys — bearer auth only
   Note over GW: Check recorded state<br/>token · role · node · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
-  %%> - validates `role` and JSON body (`422 validation_failed`), and confirms the node exists in SQLite (`404 not_found`)
+  %%> - validates `role` and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
   %%> - checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`); a `failed` role (from a failed `node:add` or `node:role:add`) can be retried
   %%> - claims the node lock so no converge or other role change runs beside it (`409 node.busy`)
   %%> - returns `500` (`internal`) on a database error
@@ -34,9 +34,9 @@ sequenceDiagram
     %%> - missing or invalid bearer token; no assignment or Operation changes
   else invalid role or body
     %% path: role-refused
-    GW--xC: 422 validation_failed
+    GW--xC: 422 validation.failed
     %%> When:
-    %%> - the role name is unknown or the JSON body is invalid
+    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown or the JSON body is invalid
   else unknown node
     %% path: node-not-found
     GW--xC: 404 not_found
@@ -55,10 +55,12 @@ sequenceDiagram
     Note over GW: Claim the role<br/>role: pending · node.role_add
     %%> What it does:
     %%> - holds the node lock, sets the role to `pending` in SQLite, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and spawns the background job
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:
-    %%> - poll `operation:show` after `poll_after_seconds` (2 seconds)
-    Note over GW: Check node online<br/>last_seen within 15 s
+    %%> - poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
+    Note over GW: Check node online<br/>wait if unknown · 15 s window
+    %%> What it does:
+    %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling), then requires `last_seen` within 15 seconds while the subscriber is current
     alt node is offline
       %% path: offline
       Note over GW: Mark role failed<br/>role: failed · status: failed
@@ -71,7 +73,7 @@ sequenceDiagram
       B->>N: Pull role.add order
       Note over N: Install the role<br/>idempotent steps · record digest
       %%> What it does:
-      %%> - runs idempotent steps under the node's role lock to install what the role needs (`app-dev` and `app-prod`: Incus container host, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `vpn`: `wireguard-tools`; `gateway`: no extra node software)
+      %%> - runs idempotent steps under the node's role lock to install what the role needs (`app-dev`: Incus container host, Caddy, shared runtime, Mailpit; `app-prod`: Incus container host, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `vpn`: `wireguard-tools`; `ingress`: Caddy; `gateway`: no extra node software)
       %%> - sends JetStream progress acks while running and stops at the first failing step, leaving completed changes in place
       %%> - writes the step plan digest to the role mark after success and journals the result
       %% not built yet: role certificate signing during node:role:add
@@ -104,10 +106,10 @@ sequenceDiagram
         %%> - finished host changes remain, with no rollback; retry with `node:role:add` or clear with `node:role:remove`
       end
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: 200 Operation<br/>status + result
       %%> Returns:
-      %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+      %%> - `poll_after_seconds` starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds (capped at `15`), and is `null` once `succeeded` or `failed`
     end
   end

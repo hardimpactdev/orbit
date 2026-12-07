@@ -11,20 +11,20 @@ description: "Remove an active role or clear a failed role from a node."
 - **Request body** (optional):
   - An empty body removes the role while keeping stored role data (`purge_data: false`).
   - Pass a JSON object with optional booleans `force` and `purge_data` (no other keys are accepted).
-  - `purge_data: true` also deletes data the role keeps (the `database` role's PostgreSQL volume; the `vpn` role's WireGuard private key) and requires `force: true`. Sending `purge_data: true` without `force: true` returns `422` (`validation_failed`) with message `The force field must be true when purge data is requested.`. Sending `force: true` without `purge_data: true` is accepted and keeps role data.
+  - `purge_data: true` also deletes data the role keeps (the `database` role's PostgreSQL volume and root password; the `vpn` role's WireGuard private key) and requires `force: true`. Sending `purge_data: true` without `force: true` returns `422` (`validation.failed`) with message `"The request data is invalid."` and `error.details.force` containing `"The force field must be true when purge data is requested."`. Sending `force: true` without `purge_data: true` is accepted and keeps role data.
 - **Execution**:
   1. Validates the optional body, then checks that the node exists, holds the role, and that the role is not currently `pending` or `removing`. Both `active` and `failed` roles can be removed—use this endpoint to clear a `failed` role left by a failed [`node:add`](/api/node/add) or [`node:role:add`](/api/node/role-add) when you do not want to retry it.
   2. Claims the node lock so no converge or other role change runs alongside it (`409` `node.busy` if another Operation holds the node).
   3. Sets the role to `removing`, starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>, "previous": "<active|failed>"}`, and returns HTTP `202 Accepted`. Storing `previous` in `input` lets `node.role_remove` resume automatically after Gateway downtime and restore the right status if removal fails.
-  4. Checks that the node is online (`last_seen` within 15 seconds) and publishes a sealed `role.remove` order (`{"role": "<role>", "purge": <bool>}`, deterministic ID `<operation>.<n>`, 30-minute timeout) to NATS JetStream (`orbit.agent.<node>.orders`), waiting for its receipt (`orbit.agent.<node>.receipts`).
+  4. Checks that the node is online (waiting while liveness is `unknown`, then requiring `last_seen` within 15 seconds while the heartbeat subscriber is current) and publishes a sealed `role.remove` order (`{"role": "<role>", "purge": <bool>}`, deterministic ID `<operation>.<n>`, 30-minute timeout) to NATS JetStream (`orbit.agent.<node>.orders`), waiting for its receipt (`orbit.agent.<node>.receipts`).
   5. On success, the Gateway deletes the role assignment, releases the node lock, and marks the Operation `succeeded`.
 - **What removal removes and keeps**:
-  - Stops and removes the services and software installed for the role (`app-dev`: Incus development container host and Caddy; `app-prod`: Incus production container host, Caddy, and the shared production runtime; `database`: PostgreSQL container; `websocket`: Reverb and Caddy; `vpn`: stops the WireGuard hub and private DNS and deletes their files; `gateway`: removes no node software).
+  - Stops and removes the services and software installed for the role (`app-dev`: Mailpit, Incus development container host, shared development runtime, and Caddy; `app-prod`: Incus production container host, Caddy, and the shared production runtime; `database`: PostgreSQL container; `websocket`: Reverb, shared development runtime, and Caddy; `vpn`: stops the WireGuard hub and private DNS and deletes their files; `ingress`: Caddy; `gateway`: removes no node software).
   - Deletes the Incus pool and its folder when the role made them. A pool the role did not make stays.
   - Keeps shared parts (Caddy, shared runtimes, and container hosts) when another installed role on the node still uses them. The agent runs from its own folder, which no role removes.
   - Keeps database data and the `vpn` WireGuard private key, unless `purge_data: true` with `force: true` is sent. Installed system packages and the agent user stay on the node.
 - **Safe to repeat and failure handling**: Every removal step is idempotent. If a step fails, the run stops at that step and finished removals stay on the node with no rollback. On failure (including when the node is offline or times out after 30 minutes), the role keeps its previous status (`active` or `failed`), the node lock is released, and the Operation fails. Call `node:role:remove` again to retry; completed steps are skipped.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -35,7 +35,7 @@ description: "Remove an active role or clear a failed role from a node."
 - Replaced WireGuard access grants, per-primitive planner steps, Swamp/Router/CI-runner/PHP-pools/Metrics roles, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), a node lock (`409 node.busy`), an online check, and a sealed `role.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` removes the role's software while keeping shared parts and kept data unless `purge_data` is set.
 - Kept Orbit's dependent-resource guard, public recovery SSH restore when the last role leaves, and fleet Caddy/DNS withdrawal in the chart as not built yet.
 - Recorded `previous` in `node.role_remove` `input` so the Operation resumes after Gateway downtime and restores `active` or `failed` on error; documented clearing `failed` roles left by `node:add` or `node:role:add`.
-- Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 role.busy`, `409 node.busy`, `422 validation_failed`, `500 internal`; restoring the previous role status on failure).
+- Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 role.busy`, `409 node.busy`, `422 validation.failed`, `500 internal`; restoring the previous role status on failure).
 </Accordion>
 
 ## Error codes
@@ -46,5 +46,5 @@ description: "Remove an active role or clear a failed role from a node."
 | `404` | `not_found` | No node has this name, or the node does not hold this role. |
 | `409` | `role.busy` | The role is currently `pending` or `removing`. |
 | `409` | `node.busy` | Another converge or role change holds this node. |
-| `422` | `validation_failed` | Body is not a JSON object of `force` and `purge_data` booleans, or `purge_data: true` was sent without `force: true`. |
+| `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object of `force` and `purge_data` booleans, or `purge_data: true` was sent without `force: true` (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

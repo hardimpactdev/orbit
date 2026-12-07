@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/node/add.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/add.mmd
   %% command: node:add
   %% kind: node.add
   autonumber
@@ -22,7 +22,7 @@ sequenceDiagram
   Note over GW: Validate, record the node<br/>SQLite · roles pending
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
-  %%> - required: `name` (1–63 ASCII letters/digits/`-`/`_`), `host` (DNS name or IP), `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`), `instance_proxy` (`http://<host>:<port>`), `roles`; unknown fields refused (`422 validation_failed`)
+  %%> - required: `name` (1–63 ASCII letters/digits/`-`/`_`), `host` (DNS name or IP), `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`), `instance_proxy` (`http://<host>:<port>`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
   %%> - `name` must not already exist (`409 node.exists`); database errors return `500` (`internal`)
   %%> Result:
   %%> - sorts and deduplicates `roles`, inserts the node in SQLite (`version` and `last_seen` start as `null`) with each role set to `pending`
@@ -30,11 +30,11 @@ sequenceDiagram
   alt refused
     GW--xC: Error reply<br/>401 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `409` (`node.exists`), or `422` (`validation_failed`); no Operation starts
+    %%> - `401` (`unauthorized`), `409` (`node.exists`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`); no Operation starts
   else admitted
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
-    %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (2 seconds)
+    %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
     GW->>N: Bootstrap over SSH<br/>pinned host key · nats.nkey · agent unit
     %%> What it does:
     %%> - issues a NATS nkey (storing only `nats_key`), checks `ssh_host_fingerprint`, creates or reuses `login_user` with sudo and the Gateway's key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if missing, writes `/etc/orbit/nats.nkey` and `/etc/orbit/agent.env` (with `ORBIT_INSTANCE_PROXY` when set), and starts `orbit-agent.service` (5-minute budget)
@@ -63,14 +63,16 @@ sequenceDiagram
     end
     opt roles requested
       loop each non-active role
-        Note over GW: Check node online<br/>last_seen within 15 s
+        Note over GW: Check node online<br/>wait if unknown · 15 s window
+        %%> What it does:
+        %%> - waits while liveness is `unknown` (subscriber settling or recovering), then requires `last_seen` within 15 seconds while the subscriber is current
         GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
         %%> What it does:
         %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout per role) with deterministic order ID `<operation-id>.<step>`
         B->>N: Pull role.add order
         Note over N: Install role software<br/>idempotent steps · record digest
         %%> What it does:
-        %%> - runs idempotent steps to install what the role needs (`app-dev` and `app-prod`: Incus container host, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `vpn`: `wireguard-tools`; `gateway`: no extra node software)
+        %%> - runs idempotent steps to install what the role needs (`app-dev`: Incus container host, Caddy, shared runtime, Mailpit; `app-prod`: Incus container host, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `vpn`: `wireguard-tools`; `ingress`: Caddy; `gateway`: no extra node software)
         %%> - sends JetStream progress acks while running, writes the step plan digest to the role mark after success, and journals the result
         N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
         B-->>GW: Deliver receipt
@@ -101,10 +103,10 @@ sequenceDiagram
       %%> Retry or clear:
       %%> - retry any failed role with `node:role:add`, clear it with `node:role:remove`, or remove the node with `node:remove`
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: 200 Operation<br/>status + result
       %%> Returns:
-      %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+      %%> - `poll_after_seconds` starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds (capped at `15`), and is `null` once `succeeded` or `failed`
     end
   end

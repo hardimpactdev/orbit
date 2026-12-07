@@ -335,7 +335,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.remove` Operation. Stops the agent if the node is online, then deletes the node and its roles.",
+        "description": "Starts a `node.remove` Operation. Waits while node liveness is unknown, stops the agent if the node is online, then deletes the node and its roles (offline nodes are deleted without contact).",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -766,7 +766,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "The body is not a JSON object of `force` and `purge_data` booleans, or `purge_data` is `true` without `force: true` (`validation.failed`, with `details.force` containing `The force field must be true when purge data is requested.`).",
+            "description": "The body is not a JSON object of `force` and `purge_data` booleans, or `purge_data` is `true` without `force: true` (`validation.failed`, message `The request data is invalid.`, with `details.force` containing `The force field must be true when purge data is requested.`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12351,7 +12351,9 @@
           "health",
           "nats_key",
           "seal_key",
-          "agent"
+          "agent",
+          "platform",
+          "wireguard_public_key"
         ],
         "properties": {
           "name": {
@@ -12371,7 +12373,7 @@
           },
           "online": {
             "type": "boolean",
-            "description": "True when the node agent sent a recent heartbeat."
+            "description": "True when the heartbeat subscriber is current (within 30 seconds) and the node agent sent a heartbeat within 15 seconds."
           },
           "last_seen": {
             "type": [

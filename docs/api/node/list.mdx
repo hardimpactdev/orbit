@@ -19,8 +19,8 @@ description: "List registered nodes ordered by name with cursor pagination."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed CLI-specific syntax and exit codes.
-- Replaced shared WireGuard node authority checks (`node_access.required`) with bearer token authentication (`401 unauthorized`), and added the `422` (`validation_failed`) branch for `limit` and `cursor`.
-- Replaced Laravel API, Cluster, reboot/image hold, and `agent: unknown` / Swamp notes with SQLite cursor pagination, 15-second heartbeat liveness (`online`, `last_seen`, `version`), and the `health` word computed from the node's reported state (`offline`, `drifted`, `unverified`, `healthy`).
+- Replaced shared WireGuard node authority checks (`node_access.required`) with bearer token authentication (`401 unauthorized`), and added the `422` (`validation.failed`) branch for `limit` and `cursor`.
+- Replaced Laravel API, Cluster, reboot/image hold, and Swamp notes with SQLite cursor pagination, 15-second heartbeat liveness (`online`, `agent`, `last_seen`, `version`), and the `health` word computed from the node's reported state (`unknown`, `offline`, `drifted`, `unverified`, `healthy`).
 </Accordion>
 
 ## Error codes
@@ -28,5 +28,5 @@ description: "List registered nodes ordered by name with cursor pagination."
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside 1 to 200, `cursor` is invalid, or the query string is malformed (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/node/show.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/show.mmd
   %% command: node:show
   %% kind: node.show
   autonumber
@@ -34,26 +34,31 @@ sequenceDiagram
       %%> - no records change and no Operation starts
     else node found
       %% path: node-found
-      %% deviation: computes health and item-by-item drift from orbit.agent.<node>.state (75 s window) and 15 s heartbeat liveness instead of Grafana, reboot/image holds, and agent: null / unknown branches — matches agent state observer
+      %% deviation: computes health and item-by-item drift from orbit.agent.<node>.state (75 s window) and 15 s heartbeat / 30 s subscriber liveness instead of Grafana, reboot/image holds, and non-agent node branches — matches agent state observer
       Note over GW: Compute health and drift<br/>state report · 75 s window
       %%> What it does:
       %%> - compares the node's latest state report (`orbit.agent.<node>.state`, kept in memory) with its desired roles and Tools
       %%> - projects `agent` (`online`, `offline`, `not_seen`, or `unknown`), `health` (`unknown`, `offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
-      alt agent never seen
-        %% path: agent-not-seen
-        GW-->>C: 200 Recorded node<br/>online: false · health: offline · drift
+      alt subscriber unavailable, stale, or settling
+        %% path: agent-unknown
+        GW-->>C: 200 Recorded node<br/>online: false · agent: unknown · health: unknown
         %%> Result:
-        %%> - before the first heartbeat, `last_seen` and `version` are `null`, `online` is `false`, and `health` is `offline`
+        %%> - when the heartbeat subscriber is unavailable, stale (> 30 s), or still settling (< 15 s) with no recent heartbeat, `online` is `false`, `agent.state` is `unknown`, and `health` is `unknown`
+      else agent never seen
+        %% path: agent-not-seen
+        GW-->>C: 200 Recorded node<br/>online: false · agent: not_seen · health: offline
+        %%> Result:
+        %%> - before the first heartbeat (once settled), `last_seen`, `version`, and `seal_key` are `null`, `online` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
       else agent heartbeat stale
         %% path: agent-offline
-        GW-->>C: 200 Recorded node<br/>online: false · health: offline · drift
+        GW-->>C: 200 Recorded node<br/>online: false · agent: offline · health: offline
         %%> Result:
-        %%> - `last_seen` is older than 15 seconds; stale data is not a refusal
+        %%> - `last_seen` is older than 15 seconds (once settled); `agent` is `offline` with `since: last_seen`; stale data is not a refusal
       else agent heartbeat recent
         %% path: agent-online
-        GW-->>C: 200 Recorded node<br/>online: true · health · drift
+        GW-->>C: 200 Recorded node<br/>online: true · agent: online · health · drift
         %%> Result:
-        %%> - a recorded heartbeat arrived within the 15-second liveness window; `health` is `healthy`, `drifted`, or `unverified`
+        %%> - a recorded heartbeat arrived within the 15-second liveness window while the subscriber is current; `health` is `healthy`, `drifted`, or `unverified`
       end
     end
   end

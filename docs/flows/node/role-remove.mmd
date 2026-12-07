@@ -24,22 +24,24 @@ sequenceDiagram
   Note over GW: Validate and hold node<br/>token · body · node · role · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
-  %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation_failed`); `purge_data: true` without `force: true` is refused: `The force field must be true when purge data is requested.`
+  %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation.failed` with message `The request data is invalid.` and per-field `details`); `purge_data: true` without `force: true` is refused with `details.force`: `The force field must be true when purge data is requested.`
   %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 role.busy`), and claims the node lock (`409 node.busy`)
   %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; refusing removal while Route targets, Instances, or Database servers depend on the role is being built; database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy` or `node.busy`), or `422` (`validation_failed`); no Operation starts
+    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy` or `node.busy`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`); no Operation starts
   else admitted
     %% deviation: records previous status in input so Operation can resume and restore active or failed on error — resumable Operations
     Note over GW: Mark removing<br/>save previous status · node.role_remove
     %%> Result:
     %%> - holds the node lock, saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>, "previous": "<active|failed>"}`
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
-    %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (2 seconds)
-    Note over GW: Check node online<br/>last_seen within 15 s
+    %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
+    Note over GW: Check node online<br/>wait if unknown · 15 s window
+    %%> What it does:
+    %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling), then requires `last_seen` within 15 seconds while the subscriber is current
     alt node is offline
       Note over GW: Restore previous status<br/>status: failed
       %%> Result:
@@ -84,10 +86,10 @@ sequenceDiagram
         %%> - run `node:role:remove` again; each step is idempotent
       end
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: 200 Operation<br/>status + result
       %%> Returns:
-      %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+      %%> - `poll_after_seconds` starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds (capped at `15`), and is `null` once `succeeded` or `failed`
     end
   end

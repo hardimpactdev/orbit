@@ -21,7 +21,7 @@ description: "Show one node with its roles, agent version, and online status."
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP`.
 - Moved bearer token authentication (`401 unauthorized`) before the node lookup, replacing shared WireGuard node authority (`node_access.required`).
-- Simplified liveness branches to 15-second heartbeat states (`last_seen: null`, offline, online), added `health` and the item-by-item `drift` record from `orbit.agent.<node>.state`, and removed Grafana, reboot/image hold, and non-agent node notes.
+- Replaced Grafana, reboot/image hold, and non-agent node notes with 15-second heartbeat and 30-second subscriber liveness (`online`, `agent`: `online`, `offline`, `not_seen`, `unknown`), `health` (`unknown`, `offline`, `drifted`, `unverified`, `healthy`), and the item-by-item `drift` record from `orbit.agent.<node>.state`.
 </Accordion>
 
 ## Error codes

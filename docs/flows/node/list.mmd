@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/node/list.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/list.mmd
   %% command: node:list
   %% kind: node.list
   autonumber
@@ -12,7 +12,7 @@ sequenceDiagram
   C->>GW: node:list<br/>GET /api/v1/nodes
   %%> Request:
   %%> - `GET /api/v1/nodes` with optional `limit` (1 to 200, default 50) and `cursor`
-  %% deviation: bearer token check (401 unauthorized) and cursor/limit validation (422 validation_failed) replace WireGuard shared Node authority (node_access.required) — bearer auth and cursor pagination
+  %% deviation: bearer token check (401 unauthorized) and cursor/limit validation (422 validation.failed) replace WireGuard shared Node authority (node_access.required) — bearer auth and cursor pagination
   Note over GW: Check token and query<br/>bearer token · limit · cursor
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization`
@@ -24,9 +24,9 @@ sequenceDiagram
     %%> - no records change
   else invalid query
     %% path: invalid-query
-    GW--xC: Invalid query<br/>422 validation_failed
+    GW--xC: Invalid query<br/>422 validation.failed
     %%> Result:
-    %%> - `limit` is outside 1 to 200 or `cursor` is invalid; no records change
+    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when `limit` is outside 1 to 200, `cursor` is invalid, or the query string is malformed; no records change
   else caller admitted
     %% path: authorized
     Note over GW: Read registered nodes<br/>ordered by name · limit + 1
@@ -41,23 +41,29 @@ sequenceDiagram
       %%> - the node list is empty
     else nodes recorded
       %% path: recorded
-      %% deviation: projects 15 s heartbeat liveness and health from orbit.agent.<node>.state instead of Cluster, reboot/image holds, and agent.state: unknown — matches SQLite schema and agent state observer
+      %% deviation: projects 15 s heartbeat liveness (with 30 s subscriber health and unknown state) and health from orbit.agent.<node>.state instead of Cluster and reboot/image holds — matches SQLite schema and agent state observer
       Note over GW: Project recorded state<br/>roles · liveness · health
       %%> What it does:
       %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)
       %%> - computes `agent` (`online`, `offline`, `not_seen`, or `unknown`) and `health` (`unknown`, `offline`, `drifted`, `unverified`, or `healthy`) from the 15-second heartbeat window, 30-second subscriber health, and the node's latest state report (`orbit.agent.<node>.state`, valid for 75 seconds)
       %%> - uses the same role and health projection as `node:show`
+      opt subscriber unavailable, stale, or settling
+        %% path: agent-unknown
+        Note over GW: Report liveness unknown<br/>agent: unknown · health: unknown
+        %%> Result:
+        %%> - when the heartbeat subscriber is unavailable, stale (> 30 s), or still settling (< 15 s), `online` is `false`, `agent.state` is `unknown`, and `health` is `unknown`
+      end
       opt before first heartbeat
         %% path: agent-missing
         Note over GW: Keep missing heartbeat fields<br/>last_seen: null · version: null
         %%> Result:
-        %%> - before the first heartbeat, `last_seen` and `version` are `null` and `online` is `false`
+        %%> - before the first heartbeat (once settled), `last_seen` and `version` are `null`, `online` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
       end
       opt stale node heartbeats
         %% path: agent-offline
         Note over GW: Keep offline nodes<br/>last_seen older than 15 s
         %%> Result:
-        %%> - when `last_seen` is older than 15 seconds, `online` is `false`
+        %%> - when `last_seen` is older than 15 seconds (once settled), `online` is `false`, `agent` is `offline` with `since: last_seen`, and `health` is `offline`
         %%> - no live probe or reachability check runs
       end
       GW-->>C: 200 Nodes<br/>data[] · meta.next_cursor
