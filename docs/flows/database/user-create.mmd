@@ -31,15 +31,15 @@ sequenceDiagram
   else admitted
     Note over G: Start Operation<br/>database_user.create · password omitted
     %%> What it does:
-    %%> - starts a `database_user.create` Operation as `running` with `database`, `username`, `read_only`, and `replication` in `input` (never `password`)
+    %%> - encrypts the password for storage and starts a `database_user.create` Operation as `running` with `database`, `username`, `read_only`, and `replication` in `input` (never `password`)
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: database_user.create<br/>orbit.agent.{node}.action
+    G->>A: Order database_user.create<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` over NATS with a 30 s timeout
+    %%> - publishes a JetStream order with `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` on `orbit.agent.{node}.orders` (30 s timeout)
     opt replication enabled
       A->>PG: Check logical WAL level<br/>SHOW wal_level
       %%> What it does:
@@ -47,7 +47,7 @@ sequenceDiagram
     end
     A->>PG: Set role, verifier and exact grants<br/>SCRAM-SHA-256 · schema public
     %%> What it does:
-    %%> - computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
+    %%> - pulls the order from the node consumer and computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
     %%> - when `known_user` is `false`, refuses an unmanaged existing role with a different verifier (`database.name_conflict`)
     %%> - creates or updates the unprivileged `LOGIN` role (`REPLICATION` or `NOREPLICATION`), revokes prior grants, and grants `CONNECT`, `USAGE` on `public`, and exact `read_only` (`SELECT`) or read-write table, sequence, and default privileges for `owner`
     A->>PG: Verify login and grants over TCP<br/>current_user · CONNECT · USAGE
@@ -57,16 +57,16 @@ sequenceDiagram
       PG-->>A: Login and grants verified
       %%> Returns:
       %%> - PostgreSQL accepted the login and confirmed its database and schema privileges
-      A-->>G: ActionResult reply<br/>login_checked: true
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · login_checked: true
       %%> Returns:
       %%> - `database`, `username`, `read_only`, `replication`, and `login_checked: true`
       Note over G: Upsert user and finish<br/>database_users · succeeded
       %%> Result:
       %%> - inserts or updates the user in `database_users` and marks `database_user.create` as `succeeded`
     else conflict, WAL check, or login failed
-      A--xG: ActionResult error or timeout
+      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
-      %%> - an unmanaged role collides (`database.name_conflict`), `wal_level` is not `logical` (`database.wal_level`), the login check fails, or the 30 s action times out
+      %%> - an unmanaged role collides (`database.name_conflict`), `wal_level` is not `logical` (`database.wal_level`), the login check fails, or the 30 s order times out
       Note over G: Leave users unchanged and fail<br/>status: failed
       %%> Result:
       %%> - leaves `database_users` unchanged and marks `database_user.create` as `failed`

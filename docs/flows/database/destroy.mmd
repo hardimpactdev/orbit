@@ -33,17 +33,17 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: database.destroy<br/>orbit.agent.{node}.action
+    G->>A: Order database.destroy<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends `database` and `users` over NATS to `orbit-agent` with a 30 s timeout
+    %%> - publishes a JetStream order with `database` and `users` on `orbit.agent.{node}.orders` (30 s timeout)
     A->>PG: Check existence and blockers<br/>sessions · slots · prepared xacts
     %%> What it does:
-    %%> - checks `pg_database` for the database; if present, counts active sessions, replication slots, and prepared transactions
+    %%> - pulls the order from the node consumer and checks `pg_database` for the database; if present, counts active sessions, replication slots, and prepared transactions
     alt blockers active
       PG-->>A: Blockers found
       %%> When:
       %%> - one or more sessions, replication slots, or prepared transactions still use the database
-      A--xG: database.in_use<br/>nothing dropped
+      A--xG: Receipt database.in_use<br/>orbit.agent.{node}.receipts · nothing dropped
       %%> Returns:
       %%> - refuses before altering the database or dropping any role
       Note over G: Restore previous status and fail<br/>record kept
@@ -58,16 +58,16 @@ sequenceDiagram
         PG-->>A: Database and logins dropped
         %%> Returns:
         %%> - confirms the database (if present) and all listed logins are removed
-        A-->>G: ActionResult reply<br/>dropped · users
+        A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · dropped · users
         %%> Returns:
         %%> - `database`, `dropped` boolean, and `users` list
         Note over G: Delete database record and finish<br/>users cascaded · succeeded
         %%> Result:
         %%> - deletes the `database_connections` row (cascading `database_users`) and marks `database.destroy` as `succeeded`
       else drop fails or times out
-        A--xG: ActionResult error or timeout
+        A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
         %%> When:
-        %%> - SQL fails on the server or the 30 s NATS action times out
+        %%> - SQL fails on the server or the 30 s order times out
         Note over G: Restore previous status and fail<br/>record kept
         %%> Result:
         %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`

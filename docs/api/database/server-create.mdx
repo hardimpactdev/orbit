@@ -9,7 +9,7 @@ description: "Register and verify the PostgreSQL database server on a database n
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**:
-  - `slug`: required unique server slug (1 to 63 lowercase letters or digits joined by single hyphens).
+  - `slug`: required unique server slug (`1` to `63` lowercase letters or digits joined by single hyphens).
   - `node`: required name of an online node with an active `database` role. One database server per node is allowed.
   - `driver`: optional engine driver. Must be `pgsql` (default `pgsql`).
   - `tag`: optional container image tag. Must be `18` (default `18`).
@@ -19,9 +19,13 @@ description: "Register and verify the PostgreSQL database server on a database n
   1. Validates the request and checks that `node` exists, has an active `database` role, and sent a heartbeat within 15 seconds.
   2. Inserts a `pending` row in `database_servers`, or resets a `failed` row with the same `slug` and `node` to `pending` for retry.
   3. Starts a `database_server.create` Operation and returns HTTP `202 Accepted`.
-  4. Sends `database_server.create` over NATS (`orbit.agent.<node>.action`, 30-second timeout) to `orbit-agent`, which checks the database role's PostgreSQL container image, running state, port, and `SHOW server_version;` over the container's Unix socket.
+  4. Publishes a `database_server.create` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` checks the database role's PostgreSQL container image, running state, port, and `SHOW server_version;` over the container's Unix socket.
   5. On success, marks the server `active` with the reported `port` and marks the Operation `succeeded`. On failure, marks the server `failed` so the same `slug` and `node` can be retried.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+<Note>
+  NATS authentication and sealed credentials for agent orders are being built.
+</Note>
 
 ## Flow
 
@@ -29,7 +33,7 @@ description: "Register and verify the PostgreSQL database server on a database n
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, added bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and an admission refusal branch (`401`, `404`, `409`, `422`).
-- Replaced multi-step image pull, Valkey ACL, and sealed-env MySQL/PostgreSQL container launch steps with the built `database_server.create` NATS action (`orbit.agent.{node}.action`), which verifies the database role's running `postgres:18` container, port, and `SHOW server_version;`.
+- Replaced multi-step image pull, Valkey ACL, and sealed-env MySQL/PostgreSQL container launch steps with a `database_server.create` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), which verifies the database role's running `postgres:18` container, port, and `SHOW server_version;`.
 - Kept the `failed` server retry path and added `operation:show` polling.
 </Accordion>
 

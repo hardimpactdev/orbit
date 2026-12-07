@@ -37,28 +37,28 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: database_server.create<br/>orbit.agent.{node}.action
+    G->>A: Order database_server.create<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends `driver`, `tag`, and `port` over NATS to `orbit-agent` on the database node with a 30 s timeout
+    %%> - publishes a JetStream order with `driver`, `tag`, and `port` on `orbit.agent.{node}.orders` (30 s timeout)
     A->>PG: Inspect container and check version<br/>SHOW server_version
     %%> What it does:
-    %%> - confirms any requested `port` matches the database role's PostgreSQL port
+    %%> - pulls the order from the node consumer and confirms any requested `port` matches the database role's PostgreSQL port
     %%> - inspects the database role's PostgreSQL container to confirm it is running `postgres:{tag}`
     %%> - runs `SHOW server_version;` as `postgres` over the container's Unix socket and verifies the major version matches `{tag}`
     alt server ready and version matches
       PG-->>A: Running · postgres:{tag}
       %%> Returns:
       %%> - confirmed running container and PostgreSQL server version
-      A-->>G: ActionResult reply<br/>container · port · version
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · container · port · version
       %%> Returns:
       %%> - container name, published `port`, and `version`
       Note over G: Mark server active and finish<br/>status: active · succeeded
       %%> Result:
       %%> - updates the server row to `active` with the reported `port` and marks `database_server.create` as `succeeded`
     else container missing, mismatch, or timeout
-      A--xG: ActionResult error or timeout
+      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
-      %%> - the container is absent or stopped, the image or port does not match, `psql` fails, or the 30 s action times out
+      %%> - the container is absent or stopped, the image or port does not match, `psql` fails, or the 30 s order times out
       Note over G: Mark server failed<br/>status: failed · retryable
       %%> Result:
       %%> - marks the server row `failed` and marks `database_server.create` as `failed`
