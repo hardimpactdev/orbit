@@ -1,32 +1,53 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/conn/pairing-revoke.mmd
   %% command: conn.pairing_revoke
   %% kind: conn.pairing_revoke
+  %% not built yet: conn.pairing_revoke Operation and POST /api/v1/conn/environments/{environment}/pairings/revoke endpoint
   autonumber
+  %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
   %% lane S icon=server pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
+  participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and Conn Server naming instead of Laravel API and T3 server — plain Orbit naming
   participant GW as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
+  %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp runs, vault copies, mktemp private directories, WebSocket RPC, and curl on serve — whole-action JetStream orders (ADR 0271)
+  participant B as NATS JetStream<br/>orders · receipts
   participant A as Node agent<br/>orbit-agent
-  participant S as Conn Server<br/>Instance container
-  Note over GW: Select held pairings to revoke<br/>conn.pairing_revoke · server lock
+  participant S as Conn Server<br/>host or Instance container
+  %% not built yet: explicit POST /api/v1/conn/environments/{environment}/pairings/revoke caller with optional node_id and pairing_id
+  C->>GW: Revoke pairings<br/>POST …/{environment}/pairings/revoke (or Gateway trigger)
   %%> Triggered by:
-  %%> - `node:access:remove` revoking the consumer's access to the serving node, or a withdrawn held pairing from an uncertain `conn.session_hold`
+  %%> - `POST /api/v1/conn/environments/{environment}/pairings/revoke` (MCP `conn-pairing-revoke`), `node:access:remove` revoking access to the serving node, or a withdrawn held pairing from an uncertain `conn.session_hold`
+  opt node_id (API)
+    Note over GW: Select another node (being built)<br/>node_id
+    %%> Status:
+    %%> - being built: selects another node instead of the caller while keeping the caller as the Operation owner
+  end
+  opt pairing_id (API / MCP)
+    Note over GW: Target one pairing (being built)<br/>includes revoked
+    %%> Status:
+    %%> - being built: targets one specific pairing belonging to the selected node and environment (also selects held pairings by ID)
+  end
+  %% deviation: bearer token auth replaces WireGuard peer identity — bearer auth only
+  Note over GW: Select pairings to revoke<br/>conn.pairing_revoke · server lock
   %%> Requirements:
-  %%> - the environment is recorded and the Gateway's admin session there has not expired (`conn.session_expired`)
+  %%> - the `conn` extension is enabled; the environment is recorded and the Gateway's admin session there has not expired (`conn.session_expired`)
   %%> - the serving node's `orbit-agent` is online and reports revoke support (`conn.executor_unavailable`)
   %%> - no other revocation runs for this environment; the Gateway holds one lock per server
   %%> What it does:
-  %%> - captures the held pairing's ID, exact client label, held subject (`orbit-held-session`), and any unused link ID
-  %%> - withdraws the held pairing immediately (`session` cleared, `withdrawn_at` set) so `conn:environment:session` stops serving it at once; if its hold still runs, records that
-  GW->>B: Request conn.pairing_revoke<br/>orbit.agent.{node}.action
+  %%> - captures each selected pairing's ID, exact client label, held subject (`orbit-held-session`), issue window when non-held, and any unused link ID
+  %%> - withdraws any open held pairing immediately (`session` cleared, `withdrawn_at` set) so `conn:environment:session` stops serving it at once; if its hold still runs, records that
+  GW->>B: Publish sealed order conn.pairing_revoke<br/>orbit.agent.{node}.orders
   %%> Inputs:
-  %%> - the Instance container target, captured client labels, expected subject `orbit-held-session`, and unused link IDs; never a bearer secret
-  B->>A: Deliver revoke action
+  %%> - the Conn Server target, captured client labels, expected subject `orbit-held-session`, and unused link IDs; never a bearer secret in plain text
+  B->>A: Pull order<br/>durable consumer node-{node}
+  GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
   A->>S: Read session inventory
   %%> How:
-  %%> - reads live client sessions on the Instance's Conn Server
+  %%> - reads live client sessions on the Conn Server
   %%> - an invalid or failed inventory lookup refuses before any revoke
   Note over A: Select matching sessions<br/>subject: orbit-held-session · exact label
   %%> What it does:
@@ -41,8 +62,8 @@ sequenceDiagram
     S-->>A: Sessions and links revoked
     %%> Returns:
     %%> - each session and link confirmed revoked or absent
-    A-->>B: ActionResult reply<br/>status: ok · revoked
-    B-->>GW: Deliver ActionResult
+    A-->>B: Publish journaled receipt<br/>orbit.agent.{node}.receipts · revoked
+    B-->>GW: Deliver receipt
     Note over GW: Mark pairings revoked<br/>revoked_at · status: succeeded
     %%> Result:
     %%> - sets `revoked_at` on the pairing row and clears stored links
@@ -53,11 +74,18 @@ sequenceDiagram
     S--xA: Error or no answer
     %%> When:
     %%> - the Conn Server refuses the request, cannot be reached, or answers with invalid data
-    A--xB: ActionResult error<br/>conn.* error_code
+    A--xB: Failure receipt<br/>orbit.agent.{node}.receipts · conn.* error_code
     B--xGW: Deliver failure
     Note over GW: Mark revoked ones only<br/>status: failed · rerun is safe
     %%> Result:
     %%> - an unmatched revoke of one held pairing by ID proves nothing of it is left, so it is settled unless its hold was still running at admission (then it stays withdrawn and the hold's end revokes it again)
     %%> - other failures (`conn.revocation_failed`) mark only pairings whose sessions and links completed and leave the rest withdrawn and owed for a later retry
     %%> - the next owed held revoke on this environment starts; one whose hold still runs waits for that hold's end
+  end
+  %% deviation: polls GET /api/v1/operations/{id} instead of GET /api/v1/conn/operations/{id} — single unified Operation endpoint
+  loop every 2 s until terminal
+    C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` until the Operation reaches `succeeded` or `failed`
+    GW-->>C: 200 Operation<br/>status + result
   end

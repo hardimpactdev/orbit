@@ -17,11 +17,11 @@ description: "Read the calling node's held bearer session for an Instance's Conn
   1. Checks that the environment belongs to a container Instance (`409 conn.environment_not_instance`), the Instance is not being removed (`409 instance.removal_conflict`), the container is running (`409 conn.environment_asleep`), the Gateway's admin session is valid (`409 conn.session_expired`), and the serving node's `orbit-agent` reports hold support (`409 conn.executor_unavailable`).
   2. Acquires the per-environment lock. If a `conn.session_hold` Operation is already open for this caller and environment, returns that same Operation with HTTP `202 Accepted` so concurrent first reads start only one Operation.
   3. Records a held pairing row with a unique client label, starts a `conn.session_hold` Operation, and returns HTTP `202 Accepted`.
-  4. Sends the hold action over NATS (`orbit.agent.<node>.action`) to `orbit-agent` on the serving node, which mints a pairing link with `until-revoked` TTL and Orbit-held provenance on the Instance's Conn Server, redeems it on loopback, and returns the bearer sealed to the Gateway key.
+  4. Publishes a sealed `conn.session_hold` order over NATS JetStream (`orbit.agent.<node>.orders`) to `orbit-agent` on the serving node, which mints a pairing link with `until-revoked` TTL and Orbit-held provenance on the Conn Server, redeems it, and returns the bearer sealed to the Gateway key in a journaled receipt (`orbit.agent.<node>.receipts`).
   5. Stores the bearer encrypted on the pairing row and marks `conn.session_hold` as `succeeded`. The bearer never appears in plain text in Operation inputs, results, logs, or Activity.
   6. If the outcome is uncertain (`conn.session_outcome_unknown`) or the pairing was withdrawn while the hold ran, the Gateway withdraws the pairing without serving it and starts `conn.pairing_revoke`.
 - **Tracking and retries**: Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`, then call `conn:environment:session` again to read the `200 OK` bearer. Repeated calls always reflect current state. On a `401` from the Conn Server, call this endpoint again.
-- **Revocation (`conn.pairing_revoke`)**: Removing the caller's access grant to the serving node via [`node:access:remove`](/api/node/access-remove), or withdrawing a held pairing after an uncertain hold, withdraws the held session immediately in SQLite and starts a `conn.pairing_revoke` Operation. `orbit-agent` lists live sessions and links on the Conn Server, revokes those matching the pairing's held subject and exact client label, and records `revoked_at` on success.
+- **Revocation (`conn.pairing_revoke`)**: Removing the caller's access grant to the serving node via [`node:access:remove`](/api/node/access-remove), withdrawing a held pairing after an uncertain hold, or calling `POST /api/v1/conn/environments/{environment}/pairings/revoke` withdraws the held session immediately in SQLite and starts a `conn.pairing_revoke` Operation. `orbit-agent` lists live sessions and links on the Conn Server, revokes those matching the pairing's held subject and exact client label, and records `revoked_at` on success.
 
 ## Flow
 
@@ -29,8 +29,9 @@ description: "Read the calling node's held bearer session for an Instance's Conn
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and replaced WireGuard identity with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp runs, vault copies, private temp files, and `curl` calls with a single `conn.session_hold` action over NATS executed by `orbit-agent` on the serving node.
-- Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, updated Operation polling to `GET /api/v1/operations/{id}`, and removed host-server unregister, hourly dated-session renewal, and pre-mint branches not used for container Instance Conn Servers.
+- Replaced Swamp runs, vault copies, private temp files, and `curl` calls with a sealed `conn.session_hold` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`) executed by `orbit-agent`.
+- Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, and updated Operation polling to `GET /api/v1/operations/{id}` instead of `/api/v1/conn/operations/{id}`.
+- Kept Orbit's hourly/at-wake renewal sweep, pre-mint, and host-server unregister drain in the chart as not built yet.
 </Accordion>
 
 ### conn.pairing_revoke
@@ -38,8 +39,10 @@ description: "Read the calling node's held bearer session for an Instance's Conn
 <div className="flow-at" data-chart="conn/pairing-revoke"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced Swamp runs, vault copies, WebSocket RPC, and `curl` calls with a `conn.pairing_revoke` action over NATS executed by `orbit-agent` on the serving node.
-- Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, and scoped the flow to held sessions triggered by `node:access:remove` or a withdrawn `conn.session_hold` (no separate `conn:pairing:revoke` endpoint or WireGuard IP/window selectors).
+- Replaced the CLI caller lane with `HTTP / MCP` and replaced WireGuard identity with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp runs, vault copies, WebSocket RPC, and `curl` calls with a sealed `conn.pairing_revoke` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`) executed by `orbit-agent`.
+- Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, and updated Operation polling to `GET /api/v1/operations/{id}`.
+- Kept the explicit revoke caller (`POST …/pairings/revoke` with optional `node_id` and `pairing_id`) in the chart as not built yet.
 </Accordion>
 
 ## Error codes
