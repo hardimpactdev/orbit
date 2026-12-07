@@ -20,12 +20,12 @@ sequenceDiagram
   Note over G: Authenticate and validate<br/>bearer token · fields
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - rejects unknown JSON fields, missing required fields, invalid `instructions`, or disallowed fields for the Project `type` (`422 validation_failed`)
+  %%> - rejects unknown JSON fields, missing required fields, invalid `instructions`, or disallowed fields for the Project `type` (`422 validation.failed`)
   alt allowed
     G->>D: Check slug, node, and conflicts<br/>projects · nodes
     %%> What it does:
     %%> - checks whether `slug` already exists (an exact match is an idempotent retry; omitted `code`, omitted `default_branch`, and omitted or `null` `instructions` match stored values)
-    %%> - for a new Project: checks that `node` exists (`422 validation_failed`) and enforces unique `node`, normalized `repository_identity`, and `code`
+    %%> - for a new Project: checks that `node` exists (`422 validation.failed`) and enforces unique `node`, normalized `repository_identity`, and `code`
     %%> - derives a unique three-letter `code` from `slug` (or the first free code from `AAA` to `ZZZ`) when omitted
     D-->>G: Lookup result
     alt new Project
@@ -51,10 +51,10 @@ sequenceDiagram
       G--xC: Error reply<br/>409 · 422 · 500
       %%> Errors:
       %%> - `409 project.identity_conflict`, `project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, or `project.codes_exhausted`
-      %%> - `422 validation_failed` when `node` does not exist
+      %%> - `422 validation.failed` when `node` does not exist
     end
   else refused
     G--xC: Error reply<br/>401 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `422 validation.failed`, or `500 internal`
   end

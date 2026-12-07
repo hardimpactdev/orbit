@@ -9,7 +9,7 @@ description: "Add a step that runs when a Project's development default deploys.
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Adds the step to the Project in the Gateway database and returns `201 Created` with the created step. Makes no node contact and starts no Operation. [`instance:deploy`](/api/instance/deploy) runs the dev deploy steps in order, as `agent` in the application folder, after the checkout and before Processes start and the seed is taken again.
-- **Validation** (unknown JSON fields are refused with `422 validation_failed`):
+- **Validation** (unknown JSON fields are refused with `422 validation.failed`):
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens (`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`), unique in the list.
   - `command`: required, 1 to 16 KiB (16,384 bytes), no NUL bytes. Stored encrypted with `APP_KEY` and shown in full only to authenticated callers.
   - `timeout_seconds`: optional integer from `1` to `900` (default `300`). A list holds at most 32 steps whose timeouts total at most 3,600 seconds.
@@ -32,5 +32,5 @@ description: "Add a step that runs when a Project's development default deploys.
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
-| `422` | `validation_failed` | A field is invalid or unknown, the name is taken, `before` and `after` are both set, a referenced step is unknown, or the 32-step or 3,600-second limit is exceeded. |
+| `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid or unknown, the name is taken, `before` and `after` are both set, a referenced step is unknown, or the 32-step or 3,600-second limit is exceeded (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

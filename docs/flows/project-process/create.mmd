@@ -18,7 +18,7 @@ sequenceDiagram
   Note over G: Authenticate and validate<br/>bearer · strict JSON · spec
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - rejects duplicate JSON object keys and unsupported keys in the body, `spec`, or `spec.volumes` (`422 validation_failed`)
+  %%> - rejects duplicate JSON object keys and unsupported keys in the body, `spec`, or `spec.volumes` (`422 validation.failed`)
   %%> - validates `name`, `environments`, `spec.runtime` (`systemd` or `docker`), `spec.command`, `restart_policy`, `keep_alive`, and runtime- or development-only fields; normalizes omitted volume `read_only` to `false`
   alt allowed
     G->>D: Write the record<br/>project_processes
@@ -32,5 +32,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 project_process.name_taken`, `422 validation_failed`, `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409 project_process.name_taken`, `422 validation.failed`, `500 internal`
   end

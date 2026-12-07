@@ -36,5 +36,5 @@ description: "Create a Project process template."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
 | `409` | `project_process.name_taken` | Another Project process on this Project already uses this name. |
-| `422` | `validation_failed` | Body is not a JSON object, has duplicate or unsupported keys, or fails validation. |
+| `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object, has duplicate or unsupported keys, or fails validation (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

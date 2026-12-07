@@ -28,5 +28,5 @@ description: "List Projects ordered by name with optional node filter and cursor
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | `limit` is outside `1` to `200` or `cursor` is invalid. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside `1` to `200` or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

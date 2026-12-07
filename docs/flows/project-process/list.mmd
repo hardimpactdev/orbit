@@ -18,7 +18,7 @@ sequenceDiagram
   Note over G: Authenticate and check paging<br/>bearer · limit · cursor
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - validates `limit` (1 to 200) and opaque `cursor` (`422 validation_failed`)
+  %%> - validates `limit` (1 to 200) and opaque `cursor` (`422 validation.failed`)
   alt allowed
     G->>D: Read the records<br/>project_processes
     %%> What it does:
@@ -30,5 +30,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `422 validation_failed`, `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `422 validation.failed`, `500 internal`
   end

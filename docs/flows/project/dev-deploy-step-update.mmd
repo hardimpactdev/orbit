@@ -19,7 +19,7 @@ sequenceDiagram
   Note over G: Authenticate and validate fields<br/>token · at least one field · rules
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - rejects empty updates, unknown JSON fields, or invalid `command`, `timeout_seconds`, or `inputs` (`422 validation_failed`)
+  %%> - rejects empty updates, unknown JSON fields, or invalid `command`, `timeout_seconds`, or `inputs` (`422 validation.failed`)
   %% deviation: reads and writes project_dev_deploy_steps with APP_KEY-encrypted commands and returns 404 development_deploy_step.not_found when step is absent — matches built handler
   G->>D: Load Project and current steps<br/>projects · project_dev_deploy_steps
   %%> What it does:
@@ -28,7 +28,7 @@ sequenceDiagram
   Note over G: Apply changes, move if requested, check budget<br/>max 32 steps · max 3,600 s total
   %%> Checks:
   %%> - keeps the step's current position when both `before` and `after` are omitted; otherwise enforces mutually exclusive `before`/`after` naming another existing step
-  %%> - enforces total timeout within 3,600 s (`422 validation_failed`)
+  %%> - enforces total timeout within 3,600 s (`422 validation.failed`)
   alt valid
     G->>D: Save ordered dev deploy steps<br/>project_dev_deploy_steps (command encrypted)
     %%> What it does:
@@ -41,5 +41,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `404 development_deploy_step.not_found`, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `404 development_deploy_step.not_found`, `422 validation.failed`, or `500 internal`
   end

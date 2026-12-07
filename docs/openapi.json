@@ -11743,7 +11743,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "A generic Project holds no repository (`project.repository_required`), or the node has no active app-dev role (`instance.host_unavailable`).",
+            "description": "A generic Project holds no repository (`project.repository_required`), the node has no active app-dev role (`instance.host_unavailable`), or `Idempotency-Key` belongs to another `project.detect` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -11753,14 +11753,7 @@
             }
           },
           "422": {
-            "description": "Invalid body.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }

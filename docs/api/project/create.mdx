@@ -47,5 +47,5 @@ description: "Create a Project record in the Gateway."
 | `409` | `project.repository_identity_conflict` | Another Project already owns this repository (matched regardless of HTTPS/SSH or `.git` spelling). |
 | `409` | `project.code_conflict` | Another Project already uses this three-letter code. |
 | `409` | `project.codes_exhausted` | All three-letter Project codes are in use. |
-| `422` | `validation_failed` | A field is missing, invalid, unknown, or `node` does not exist. |
+| `422` | `validation.failed` | `"The request data is invalid."` — a field is missing, invalid, unknown, or `node` does not exist (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

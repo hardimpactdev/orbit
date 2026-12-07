@@ -19,14 +19,14 @@ sequenceDiagram
   Note over G: Authenticate and validate fields<br/>token · name · command · timeout · inputs
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - rejects unknown JSON fields and validates `name`, `command` (1 to 16 KiB, no NUL), `timeout_seconds` (`1` to `900`), and `inputs` (`422 validation_failed`)
+  %%> - rejects unknown JSON fields and validates `name`, `command` (1 to 16 KiB, no NUL), `timeout_seconds` (`1` to `900`), and `inputs` (`422 validation.failed`)
   G->>D: Load Project and current steps<br/>projects · project_dev_deploy_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and reads the ordered step list in one transaction
   D-->>G: Project and step list
   Note over G: Place step and check limits<br/>max 32 steps · max 3,600 s total
   %%> Checks:
-  %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step (otherwise appended last), at most 32 steps, and total timeout within 3,600 s (`422 validation_failed`)
+  %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step (otherwise appended last), at most 32 steps, and total timeout within 3,600 s (`422 validation.failed`)
   alt valid
     %% deviation: stores steps in project_dev_deploy_steps with APP_KEY-encrypted commands instead of JSON column projects.dev_deploy_steps — encrypted SQLite table
     G->>D: Save ordered dev deploy steps<br/>project_dev_deploy_steps (command encrypted)
@@ -40,5 +40,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `422 validation.failed`, or `500 internal`
   end

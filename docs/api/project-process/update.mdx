@@ -37,5 +37,5 @@ description: "Update a Project process template."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug, or no Project process has this `id`. |
 | `409` | `project_process.name_taken` | Another Project process on this Project already uses the new name. |
-| `422` | `validation_failed` | Body has duplicate or unsupported keys, invalid fields, or an invalid `[REDACTED]` value. |
+| `422` | `validation.failed` | `"The request data is invalid."` — body has duplicate or unsupported keys, invalid fields, or an invalid `[REDACTED]` value (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

@@ -58,5 +58,5 @@ description: "Update one or more fields on a Project."
 | `409` | `project.root_in_use` | An Instance inherits the Project's root. |
 | `422` | `project.update_required` | Request body contained no updatable fields. |
 | `422` | `project.code_update_separate` | `code` was combined with source fields in one request. |
-| `422` | `validation_failed` | A field is invalid, `null` (other than `instructions`), unknown, or disallowed for the Project type. |
+| `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid, `null` (other than `instructions`), unknown, or disallowed for the Project type (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

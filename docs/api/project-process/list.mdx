@@ -18,7 +18,7 @@ description: "List Project processes ordered by name with cursor pagination."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `project:process-definition:list` (`/projects/{project}/process-definitions`, `process_definitions`) to `project:process:list` (`/projects/{project}/processes`, `project_processes`).
-- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`) and cursor pagination (`limit` and `cursor`, `422 validation_failed`).
+- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`) and cursor pagination (`limit` and `cursor`, `422 validation.failed`).
 - Omits `spec.command` on list responses and replaces `spec.environment` values with `[REDACTED]`.
 </Accordion>
 
@@ -28,5 +28,5 @@ description: "List Project processes ordered by name with cursor pagination."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
-| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside 1 to 200 or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

@@ -18,7 +18,7 @@ sequenceDiagram
   Note over G: Authenticate, merge and validate<br/>bearer · strict JSON · spec
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - rejects duplicate JSON object keys, unsupported keys, and invalid `[REDACTED]` values (`422 validation_failed`)
+  %%> - rejects duplicate JSON object keys, unsupported keys, and invalid `[REDACTED]` values (`422 validation.failed`)
   %%> - merges sent `spec` fields onto the stored `spec` (scalar `null` clears; runtime change starts empty; `[REDACTED]` keeps existing environment keys)
   alt allowed
     G->>D: Write the record<br/>project_processes
@@ -32,5 +32,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 project_process.name_taken`, `422 validation_failed`, `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409 project_process.name_taken`, `422 validation.failed`, `500 internal`
   end

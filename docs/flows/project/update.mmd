@@ -18,7 +18,7 @@ sequenceDiagram
   C->>G: Update a Project<br/>PATCH /api/v1/projects/{project}
   %%> Request:
   %%> - `PATCH /api/v1/projects/{project}` with a bearer token and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`)
-  %%> - omitted fields stay unchanged; unknown fields and `null` values (other than `instructions: null`, which clears instructions) are refused (`422 validation_failed`)
+  %%> - omitted fields stay unchanged; unknown fields and `null` values (other than `instructions: null`, which clears instructions) are refused (`422 validation.failed`)
   %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check — bearer auth only
   Note over G: Authenticate and load Project<br/>bearer token · lookup by slug
   %%> Requirements:
@@ -29,7 +29,7 @@ sequenceDiagram
   Note over G: Validate update rules<br/>fields · type · code separation
   %%> Requirements:
   %%> - at least one updatable field (`422 project.update_required`)
-  %%> - cannot switch between `generic` and a repository type, and `generic` accepts only `name`, `code`, `instructions`, and `type: "generic"` (`422 validation_failed`)
+  %%> - cannot switch between `generic` and a repository type, and `generic` accepts only `name`, `code`, `instructions`, and `type: "generic"` (`422 validation.failed`)
   %%> - on repository Projects, `code` cannot be combined with source fields (`422 project.code_update_separate`); combining `code` with `name` or `instructions` is allowed
   %%> - changing away from a package type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
   alt valid and unique
@@ -56,5 +56,5 @@ sequenceDiagram
     %%> Errors:
     %%> - `401 unauthorized`, `404 not_found`
     %%> - `409 project.slug_conflict`, `project.code_conflict`, or `project.repository_identity_conflict`
-    %%> - `422 project.update_required`, `project.code_update_separate`, or `validation_failed`
+    %%> - `422 project.update_required`, `project.code_update_separate`, or `validation.failed`
   end

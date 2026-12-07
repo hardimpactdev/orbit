@@ -8,8 +8,8 @@ description: "Change a dev deploy step."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Updates only the fields sent in the Gateway database and returns `200 OK` with the updated step. At least one field is required (`422 validation_failed` on an empty body). Makes no node contact and starts no Operation. Omitting `inputs` keeps the stored inputs; sending `inputs: null` or `[]` clears them.
-- **Validation** (unknown JSON fields are refused with `422 validation_failed`):
+- **Execution**: Updates only the fields sent in the Gateway database and returns `200 OK` with the updated step. At least one field is required (`422 validation.failed` on an empty body). Makes no node contact and starts no Operation. Omitting `inputs` keeps the stored inputs; sending `inputs: null` or `[]` clears them.
+- **Validation** (unknown JSON fields are refused with `422 validation.failed`):
   - `command`: optional, 1 to 16 KiB (16,384 bytes), no NUL bytes. Stored encrypted with `APP_KEY` and shown in full only to authenticated callers.
   - `timeout_seconds`: optional integer from `1` to `900`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds.
   - `required`: optional boolean. A step with `required: false` may fail without failing the deploy; its exit code is recorded in `best_effort_steps`.
@@ -32,5 +32,5 @@ description: "Change a dev deploy step."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
 | `404` | `development_deploy_step.not_found` | The Project has no dev deploy step of this name. |
-| `422` | `validation_failed` | No field was sent, a field is invalid or unknown, `before` and `after` are both set, a referenced step is unknown, or the 3,600-second budget is exceeded. |
+| `422` | `validation.failed` | `"The request data is invalid."` — no field was sent, a field is invalid or unknown, `before` and `after` are both set, a referenced step is unknown, or the 3,600-second budget is exceeded (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
