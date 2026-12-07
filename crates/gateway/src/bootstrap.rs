@@ -620,7 +620,8 @@ mod tests {
         assert!(s.contains("opt_real_dir /etc/sudoers.d"));
         assert!(s.contains(r#"opt_real_file "$rule""#));
         assert!(s.contains("conv=excl oflag=nofollow"));
-        assert!(s.contains("oflag=append,nofollow"));
+        assert!(s.contains("iflag=nofollow"));
+        assert!(s.contains("oflag=append,nofollow conv=notrunc"));
         // Root login stays: closing it is the agent's node.setup.
         assert!(!s.contains("PermitRootLogin"));
     }
@@ -773,11 +774,58 @@ mod tests {
         }
     }
 
+    /// Returns whether the host `dd` supports the GNU/uutils flags used by the Ubuntu bootstrap
+    /// guards (`conv=excl`, `iflag=nofollow`, `oflag=append,nofollow`, `conv=notrunc`, `status=none`).
+    /// macOS ships BSD `dd`, which rejects `conv=excl` and `iflag`/`oflag`.
+    fn host_dd_supports_excl_and_nofollow(dir: &Path) -> bool {
+        let probe = dir.join("dd-probe");
+        let mut of_probe = std::ffi::OsString::from("of=");
+        of_probe.push(&probe);
+        let mut if_probe = std::ffi::OsString::from("if=");
+        if_probe.push(&probe);
+
+        let create = std::process::Command::new("dd")
+            .arg("if=/dev/null")
+            .arg(&of_probe)
+            .args(["conv=excl", "oflag=nofollow", "status=none"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let read = create
+            && std::process::Command::new("dd")
+                .arg(&if_probe)
+                .args(["of=/dev/null", "iflag=nofollow", "status=none"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+        let append = read
+            && std::process::Command::new("dd")
+                .arg("if=/dev/null")
+                .arg(&of_probe)
+                .args(["oflag=append,nofollow", "conv=notrunc", "status=none"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+        let _ = std::fs::remove_file(&probe);
+        append
+    }
+
     #[test]
     fn append_key_uses_o_nofollow_and_handles_missing_newline() {
         use std::os::unix::fs::MetadataExt as _;
 
         let dir = tempfile::tempdir().unwrap();
+        if !host_dd_supports_excl_and_nofollow(dir.path()) {
+            #[cfg(target_os = "linux")]
+            panic!(
+                "Linux host dd must support conv=excl, iflag=nofollow, and oflag=append,nofollow"
+            );
+            #[cfg(not(target_os = "linux"))]
+            {
+                eprintln!(
+                    "skipping append_key_uses_o_nofollow_and_handles_missing_newline: \
+                     host dd does not support conv=excl and iflag/oflag=nofollow"
+                );
+                return;
+            }
+        }
         let created = dir.path().join("fresh_authorized_keys");
         let dangling_target = dir.path().join("dangling_target");
         let dangling_link = dir.path().join("dangling_link");
