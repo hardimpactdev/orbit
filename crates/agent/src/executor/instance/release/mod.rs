@@ -148,8 +148,14 @@ fn check(p: &ReleaseParams) -> Result<(), String> {
 }
 
 /// The plan's digest: every admitted value, so a retry with other input is refused. Only its hash is kept.
+///
+/// The source token is left out: a resumed Operation mints a fresh one for the same plan, which must not be refused.
 fn digest(params: &Value) -> String {
-    format!("{:x}", Sha256::digest(params.to_string().as_bytes()))
+    let mut plan = params.clone();
+    if let Some(p) = plan.as_object_mut() {
+        p.remove("source_token");
+    }
+    format!("{:x}", Sha256::digest(plan.to_string().as_bytes()))
 }
 
 fn release(ctx: &Context, params: &Value, action: flow::Action) -> Result<Value, String> {
@@ -300,6 +306,20 @@ mod tests {
             "shared_paths": ["storage"], "environment": "APP_KEY=x\n", "steps": [], "processes": [],
             "access": {},
         })
+    }
+
+    #[test]
+    fn a_fresh_source_token_keeps_the_plan_digest() {
+        let plain = digest(&params());
+        let mut first = params();
+        first["source_token"] = json!("ghs_first");
+        let mut resumed = params();
+        resumed["source_token"] = json!("ghs_resumed");
+        assert_eq!(digest(&first), plain);
+        assert_eq!(digest(&resumed), plain);
+        let mut other = params();
+        other["branch"] = json!("next");
+        assert_ne!(digest(&other), plain);
     }
 
     #[test]
