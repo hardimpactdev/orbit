@@ -7,7 +7,7 @@
 //! (its observer's supervisor restarted it); here a reader that panics only ends its stream with
 //! `source_unavailable`.
 use super::{
-    Source, StreamSpec, journal, laravel,
+    Source, StreamSpec, docker, journal, laravel,
     laravel::{LaravelTail, Unavailable},
     limits::{
         AgentBucket, LIST_UNAVAILABLE, LineSink, SOURCE_UNAVAILABLE, StreamQueue, agent_bucket,
@@ -188,6 +188,10 @@ pub fn spawn_stream(spec: StreamSpec, queue: Arc<StreamQueue>) -> JoinHandle<()>
                     laravel::run(LaravelTail::new(&root, &application, forbidden), &mut sink).await
                 }
                 Source::Journal { unit } => journal::run(unit, &mut sink).await,
+                Source::Docker {
+                    container,
+                    process_id,
+                } => docker::run(container, process_id, &mut sink).await,
             };
             if let Err(Unavailable(what)) = result {
                 tracing::info!(stream = %spec.id, "log stream ended: {what} unavailable");

@@ -5,7 +5,8 @@
 //!
 //! - an Instance's application log is read by [`laravel::LaravelTail`] (the one-shot read is the first lines of a
 //!   stream);
-//! - a Process's journal is followed by [`journal`], which cuts entries as `process.logs` does.
+//! - a Process's journal is followed by [`journal`], which cuts entries as `process.logs` does;
+//! - a docker Process's container is followed by [`docker`] through the Docker Engine API.
 //!
 //! Orbit's agent fetched the Gateway's stream list over HTTPS after a prompt on its Reverb channel. Here the Gateway
 //! sends the whole list as one `log.streams_apply` action over NATS (at least every 15 seconds while a viewer
@@ -13,6 +14,7 @@
 //! seconds, every stream ends (`list_unavailable`).
 
 pub mod controller;
+pub mod docker;
 pub mod events;
 pub mod journal;
 pub mod laravel;
@@ -45,6 +47,8 @@ pub enum Source {
     },
     /// A Process's journal unit on this node.
     Journal { unit: String },
+    /// A docker Process's container on this node.
+    Docker { container: String, process_id: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +78,8 @@ enum Named {
     },
     /// A Process's journal.
     Process { process_id: u64, name: String },
+    /// A docker Process's container output.
+    Docker { process_id: u64, name: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +106,16 @@ fn resolve(ctx: &Context, named: Named) -> Result<Source, String> {
         }
         Named::Process { process_id, name } => Ok(Source::Journal {
             unit: super::processes::owned_unit(ctx, process_id, &name)?,
+        }),
+        Named::Docker { process_id, name } => Ok(Source::Docker {
+            container: super::processes::docker::owned_container(
+                &super::processes::docker::Docker,
+                &ctx.roles.prefix,
+                process_id,
+                &name,
+            )
+            .map_err(|e| e.to_string())?,
+            process_id,
         }),
     }
 }

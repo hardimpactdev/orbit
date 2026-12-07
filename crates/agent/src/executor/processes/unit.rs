@@ -222,24 +222,24 @@ pub fn invalid(check: &str) -> ProcessError {
 /// The error of a failed step, by the call it fails.
 pub type Fail = fn(String, Output) -> ProcessError;
 
-fn start_failed(step: String, output: Output) -> ProcessError {
+pub fn start_failed(step: String, output: Output) -> ProcessError {
     ProcessError::StartFailed {
         step,
         restored: false,
         output,
     }
 }
-fn stop_failed(step: String, output: Output) -> ProcessError {
+pub fn stop_failed(step: String, output: Output) -> ProcessError {
     ProcessError::StopFailed {
         step,
         restored: false,
         output,
     }
 }
-fn restart_failed(step: String, output: Output) -> ProcessError {
+pub fn restart_failed(step: String, output: Output) -> ProcessError {
     ProcessError::RestartFailed { step, output }
 }
-fn remove_failed(step: String, output: Output) -> ProcessError {
+pub fn remove_failed(step: String, output: Output) -> ProcessError {
     ProcessError::RemoveFailed { step, output }
 }
 fn status_failed(step: String, output: Output) -> ProcessError {

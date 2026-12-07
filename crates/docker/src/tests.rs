@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::{container_ensure, container_read, container_update, image_ensure, volume_ensure};
+use super::{
+    container_ensure, container_names, container_read, container_restart, container_update,
+    image_ensure, volume_ensure,
+};
 
 #[derive(Clone)]
 struct Container {
@@ -33,6 +36,8 @@ struct Container {
     host_config: serde_json::Map<String, Value>,
     /// Bytes of the writable layer. A stop, a start or a rename keeps them; a delete drops them.
     layer: String,
+    /// `State.Health.Status`, for a container with a `HEALTHCHECK`.
+    health: Option<String>,
 }
 
 #[derive(Clone)]
@@ -148,6 +153,7 @@ impl Fake {
                 env: Vec::new(),
                 host_config: serde_json::Map::new(),
                 layer: String::new(),
+                health: None,
             },
         );
     }
@@ -478,6 +484,9 @@ fn container_body(state: &State, name: &str) -> Value {
     if let Some(secret) = &found.secret {
         body["LogPath"] = json!(format!("/tmp/{secret}"));
     }
+    if let Some(health) = &found.health {
+        body["State"]["Health"] = json!({"Status": health, "FailingStreak": 0, "Log": []});
+    }
     body
 }
 
@@ -494,10 +503,18 @@ fn list_containers(state: &State, query: &str) -> (u16, Option<Value>) {
         return (200, Some(json!(found)));
     }
     let all = query.split('&').any(|part| part == "all=1");
+    let labels = label_filter(query);
     let found: Vec<Value> = state
         .containers
         .iter()
         .filter(|(_, container)| all || container.status == "running")
+        .filter(|(_, container)| {
+            labels.iter().all(|wanted| {
+                wanted.split_once('=').is_some_and(|(name, value)| {
+                    container.labels.get(name).map(String::as_str) == Some(value)
+                })
+            })
+        })
         .map(|(name, container)| json!({"Id": container.id, "Names": [format!("/{name}")], "ImageID": container.image, "State": container.status}))
         .collect();
     (200, Some(json!(found)))
@@ -607,6 +624,27 @@ fn answer(
         }
         _ => (400, None),
     }
+}
+
+/// The `label` entries of a container-list `filters` query.
+fn label_filter(query: &str) -> Vec<String> {
+    let Some(encoded) = query
+        .split('&')
+        .find_map(|part| part.strip_prefix("filters="))
+    else {
+        return Vec::new();
+    };
+    let value: Value = serde_json::from_str(&percent_decode(encoded)).unwrap_or_default();
+    value
+        .get("label")
+        .and_then(Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|label| label.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The volume name in a container-list `filters` query, when it names one.
@@ -772,6 +810,7 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
             env,
             host_config,
             layer: String::new(),
+            health: None,
         },
     );
     (201, Some(json!({"Id": id})))
@@ -2632,4 +2671,93 @@ fn an_update_parks_the_previous_container_until_it_is_committed_or_restored() {
     let update = container_update(&new).expect("update");
     assert_eq!(update.changes, 0);
     assert!(update.held.is_none());
+}
+
+#[test]
+fn read_answers_a_docker_health_status_only_when_the_container_has_one() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    let order = json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20});
+    assert_eq!(container_read(&order).map(|found| found.health), Ok(None));
+    fake.change("web-1", |container| {
+        container.health = Some("unhealthy".into());
+    });
+    assert_eq!(
+        container_read(&order).map(|found| found.health),
+        Ok(Some("unhealthy".to_owned()))
+    );
+    // A container without a check of its own reports `none`, which is no check.
+    fake.change("web-1", |container| container.health = Some("none".into()));
+    assert_eq!(container_read(&order).map(|found| found.health), Ok(None));
+}
+
+#[test]
+fn restart_restarts_once_and_reads_back_a_newer_run() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    let started = container_restart(&fake.order(&json!({}))).expect("a restart");
+    assert_eq!(started, "2026-11-28T11:00:01Z");
+    assert_eq!(fake.status("web-1").as_deref(), Some("running"));
+    assert_eq!(fake.changing(), ["POST /containers/abc123/restart?t=1"]);
+
+    // Docker accepts the restart but no new run shows.
+    fake.state.lock().expect("state").stuck = true;
+    assert_eq!(
+        container_restart(&fake.order(&json!({"timeout_seconds": 2}))).map_err(|f| f.code),
+        Err("docker.restart_unverified")
+    );
+    assert_eq!(
+        container_restart(&fake.order(&json!({"name": "web-2"}))).map_err(|f| f.code),
+        Err("docker.container_missing")
+    );
+    fake.change("web-1", |container| container.auto_remove = true);
+    assert_eq!(
+        container_restart(&fake.order(&json!({}))).map_err(|f| f.code),
+        Err("docker.container_auto_remove")
+    );
+    assert_eq!(
+        container_restart(&fake.order(&json!({"force": true}))).map_err(|f| f.code),
+        Err("docker.input_invalid")
+    );
+}
+
+#[test]
+fn names_lists_every_container_with_all_the_labels_stopped_ones_included() {
+    let fake = Fake::new();
+    let owned = [("orbit.managed", "true"), ("orbit.process.id", "7")];
+    for (name, id, status, labels) in [
+        ("orbit-process-7-redis", "a1", "running", &owned[..]),
+        ("b9f00", "b2", "exited", &owned[..]),
+        (
+            "orbit-process-8-redis",
+            "c3",
+            "running",
+            &[("orbit.managed", "true"), ("orbit.process.id", "8")][..],
+        ),
+        ("other", "d4", "running", &[("orbit.process.id", "7")][..]),
+    ] {
+        fake.with(name, id, status);
+        fake.change(name, |container| {
+            container.labels = labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+        });
+    }
+    let order = json!({"socket": fake.socket, "timeout_seconds": 5,
+        "labels": {"orbit.managed": "true", "orbit.process.id": "7"}});
+    assert_eq!(
+        container_names(&order).map_err(|f| f.code),
+        Ok(vec!["b9f00".to_owned(), "orbit-process-7-redis".to_owned()])
+    );
+    assert_eq!(fake.changing(), Vec::<String>::new());
+    for labels in [json!({}), json!({"a=b": "c"}), json!({"a": "\"x"})] {
+        assert_eq!(
+            container_names(
+                &json!({"socket": fake.socket, "timeout_seconds": 5, "labels": labels})
+            )
+            .map_err(|f| f.code),
+            Err("docker.input_invalid")
+        );
+    }
 }

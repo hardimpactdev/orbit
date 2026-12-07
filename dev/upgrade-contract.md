@@ -97,7 +97,10 @@ node only (no `instance_id`).
   request's `Env`. Never in an argument or a log.
 - `mounts` and `ports` take `orbit-docker`'s create shape. `restart_policy` is `no`, `always` or `unless-stopped`
   (default).
-- `health_check` runs in the container (`docker exec`).
+- `health_check` runs in the container (`docker exec`). When the image (or container) defines a Docker `HEALTHCHECK`,
+  the shared check also waits for its status to read `healthy`, within the `health_check`'s timeout or 30 s.
+- On an app-dev node (the agent holds the `app-dev` role mark) `always` becomes `unless-stopped`, as Orbit maps it for
+  on-demand Processes.
 
 `process.create` pulls the image and creates the container (or converges it). `process.update` needs the container
 (`process.not_found`) and:
@@ -122,6 +125,38 @@ Result: `{container, image, previous_image, outcome: "applied" | "unchanged", st
 
 A systemd Process changes its unit with `process.create`; `process.update` refuses it.
 
+## The other process actions (docker)
+
+`process.start`, `process.stop`, `process.restart`, `process.destroy` and `process.logs` take a docker Process with
+`runtime: "docker"`. Each acts only on a container that carries the Process's labels (`process.name_collision`
+otherwise, `process.not_found` when there is none).
+
+```json
+{"process_id": 7, "name": "redis", "runtime": "docker"}
+{"process_id": 7, "name": "redis", "runtime": "docker", "lines": 200}
+```
+
+| Action | What it does | Result |
+| --- | --- | --- |
+| `process.start` | Starts the container. | `{container, state}` |
+| `process.stop` | Stops the container, which stays (its stop timeout is the container's own). | `{container, state}` |
+| `process.restart` | Restarts the container and reads back a newer run. | `{container, state}` |
+| `process.destroy` | Removes the container and every container with the Process's labels (a previous container an interrupted update parked), running or not, and the env file. Volumes stay, named and anonymous, as Orbit's `docker container rm --force` kept them. A repeat answers `removed: false`. | `{container, removed, parked_removed}` |
+| `process.logs` | The newest `lines` (1 to 1,000) lines, newest first, each with Docker's timestamp. A line over 256 KiB is cut there and followed by `[orbit] message cut at 256 KiB` under its message; the read stops at 1 MiB. Not redacted, as a unit's read is not. | `{container, output}` |
+
+Failures keep the systemd codes: `process.start_failed`, `process.stop_failed`, `process.restart_failed`,
+`process.remove_failed`, `process.logs_failed`; the detail is the `docker.*` code only.
+
+A live stream of a docker Process is one `log.streams_apply` entry with a `docker` source:
+
+```json
+{"id": "<32 hex>", "lines": 100, "source": {"type": "docker", "process_id": 7, "name": "redis"}}
+```
+
+The agent sends the newest `lines` lines, then follows. When the container stops or restarts it reads again every 2 s
+and resumes after the last line sent. Lines are cut and redacted by the stream rule, as for a unit. A container of that
+name that loses the Process's labels ends the stream (`source_unavailable`).
+
 ## What the Gateway does
 
 - Add an optional `tool` (Tool id) to a systemd Process record. Send the Processes that name a Tool in its
@@ -129,13 +164,15 @@ A systemd Process changes its unit with `process.create`; `process.update` refus
 - Store a docker Process's `image` (pinned), `mounts`, `ports`, `restart_policy`, `environment` (secret) and
   `health_check`. `process:update` with a new image starts a `process.update` Operation.
 - Drop ADR 0273's process artifacts, `process:upgrade` and the daily release check.
+- Send `runtime: "docker"` in the start, stop, restart, destroy and logs params of a docker Process, and a `docker`
+  source for its log stream.
 
 ## Not built here
 
-- Docker's own `HEALTHCHECK` status is not read; use `health_check`.
-- `process.start`, `stop`, `restart`, `destroy` and `logs` of a docker Process. They come with docker Processes in the
-  Gateway.
-- Old images are not removed after an update.
+- Old images are not removed after an update. Orbit has no rule that removes a Process's previous image, so it stays on
+  the node (it also lets a later update switch back without a pull).
+- A lost receipt of `process.restart` restarts the container again when the order is sent again, as `systemctl restart`
+  does. The old agent's journalled restart record is not ported.
 
 ## Proof (2026-12-07)
 
@@ -158,3 +195,27 @@ and sent each order over JetStream. Release tarballs came from a local HTTPS ser
 7. The env file is `600 root`; the agent's log, the agent's and the container's command lines hold no secret.
 
 The container was deleted afterwards. A container that starts and then keeps restarting is covered by unit tests only.
+
+## Proof of the docker actions (2026-12-07)
+
+A throwaway Ubuntu 26.04 Incus container on Beast (`mvrbr0`) ran `nats-server -js`, Docker 29.1.3 and the agent under
+`orbit-agent.service`; orders went through the orders stream and receipts came back on the receipts stream.
+
+1. `process.create` of docker Process 7, `redis:7.4-alpine` by digest, a volume at `/data`, a secret in `environment`:
+   running in 2 s; one key written.
+2. `process.stop`: `exited`, same container id. `process.start`: `running`, same id. `process.restart`: `running`, same
+   id, a later `StartedAt`. The key is still there.
+3. `process.logs` with `lines: 4`: four redis lines, newest first, each with Docker's timestamp. Process 9:
+   `process.not_found`.
+4. `log.streams_apply` with a `docker` source and `lines: 3`: the three newest lines, then a `DB saved on disk` line, the
+   shutdown lines of a `process.restart`, the new run's start lines (none twice), and another save.
+5. `process.update` to an image that runs 2 s and exits, `restart_policy: always`, so Docker keeps restarting it:
+   `process.upgrade_rolled_back: orbit-process-7-redis stopped or restarted within 5 s` after 14 s; the previous
+   container (same id) runs again with the key.
+6. `process.update` to the redis image with a Docker `HEALTHCHECK` that always fails:
+   `process.upgrade_rolled_back: … Docker's health check is unhealthy` after 45 s; the previous container runs again.
+7. `process.destroy`: `removed: true`; no Orbit container left, the volume `orbit-process-7-data` kept, the env file
+   gone. A repeat answers `removed: false`.
+8. The env file was `600 root`; the agent's log and every command line on the node held no secret.
+
+The container was deleted afterwards. The `always` to `unless-stopped` mapping on app-dev is covered by unit tests only.

@@ -5,6 +5,8 @@
 //!   a pinned image.
 //! - [`container_update`]: as `container_ensure` with `create`, but a replaced container stays parked until the caller
 //!   commits the replacement or restores the previous container.
+//! - [`container_restart`]: one restart of one container, read back as a newer run.
+//! - [`container_names`]: the containers that carry a set of labels.
 //! - [`container_read`]: one container's run, status and image. With `labels`, also the named labels and the networks it
 //!   is attached to, when that answer fits one reply. It changes nothing.
 //! - [`image_ensure`]: one image at a named digest, present or absent.
@@ -23,7 +25,9 @@ mod volume;
 mod tests;
 
 pub use api::NodeSystem;
-pub use container::{container_ensure, container_read, Container};
+pub use container::{
+    container_ensure, container_names, container_read, container_restart, Container,
+};
 pub use create::{update as container_update, Held, Update};
 pub use image::image_ensure;
 pub use volume::volume_ensure;

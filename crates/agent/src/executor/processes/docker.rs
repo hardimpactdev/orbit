@@ -3,10 +3,15 @@
 //! the shared step ([`super::check`]) and, when the check fails, switches back to the previous container with its own
 //! image, settings and writable layer.
 //!
-//! Ported from the old Orbit agent: the ownership labels and their check from `apps/agent/src/commands/processes.rs`
-//! (`owned_container`), and the pull and replace from `apps/agent/crates/docker` (`docker.image.ensure`,
-//! `docker.container.ensure` with `create`), now [`orbit_docker`]. The replace keeps the previous container parked
-//! until the check passes ([`orbit_docker::container_update`]).
+//! `process.start`, `stop` and `restart` start, stop (the container stays) and restart the container; `process.destroy`
+//! removes it and every parked container of the Process, and keeps their volumes; `process.logs` reads its newest
+//! lines through the Docker Engine API with the systemd path's cut rule.
+//!
+//! Ported from the old Orbit agent: the ownership labels and their check, the start, stop and restart, and the removal of
+//! every artifact of the Process from `apps/agent/src/commands/processes.rs` (`owned_container`, `control`, `remove`,
+//! `logs`), and the pull and replace from `apps/agent/crates/docker` (`docker.image.ensure`, `docker.container.ensure`
+//! with `create`), now [`orbit_docker`]. The replace keeps the previous container parked until the check passes
+//! ([`orbit_docker::container_update`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,7 +21,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::check::{self, Checked, Failure, HealthCheck, Revert, Run, Timing, Wait};
-use super::unit::{Output, ProcessError, System, converge_failed, invalid, unit_name};
+use super::journal::{MAX_ENTRY_TEXT_BYTES, MESSAGE_CUT};
+use super::unit::{
+    Control, Output, ProcessError, System, converge_failed, invalid, logs_failed, remove_failed,
+    restart_failed, start_failed, stop_failed, unit_name,
+};
+use crate::executor::logs::docker::{self as docker_logs, Piece};
 
 /// The labels that mark a container as a Process's own, as the old Orbit agent set them.
 pub const MANAGED: &str = "orbit.managed";
@@ -30,6 +40,10 @@ const READBACK_MISMATCH: &str = "docker.readback_mismatch";
 const PULL_SECONDS: u64 = 600;
 /// How long one container change may take.
 const CHANGE_SECONDS: u64 = 180;
+/// How long a start, stop or restart may take.
+const CONTROL_SECONDS: u64 = 60;
+/// How long a one-shot logs read may take.
+const LOGS_SECONDS: u64 = 30;
 
 /// A docker Process as `process.create` and `process.update` name it.
 #[derive(Debug, Clone, Deserialize)]
@@ -101,6 +115,8 @@ pub struct Found {
     pub started_at: String,
     /// The `orbit.process.id` label when the container carries Orbit's marks.
     pub owner: Option<String>,
+    /// Docker's own `HEALTHCHECK` status when the image or container defines one: `starting`, `healthy` or `unhealthy`.
+    pub health: Option<String>,
 }
 
 /// A previous container parked beside its replacement.
@@ -117,6 +133,14 @@ pub trait Engine {
     fn apply(&self, order: &Value) -> Result<(u32, Option<Box<dyn Parked>>), String>;
     /// Runs the health check in the container.
     fn health(&self, name: &str, command: &[String]) -> Result<(), String>;
+    /// Starts, stops (the container stays) or restarts the container.
+    fn control(&self, name: &str, control: Control) -> Result<(), String>;
+    /// Removes the container, running or not, and keeps its volumes.
+    fn remove(&self, name: &str) -> Result<(), String>;
+    /// Every container that carries Process `process_id`'s marks, parked ones included.
+    fn names(&self, process_id: u64) -> Result<Vec<String>, String>;
+    /// The container's newest `lines` lines, oldest first, each cut after 256 KiB, together at most `budget` bytes.
+    fn logs(&self, name: &str, lines: usize, budget: usize) -> Result<Vec<Piece>, String>;
 }
 
 /// The node's Docker Engine through [`orbit_docker`], and the `docker` command for `exec`.
@@ -151,6 +175,7 @@ impl Engine for Docker {
                     status: c.status,
                     started_at: c.started_at,
                     owner: marked.then(|| labels.get(PROCESS_ID).cloned()).flatten(),
+                    health: c.health,
                 }))
             }
             // The read gives one code for every failure; the change that follows reads again and fails on its own.
@@ -181,6 +206,55 @@ impl Engine for Docker {
         argv.extend(command.iter().cloned());
         check::run_health(&mut System, &argv)
     }
+
+    fn control(&self, name: &str, control: Control) -> Result<(), String> {
+        // As the old agent's `docker container start`, `stop` and `restart`: a start or stop of any status, and a stop
+        // that waits the container's own stop timeout.
+        let done = match control {
+            Control::Start | Control::Stop => orbit_docker::container_ensure(&json!({
+                "parity": true, "name": name,
+                "state": if control == Control::Start { "running" } else { "stopped" },
+                "timeout_seconds": CONTROL_SECONDS,
+            }))
+            .map(drop),
+            Control::Restart => orbit_docker::container_restart(
+                &json!({"name": name, "timeout_seconds": CONTROL_SECONDS}),
+            )
+            .map(drop),
+        };
+        done.map_err(|f| failure("control", &f))
+    }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
+        orbit_docker::container_ensure(
+            &json!({"name": name, "state": "absent", "force": true, "timeout_seconds": CONTROL_SECONDS}),
+        )
+        .map(drop)
+        .map_err(|f| failure("remove", &f))
+    }
+
+    fn names(&self, process_id: u64) -> Result<Vec<String>, String> {
+        orbit_docker::container_names(&json!({
+            "labels": {MANAGED: "true", KIND: "process", PROCESS_ID: process_id.to_string()},
+            "timeout_seconds": 30,
+        }))
+        .map_err(|f| failure("list", &f))
+    }
+
+    fn logs(&self, name: &str, lines: usize, budget: usize) -> Result<Vec<Piece>, String> {
+        docker_logs::read_tail(
+            docker_logs::SOCKET,
+            name,
+            lines,
+            MAX_ENTRY_TEXT_BYTES,
+            budget,
+            Duration::from_secs(LOGS_SECONDS),
+        )
+        .map_err(|f| {
+            tracing::warn!(container = name, failed = ?f, "docker logs read failed");
+            "docker.logs_unavailable".to_owned()
+        })
+    }
 }
 
 /// Where a docker Process's files live on the node.
@@ -188,6 +262,9 @@ pub struct Place<'a> {
     pub prefix: &'a str,
     /// `/etc/<prefix>/processes`: the root-only environment files.
     pub environment_dir: &'a str,
+    /// The node holds development Instances (app-dev), whose Processes start on demand: `always` becomes
+    /// `unless-stopped`, so a Process a person stopped stays down after a reboot.
+    pub on_demand: bool,
 }
 
 fn docker_failed(step: &str, code: String) -> ProcessError {
@@ -202,14 +279,18 @@ fn docker_failed(step: &str, code: String) -> ProcessError {
 }
 
 /// The order for [`orbit_docker::container_update`]: the container as the Process names it.
-fn order(input: &DockerInput, name: &str, env: Option<&str>) -> Value {
+fn order(input: &DockerInput, name: &str, env: Option<&str>, on_demand: bool) -> Value {
+    let restart = match input.restart_policy.as_deref().unwrap_or("unless-stopped") {
+        "always" if on_demand => "unless-stopped",
+        policy => policy,
+    };
     let mut order = json!({
         "name": name,
         "state": if input.start { "running" } else { "stopped" },
         "image": input.image,
         "mounts": input.mounts,
         "ports": input.ports,
-        "restart": input.restart_policy.as_deref().unwrap_or("unless-stopped"),
+        "restart": restart,
         "labels": {MANAGED: "true", KIND: "process", PROCESS_ID: input.process_id.to_string()},
         "timeout_seconds": CHANGE_SECONDS,
         "create": true,
@@ -285,7 +366,7 @@ pub fn create(
         .map_err(|c| docker_failed("pull", c))?;
     let env = write_environment(input, place)?;
     let (changes, parked) = engine
-        .apply(&order(input, &name, env.as_deref()))
+        .apply(&order(input, &name, env.as_deref(), place.on_demand))
         .map_err(|c| docker_failed("create", c))?;
     if let Some(parked) = parked {
         parked.commit().map_err(|c| docker_failed("commit", c))?;
@@ -315,32 +396,36 @@ pub fn update(
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
     let env = write_environment(input, place)?;
-    let (changes, parked) = match engine.apply(&order(input, &name, env.as_deref())) {
-        Ok(applied) => applied,
-        // The replacement did not read back as ordered, such as a container that exits at once: the replace has put
-        // the previous container back already. Read that it runs as before.
-        Err(code) if code == READBACK_MISMATCH => {
-            return Err(match engine.read(&name) {
-                Ok(Some(now)) if now.image == before.image && now.status == before.status => {
-                    ProcessError::UpgradeRolledBack {
-                        detail: format!(
-                            "{name} did not run on {} ({code}); it runs {} again",
-                            input.image, before.image
-                        ),
+    let (changes, parked) =
+        match engine.apply(&order(input, &name, env.as_deref(), place.on_demand)) {
+            Ok(applied) => applied,
+            // The replacement did not read back as ordered, such as a container that exits at once: the replace has put
+            // the previous container back already. Read that it runs as before.
+            Err(code) if code == READBACK_MISMATCH => {
+                return Err(match engine.read(&name) {
+                    Ok(Some(now)) if now.image == before.image && now.status == before.status => {
+                        ProcessError::UpgradeRolledBack {
+                            detail: format!(
+                                "{name} did not run on {} ({code}); it runs {} again",
+                                input.image, before.image
+                            ),
+                        }
                     }
-                }
-                _ => ProcessError::RollbackFailed {
-                    step: "switch-back".into(),
-                    output: Output {
-                        exit_code: 1,
-                        stdout: String::new(),
-                        stderr: format!("{code}; {name} does not run {} as before", before.image),
+                    _ => ProcessError::RollbackFailed {
+                        step: "switch-back".into(),
+                        output: Output {
+                            exit_code: 1,
+                            stdout: String::new(),
+                            stderr: format!(
+                                "{code}; {name} does not run {} as before",
+                                before.image
+                            ),
+                        },
                     },
-                },
-            });
-        }
-        Err(code) => return Err(docker_failed("replace", code)),
-    };
+                });
+            }
+            Err(code) => return Err(docker_failed("replace", code)),
+        };
     let answer = |outcome: &str| {
         json!({"container": name, "image": input.image, "previous_image": before.image,
             "outcome": outcome, "state": state(engine, &name)})
@@ -357,6 +442,7 @@ pub fn update(
         engine,
         name: name.clone(),
         health_check: input.health_check.clone(),
+        docker_health: None,
     })];
     let verified = check::verify(&mut targets, wait, timing, || {
         let parked = parked
@@ -387,11 +473,185 @@ pub fn update(
     }
 }
 
-/// A docker Process in the shared check: its replace started it, so a restart does nothing.
+/// Names a docker Process for `process.start`, `stop`, `restart` and `destroy`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerTarget {
+    pub process_id: u64,
+    pub name: String,
+    /// Always `docker`.
+    pub runtime: String,
+}
+
+/// Names a docker Process for `process.logs`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerLogs {
+    pub process_id: u64,
+    pub name: String,
+    /// Always `docker`.
+    pub runtime: String,
+    pub lines: u32,
+}
+
+fn container_name(
+    prefix: &str,
+    process_id: u64,
+    name: &str,
+    runtime: &str,
+) -> Result<String, ProcessError> {
+    if runtime != "docker" {
+        return Err(invalid("runtime"));
+    }
+    Ok(unit_name(prefix, process_id, name)?
+        .trim_end_matches(".service")
+        .to_owned())
+}
+
+/// The Process's container name, when the node has it and it carries the Process's marks: the one container a live
+/// stream of the Process may follow.
+pub fn owned_container(
+    engine: &dyn Engine,
+    prefix: &str,
+    process_id: u64,
+    name: &str,
+) -> Result<String, ProcessError> {
+    let container = container_name(prefix, process_id, name, "docker")?;
+    match owned(engine, &container, process_id)? {
+        Some(_) => Ok(container),
+        None => Err(ProcessError::NotFound {
+            step: "logs".into(),
+        }),
+    }
+}
+
+fn failed_step(step: &str, code: String, fail: fn(String, Output) -> ProcessError) -> ProcessError {
+    fail(
+        step.into(),
+        Output {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: code,
+        },
+    )
+}
+
+/// `process.start`, `process.stop` and `process.restart` of a docker Process. A stop keeps the container.
+pub fn control(
+    engine: &dyn Engine,
+    prefix: &str,
+    target: &DockerTarget,
+    control: Control,
+) -> Result<Value, ProcessError> {
+    let name = container_name(prefix, target.process_id, &target.name, &target.runtime)?;
+    let (step, fail): (&str, fn(String, Output) -> ProcessError) = match control {
+        Control::Start => ("start", start_failed),
+        Control::Stop => ("stop", stop_failed),
+        Control::Restart => ("restart", restart_failed),
+    };
+    if owned(engine, &name, target.process_id)?.is_none() {
+        return Err(ProcessError::NotFound { step: step.into() });
+    }
+    engine
+        .control(&name, control)
+        .map_err(|code| failed_step(step, code, fail))?;
+    Ok(json!({"container": name, "state": state(engine, &name)}))
+}
+
+/// `process.destroy` of a docker Process: removes its container and every container parked beside it (each carries the
+/// Process's marks), running or not, and its environment file. Volumes stay, named and anonymous, as Orbit's
+/// `docker container rm --force` kept them; a volume goes with its own action. Every container is checked before any is
+/// removed.
+pub fn destroy(
+    engine: &dyn Engine,
+    place: &Place<'_>,
+    target: &DockerTarget,
+) -> Result<Value, ProcessError> {
+    let name = container_name(
+        place.prefix,
+        target.process_id,
+        &target.name,
+        &target.runtime,
+    )?;
+    let had = owned(engine, &name, target.process_id)?.is_some();
+    let mut doomed = engine
+        .names(target.process_id)
+        .map_err(|code| failed_step("list", code, remove_failed))?;
+    if had && !doomed.contains(&name) {
+        doomed.push(name.clone());
+    }
+    for container in &doomed {
+        engine
+            .remove(container)
+            .map_err(|code| failed_step("remove", code, remove_failed))?;
+    }
+    let path = format!("{}/{}.env", place.environment_dir, target.process_id);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(remove_failed("remove-environment".into(), Output::io(&e)));
+        }
+        _ => {}
+    }
+    Ok(
+        json!({"container": name, "removed": had, "parked_removed": doomed.len() - usize::from(had)}),
+    )
+}
+
+/// `process.logs` of a docker Process: its newest `lines` lines, newest first, each with Docker's timestamp. A line
+/// longer than 256 KiB is cut there and followed by the journal's cut mark; the read stops after `max_bytes`, as a
+/// unit's journal read does.
+pub fn logs(
+    engine: &dyn Engine,
+    prefix: &str,
+    input: &DockerLogs,
+    max_lines: u32,
+    max_bytes: usize,
+) -> Result<Value, ProcessError> {
+    let name = container_name(prefix, input.process_id, &input.name, &input.runtime)?;
+    if !(1..=max_lines).contains(&input.lines) {
+        return Err(invalid("the line count is 1 to 1,000"));
+    }
+    if owned(engine, &name, input.process_id)?.is_none() {
+        return Err(ProcessError::NotFound {
+            step: "logs".into(),
+        });
+    }
+    let pieces = engine
+        .logs(&name, input.lines as usize, max_bytes)
+        .map_err(|code| failed_step("logs", code, logs_failed))?;
+    Ok(json!({"container": name, "output": newest_first(pieces, max_bytes)}))
+}
+
+/// Lines newest first, each cut line followed by the cut mark under its message, stopped after `max_bytes` bytes.
+fn newest_first(pieces: Vec<Piece>, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for piece in pieces.into_iter().rev() {
+        out.push_str(&piece.text);
+        out.push('\n');
+        if piece.cut {
+            // The message starts after Docker's timestamp.
+            let indent = piece.text.find(' ').map_or(0, |space| space + 1);
+            out.push_str(&" ".repeat(indent));
+            out.push_str(MESSAGE_CUT);
+            out.push('\n');
+        }
+        if out.len() >= max_bytes {
+            let keep = crate::executor::logs::limits::floor_char_boundary(&out, max_bytes);
+            out.truncate(keep);
+            break;
+        }
+    }
+    out
+}
+
+/// A docker Process in the shared check: its replace started it, so a restart does nothing. When the container has a
+/// Docker `HEALTHCHECK`, its status must read `healthy`, besides the Process's own `health_check`.
 struct Container<'a> {
     engine: &'a dyn Engine,
     name: String,
     health_check: Option<HealthCheck>,
+    /// Docker's health status at the last read; `None` for a container without a `HEALTHCHECK`.
+    docker_health: Option<String>,
 }
 
 impl Checked for Container<'_> {
@@ -403,21 +663,42 @@ impl Checked for Container<'_> {
     }
     fn read(&mut self) -> Result<Run, String> {
         match self.engine.read(&self.name)? {
-            Some(f) => Ok(Run {
-                up: f.status == "running",
-                start: f.started_at,
-            }),
+            Some(f) => {
+                self.docker_health = f.health;
+                Ok(Run {
+                    up: f.status == "running",
+                    start: f.started_at,
+                })
+            }
             None => Err("the container is gone".into()),
         }
     }
     fn health(&mut self) -> Option<Result<(), String>> {
-        let command = &self.health_check.as_ref()?.command;
-        Some(self.engine.health(&self.name, command))
+        if self.docker_health.is_some() {
+            match self.engine.read(&self.name) {
+                Ok(Some(f)) => self.docker_health = f.health,
+                Ok(None) => return Some(Err("the container is gone".into())),
+                Err(e) => return Some(Err(e)),
+            }
+            if let Some(status) = self.docker_health.as_deref().filter(|s| *s != "healthy") {
+                return Some(Err(format!("Docker's health check is {status}")));
+            }
+        }
+        match &self.health_check {
+            Some(check) => Some(self.engine.health(&self.name, &check.command)),
+            None => self.docker_health.as_ref().map(|_| Ok(())),
+        }
     }
     fn health_within(&self) -> Duration {
-        self.health_check.as_ref().map_or(Duration::ZERO, |c| {
-            Duration::from_secs(c.timeout_seconds.unwrap_or(check::DEFAULT_HEALTH_SECONDS))
-        })
+        let own = self
+            .health_check
+            .as_ref()
+            .map(|c| c.timeout_seconds.unwrap_or(check::DEFAULT_HEALTH_SECONDS));
+        let docker = self
+            .docker_health
+            .as_ref()
+            .map(|_| check::DEFAULT_HEALTH_SECONDS);
+        Duration::from_secs(own.into_iter().chain(docker).max().unwrap_or(0))
     }
 }
 
@@ -453,6 +734,12 @@ mod tests {
         refused: RefCell<Vec<String>>,
         reads: Cell<u32>,
         log: RefCell<Vec<String>>,
+        /// Docker's `HEALTHCHECK` status of the container, read by read.
+        health: RefCell<Vec<&'static str>>,
+        /// Containers parked beside the Process's own, with its marks.
+        stray: RefCell<Vec<String>>,
+        /// The container's output, oldest first.
+        output: RefCell<Vec<Piece>>,
     }
 
     struct Fake(Rc<World>);
@@ -466,6 +753,8 @@ mod tests {
         }
         fn restore(self: Box<Self>) -> Result<(), String> {
             self.0.log.borrow_mut().push("restore".into());
+            // The previous image has no `HEALTHCHECK`.
+            self.0.health.borrow_mut().clear();
             let back = self.0.parked.borrow_mut().take();
             *self.0.container.borrow_mut() = back;
             Ok(())
@@ -482,6 +771,14 @@ mod tests {
             {
                 f.started_at = w.reads.get().to_string();
             }
+            if let Some(f) = &mut found {
+                let mut health = w.health.borrow_mut();
+                f.health = match health.len() {
+                    0 => None,
+                    1 => Some(health[0].to_owned()),
+                    _ => Some(health.remove(0).to_owned()),
+                };
+            }
             Ok(found)
         }
         fn pull(&self, repository: &str, digest: &str) -> Result<(), String> {
@@ -497,11 +794,20 @@ mod tests {
             if w.refused.borrow().contains(&image) {
                 return Err(READBACK_MISMATCH.into());
             }
+            w.log
+                .borrow_mut()
+                .push(format!("restart {}", order["restart"].as_str().unwrap()));
             let now = Found {
                 image: image.clone(),
-                status: "running".into(),
+                status: if order["state"] == "running" {
+                    "running"
+                } else {
+                    "exited"
+                }
+                .into(),
                 started_at: "t".into(),
                 owner: order["labels"][PROCESS_ID].as_str().map(str::to_owned),
+                health: None,
             };
             let before = w.container.borrow_mut().replace(now);
             match before {
@@ -515,6 +821,46 @@ mod tests {
         }
         fn health(&self, _: &str, _: &[String]) -> Result<(), String> {
             Ok(())
+        }
+        fn control(&self, name: &str, control: Control) -> Result<(), String> {
+            self.0.log.borrow_mut().push(format!("{control:?} {name}"));
+            let mut container = self.0.container.borrow_mut();
+            let found = container.as_mut().ok_or("docker.container_missing")?;
+            found.status = if control == Control::Stop {
+                "exited"
+            } else {
+                "running"
+            }
+            .into();
+            if control != Control::Stop {
+                found.started_at.push('+');
+            }
+            Ok(())
+        }
+        fn remove(&self, name: &str) -> Result<(), String> {
+            self.0.log.borrow_mut().push(format!("remove {name}"));
+            if name == "orbit-process-7-redis" {
+                *self.0.container.borrow_mut() = None;
+            }
+            self.0.stray.borrow_mut().retain(|s| s != name);
+            Ok(())
+        }
+        fn names(&self, _: u64) -> Result<Vec<String>, String> {
+            let mut names = self.0.stray.borrow().clone();
+            if self
+                .0
+                .container
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.owner.is_some())
+            {
+                names.push("orbit-process-7-redis".into());
+            }
+            Ok(names)
+        }
+        fn logs(&self, _: &str, lines: usize, _: usize) -> Result<Vec<Piece>, String> {
+            let output = self.0.output.borrow();
+            Ok(output[output.len().saturating_sub(lines)..].to_vec())
         }
     }
 
@@ -538,6 +884,7 @@ mod tests {
         let place = Place {
             prefix: &prefix,
             environment_dir: &env,
+            on_demand: false,
         };
         let world = Rc::new(World::default());
         let engine = Fake(world.clone());
@@ -588,6 +935,7 @@ mod tests {
         let place = Place {
             prefix: &prefix,
             environment_dir: &env,
+            on_demand: false,
         };
         let world = Rc::new(World::default());
         let engine = Fake(world.clone());
@@ -618,6 +966,7 @@ mod tests {
         let place = Place {
             prefix: &prefix,
             environment_dir: &env,
+            on_demand: false,
         };
         let world = Rc::new(World::default());
         let engine = Fake(world.clone());
@@ -658,6 +1007,7 @@ mod tests {
         let place = Place {
             prefix: &prefix,
             environment_dir: &env,
+            on_demand: false,
         };
         let world = Rc::new(World::default());
         let engine = Fake(world.clone());
@@ -675,6 +1025,7 @@ mod tests {
             status: "running".into(),
             started_at: "t".into(),
             owner: None,
+            health: None,
         });
         let error = create(&engine, &place, &input(NEW)).unwrap_err();
         assert_eq!(error.code(), "process.name_collision");
@@ -686,6 +1037,238 @@ mod tests {
             create(&engine, &place, &tagged).unwrap_err().code(),
             "process.invalid"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch() -> (std::path::PathBuf, String, String) {
+        let dir = std::env::temp_dir().join(format!("orbit-docker-{}", uuid::Uuid::new_v4()));
+        let (prefix, env) = place(&dir);
+        (dir, prefix, env)
+    }
+
+    fn target(runtime: &str) -> DockerTarget {
+        serde_json::from_value(json!({"process_id": 7, "name": "redis", "runtime": runtime}))
+            .unwrap()
+    }
+
+    #[test]
+    fn start_stop_and_restart_act_on_the_owned_container_and_a_stop_keeps_it() {
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        assert_eq!(
+            control(&engine, &prefix, &target("docker"), Control::Start)
+                .unwrap_err()
+                .code(),
+            "process.not_found"
+        );
+        create(&engine, &place, &input(OLD)).unwrap();
+        let out = control(&engine, &prefix, &target("docker"), Control::Stop).unwrap();
+        assert_eq!(
+            out,
+            json!({"container": "orbit-process-7-redis", "state": "exited"})
+        );
+        assert!(
+            world.container.borrow().is_some(),
+            "a stop keeps the container"
+        );
+        let out = control(&engine, &prefix, &target("docker"), Control::Start).unwrap();
+        assert_eq!(out["state"], "running");
+        control(&engine, &prefix, &target("docker"), Control::Restart).unwrap();
+        assert!(world.log.borrow().ends_with(&[
+            "Stop orbit-process-7-redis".to_string(),
+            "Start orbit-process-7-redis".to_string(),
+            "Restart orbit-process-7-redis".to_string(),
+        ]));
+        assert_eq!(
+            control(&engine, &prefix, &target("systemd"), Control::Start)
+                .unwrap_err()
+                .code(),
+            "process.invalid"
+        );
+        // Another owner's container of that name is never touched.
+        world.container.borrow_mut().as_mut().unwrap().owner = Some("8".into());
+        assert_eq!(
+            control(&engine, &prefix, &target("docker"), Control::Stop)
+                .unwrap_err()
+                .code(),
+            "process.name_collision"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destroy_removes_the_container_its_parked_ones_and_its_environment_file() {
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        create(&engine, &place, &input(OLD)).unwrap();
+        world.stray.borrow_mut().push("b0123abc".into());
+        let out = destroy(&engine, &place, &target("docker")).unwrap();
+        assert_eq!(
+            out,
+            json!({"container": "orbit-process-7-redis", "removed": true, "parked_removed": 1})
+        );
+        assert!(world.container.borrow().is_none());
+        assert!(world.stray.borrow().is_empty());
+        assert!(!dir.join("7.env").exists());
+        // A repeat finds nothing and changes nothing.
+        let out = destroy(&engine, &place, &target("docker")).unwrap();
+        assert_eq!(out["removed"], false);
+        // A container of that name with another owner stops the destroy before anything goes.
+        *world.container.borrow_mut() = Some(Found {
+            image: OLD.into(),
+            status: "running".into(),
+            started_at: "t".into(),
+            owner: None,
+            health: None,
+        });
+        assert_eq!(
+            destroy(&engine, &place, &target("docker"))
+                .unwrap_err()
+                .code(),
+            "process.name_collision"
+        );
+        assert!(world.container.borrow().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_are_newest_first_with_the_journal_cut_mark_and_stop_at_the_byte_limit() {
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        let read = |lines| -> DockerLogs {
+            serde_json::from_value(
+                json!({"process_id": 7, "name": "redis", "runtime": "docker", "lines": lines}),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            logs(&engine, &prefix, &read(5), 1000, 1 << 20)
+                .unwrap_err()
+                .code(),
+            "process.not_found"
+        );
+        create(&engine, &place, &input(OLD)).unwrap();
+        *world.output.borrow_mut() = vec![
+            Piece {
+                text: "2026-12-07T10:00:01Z one".into(),
+                cut: false,
+            },
+            Piece {
+                text: "2026-12-07T10:00:02Z long".into(),
+                cut: true,
+            },
+            Piece {
+                text: "2026-12-07T10:00:03Z three".into(),
+                cut: false,
+            },
+        ];
+        let out = logs(&engine, &prefix, &read(2), 1000, 1 << 20).unwrap();
+        assert_eq!(
+            out["output"],
+            format!(
+                "2026-12-07T10:00:03Z three\n2026-12-07T10:00:02Z long\n{}{MESSAGE_CUT}\n",
+                " ".repeat(21)
+            )
+        );
+        let out = logs(&engine, &prefix, &read(3), 1000, 30).unwrap();
+        assert_eq!(out["output"], "2026-12-07T10:00:03Z three\n202");
+        for bad in [0, 1001] {
+            assert_eq!(
+                logs(&engine, &prefix, &read(bad), 1000, 1 << 20)
+                    .unwrap_err()
+                    .code(),
+                "process.invalid"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn always_becomes_unless_stopped_on_an_app_dev_node() {
+        let (dir, prefix, env) = scratch();
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        let mut always = input(OLD);
+        always.restart_policy = Some("always".into());
+        let dev = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: true,
+        };
+        create(&engine, &dev, &always).unwrap();
+        *world.container.borrow_mut() = None;
+        let node = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        create(&engine, &node, &always).unwrap();
+        let restarts: Vec<String> = world
+            .log
+            .borrow()
+            .iter()
+            .filter(|l| l.starts_with("restart "))
+            .cloned()
+            .collect();
+        assert_eq!(restarts, ["restart unless-stopped", "restart always"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_image_whose_docker_health_check_is_not_healthy_switches_back() {
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        create(&engine, &place, &input(OLD)).unwrap();
+        let mut plain = input(NEW);
+        plain.health_check = None;
+        // Starting, then unhealthy for good: the check fails after 30 s and the previous container comes back.
+        *world.health.borrow_mut() = vec!["starting", "starting", "unhealthy"];
+        let wait = Counted::default();
+        let error = update(&engine, &place, &plain, &wait, Timing::DEFAULT).unwrap_err();
+        assert_eq!(error.code(), "process.upgrade_rolled_back", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("Docker's health check is unhealthy"),
+            "{error}"
+        );
+        assert_eq!(world.container.borrow().as_ref().unwrap().image, OLD);
+
+        // Starting, then healthy: the update stays.
+        *world.health.borrow_mut() = vec!["starting", "starting", "starting", "healthy"];
+        let out = update(
+            &engine,
+            &place,
+            &plain,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(out["outcome"], "applied");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -131,11 +131,8 @@ pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     if docker::is_docker(params) {
         let input: docker::DockerInput = parse(params)?;
         let dir = environment_dir(ctx);
-        let place = docker::Place {
-            prefix: &ctx.roles.prefix,
-            environment_dir: &dir,
-        };
-        return docker::create(&docker::Docker, &place, &input).map_err(|e| e.to_string());
+        return docker::create(&docker::Docker, &docker_place(ctx, &dir), &input)
+            .map_err(|e| e.to_string());
     }
     let input: CreateInput = parse(params)?;
     let placed = place(ctx, input)?;
@@ -155,18 +152,23 @@ pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let input: docker::DockerInput = parse(params)?;
     let dir = environment_dir(ctx);
-    let place = docker::Place {
-        prefix: &ctx.roles.prefix,
-        environment_dir: &dir,
-    };
     docker::update(
         &docker::Docker,
-        &place,
+        &docker_place(ctx, &dir),
         &input,
         &check::Clock::new(),
         check::Timing::DEFAULT,
     )
     .map_err(|e| e.to_string())
+}
+
+/// Where a docker Process's files live, and whether the node is app-dev, whose Processes start on demand.
+fn docker_place<'a>(ctx: &'a Context, environment_dir: &'a str) -> docker::Place<'a> {
+    docker::Place {
+        prefix: &ctx.roles.prefix,
+        environment_dir,
+        on_demand: Path::new(&format!("{}/app-dev", ctx.roles.role_marks())).exists(),
+    }
 }
 
 /// A create input placed on its system: the unit's spec and whether to start it.
@@ -293,22 +295,27 @@ fn account_exists<P: Programs, F>(node: &mut Node<P, F>, user: &str) -> Result<b
     }
 }
 
-/// Params [`Target`]. Starts and enables the unit.
+/// Params [`Target`], or [`docker::DockerTarget`] for a docker Process. Starts and enables the unit.
 pub fn start_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     control_action(ctx, params, Control::Start)
 }
 
-/// Params [`Target`]. Stops and disables the unit.
+/// Params [`Target`], or [`docker::DockerTarget`]. Stops and disables the unit; a container stops and stays.
 pub fn stop_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     control_action(ctx, params, Control::Stop)
 }
 
-/// Params [`Target`]. Enables and restarts the unit.
+/// Params [`Target`], or [`docker::DockerTarget`]. Enables and restarts the unit or restarts the container.
 pub fn restart_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     control_action(ctx, params, Control::Restart)
 }
 
 fn control_action(ctx: &Context, params: &Value, control: Control) -> Result<Value, String> {
+    if docker::is_docker(params) {
+        let target: docker::DockerTarget = parse(params)?;
+        return docker::control(&docker::Docker, &ctx.roles.prefix, &target, control)
+            .map_err(|e| e.to_string());
+    }
     let target: Target = parse(params)?;
     on_target!(ctx, target.instance_id, node => control_on(&mut node, &target, control).map_err(|e| e.to_string()))
 }
@@ -324,8 +331,15 @@ fn control_on<P: Programs, F: Files>(
     Ok(json!({"unit": unit, "state": state}))
 }
 
-/// Params [`Target`]. Stops, disables and deletes the unit and its environment file.
+/// Params [`Target`], or [`docker::DockerTarget`]. Stops, disables and deletes the unit and its environment file, or
+/// removes the container (its volumes stay) and its environment file.
 pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if docker::is_docker(params) {
+        let target: docker::DockerTarget = parse(params)?;
+        let dir = environment_dir(ctx);
+        return docker::destroy(&docker::Docker, &docker_place(ctx, &dir), &target)
+            .map_err(|e| e.to_string());
+    }
     let target: Target = parse(params)?;
     on_target!(ctx, target.instance_id, node => destroy(&mut node, &environment_dir(ctx), &target).map_err(|e| e.to_string()))
 }
@@ -367,6 +381,17 @@ pub struct LogsInput {
 /// Params [`LogsInput`]. The unit's newest `lines` journal entries, newest first, at most
 /// [`MAX_LOG_BYTES`].
 pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if docker::is_docker(params) {
+        let input: docker::DockerLogs = parse(params)?;
+        return docker::logs(
+            &docker::Docker,
+            &ctx.roles.prefix,
+            &input,
+            MAX_LOG_LINES,
+            MAX_LOG_BYTES,
+        )
+        .map_err(|e| e.to_string());
+    }
     let input: LogsInput = parse(params)?;
     on_target!(ctx, input.instance_id, node => logs(&mut node, &input).map_err(|e| e.to_string()))
 }

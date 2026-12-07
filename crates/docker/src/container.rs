@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::{Answer, NodeSystem, API_FAILED, TIMEOUT};
+use crate::api::{encode, Answer, NodeSystem, API_FAILED, TIMEOUT};
 use crate::Failure;
 
 /// The socket of a system Docker Engine, used when the input names none.
@@ -20,6 +20,17 @@ const MAX_SECONDS: u64 = 600;
 const MOST_LABELS: usize = 32;
 /// The most bytes in one label name.
 const LABEL_NAME_BYTES: usize = 256;
+
+/// The pause between two reads of a restart's read-back.
+const PAUSE: Duration = Duration::from_millis(250);
+/// The most containers one label list answers.
+const MOST_LISTED: usize = 64;
+
+/// `State.StartedAt` as Docker writes it, in UTC: whole seconds, then up to nine digits of a fraction.
+static STARTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$")
+        .expect("a valid pattern")
+});
 
 /// A container name as Docker admits it: no wildcard, no separator, nothing to escape in a URL.
 static NAME: LazyLock<Regex> =
@@ -107,6 +118,15 @@ struct RunState {
     status: Option<String>,
     #[serde(rename = "StartedAt", default)]
     started_at: Option<String>,
+    #[serde(rename = "Health", default)]
+    health: Option<RunHealth>,
+}
+
+/// `State.Health`, present when the image or the container defines a `HEALTHCHECK`.
+#[derive(Debug, Deserialize)]
+struct RunHealth {
+    #[serde(rename = "Status", default)]
+    status: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,6 +172,27 @@ struct RunFields {
     state: Option<RunState>,
     config: bool,
     image: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartInput {
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    #[serde(default)]
+    stop_seconds: Option<u64>,
+    timeout_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListInput {
+    #[serde(default)]
+    socket: Option<String>,
+    /// Every label a listed container carries, with its value.
+    labels: BTreeMap<String, String>,
+    timeout_seconds: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,6 +268,9 @@ pub struct Container {
     pub status: String,
     /// `Config.Image`.
     pub image: String,
+    /// `State.Health.Status` when the container has a Docker `HEALTHCHECK`: `starting`, `healthy` or `unhealthy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
     /// The named labels the container has. A name it does not have is left out. Absent when the order names no `labels`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<BTreeMap<String, String>>,
@@ -645,11 +689,17 @@ fn assemble(
         Some(value) if !value.is_empty() && !value.chars().any(char::is_whitespace) => Ok(value),
         other => Err(fail(format!("{url}: {key} {other:?}"))),
     };
+    let health = match state.health.and_then(|health| health.status) {
+        None => None,
+        Some(status) if status.is_empty() || status == "none" => None,
+        status => Some(field(status, "State.Health.Status")?),
+    };
     Ok(Container {
         id: field(id, "Id")?,
         started_at: field(state.started_at, "State.StartedAt")?,
         status: field(state.status, "State.Status")?,
         image: field(image, "Config.Image")?,
+        health,
         labels: None,
         networks: None,
     })
@@ -846,4 +896,150 @@ pub(crate) fn unexpected(url: &str, answer: &Answer) -> Failure {
         code,
         format!("{url}: HTTP {} {}", answer.status, answer.body),
     )
+}
+
+/// Restarts one container and answers the `State.StartedAt` of its new run.
+///
+/// One read by the exact name, one `POST /containers/<id>/restart?t=<stop_seconds>` (10 by default), then reads until the
+/// same container runs with a later start. A container that Docker deletes when it stops is never restarted.
+///
+/// Ported from the old Orbit agent's `container_restart` (`apps/agent/crates/docker`), without its journal record: a
+/// repeated order restarts again, as `systemctl restart` does.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape; `docker.container_missing` for a missing container;
+/// `docker.container_auto_remove` for a container that Docker deletes when it stops; `docker.api_failed` for a request
+/// Docker refuses or answers unexpectedly; `docker.restart_unverified` when no newer run shows within the budget.
+pub fn container_restart(input: &Value) -> Result<String, Failure> {
+    let input: RestartInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    check(
+        input.socket.as_deref(),
+        &input.name,
+        input.timeout_seconds,
+        input.stop_seconds,
+    )?;
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let container = read(&docker, &input.name)?.ok_or_else(|| {
+        Failure::new(
+            "docker.container_missing",
+            format!("{} is missing", input.name),
+        )
+    })?;
+    refuse_auto_remove(
+        &input.name,
+        if container.auto_remove {
+            WhenStopped::Removed
+        } else {
+            WhenStopped::Kept
+        },
+    )?;
+    // A container that never ran has `0001-01-01T00:00:00Z`, which any run follows.
+    let before = started(&container.started_at).ok_or_else(|| {
+        Failure::new(
+            API_FAILED,
+            format!("{}: StartedAt {}", input.name, container.started_at),
+        )
+    })?;
+    let url = format!(
+        "/containers/{}/restart?t={}",
+        container.id,
+        input.stop_seconds.unwrap_or(10)
+    );
+    match docker.request("POST", &url)? {
+        Answer { status: 204, .. } => {}
+        other => return Err(unexpected(&url, &other)),
+    }
+    loop {
+        let after = read(&docker, &input.name)?;
+        if let Some(after) = &after {
+            if after.id == container.id
+                && after.status == "running"
+                && started(&after.started_at).is_some_and(|run| run > before)
+            {
+                return Ok(after.started_at.clone());
+            }
+        }
+        if docker.remaining().is_none_or(|left| left <= PAUSE) {
+            return Err(Failure::new(
+                "docker.restart_unverified",
+                format!(
+                    "{}: no run newer than {}: {after:?}",
+                    input.name, container.started_at
+                ),
+            ));
+        }
+        std::thread::sleep(PAUSE);
+    }
+}
+
+/// `State.StartedAt` as a value that orders runs: the whole seconds, then the nanoseconds.
+fn started(text: &str) -> Option<(String, u32)> {
+    let parts = STARTED.captures(text)?;
+    let fraction = parts.get(2).map_or("", |fraction| fraction.as_str());
+    let nanos = format!("{fraction:0<9}").parse().ok()?;
+    Some((parts[1].to_owned(), nanos))
+}
+
+/// The names of every container, stopped ones included, that carries each of the order's labels with its value, sorted.
+/// It changes nothing.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape: no label, a label name or value Docker's filter cannot
+/// carry; `docker.api_failed` for a request Docker refuses or answers unexpectedly, or more than 64 containers;
+/// `docker.timeout` past the budget.
+pub fn container_names(input: &Value) -> Result<Vec<String>, Failure> {
+    let input: ListInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    if input.labels.is_empty()
+        || input.labels.len() > MOST_LABELS
+        || input.labels.iter().any(|(name, value)| {
+            !label_name(name)
+                || name.contains('=')
+                || value.is_empty()
+                || value
+                    .chars()
+                    .any(|c| c.is_control() || c == '"' || c == '\\')
+        })
+    {
+        return Err(invalid("labels"));
+    }
+    // A name only the budget and the socket are checked against.
+    target(input.socket.as_deref(), "list", input.timeout_seconds)?;
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let filters = serde_json::json!({
+        "label": input.labels.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>()
+    });
+    let url = format!(
+        "/containers/json?all=1&filters={}",
+        encode(&filters.to_string())
+    );
+    let answer = docker.request("GET", &url)?;
+    if answer.status != 200 {
+        return Err(unexpected(&url, &answer));
+    }
+    let items = answer
+        .body
+        .as_array()
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: a list that is not an array")))?;
+    if items.len() > MOST_LISTED {
+        return Err(Failure::new(
+            API_FAILED,
+            format!("{url}: {} containers", items.len()),
+        ));
+    }
+    let mut names = Vec::new();
+    for item in items {
+        let name = item
+            .pointer("/Names/0")
+            .and_then(Value::as_str)
+            .and_then(|name| name.strip_prefix('/'))
+            .filter(|name| name_ok(name))
+            .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: an entry without a name")))?;
+        names.push(name.to_owned());
+    }
+    names.sort();
+    Ok(names)
 }
