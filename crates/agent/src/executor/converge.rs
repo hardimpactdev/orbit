@@ -39,26 +39,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             continue;
         }
         let started = Instant::now();
-        let outcome = match role::apply(s, name, &roles::install(name, s)) {
-            Ok(steps) => {
-                let changed: Vec<&Value> = steps
-                    .iter()
-                    .filter(|st| st["changed"] == true)
-                    .map(|st| &st["step"])
-                    .collect();
-                json!({
-                    "status": "converged",
-                    "steps": steps.len(),
-                    "changed": changed,
-                    "duration_ms": started.elapsed().as_millis() as u64,
-                })
-            }
-            Err(error) => json!({
-                "status": "failed",
-                "error": error,
-                "duration_ms": started.elapsed().as_millis() as u64,
-            }),
-        };
+        let outcome = role_outcome(role::apply(s, name, &roles::install(name, s)), started);
         let failed = outcome["status"] == "failed";
         outcomes.insert(name.clone(), outcome);
         if failed {
@@ -67,6 +48,36 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let state = observe(s, &ctx.node, &ctx.session_key);
     Ok(json!({"roles": outcomes, "state": state}))
+}
+
+fn role_outcome(result: Result<Vec<Value>, String>, started: Instant) -> Value {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(steps) => {
+            let changed: Vec<&Value> = steps
+                .iter()
+                .filter(|st| st["changed"] == true)
+                .map(|st| &st["step"])
+                .collect();
+            json!({
+                "status": "converged",
+                "steps": steps.len(),
+                "changed": changed,
+                "duration_ms": duration_ms,
+            })
+        }
+        Err(error) => {
+            let mut out = json!({
+                "status": "failed",
+                "error": error,
+                "duration_ms": duration_ms,
+            });
+            if let Some(code) = roles::error_code(&error) {
+                out["error_code"] = json!(code);
+            }
+            out
+        }
+    }
 }
 
 #[cfg(test)]
@@ -99,5 +110,34 @@ mod tests {
         );
         assert!(converge(&ctx, &json!({"roles": [], "base": true})).is_err());
         assert!(converge(&ctx, &json!({})).is_err());
+    }
+
+    #[test]
+    fn prerequisite_conflict_surfaces_error_code_in_converge_result() {
+        let ctx = ctx();
+        let dir = std::env::temp_dir().join(format!(
+            "orbit-agent-converge-conflict-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("not-a-file");
+        std::fs::create_dir(&bad).unwrap();
+        let steps = [roles::Step::File {
+            owned: roles::Owned::root(bad.to_str().unwrap(), 0o644),
+            content: "hello\n".into(),
+            check: None,
+        }];
+        let out = role_outcome(role::apply(&ctx.roles, "websocket", &steps), Instant::now());
+        assert_eq!(out["status"], "failed");
+        assert_eq!(out["error_code"], roles::PREREQUISITE_CONFLICT);
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .starts_with(roles::PREREQUISITE_CONFLICT),
+            "{out}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 }

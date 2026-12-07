@@ -18,7 +18,7 @@ pub(crate) mod runner;
 pub mod runtime;
 pub mod websocket;
 
-pub use runner::run;
+pub use runner::{PREREQUISITE_CONFLICT, error_code, run};
 
 /// Node settings the role steps need (from the agent's environment).
 #[derive(Debug, Clone)]

@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     AppState,
-    converge::{Claim, Desired, Plan, desired_tool, plan},
+    converge::{Claim, Desired, MetTool, Plan, desired_tools, plan},
     db::{self, Operation},
 };
 
@@ -253,10 +253,7 @@ async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepar
     };
     let desired = Desired {
         roles: target.roles.iter().map(|(r, _)| r.clone()).collect(),
-        tools: tools
-            .iter()
-            .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
-            .collect(),
+        tools: desired_tools(&tools),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     Ok(Prepared {
@@ -290,6 +287,7 @@ async fn apply(
             .contains(&target.node);
     if work.is_empty() {
         record_roles(target, &work.unchanged, None).await?;
+        settle_tools(&target.node, &work.met_tools).await?;
         if !websocket {
             out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
             return Ok(out);
@@ -302,6 +300,8 @@ async fn apply(
     }
     if !work.is_empty() {
         out["status"] = json!("converged");
+        record_roles(target, &work.unchanged, None).await?;
+        settle_tools(&target.node, &work.met_tools).await?;
     }
     if !work.roles.is_empty() {
         let res = send_order(
@@ -317,7 +317,7 @@ async fn apply(
         {
             state.node_states.record(fresh, Utc::now());
         }
-        let failed = record_roles(target, &work.unchanged, Some(&res["roles"])).await?;
+        let failed = record_roles(target, &[], Some(&res["roles"])).await?;
         out["roles"] = res["roles"].clone();
         if let Some((role, error)) = failed {
             return Err(format!("role {role}: {error}"));
@@ -390,10 +390,14 @@ async fn record_roles(
             _ if unchanged.contains(&format!("role:{role}")) => "active",
             Some(o) if o["status"] == "converged" || o["status"] == "unchanged" => "active",
             Some(o) if o["status"] == "failed" => {
-                failed = Some((
-                    role.clone(),
-                    o["error"].as_str().unwrap_or("failed").to_string(),
-                ));
+                let detail = o["error"].as_str().unwrap_or("failed");
+                let message = match o["error_code"].as_str() {
+                    Some(code) if !detail.starts_with(&format!("{code}:")) => {
+                        format!("{code}: {detail}")
+                    }
+                    _ => detail.to_string(),
+                };
+                failed = Some((role.clone(), message));
                 if before == "active" {
                     "active"
                 } else {
@@ -409,4 +413,38 @@ async fn record_roles(
         }
     }
     Ok(failed)
+}
+
+/// Settles each owned Tool whose desired state the node's report already met: records it
+/// installed at the observed version and clears any failure, unless the record already matches.
+async fn settle_tools(node: &str, met: &[MetTool]) -> Result<(), String> {
+    if met.is_empty() {
+        return Ok(());
+    }
+    let current = db::tools::list(node).await.map_err(db_err)?;
+    let now = Utc::now();
+    for item in met {
+        let Some(tool) = current.iter().find(|t| t.id == item.id) else {
+            continue;
+        };
+        if !tool.owned || tool.withdrawn() || tool.status == "removing" {
+            continue;
+        }
+        if tool
+            .desired_version
+            .as_deref()
+            .is_some_and(|want| want != item.version)
+        {
+            continue;
+        }
+        let settled = tool.status == "installed"
+            && tool.installed_version.as_deref() == Some(item.version.as_str())
+            && tool.failed_operation.is_none();
+        if !settled {
+            db::tools::set_installed(tool.id, Some(&item.version), now)
+                .await
+                .map_err(db_err)?;
+        }
+    }
+    Ok(())
 }

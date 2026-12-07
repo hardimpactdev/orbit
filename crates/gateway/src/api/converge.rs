@@ -401,4 +401,425 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+
+    fn report_with_tools(
+        state: &TestState,
+        name: &str,
+        roles: &[(&str, bool)],
+        tools: &[(&str, &str, &str)],
+    ) {
+        let roles = roles
+            .iter()
+            .map(|(r, in_sync)| {
+                let applied = if *in_sync { "p" } else { "old" };
+                let state = RoleState {
+                    planned: "p".into(),
+                    applied: Some(applied.into()),
+                    drift: vec![],
+                };
+                (r.to_string(), state)
+            })
+            .collect();
+        let mut by_manager: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (manager, package, version) in tools {
+            by_manager
+                .entry((*manager).into())
+                .or_default()
+                .insert((*package).into(), (*version).into());
+        }
+        state.node_states.record(
+            NodeState {
+                node: name.into(),
+                observed_at: Utc::now(),
+                roles,
+                tools: by_manager,
+                settings: "s".into(),
+                reserved: BTreeMap::new(),
+            },
+            Utc::now(),
+        );
+    }
+
+    fn pin() -> db::tools::Release {
+        db::tools::Release {
+            url: "https://example.com/orbit.tar.gz".into(),
+            sha256: "a".repeat(64),
+            source: "bin/orbit".into(),
+            unit: None,
+        }
+    }
+
+    #[test]
+    fn tool_only_converge_records_unchanged_failed_roles_as_active() {
+        use std::sync::Arc;
+
+        use laravel::crypt::{Cipher, Encrypter};
+        use orbit_proto::action;
+
+        use crate::bus::fake::Agent;
+        use crate::db::tools as tdb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(|kind, params| match kind {
+            action::TOOL_CONVERGE => Ok(json!({
+                "tools": params["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| json!({"id": t["id"], "status": "installed", "installed_version": "14.1.0"}))
+                    .collect::<Vec<_>>()
+            })),
+            other => Err(format!("unexpected action {other}")),
+        });
+        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            let now = Utc::now();
+            node("n1", &[("websocket", "active"), ("database", "failed")]).await;
+            db::record_seal_key("n1", &agent.seal_key("n1"))
+                .await
+                .unwrap();
+            db::record_heartbeat("n1", "0.1.0", now).await.unwrap();
+            let rg = tdb::insert(
+                &tdb::NewTool {
+                    node: "n1",
+                    manager: "apt",
+                    package: "ripgrep",
+                    desired_version: None,
+                    version_constraint: None,
+                    apt_repository_id: None,
+                    release: None,
+                    status: "installed",
+                    installed_version: Some("14.1.0"),
+                    owned: true,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            // Roles are in sync, ripgrep is missing: only tool.converge runs.
+            report_with_tools(&s, "n1", &[("websocket", true), ("database", true)], &[]);
+            let (status, body) = post(&s, "/api/v1/nodes/n1/converge", None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert_eq!(done["result"]["nodes"]["n1"]["status"], "converged");
+            assert_eq!(
+                done["result"]["nodes"]["n1"]["unchanged"],
+                json!(["role:database", "role:websocket"])
+            );
+            let runs = agent.runs();
+            assert!(
+                runs.iter().all(|r| r.kind == action::TOOL_CONVERGE),
+                "{runs:?}"
+            );
+            let roles = db::list_roles("n1").await.unwrap();
+            assert!(roles.iter().all(|r| r.status == "active"), "{roles:?}");
+            assert_eq!(tdb::get(rg.id).await.unwrap().unwrap().status, "installed");
+        }));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn converge_settles_failed_met_tools_and_clears_failure(app: Application) {
+        use crate::db::tools as tdb;
+
+        let s = state(&app).await;
+        let now = Utc::now();
+        node("n1", &[("websocket", "active")]).await;
+        // Agent Tool whose update timed out on swap heartbeat while the node actually finished v2.
+        let agent = tdb::find("n1", "agent", "orbit-agent")
+            .await
+            .unwrap()
+            .unwrap();
+        let release = pin();
+        tdb::set_intent(agent.id, Some("v2"), None, Some(&release), "updating", now)
+            .await
+            .unwrap();
+        tdb::set_installed(agent.id, Some("v1"), now).await.unwrap();
+        tdb::set_failed(agent.id, "update", "tool.agent_swap_unconfirmed", now)
+            .await
+            .unwrap();
+        // A rolled-back Tool already installed at its restored version keeps its rollback code.
+        let rolled = tdb::insert(
+            &tdb::NewTool {
+                node: "n1",
+                manager: "release",
+                package: "conn-server",
+                desired_version: Some("1.0"),
+                version_constraint: None,
+                apt_repository_id: None,
+                release: Some(&release),
+                status: "installed",
+                installed_version: Some("1.0"),
+                owned: true,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        tdb::restore(
+            rolled.id,
+            &rolled.intent(),
+            crate::operations::tools::ROLLED_BACK,
+            now,
+        )
+        .await
+        .unwrap();
+
+        report_with_tools(
+            &s,
+            "n1",
+            &[("websocket", true)],
+            &[
+                ("agent", "orbit-agent", "v2"),
+                ("release", "conn-server", "1.0"),
+            ],
+        );
+        // Node is offline: proves converge sent no tool.converge order and settled from observation.
+        let (status, body) = post(&s, "/api/v1/nodes/n1/converge", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["nodes"]["n1"]["status"], "unchanged");
+
+        let (_, show) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/tools/{}", agent.id),
+            None,
+        )
+        .await;
+        assert_eq!(show["data"]["status"], "installed", "{show}");
+        assert_eq!(show["data"]["installed_version"], "v2", "{show}");
+        assert_eq!(show["data"]["failed_operation"], Value::Null, "{show}");
+        assert_eq!(show["data"]["error_code"], Value::Null, "{show}");
+
+        let kept = tdb::get(rolled.id).await.unwrap().unwrap();
+        assert_eq!(kept.status, "installed");
+        assert_eq!(
+            kept.error_code.as_deref(),
+            Some(crate::operations::tools::ROLLED_BACK)
+        );
+    }
+
+    #[test]
+    fn converge_settles_met_owned_tool_with_other_work_and_never_takes_over_unowned() {
+        use std::sync::Arc;
+
+        use laravel::crypt::{Cipher, Encrypter};
+        use orbit_proto::action;
+
+        use crate::bus::fake::Agent;
+        use crate::db::tools as tdb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(|kind, params| match kind {
+            action::TOOL_CONVERGE => {
+                let mut results = Vec::new();
+                for t in params["tools"].as_array().unwrap() {
+                    if t["package"] == "jq" && t["package_owned"] == false {
+                        results.push(json!({
+                            "id": t["id"],
+                            "status": "failed",
+                            "error_code": "tool.package_already_installed",
+                            "error": "jq 1.7 is installed and Orbit does not own it; adopt it first",
+                        }));
+                    } else {
+                        results.push(json!({
+                            "id": t["id"],
+                            "status": "installed",
+                            "installed_version": "14.1.0",
+                        }));
+                    }
+                }
+                Ok(json!({"tools": results}))
+            }
+            other => Err(format!("unexpected action {other}")),
+        });
+        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            let now = Utc::now();
+            node("n1", &[("database", "failed")]).await;
+            db::record_seal_key("n1", &agent.seal_key("n1"))
+                .await
+                .unwrap();
+            db::record_heartbeat("n1", "0.1.0", now).await.unwrap();
+
+            // Owned release Tool whose update timed out after the node reached 2.0.0.
+            let release = pin();
+            let conn = tdb::insert(
+                &tdb::NewTool {
+                    node: "n1",
+                    manager: "release",
+                    package: "conn-server",
+                    desired_version: Some("2.0.0"),
+                    version_constraint: None,
+                    apt_repository_id: None,
+                    release: Some(&release),
+                    status: "installed",
+                    installed_version: Some("1.0.0"),
+                    owned: true,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            tdb::set_failed(conn.id, "update", "tool.manager_failed", now)
+                .await
+                .unwrap();
+
+            // Unowned apt Tool whose first install failed because the host already had jq.
+            let jq = tdb::insert(
+                &tdb::NewTool {
+                    node: "n1",
+                    manager: "apt",
+                    package: "jq",
+                    desired_version: None,
+                    version_constraint: None,
+                    apt_repository_id: None,
+                    release: None,
+                    status: "installing",
+                    installed_version: None,
+                    owned: false,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            tdb::set_failed(jq.id, "install", "tool.package_already_installed", now)
+                .await
+                .unwrap();
+
+            report_with_tools(
+                &s,
+                "n1",
+                &[("database", true)],
+                &[("release", "conn-server", "2.0.0"), ("apt", "jq", "1.7")],
+            );
+
+            let (_, body) = post(&s, "/api/v1/nodes/n1/converge", None).await;
+            let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+            // Unowned jq went to the agent and was refused; it was never silently taken over.
+            assert_eq!(done["status"], "failed", "{done}");
+            assert!(
+                done["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tool.package_already_installed"),
+                "{done}"
+            );
+            let runs = agent.runs();
+            assert_eq!(runs.len(), 1);
+            let sent_ids: Vec<i64> = runs[0].params["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(sent_ids, vec![jq.id]);
+
+            // Even though jq failed, unchanged role database became active and met conn-server settled.
+            assert_eq!(
+                db::get_role("n1", "database")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+            let conn = tdb::get(conn.id).await.unwrap().unwrap();
+            assert_eq!(conn.status, "installed");
+            assert_eq!(conn.installed_version.as_deref(), Some("2.0.0"));
+            assert_eq!(conn.failed_operation, None);
+            assert_eq!(conn.error_code, None);
+
+            let jq = tdb::get(jq.id).await.unwrap().unwrap();
+            assert_eq!(jq.status, "failed");
+            assert!(!jq.owned);
+            assert_eq!(
+                jq.error_code.as_deref(),
+                Some("tool.package_already_installed")
+            );
+        }));
+    }
+
+    #[test]
+    fn converge_and_role_add_surface_prerequisite_conflict() {
+        use std::sync::Arc;
+
+        use laravel::crypt::{Cipher, Encrypter};
+        use orbit_proto::action;
+
+        use crate::bus::fake::Agent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(|kind, _params| match kind {
+            action::NODE_CONVERGE => Ok(json!({
+                "roles": {
+                    "websocket": {
+                        "status": "failed",
+                        "error_code": "role.prerequisite_conflict",
+                        "error": "/etc/orbit/caddy/Caddyfile is not a regular file",
+                        "duration_ms": 1,
+                    }
+                }
+            })),
+            action::ROLE_ADD => {
+                Err("role.prerequisite_conflict: /etc/orbit/caddy is not a directory".into())
+            }
+            other => Err(format!("unexpected action {other}")),
+        });
+        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            let now = Utc::now();
+            node("n1", &[("database", "failed"), ("websocket", "failed")]).await;
+            db::record_seal_key("n1", &agent.seal_key("n1"))
+                .await
+                .unwrap();
+            db::record_heartbeat("n1", "0.1.0", now).await.unwrap();
+            report(&s, "n1", &[("database", true), ("websocket", false)]);
+
+            let (_, body) = post(&s, "/api/v1/nodes/n1/converge", None).await;
+            let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(
+                done["error"],
+                "n1: role websocket: role.prerequisite_conflict: /etc/orbit/caddy/Caddyfile is not a regular file"
+            );
+            assert_eq!(
+                db::get_role("n1", "database").await.unwrap().unwrap().status,
+                "active"
+            );
+            assert_eq!(
+                db::get_role("n1", "websocket").await.unwrap().unwrap().status,
+                "failed"
+            );
+
+            let (status, body) = post(
+                &s,
+                "/api/v1/nodes/n1/roles",
+                Some(json!({"role": "ingress"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(
+                done["error"],
+                "role ingress: role.prerequisite_conflict: /etc/orbit/caddy is not a directory"
+            );
+            assert_eq!(
+                db::get_role("n1", "ingress").await.unwrap().unwrap().status,
+                "failed"
+            );
+        }));
+    }
 }

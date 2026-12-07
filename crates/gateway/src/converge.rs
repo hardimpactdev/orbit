@@ -124,18 +124,51 @@ impl Drop for Claim {
     }
 }
 
+/// A Tool in [`Desired`]: what the node should have, whether Orbit already owns it, and the
+/// payload [`plan`] puts in [`Plan::tools`] when it needs work.
+#[derive(Debug, Clone)]
+pub struct WantedTool {
+    pub id: i64,
+    pub tool: DesiredTool,
+    pub owned: bool,
+    pub input: Value,
+}
+
+/// An owned Tool whose desired state the node's report already met, with the observed version
+/// converge records when it settles the Tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetTool {
+    pub id: i64,
+    pub version: String,
+}
+
 /// What a node should have.
 #[derive(Debug, Clone, Default)]
 pub struct Desired {
     /// Roles to converge, in any order.
     pub roles: Vec<String>,
-    /// Tools with the input the Tool family's `tool.converge` takes for each.
-    pub tools: Vec<(DesiredTool, Value)>,
+    /// Tools to check or converge.
+    pub tools: Vec<WantedTool>,
+}
+
+/// What converge compares for `tools`: every Tool [`desired_tool`] keeps, with its ownership and
+/// `{"id", "manager"}` payload for [`Plan::tools`].
+pub fn desired_tools(tools: &[db::tools::Tool]) -> Vec<WantedTool> {
+    tools
+        .iter()
+        .filter_map(|t| {
+            desired_tool(t).map(|tool| WantedTool {
+                id: t.id,
+                tool,
+                owned: t.owned,
+                input: json!({"id": t.id, "manager": t.manager}),
+            })
+        })
+        .collect()
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
-/// it records ([`desired_tool`]). Each Tool's input is `{"id", "manager"}`; the converge job
-/// replaces it with the whole `tool.converge` input of the Tools it sends.
+/// it records ([`desired_tools`]).
 pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
     Desired {
         roles: node
@@ -144,10 +177,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
             .filter(|r| r.status != "removing")
             .map(|r| r.role.clone())
             .collect(),
-        tools: tools
-            .iter()
-            .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
-            .collect(),
+        tools: desired_tools(tools),
     }
 }
 
@@ -217,7 +247,8 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
             drift: reported.map(|r| r.drift.clone()).unwrap_or_default(),
         });
     }
-    for (tool, _) in &desired.tools {
+    for wanted in &desired.tools {
+        let tool = &wanted.tool;
         let packages = observed.and_then(|s| s.tools.get(&tool.manager));
         let installed = packages.and_then(|p| p.get(&tool.package));
         out.push(Item {
@@ -225,7 +256,7 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
             resource: format!("{}/{}", tool.manager, tool.package),
             expected: tool.desired_version.clone().unwrap_or_else(|| "any".into()),
             observed: packages.map(|_| installed.cloned().unwrap_or_else(|| "absent".into())),
-            matches: observed.is_some_and(|s| tool.met_by(s)),
+            matches: wanted.owned && observed.is_some_and(|s| tool.met_by(s)),
             unverifiable: packages.is_none(),
             drift: Vec::new(),
         });
@@ -256,6 +287,9 @@ pub struct Plan {
     pub tools: Vec<Value>,
     /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
     pub unchanged: Vec<String>,
+    /// Owned Tools the report already met, with their observed versions to settle on the records.
+    #[serde(default)]
+    pub met_tools: Vec<MetTool>,
 }
 
 impl Plan {
@@ -282,12 +316,26 @@ pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan
             out.roles.push((*role).to_string());
         }
     }
-    for (tool, input) in &desired.tools {
-        if observed.is_some_and(|s| tool.met_by(s)) {
-            out.unchanged
-                .push(format!("tool:{}/{}", tool.manager, tool.package));
+    for wanted in &desired.tools {
+        let met_version = if wanted.owned {
+            observed
+                .filter(|s| wanted.tool.met_by(s))
+                .and_then(|s| s.tools.get(&wanted.tool.manager))
+                .and_then(|packages| packages.get(&wanted.tool.package))
         } else {
-            out.tools.push(input.clone());
+            None
+        };
+        if let Some(version) = met_version {
+            out.unchanged.push(format!(
+                "tool:{}/{}",
+                wanted.tool.manager, wanted.tool.package
+            ));
+            out.met_tools.push(MetTool {
+                id: wanted.id,
+                version: version.clone(),
+            });
+        } else {
+            out.tools.push(wanted.input.clone());
         }
     }
     out
@@ -322,16 +370,18 @@ mod tests {
         }
     }
 
-    fn tool(package: &str, version: Option<&str>) -> (DesiredTool, Value) {
-        (
-            DesiredTool {
+    fn tool(package: &str, version: Option<&str>) -> WantedTool {
+        WantedTool {
+            id: if package == "jq" { 1 } else { 2 },
+            tool: DesiredTool {
                 manager: "apt".into(),
                 package: package.into(),
                 desired_version: version.map(Into::into),
                 version_constraint: None,
             },
-            json!({"manager": "apt", "package": package}),
-        )
+            owned: true,
+            input: json!({"manager": "apt", "package": package}),
+        }
     }
 
     fn desired() -> Desired {
@@ -348,6 +398,13 @@ mod tests {
         assert_eq!(p.roles, ["app-dev", "database"]);
         assert_eq!(p.tools, [json!({"manager": "apt", "package": "ripgrep"})]);
         assert_eq!(p.unchanged, ["role:websocket", "tool:apt/jq"]);
+        assert_eq!(
+            p.met_tools,
+            [MetTool {
+                id: 1,
+                version: "1.7".into(),
+            }]
+        );
     }
 
     #[test]
@@ -359,6 +416,30 @@ mod tests {
         let p = plan(&desired, Some(&observed()), false);
         assert!(p.is_empty());
         assert_eq!(p.unchanged, ["role:websocket", "tool:apt/jq"]);
+        assert_eq!(
+            p.met_tools,
+            [MetTool {
+                id: 1,
+                version: "1.7".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn unowned_tools_are_never_skipped_or_matched_by_observation() {
+        let mut unowned = tool("jq", None);
+        unowned.owned = false;
+        let desired = Desired {
+            roles: vec![],
+            tools: vec![unowned],
+        };
+        let p = plan(&desired, Some(&observed()), false);
+        assert!(p.unchanged.is_empty());
+        assert!(p.met_tools.is_empty());
+        assert_eq!(p.tools, [json!({"manager": "apt", "package": "jq"})]);
+        let drift = items(&desired, Some(&observed()));
+        assert!(!drift[0].matches);
+        assert_eq!(drift[0].observed.as_deref(), Some("1.7"));
     }
 
     #[test]
@@ -370,6 +451,7 @@ mod tests {
             assert_eq!(p.roles, ["app-dev", "database", "websocket"]);
             assert_eq!(p.tools.len(), 2);
             assert!(p.unchanged.is_empty());
+            assert!(p.met_tools.is_empty());
         }
     }
 

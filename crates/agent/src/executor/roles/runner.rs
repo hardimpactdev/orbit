@@ -8,23 +8,182 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use orbit_host::System;
 use serde_json::{Value, json};
 
 use super::{Owned, Step};
 
 pub const FETCH: &str = include_str!("../../../../../node/scripts/fetch.sh");
 
-/// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
+/// Orbit's refusal when a path or package a role wants is held by something Orbit did not make.
+pub const PREREQUISITE_CONFLICT: &str = "role.prerequisite_conflict";
+
+/// apt waits this long for dpkg locks, matching Orbit's `role.install-prerequisites`.
+const DPKG_LOCK: &str = "DPkg::Lock::Timeout=300";
+
+/// The `role.*` error code at the start of `error`, such as `role.prerequisite_conflict`.
+pub fn error_code(error: &str) -> Option<&str> {
+    let (code, _) = error.split_once(": ")?;
+    code.starts_with("role.").then_some(code)
+}
+
+fn conflict(detail: impl std::fmt::Display) -> String {
+    format!("{PREREQUISITE_CONFLICT}: {detail}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    Directory,
+    File,
+    Link,
+}
+
+fn resolve_owner_native(user: &str, group: &str) -> Option<(u32, u32)> {
+    let system = orbit_host::NodeSystem::new();
+    Some((system.user(user).ok()?, system.group(group).ok()?))
+}
+
+/// Refuses an existing path whose type or owner is not what Orbit expects, before any write.
+fn check_path(
+    path: &str,
+    expected: PathKind,
+    owner_user: &str,
+    owner_group: &str,
+    resolve_owner: &dyn Fn(&str, &str) -> Option<(u32, u32)>,
+) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+            return Err(conflict(format!("{path}: an ancestor is not a directory")));
+        }
+        Err(e) => return Err(format!("stat {path}: {e}")),
+    };
+    let ft = meta.file_type();
+    let kind_ok = match expected {
+        PathKind::Directory => ft.is_dir(),
+        PathKind::File => ft.is_file(),
+        PathKind::Link => ft.is_symlink(),
+    };
+    if !kind_ok {
+        let want = match expected {
+            PathKind::Directory => "directory",
+            PathKind::File => "regular file",
+            PathKind::Link => "symlink",
+        };
+        return Err(conflict(format!("{path} is not a {want}")));
+    }
+    let Some((uid, gid)) = resolve_owner(owner_user, owner_group) else {
+        return Err(conflict(format!(
+            "{path} already exists before {owner_user}:{owner_group} was created"
+        )));
+    };
+    if meta.uid() != uid || meta.gid() != gid {
+        return Err(conflict(format!(
+            "{path} is owned by {}:{}, not {owner_user}:{owner_group} ({uid}:{gid})",
+            meta.uid(),
+            meta.gid()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a release Tool link that exists and is not a symlink into Orbit's Tool folder.
+fn check_release_link(prefix: &str, package: &str, source: &str) -> Result<(), String> {
+    let layout = crate::executor::tools::release::layout(Path::new("/"), prefix, package, source);
+    let meta = match fs::symlink_metadata(&layout.link) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+            return Err(conflict(format!(
+                "{}: an ancestor is not a directory",
+                layout.link.display()
+            )));
+        }
+        Err(e) => return Err(format!("stat {}: {e}", layout.link.display())),
+    };
+    if !meta.file_type().is_symlink() {
+        return Err(conflict(format!(
+            "{} is not a link Orbit made",
+            layout.link.display()
+        )));
+    }
+    let target = fs::read_link(&layout.link)
+        .map_err(|e| format!("read link {}: {e}", layout.link.display()))?;
+    if !target.starts_with(&layout.root) {
+        return Err(conflict(format!(
+            "{} points outside {}",
+            layout.link.display(),
+            layout.root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_step_paths(
+    step: &Step,
+    resolve_owner: &dyn Fn(&str, &str) -> Option<(u32, u32)>,
+) -> Result<(), String> {
+    match step {
+        Step::Dir(o) => check_path(
+            &o.path,
+            PathKind::Directory,
+            &o.owner,
+            &o.group,
+            resolve_owner,
+        ),
+        Step::File { owned: o, .. } | Step::SecretFile { owned: o, .. } => {
+            check_path(&o.path, PathKind::File, &o.owner, &o.group, resolve_owner)
+        }
+        Step::MailpitBind(b) => check_path(
+            &b.file.path,
+            PathKind::File,
+            &b.file.owner,
+            &b.file.group,
+            resolve_owner,
+        ),
+        Step::Link { path, .. } => check_path(path, PathKind::Link, "root", "root", resolve_owner),
+        Step::Release {
+            prefix,
+            package,
+            source,
+            ..
+        } => check_release_link(prefix, package, source),
+        _ => Ok(()),
+    }
+}
+
+/// Checks every path a role's steps write before any step mutates the host.
+fn preflight(
+    steps: &[Step],
+    resolve_owner: &dyn Fn(&str, &str) -> Option<(u32, u32)>,
+) -> Result<(), String> {
+    for step in steps {
+        check_step_paths(step, resolve_owner)?;
+    }
+    Ok(())
+}
+
+/// Runs `steps` in order after checking every managed path for ownership or type conflicts.
+/// Returns one `{"step", "changed"}` entry per step.
 pub fn run(steps: &[Step]) -> Result<Vec<Value>, String> {
+    preflight(steps, &resolve_owner_native)?;
     let mut run = Run::default();
     let mut report = Vec::with_capacity(steps.len());
     for step in steps {
         let what = describe(step);
-        let changed = run.step(step).map_err(|err| format!("{what}: {err}"))?;
+        let changed = run.step(step).map_err(|err| {
+            if error_code(&err).is_some() {
+                err
+            } else {
+                format!("{what}: {err}")
+            }
+        })?;
         tracing::info!(step = %what, changed, "role step");
         report.push(json!({"step": what, "changed": changed}));
     }
@@ -94,21 +253,44 @@ impl Run {
         match step {
             Step::Packages(names) => self.packages(names),
             Step::User { name, home } => user(name, home),
-            Step::Dir(o) => ensure(
-                json!({"state": "directory", "path": o.path, "owner": owner(o)}),
-                None,
-            ),
+            Step::Dir(o) => {
+                check_path(
+                    &o.path,
+                    PathKind::Directory,
+                    &o.owner,
+                    &o.group,
+                    &resolve_owner_native,
+                )?;
+                ensure(
+                    json!({"state": "directory", "path": o.path, "owner": owner(o)}),
+                    None,
+                )
+            }
             Step::File {
                 owned,
                 content,
                 check,
             } => {
+                check_path(
+                    &owned.path,
+                    PathKind::File,
+                    &owned.owner,
+                    &owned.group,
+                    &resolve_owner_native,
+                )?;
                 let changed = write_file(owned, content.as_bytes(), check.as_deref())?;
                 self.mark(&owned.path, changed);
                 Ok(changed)
             }
             Step::SecretFile { owned, template } => {
-                if Path::new(&owned.path).exists() {
+                check_path(
+                    &owned.path,
+                    PathKind::File,
+                    &owned.owner,
+                    &owned.group,
+                    &resolve_owner_native,
+                )?;
+                if fs::symlink_metadata(&owned.path).is_ok() {
                     // The secret stays: the same bytes again converge only the owner and mode.
                     let held = fs::read(&owned.path).map_err(|e| e.to_string())?;
                     return write_file(owned, &held, None);
@@ -119,6 +301,7 @@ impl Run {
                 Ok(true)
             }
             Step::Link { path, target } => {
+                check_path(path, PathKind::Link, "root", "root", &resolve_owner_native)?;
                 let changed = link(path, target)?;
                 self.mark(path, changed);
                 Ok(changed)
@@ -146,6 +329,13 @@ impl Run {
                 Ok(changed)
             }
             Step::MailpitBind(bind) => {
+                check_path(
+                    &bind.file.path,
+                    PathKind::File,
+                    &bind.file.owner,
+                    &bind.file.group,
+                    &resolve_owner_native,
+                )?;
                 let gateway = crate::executor::instance::incus::bridge_address(&bind.bridge)?
                     .ok_or_else(|| format!("bridge {} has no IPv4 address", bind.bridge))?;
                 let changed = write_file(
@@ -190,35 +380,13 @@ impl Run {
         // dpkg-query per package; read again after an install.
         let installed = self
             .packages
-            .get_or_insert_with(|| crate::observer::packages::installed().into_keys().collect());
-        let missing: Vec<&str> = names
-            .iter()
-            .filter(|entry| !entry.split('|').any(|p| installed.contains(p)))
-            .map(|entry| entry.split('|').next().unwrap_or(entry))
-            .collect();
-        if missing.is_empty() {
-            return Ok(false);
+            .get_or_insert_with(|| crate::observer::packages::installed().into_keys().collect())
+            .clone();
+        let changed = packages_with(&installed, &mut self.apt_updated, names, command_output)?;
+        if changed {
+            self.packages = None;
         }
-        self.packages = None;
-        let apt = |args: &[&str]| {
-            let mut argv = vec!["apt-get", "-o", "DPkg::Lock::Timeout=300"];
-            argv.extend_from_slice(args);
-            command_env(
-                &argv,
-                &[
-                    ("DEBIAN_FRONTEND", "noninteractive"),
-                    ("NEEDRESTART_MODE", "l"),
-                ],
-            )
-        };
-        if !self.apt_updated {
-            apt(&["update", "-q"])?;
-            self.apt_updated = true;
-        }
-        let mut args = vec!["install", "-y", "-q", "--no-install-recommends"];
-        args.extend(missing);
-        apt(&args)?;
-        Ok(true)
+        Ok(changed)
     }
 
     fn service(
@@ -305,7 +473,16 @@ fn release(
         // A release write checks no apt reservation; the role installs its own Tool.
         reserved: Default::default(),
     };
-    let answer = release::write(&apt, Kind::Converge, &input).map_err(|e| e.to_string())?;
+    let answer = release::write(&apt, Kind::Converge, &input).map_err(|e| {
+        if matches!(
+            e.code,
+            "tool.release_destination_unmanaged" | "tool.package_already_installed"
+        ) {
+            conflict(e.detail)
+        } else {
+            e.to_string()
+        }
+    })?;
     let link = answer["path"].as_str().unwrap_or_default().to_owned();
     Ok((link, answer["outcome"] == "applied"))
 }
@@ -380,6 +557,13 @@ pub(super) fn uid(name: &str) -> Result<u32, String> {
 fn write_file(o: &Owned, content: &[u8], check: Option<&[String]>) -> Result<bool, String> {
     if let Some(check) = check {
         let staged = format!("{}.new", o.path);
+        check_path(
+            &staged,
+            PathKind::File,
+            &o.owner,
+            &o.group,
+            &resolve_owner_native,
+        )?;
         ensure(
             json!({"state": "file", "path": staged, "owner": owner(o)}),
             Some(content),
@@ -474,24 +658,145 @@ fn command(argv: &[&str]) -> Result<String, String> {
 /// Runs a command and returns its stdout. On failure the error carries the program name and
 /// the tail of its stderr; arguments stay out of it.
 fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
+    let (ok, stdout, stderr) = command_output(argv, env)?;
+    if ok {
+        return Ok(stdout);
+    }
+    Err(format!("{} failed: {}", argv[0], last_lines(&stderr, 5)))
+}
+
+fn command_output(argv: &[&str], env: &[(&str, &str)]) -> Result<(bool, String, String), String> {
     let out = Command::new(argv[0])
         .args(&argv[1..])
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("{}: {e}", argv[0]))?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let tail: Vec<&str> = stderr.lines().rev().take(5).collect();
-    let tail: Vec<&str> = tail.into_iter().rev().collect();
-    Err(format!(
-        "{} exited with {}: {}",
-        argv[0],
-        out.status,
-        tail.join(" | ")
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
     ))
+}
+
+fn last_lines(text: &str, count: usize) -> String {
+    let tail: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(count)
+        .collect();
+    tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+}
+
+fn first_removed_package(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Remv ")?.split_whitespace().next())
+        .filter(|name| !name.is_empty())
+}
+
+fn is_apt_conflict(output: &str) -> bool {
+    output.contains("remove is disabled")
+        || output.contains("would be removed")
+        || output.contains("Conflicts:")
+        || output.contains("Breaks:")
+        || output.contains("held broken packages")
+}
+
+fn check_apt_simulation(
+    missing: &[&str],
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(), String> {
+    if let Some(removed) = first_removed_package(stdout) {
+        return Err(conflict(format!(
+            "installing {} would remove {removed}",
+            missing.join(" ")
+        )));
+    }
+    if success {
+        return Ok(());
+    }
+    let combined = format!("{stdout}\n{stderr}");
+    let tail = last_lines(&combined, 5);
+    if is_apt_conflict(&combined) {
+        return Err(conflict(format!(
+            "installing {}: {tail}",
+            missing.join(" ")
+        )));
+    }
+    Err(format!("apt-get simulate failed: {tail}"))
+}
+
+/// Installs missing Debian packages with `--no-remove` after simulating the transaction, refusing
+/// any package removal or conflict with [`PREREQUISITE_CONFLICT`].
+fn packages_with(
+    installed: &BTreeSet<String>,
+    apt_updated: &mut bool,
+    names: &[String],
+    mut run_cmd: impl FnMut(&[&str], &[(&str, &str)]) -> Result<(bool, String, String), String>,
+) -> Result<bool, String> {
+    let missing: Vec<&str> = names
+        .iter()
+        .filter(|entry| !entry.split('|').any(|p| installed.contains(p)))
+        .map(|entry| entry.split('|').next().unwrap_or(entry))
+        .collect();
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let env = [
+        ("LC_ALL", "C"),
+        ("DEBIAN_FRONTEND", "noninteractive"),
+        ("NEEDRESTART_MODE", "l"),
+    ];
+    if !*apt_updated {
+        let (ok, _out, err) = run_cmd(&["apt-get", "-o", DPKG_LOCK, "update", "-q"], &env)?;
+        if !ok {
+            return Err(format!("apt-get update failed: {}", last_lines(&err, 5)));
+        }
+        *apt_updated = true;
+    }
+    let mut simulate = vec![
+        "apt-get",
+        "-o",
+        DPKG_LOCK,
+        "install",
+        "--simulate",
+        "--no-install-recommends",
+        "--no-remove",
+        "--",
+    ];
+    simulate.extend_from_slice(&missing);
+    let (ok, stdout, stderr) = run_cmd(&simulate, &env)?;
+    check_apt_simulation(&missing, ok, &stdout, &stderr)?;
+
+    let mut install = vec![
+        "apt-get",
+        "-o",
+        DPKG_LOCK,
+        "install",
+        "-y",
+        "-q",
+        "--no-install-recommends",
+        "--no-remove",
+        "--",
+    ];
+    install.extend_from_slice(&missing);
+    let (ok, stdout, stderr) = run_cmd(&install, &env)?;
+    if !ok {
+        let combined = format!("{stdout}\n{stderr}");
+        let tail = last_lines(&combined, 5);
+        if is_apt_conflict(&combined) {
+            return Err(conflict(format!(
+                "installing {}: {tail}",
+                missing.join(" ")
+            )));
+        }
+        return Err(format!("apt-get install failed: {tail}"));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -566,5 +871,178 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn path_conflict_refuses_before_any_change() {
+        let (user, group) = me();
+        let base =
+            std::env::temp_dir().join(format!("orbit-roles-conflict-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let first_dir = base.join("created-if-not-preflighted");
+        let bad_file = base.join("composer.json");
+        // Directory in place of a managed file (Orbit's role_prerequisites conflict test).
+        fs::create_dir(&bad_file).unwrap();
+
+        let steps = [
+            Step::Dir(Owned::new(
+                first_dir.to_str().unwrap(),
+                &user,
+                &group,
+                0o755,
+            )),
+            Step::File {
+                owned: Owned::new(bad_file.to_str().unwrap(), &user, &group, 0o644),
+                content: "{\"require\":{}}\n".into(),
+                check: None,
+            },
+        ];
+        let err = run(&steps).unwrap_err();
+        assert_eq!(error_code(&err), Some(PREREQUISITE_CONFLICT), "{err}");
+        assert!(err.contains("composer.json"), "{err}");
+        assert!(
+            !first_dir.exists(),
+            "conflict must refuse before any earlier step changes the host"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn dir_file_secret_link_and_owner_conflicts_return_prerequisite_conflict() {
+        let (user, group) = me();
+        let base = std::env::temp_dir().join(format!("orbit-roles-kinds-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let regular = base.join("plain");
+        fs::write(&regular, "data").unwrap();
+        let folder = base.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let symlink = base.join("sym");
+        std::os::unix::fs::symlink(&regular, &symlink).unwrap();
+
+        let my_ids = resolve_owner_native(&user, &group).unwrap();
+        let same_owner = |_: &str, _: &str| Some(my_ids);
+        let other_owner = |_: &str, _: &str| Some((my_ids.0 + 1, my_ids.1 + 1));
+        let missing_owner = |_: &str, _: &str| None;
+
+        // Wrong file types.
+        for (path, kind) in [
+            (&regular, PathKind::Directory),
+            (&symlink, PathKind::Directory),
+            (&folder, PathKind::File),
+            (&symlink, PathKind::File),
+            (&regular, PathKind::Link),
+            (&folder, PathKind::Link),
+        ] {
+            let err =
+                check_path(path.to_str().unwrap(), kind, &user, &group, &same_owner).unwrap_err();
+            assert_eq!(error_code(&err), Some(PREREQUISITE_CONFLICT), "{err}");
+        }
+
+        // Right type, wrong owner or owner not yet created.
+        for (path, kind) in [
+            (&regular, PathKind::File),
+            (&folder, PathKind::Directory),
+            (&symlink, PathKind::Link),
+        ] {
+            let err =
+                check_path(path.to_str().unwrap(), kind, &user, &group, &other_owner).unwrap_err();
+            assert_eq!(error_code(&err), Some(PREREQUISITE_CONFLICT), "{err}");
+            let err = check_path(path.to_str().unwrap(), kind, &user, &group, &missing_owner)
+                .unwrap_err();
+            assert_eq!(error_code(&err), Some(PREREQUISITE_CONFLICT), "{err}");
+        }
+
+        // Ancestor that is a regular file.
+        let under_file = regular.join("child");
+        let err = check_path(
+            under_file.to_str().unwrap(),
+            PathKind::File,
+            &user,
+            &group,
+            &same_owner,
+        )
+        .unwrap_err();
+        assert_eq!(error_code(&err), Some(PREREQUISITE_CONFLICT), "{err}");
+
+        // SecretFile symlink is refused without following the symlink.
+        let secret_steps = [Step::SecretFile {
+            owned: Owned::new(symlink.to_str().unwrap(), &user, &group, 0o600),
+            template: "KEY={{secret}}\n".into(),
+        }];
+        let err = run(&secret_steps).unwrap_err();
+        assert_eq!(error_code(&err), Some(PREREQUISITE_CONFLICT), "{err}");
+        assert_eq!(fs::read_to_string(&regular).unwrap(), "data");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn package_install_uses_no_remove_and_refuses_conflicts_before_install() {
+        let installed = BTreeSet::from(["curl".to_string()]);
+        let mut updated = false;
+        let mut calls: Vec<String> = Vec::new();
+        let changed = packages_with(
+            &installed,
+            &mut updated,
+            &["curl".into(), "docker.io|docker-ce".into(), "git".into()],
+            |argv, _| {
+                calls.push(argv.join(" "));
+                Ok((true, String::new(), String::new()))
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(
+            calls,
+            [
+                "apt-get -o DPkg::Lock::Timeout=300 update -q",
+                "apt-get -o DPkg::Lock::Timeout=300 install --simulate --no-install-recommends --no-remove -- docker.io git",
+                "apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends --no-remove -- docker.io git",
+            ]
+        );
+
+        // Simulated removal refuses with role.prerequisite_conflict before real apt-get install.
+        let mut updated = true;
+        let mut calls = Vec::new();
+        let err = packages_with(
+            &installed,
+            &mut updated,
+            &["docker.io|docker-ce".into()],
+            |argv, _| {
+                calls.push(argv.join(" "));
+                Ok((
+                    true,
+                    "Remv containerd.io [1.7.0]\nInst docker.io (24.0)\n".into(),
+                    String::new(),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error_code(&err), Some(PREREQUISITE_CONFLICT), "{err}");
+        assert!(err.contains("containerd.io"), "{err}");
+        assert_eq!(
+            calls.len(),
+            1,
+            "must not run real apt-get install after conflict"
+        );
+
+        // --no-remove failure from apt-get simulation also surfaces role.prerequisite_conflict.
+        let mut calls = Vec::new();
+        let err = packages_with(
+            &installed,
+            &mut updated,
+            &["docker.io|docker-ce".into()],
+            |argv, _| {
+                calls.push(argv.join(" "));
+                Ok((
+                    false,
+                    String::new(),
+                    "E: Packages need to be removed but remove is disabled.\n".into(),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error_code(&err), Some(PREREQUISITE_CONFLICT), "{err}");
+        assert_eq!(calls.len(), 1);
     }
 }
