@@ -20,14 +20,10 @@ description: "Create a managed PostgreSQL database and scoped owner login on an 
   2. Derives the PostgreSQL `database` name (up to 63 characters) and owner `username` (up to 32 characters) from `slug`, refusing system databases (`postgres`, `template*`) and reserved system logins (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, and `pg_*`).
   3. Generates a 40-character owner password privately in the Gateway, verifies `slug`, `database`, and `username` are free on the server, stores the password encrypted in SQLite, and inserts a `pending` row in `database_connections`.
   4. Starts a `database.create` Operation with `slug`, `server`, `database`, `username`, and `locale` in `input` (never the password) and returns HTTP `202 Accepted`.
-  5. Publishes a `database.create` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` computes a SCRAM-SHA-256 verifier, creates the unprivileged owner and database in one `psql` batch over the socket (revoking `PUBLIC` access and granting schema `public` to the owner), and verifies the owner login over TCP.
+  5. Publishes a sealed `database.create` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` computes a SCRAM-SHA-256 verifier, creates the unprivileged owner and database in one `psql` batch over the socket (revoking `PUBLIC` access and granting schema `public` to the owner), and verifies the owner login over TCP.
   6. Marks the database `active` on success or `failed` on failure.
 - **Redaction**: Passwords are stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
-
-<Note>
-  NATS authentication and sealed credentials for agent orders are being built.
-</Note>
 
 ## Flow
 

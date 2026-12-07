@@ -43,7 +43,7 @@ sequenceDiagram
     %% deviation: binds server on the node's private address and Instance bridge gateway (with container ACL on attach) instead of an Incus proxy device — recorded database design decision
     G->>A: Order database_server.create<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a JetStream order with `driver`, `tag`, `port`, private `address`, and admin `password` on `orbit.agent.{node}.orders`
+    %%> - publishes a sealed JetStream order with `driver`, `tag`, `port`, private `address`, and admin `password` on `orbit.agent.{node}.orders`
     %% not built yet: Valkey (ACL LOAD, NOAUTH/admin PING) and MySQL server creation drivers on database:server:create
     alt Valkey (being built)
       Note over A: Prepare ACL, start, ACL LOAD & probe (being built)

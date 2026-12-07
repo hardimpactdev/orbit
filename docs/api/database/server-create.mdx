@@ -19,13 +19,9 @@ description: "Run the PostgreSQL database server on a database node, published o
   1. Validates the request and checks that `node` exists, has an active `database` role, sent a heartbeat within 15 seconds, and has a private IPv4 address as its `host`.
   2. Inserts a `pending` row in `database_servers`, or resets a `failed` row with the same `slug` and `node` to `pending` for retry. Generates the admin password the first time and keeps it encrypted; a retry reuses it.
   3. Starts a `database_server.create` Operation and returns HTTP `202 Accepted`. Its input holds the address, never the password.
-  4. Publishes a `database_server.create` order to NATS JetStream (`orbit.agent.<node>.orders`, 15-minute timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` pulls the pinned `postgres:18` image and runs the container on the node's private address and, when the node has it, the Instance bridge's address. The first start gets the admin password from a 0600 file on the node's tmpfs, removed as soon as the container exists. The agent checks an admin login over TCP, makes the container again without the password, and checks the login and `SHOW server_version;` again. An existing container is kept.
+  4. Publishes a sealed `database_server.create` order to NATS JetStream (`orbit.agent.<node>.orders`, 15-minute timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` pulls the pinned `postgres:18` image and runs the container on the node's private address and, when the node has it, the Instance bridge's address. The first start gets the admin password from a 0600 file on the node's tmpfs, removed as soon as the container exists. The agent checks an admin login over TCP, makes the container again without the password, and checks the login and `SHOW server_version;` again. An existing container is kept.
   5. On success, marks the server `active` with the addresses it publishes on. On failure, marks the server `failed` so the same `slug` and `node` can be retried.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
-
-<Note>
-  NATS authentication and sealed credentials for agent orders are being built.
-</Note>
 
 ## Flow
 
@@ -35,7 +31,7 @@ description: "Run the PostgreSQL database server on a database node, published o
 - Replaced the CLI lane with `HTTP / MCP`, added bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and an admission refusal branch (`401`, `404`, `409`, `422`).
 - Runs Orbit's pull, first start, login check, and recreation without the password as one whole-action `database_server.create` JetStream order (`orbit.agent.{node}.orders`) and receipt (`orbit.agent.{node}.receipts`), binding on the node's private address and Instance bridge gateway instead of an Incus proxy device.
 - Kept Orbit's Valkey (`ACL LOAD`, `NOAUTH` / admin `PING`) and MySQL server creation branches in the chart as not built yet.
-- The admin password travels in the order in plain text until Orbit's per-node sealing is ported; on the node it lives only in a tmpfs file during the first create.
+- Order parameters (including the admin password) are sealed to the node's X25519 key before publishing to NATS; on the node the password lives only in a tmpfs file during the first create.
 - Kept the `failed` server retry path and added `operation:show` polling.
 </Accordion>
 

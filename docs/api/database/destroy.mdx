@@ -14,7 +14,7 @@ description: "Drop a managed PostgreSQL database and its logins from its databas
   - Requires the hosting node to be online with an active `database` role.
 - **Execution**:
   1. Collects all recorded extra user logins plus the owner login, marks the database `removing` (saving its previous status for rollback on failure), starts a `database.destroy` Operation, and returns HTTP `202 Accepted`.
-  2. Publishes a `database.destroy` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
+  2. Publishes a sealed `database.destroy` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
   3. On the node, `orbit-agent` checks whether the database exists and refuses with `database.in_use` if any active sessions, replication slots, or prepared transactions use it. Otherwise it disables new connections (`ALLOW_CONNECTIONS false`), runs `DROP OWNED BY` for each listed login, drops the database, and drops each login (restoring `ALLOW_CONNECTIONS true` if the drop fails).
   4. On success, deletes the `database_connections` row (cascading `database_users`) and marks the Operation `succeeded`. On failure, restores the previous status and marks the Operation `failed`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.

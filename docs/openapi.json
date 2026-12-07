@@ -4606,7 +4606,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 1024,
-                    "description": "Login password without NUL or line breaks. Stored encrypted and never returned."
+                    "description": "Login password (1 to 1024 characters; printable ASCII space to `~` on PostgreSQL). Stored encrypted and never returned."
                   },
                   "read_only": {
                     "type": "boolean",
@@ -4616,7 +4616,7 @@
                   "replication": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Grant PostgreSQL `REPLICATION` when the server has `wal_level=logical`."
+                    "description": "Grant PostgreSQL `REPLICATION` when the server has `wal_level=logical`. A replication login is always read-only (`read_only` is stored and granted as `true`)."
                   }
                 }
               }

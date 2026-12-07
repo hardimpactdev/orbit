@@ -44,7 +44,7 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database_user.create<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a JetStream order with `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` on `orbit.agent.{node}.orders` (30 s timeout)
+    %%> - publishes a sealed JetStream order with `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` on `orbit.agent.{node}.orders` (30 s timeout)
     opt replication enabled
       A->>PG: Check logical WAL level<br/>SHOW wal_level
       %%> What it does:
