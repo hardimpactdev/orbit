@@ -16,6 +16,12 @@ description: "List Operations newest first with optional filters and cursor pagi
 
 <div className="flow-at" data-chart="operation/list"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the PHP and Rust handler contrast and used plain `orbit-gateway` naming.
+- Updated query parameters to match the current endpoint (`node`, `kind`, `status`, `limit`, `cursor`) and added the `422` (`validation_failed`) and `500` (`internal`) error cases.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

@@ -16,6 +16,12 @@ description: "Show one Operation by UUID with its input, status, result, and err
 
 <div className="flow-at" data-chart="operation/show"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the PHP and Rust handler contrast and `operation_steps` read (Operations currently store a single record without separate step rows).
+- Added malformed UUID handling (`404 not_found`), `500` (`internal`) database error note, and `poll_after_seconds` behavior.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |
