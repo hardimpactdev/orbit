@@ -7,19 +7,15 @@
 //! and the repository preferences (priority 990 for owned packages, 1 for every other package of its origins). The package
 //! write and removal call [`orbit_host::package_ensure`], ported from the old executor's `package.ensure`.
 
-use std::path::PathBuf;
-use std::time::Duration;
-
-use orbit_host::{Installed, System, package_ensure, package_read, strings};
+use orbit_host::{
+    AptCandidateSource, Installed, System, apt_candidate, apt_file_present, apt_index_refresh,
+    apt_manager_version, apt_plan, package_ensure, package_read,
+};
 use serde_json::json;
+use std::path::PathBuf;
 
 use super::repository::Repository;
 use super::{ToolError, write_file};
-
-/// How long a read (`apt-cache`, `apt-get --version`, a simulation) may take.
-const READ: Duration = Duration::from_secs(120);
-/// How long `apt-get update` may take.
-const UPDATE_SECONDS: u32 = 300;
 
 /// A Debian package name as a Tool names it: 2 to 128 characters, lower-case letters, digits and `+.-`, starting with a
 /// letter or digit and holding at least one letter. From the old agent's `tools_apt.rs`.
@@ -45,6 +41,18 @@ pub enum Kind {
     Converge,
 }
 
+/// Which sources and installed package state [`Apt::candidate`] evaluates.
+#[derive(Clone, Copy)]
+pub enum CandidateSource<'a> {
+    /// All configured sources with the host's installed package state.
+    All,
+    /// All configured sources, ignoring the installed package state so a lower-version archive
+    /// candidate beats a package that came from an unpinned custom repository.
+    AllIgnoringInstalled,
+    /// Only one Orbit repository's `.sources` file, ignoring the installed package state.
+    Repository(&'a Repository),
+}
+
 /// The node's apt: commands through `system`, files under `root` (`/` on a node), names with the agent's `prefix`.
 pub struct Apt<'a, S: System> {
     pub system: &'a S,
@@ -61,48 +69,39 @@ impl<S: System> Apt<'_, S> {
         self.root.join(relative)
     }
 
+    pub fn sources_abs(&self, name: &str) -> String {
+        format!("/etc/apt/sources.list.d/{}-{name}.sources", self.prefix)
+    }
+
+    pub fn keyring_abs(&self, name: &str) -> String {
+        format!("/etc/apt/keyrings/{}-{name}.gpg", self.prefix)
+    }
+
+    pub fn preferences_abs(&self, name: &str) -> String {
+        format!("/etc/apt/preferences.d/{}-{name}.pref", self.prefix)
+    }
+
     pub fn sources(&self, name: &str) -> PathBuf {
-        self.path(&format!(
-            "etc/apt/sources.list.d/{}-{name}.sources",
-            self.prefix
-        ))
+        self.path(self.sources_abs(name).trim_start_matches('/'))
     }
 
     pub fn keyring(&self, name: &str) -> PathBuf {
-        self.path(&format!("etc/apt/keyrings/{}-{name}.gpg", self.prefix))
+        self.path(self.keyring_abs(name).trim_start_matches('/'))
     }
 
     pub fn preferences_file(&self, name: &str) -> PathBuf {
-        self.path(&format!(
-            "etc/apt/preferences.d/{}-{name}.pref",
-            self.prefix
-        ))
+        self.path(self.preferences_abs(name).trim_start_matches('/'))
     }
 
     pub fn auth(&self, name: &str) -> PathBuf {
         self.path(&format!("etc/apt/auth.conf.d/{}-{name}.conf", self.prefix))
     }
 
-    /// `apt-get --version`'s first line.
+    /// `apt-get --version`'s first line, validated by [`orbit_host::apt_manager_version`].
     pub fn manager_version(&self) -> Result<String, ToolError> {
-        let out = self
-            .system
-            .run_clean(
-                READ,
-                &strings(&["/usr/bin/env", "LC_ALL=C", "/usr/bin/apt-get", "--version"]),
-            )
-            .map_err(|e| {
-                ToolError::new(
-                    "tool.manager_unavailable",
-                    format!("apt-get --version: {e}"),
-                )
-            })?;
-        out.lines()
-            .next()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| ToolError::new("tool.manager_unavailable", "apt-get printed no version"))
+        apt_manager_version(self.system, &json!({}))
+            .map(|v| v.version)
+            .map_err(|f| ToolError::new("tool.manager_unavailable", f.detail))
     }
 
     pub fn installed(&self, package: &str) -> Result<Option<Installed>, ToolError> {
@@ -110,98 +109,51 @@ impl<S: System> Apt<'_, S> {
             .map_err(|f| ToolError::new("tool.version_probe_failed", f.to_string()))
     }
 
-    /// Options that make apt read only one Orbit repository's source file and no installed state, so a candidate comes
-    /// from that repository alone.
-    fn only(&self, repository: Option<&Repository>) -> Vec<String> {
-        let Some(repository) = repository else {
-            return Vec::new();
-        };
-        let sources = self.sources(&repository.name);
-        vec![
-            "-o".into(),
-            format!("Dir::Etc::sourcelist={}", sources.display()),
-            "-o".into(),
-            "Dir::Etc::sourceparts=-".into(),
-            "-o".into(),
-            "Dir::State::status=/dev/null".into(),
-            "-o".into(),
-            "Dir::Cache::pkgcache=".into(),
-            "-o".into(),
-            "Dir::Cache::srcpkgcache=".into(),
-        ]
-    }
-
-    /// `apt-get update`: every source, or only `repository`'s source file.
+    /// `apt-get update`: every source, or only `repository`'s `openat2`-verified source file
+    /// via [`orbit_host::apt_index_refresh`].
     pub fn refresh(&self, repository: Option<&Repository>) -> Result<(), ToolError> {
-        let mut argv = strings(&["/usr/bin/env", "LC_ALL=C", "/usr/bin/apt-get"]);
-        if let Some(repository) = repository {
-            argv.extend([
-                "-o".into(),
-                format!(
-                    "Dir::Etc::sourcelist={}",
-                    self.sources(&repository.name).display()
-                ),
-                "-o".into(),
-                "Dir::Etc::sourceparts=-".into(),
-            ]);
-        }
-        argv.extend(strings(&[
-            "-o",
-            "APT::Get::List-Cleanup=false",
-            "update",
-            "--error-on=any",
-        ]));
-        self.system
-            .change(UPDATE_SECONDS, &argv)
+        let source_list = repository.map(|repo| self.sources_abs(&repo.name));
+        apt_index_refresh(self.system, &json!({"source_list": source_list}))
             .map(|_| ())
-            .map_err(|e| ToolError::new("tool.apt_update_failed", first_line(&e)))
+            .map_err(|f| ToolError::new("tool.apt_update_failed", f.detail))
     }
 
-    /// The version a write would install: the exact `desired` when `apt-cache madison` lists it, or the candidate
-    /// `apt-cache policy` names.
+    /// The version a write would install: the exact `desired` when `apt-cache madison` lists it, or
+    /// the candidate `apt-cache policy` names, using [`orbit_host::apt_candidate`] (which checks
+    /// any named `.sources` file via `openat2`).
     pub fn candidate(
         &self,
         package: &str,
         desired: Option<&str>,
-        repository: Option<&Repository>,
+        source: CandidateSource<'_>,
     ) -> Result<String, ToolError> {
-        let mut argv = strings(&["/usr/bin/env", "LC_ALL=C", "/usr/bin/apt-cache"]);
-        argv.extend(self.only(repository));
-        argv.extend(strings(&[
-            if desired.is_some() {
-                "madison"
-            } else {
-                "policy"
-            },
-            "--",
-            package,
-        ]));
-        let text = self
-            .system
-            .run_clean(READ, &argv)
-            .map_err(|e| ToolError::new("tool.candidate_version_probe_failed", first_line(&e)))?;
-        match desired {
-            Some(exact) => {
-                if madison_lists(&text, package, exact) {
-                    Ok(exact.to_owned())
-                } else {
-                    Err(ToolError::new(
-                        "tool.desired_version_unavailable",
-                        format!("{package}={exact} is not offered"),
-                    ))
-                }
+        let source_path;
+        let host_source = match source {
+            CandidateSource::All => AptCandidateSource::All,
+            CandidateSource::AllIgnoringInstalled => AptCandidateSource::AllIgnoringInstalled,
+            CandidateSource::Repository(repo) => {
+                source_path = self.sources_abs(&repo.name);
+                AptCandidateSource::SourceList(&source_path)
             }
-            None => match policy_candidate(&text)? {
-                Some(version) if safe_version(&version) => Ok(version),
-                Some(_) => Err(ToolError::new(
-                    "tool.candidate_version_probe_failed",
-                    "unreadable candidate",
-                )),
-                None => Err(ToolError::new(
-                    "tool.candidate_version_unavailable",
-                    format!("apt offers no candidate for {package}"),
-                )),
-            },
+        };
+        let found = apt_candidate(self.system, package, desired, host_source).map_err(|f| {
+            let code = if f.code == "apt.source_missing" {
+                "tool.repository_failed"
+            } else {
+                "tool.candidate_version_probe_failed"
+            };
+            ToolError::new(code, f.detail)
+        })?;
+        match (desired, found) {
+            (_, Some(version)) => Ok(version),
+            (Some(exact), None) => Err(ToolError::new(
+                "tool.desired_version_unavailable",
+                format!("{package}={exact} is not offered"),
+            )),
+            (None, None) => Err(ToolError::new(
+                "tool.candidate_version_unavailable",
+                format!("apt offers no candidate for {package}"),
+            )),
         }
     }
 
@@ -222,24 +174,19 @@ impl<S: System> Apt<'_, S> {
             })
     }
 
-    /// The packages `apt-get --simulate remove` would remove; a removal runs only when that is the package alone.
+    /// The packages `apt-get --simulate remove` would remove via [`orbit_host::apt_plan`]; a
+    /// removal runs only when that is the package alone.
     pub fn removal_plan(&self, package: &str) -> Result<Vec<String>, ToolError> {
-        let text = self
-            .system
-            .run_clean(
-                READ,
-                &strings(&[
-                    "/usr/bin/env",
-                    "LC_ALL=C",
-                    "/usr/bin/apt-get",
-                    "--simulate",
-                    "remove",
-                    "--",
-                    package,
-                ]),
-            )
-            .map_err(|e| ToolError::new("tool.remove_failed", first_line(&e)))?;
-        Ok(removal_packages(&text))
+        let plan = apt_plan(self.system, &json!({"state": "absent", "package": package}))
+            .map_err(|f| ToolError::new("tool.remove_failed", f.detail))?;
+        let mut packages: Vec<String> = Vec::new();
+        for token in plan.remove {
+            let name = token.split(':').next().unwrap_or(&token).to_owned();
+            if !packages.contains(&name) {
+                packages.push(name);
+            }
+        }
+        Ok(packages)
     }
 
     /// Removes `package` with `dpkg --remove`, never purging or autoremoving.
@@ -256,8 +203,15 @@ impl<S: System> Apt<'_, S> {
             })
     }
 
-    /// Writes `repository`'s preference file that prefers `packages`.
+    /// Checks any existing preference file via `openat2(NO_SYMLINKS)` and writes `repository`'s
+    /// preference file that prefers `packages`.
     pub fn pin(&self, repository: &Repository, packages: &[String]) -> Result<(), ToolError> {
+        apt_file_present(self.system, &self.preferences_abs(&repository.name)).map_err(|f| {
+            ToolError::new(
+                "tool.repository_failed",
+                format!("preferences: {}", f.detail),
+            )
+        })?;
         write_file(
             &self.preferences_file(&repository.name),
             preferences(repository, packages).as_bytes(),
@@ -265,53 +219,6 @@ impl<S: System> Apt<'_, S> {
         )
         .map_err(|e| ToolError::new("tool.repository_failed", format!("preferences: {e}")))
     }
-}
-
-/// Whether `apt-cache madison` lists `package` at exactly `version` in some archive.
-pub fn madison_lists(text: &str, package: &str, version: &str) -> bool {
-    text.lines().any(|line| {
-        let mut parts = line.split('|').map(str::trim);
-        parts.next() == Some(package)
-            && parts.next() == Some(version)
-            && parts.next().is_some_and(|archive| !archive.is_empty())
-    })
-}
-
-/// The one `Candidate:` line of `apt-cache policy`; `None` for `(none)`.
-pub fn policy_candidate(text: &str) -> Result<Option<String>, ToolError> {
-    let found: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("Candidate:"))
-        .map(str::trim)
-        .collect();
-    match found.as_slice() {
-        ["(none)"] => Ok(None),
-        [version] if !version.contains(char::is_whitespace) && !version.is_empty() => {
-            Ok(Some((*version).to_owned()))
-        }
-        _ => Err(ToolError::new(
-            "tool.candidate_version_probe_failed",
-            "apt-cache policy gave no single candidate",
-        )),
-    }
-}
-
-/// The package of each `Remv` line of a simulated removal, without its architecture.
-pub fn removal_packages(text: &str) -> Vec<String> {
-    let mut packages: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let Some(rest) = line.trim_start().strip_prefix("Remv ") else {
-            continue;
-        };
-        let Some(token) = rest.split_whitespace().next() else {
-            continue;
-        };
-        let name = token.split(':').next().unwrap_or(token).to_owned();
-        if !packages.contains(&name) {
-            packages.push(name);
-        }
-    }
-    packages
 }
 
 /// The origin apt matches `Pin: origin` against: the URI's host as written, an IPv6 literal without its brackets.
@@ -445,37 +352,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn candidates_come_from_policy_or_madison() {
-        let policy = "ripgrep:\n  Installed: (none)\n  Candidate: 14.1.1-1\n  Version table:\n";
-        assert_eq!(policy_candidate(policy).unwrap(), Some("14.1.1-1".into()));
-        assert_eq!(policy_candidate("x:\n  Candidate: (none)\n").unwrap(), None);
-        assert_eq!(
-            policy_candidate("").unwrap_err().code,
-            "tool.candidate_version_probe_failed"
-        );
-        assert_eq!(
-            policy_candidate("  Candidate: 1\n  Candidate: 2\n")
-                .unwrap_err()
-                .code,
-            "tool.candidate_version_probe_failed"
-        );
-        let madison = "   jq | 1.7.1-3build1 | http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n   jq | 1.7.1-3 |\n";
-        assert!(madison_lists(madison, "jq", "1.7.1-3build1"));
-        assert!(
-            !madison_lists(madison, "jq", "1.7.1-3"),
-            "a version with no archive is not offered"
-        );
-        assert!(!madison_lists(madison, "jqx", "1.7.1-3build1"));
-    }
-
-    #[test]
-    fn a_removal_plan_names_each_package_once_without_architecture() {
-        let text = "Reading package lists...\nRemv jq [1.7.1-3]\nRemv libjq1:amd64 [1.7.1-3]\nRemv jq [1.7.1-3]\n";
-        assert_eq!(
-            removal_packages(text),
-            vec!["jq".to_string(), "libjq1".to_string()]
-        );
-        assert!(removal_packages("Nothing to remove\n").is_empty());
-    }
 }

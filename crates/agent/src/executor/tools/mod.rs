@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use super::processes::check::{self, Checked, Dependent, Failure, Revert, Timing, Wait};
 use super::{Context, agent_install};
-use apt::{Apt, Kind, confirmed_packages, held_packages, valid_package};
+use apt::{Apt, CandidateSource, Kind, confirmed_packages, held_packages, valid_package};
 use repository::Repository;
 
 /// One apt change at a time on this node: dpkg holds one lock, and a repository's preference must not change under a
@@ -107,6 +107,14 @@ pub struct ToolInput {
     /// The packages of that repository Orbit owns, this one included once it is owned.
     #[serde(default)]
     pub repository_packages: Vec<String>,
+    /// The repository this package is leaving (when a write switches or clears its repository) and
+    /// the owned packages that remain pinned to it.
+    #[serde(default)]
+    pub previous_repository: Option<RepositoryInput>,
+    /// Whether this write changes the Tool's repository (including from the default archive to a
+    /// custom repository).
+    #[serde(default)]
+    pub repository_changed: bool,
     /// For the `release` manager: the pinned tarball, its SHA-256, the binary in it and an optional unit.
     #[serde(default)]
     pub release: Option<release::ReleaseInput>,
@@ -149,7 +157,20 @@ impl ToolInput {
         if let Some(repository) = &self.repository {
             repository.validate()?;
         }
+        if let Some(previous) = &self.previous_repository {
+            if !previous.packages.iter().all(|p| valid_package(p)) {
+                return Err(ToolError::new(
+                    "tool.package_invalid",
+                    "previous_repository.packages",
+                ));
+            }
+            previous.repository.validate()?;
+        }
         Ok(())
+    }
+
+    fn switching_repository(&self) -> bool {
+        self.repository_changed || self.previous_repository.is_some()
     }
 
     /// The Processes' unit names and health checks.
@@ -288,7 +309,7 @@ pub fn remove_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     locked(|| remove(&node_apt(ctx, &system, &checks), &input)).map_err(|e| e.to_string())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryInput {
     pub repository: Repository,
@@ -379,7 +400,11 @@ pub fn converge<S: System>(apt: &Apt<'_, S>, input: &ConvergeInput) -> Result<Va
     for entry in &input.repositories {
         let name = entry.repository.name.clone();
         match apt.publish(&entry.repository, &entry.packages) {
-            Ok(_) => repositories.push(json!({"name": name, "status": "ready"})),
+            Ok(published) => repositories.push(json!({
+                "name": name,
+                "status": "ready",
+                "key_changed": published["key_changed"].as_bool().unwrap_or(false),
+            })),
             Err(e) => {
                 failed_repositories.push(name.clone());
                 repositories.push(json!({"name": name, "status": "failed", "error_code": e.code, "error": e.detail}));
@@ -502,8 +527,19 @@ fn needs_write(
     let Some(found) = installed else {
         return Ok(true);
     };
-    // A held package at its desired version inside the constraint needs nothing; any other version needs a write apt refuses.
+    let switching = input.switching_repository();
+    // A held package at its desired version inside the constraint needs nothing; any other version
+    // or a repository switch needs a write apt refuses.
     if found.held {
+        if switching {
+            return Err(ToolError::new(
+                "tool.package_held",
+                format!(
+                    "{package} is held at {}; release it with apt-mark unhold",
+                    found.version
+                ),
+            ));
+        }
         return match input.desired_version.as_deref() {
             None if allows(constraint, &found.version) => Ok(false),
             Some(desired) if desired == found.version && allows(constraint, &found.version) => {
@@ -518,10 +554,11 @@ fn needs_write(
             )),
         };
     }
-    if input
-        .desired_version
-        .as_deref()
-        .is_some_and(|d| d != found.version)
+    if switching
+        || input
+            .desired_version
+            .as_deref()
+            .is_some_and(|d| d != found.version)
     {
         return Ok(true);
     }
@@ -565,18 +602,37 @@ pub fn write<S: System>(
         let found = installed.expect("a write is skipped only for an installed package");
         return Ok(answer("unchanged", Some(found.version), found.held));
     }
+    let switching = input.switching_repository();
     let repository = input.repository.as_ref();
+    if let Some(previous) = &input.previous_repository {
+        let remaining: Vec<String> = previous
+            .packages
+            .iter()
+            .filter(|p| *p != package)
+            .cloned()
+            .collect();
+        apt.pin(&previous.repository, &remaining)?;
+    }
     if let Some(repository) = repository {
-        // Only what Orbit already owns stays preferred until this package is verified.
+        // Only what Orbit already owns on this repository stays preferred until this package is verified.
         apt.pin(
             repository,
-            &held_packages(&input.repository_packages, package, input.package_owned),
+            &held_packages(
+                &input.repository_packages,
+                package,
+                input.package_owned && !switching,
+            ),
         )?;
     }
     if refresh {
         apt.refresh(None)?;
     }
-    let version = apt.candidate(package, input.desired_version.as_deref(), repository)?;
+    let source = match repository {
+        Some(repo) => CandidateSource::Repository(repo),
+        None if switching => CandidateSource::AllIgnoringInstalled,
+        None => CandidateSource::All,
+    };
+    let version = apt.candidate(package, input.desired_version.as_deref(), source)?;
     // Port of `candidate` in Orbit's `write_policy.ts`: apt's candidate is checked against the constraint, never chosen
     // from it. An update without an exact version stops at a candidate outside it; any other write is refused.
     if let Some(c) = &constraint {
@@ -605,8 +661,15 @@ pub fn write<S: System>(
         .as_ref()
         .is_some_and(|found| found.version == version)
     {
+        if switching && let Some(repository) = repository {
+            apt.pin(
+                repository,
+                &confirmed_packages(&input.repository_packages, package),
+            )?;
+        }
         let found = installed.expect("checked above");
-        return Ok(answer("unchanged", Some(found.version), found.held));
+        let outcome = if switching { "applied" } else { "unchanged" };
+        return Ok(answer(outcome, Some(found.version), found.held));
     }
     apt.write(package, &version)?;
     let after = apt.installed(package)?;
@@ -641,8 +704,18 @@ fn revert_apt<S: System>(
             "{package} had no version before this write"
         )));
     };
+    let source = if let Some(prev) = &input.previous_repository {
+        CandidateSource::Repository(&prev.repository)
+    } else if input.repository_changed {
+        CandidateSource::All
+    } else {
+        match input.repository.as_ref() {
+            Some(repo) => CandidateSource::Repository(repo),
+            None => CandidateSource::All,
+        }
+    };
     let version = apt
-        .candidate(package, Some(previous), input.repository.as_ref())
+        .candidate(package, Some(previous), source)
         .map_err(|e| match e.code {
             "tool.desired_version_unavailable" => {
                 Revert::Unavailable(format!("{package}={previous} is no longer offered"))
@@ -652,7 +725,16 @@ fn revert_apt<S: System>(
     apt.write(package, &version)
         .map_err(|e| Revert::Failed(e.to_string()))?;
     match apt.installed(package) {
-        Ok(Some(found)) if found.version == version => Ok(()),
+        Ok(Some(found)) if found.version == version => {
+            if let Some(prev) = &input.previous_repository {
+                apt.pin(
+                    &prev.repository,
+                    &confirmed_packages(&prev.packages, package),
+                )
+                .map_err(|e| Revert::Failed(e.to_string()))?;
+            }
+            Ok(())
+        }
         _ => Err(Revert::Failed(format!("{package} is not at {version}"))),
     }
 }

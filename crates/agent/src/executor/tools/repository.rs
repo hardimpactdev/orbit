@@ -15,7 +15,8 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use orbit_host::{System, strings};
+use orbit_host::{System, apt_file_present, strings};
+use orbit_proto::apt_repository::{self, DefinitionFields};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -34,7 +35,7 @@ pub struct Repository {
     pub suites: Vec<String>,
     pub components: Vec<String>,
     #[serde(default)]
-    pub architectures: Vec<String>,
+    pub architectures: Option<Vec<String>>,
     pub signing_key: SigningKey,
     /// A login for a private repository. Written to a root-only `auth.conf.d` file; never logged or echoed.
     #[serde(default)]
@@ -70,66 +71,24 @@ impl std::fmt::Debug for Repository {
     }
 }
 
-fn token(value: &str, extra: &[u8]) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
-}
-
-fn url(value: &str) -> bool {
-    (value.starts_with("https://") || value.starts_with("http://"))
-        && value.len() <= 1024
-        && value.len() > "https://".len()
-        && !value
-            .bytes()
-            .any(|b| b <= b' ' || b == 127 || b == b'"' || b == b'\\')
-}
-
 impl Repository {
-    /// Checks every field before any file or command sees it. Errors name the field, never a value that may be secret.
+    /// Checks every field with the shared [`orbit_proto::apt_repository`] rules before any file or
+    /// command sees it. Errors name the field, never a value that may be secret.
     pub fn validate(&self) -> Result<(), ToolError> {
-        let invalid = |what: &str| Err(ToolError::new("tool.repository_invalid", what.to_owned()));
-        let name = &self.name;
-        if !(1..=63).contains(&name.len())
-            || !name.starts_with(|c: char| c.is_ascii_lowercase())
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return invalid("name");
-        }
-        if self.uris.is_empty() || self.uris.len() > 8 || !self.uris.iter().all(|u| url(u)) {
-            return invalid("uris");
-        }
-        if self.suites.is_empty() || !self.suites.iter().all(|s| token(s, b"._/-")) {
-            return invalid("suites");
-        }
-        if self.components.is_empty() || !self.components.iter().all(|c| token(c, b"._/-")) {
-            return invalid("components");
-        }
-        if !self.architectures.iter().all(|a| token(a, b"-")) {
-            return invalid("architectures");
-        }
-        if !url(&self.signing_key.url) {
-            return invalid("signing_key.url");
-        }
-        let fp = &self.signing_key.fingerprint;
-        if !matches!(fp.len(), 40 | 64)
-            || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
-        {
-            return invalid("signing_key.fingerprint");
-        }
-        if let Some(auth) = &self.auth {
-            let ok = |v: &str| {
-                !v.is_empty() && v.len() <= 512 && !v.bytes().any(|b| b <= b' ' || b == 127)
-            };
-            if !ok(&auth.login) || !ok(&auth.password) {
-                return invalid("auth");
-            }
-        }
-        Ok(())
+        let fields = DefinitionFields {
+            uris: &self.uris,
+            suites: &self.suites,
+            components: &self.components,
+            architectures: self.architectures.as_deref(),
+            signing_key_url: &self.signing_key.url,
+            signing_key_fingerprint: &self.signing_key.fingerprint,
+            auth: self
+                .auth
+                .as_ref()
+                .map(|a| (a.login.as_str(), a.password.as_str())),
+        };
+        apt_repository::validate_repository(&self.name, fields)
+            .map_err(|field| ToolError::new("tool.repository_invalid", field.to_owned()))
     }
 
     /// The `.sources` file (deb822).
@@ -140,11 +99,10 @@ impl Repository {
             self.suites.join(" "),
             self.components.join(" ")
         );
-        if !self.architectures.is_empty() {
-            text.push_str(&format!(
-                "Architectures: {}\n",
-                self.architectures.join(" ")
-            ));
+        if let Some(architectures) = &self.architectures
+            && !architectures.is_empty()
+        {
+            text.push_str(&format!("Architectures: {}\n", architectures.join(" ")));
         }
         text.push_str(&format!("Signed-By: {}\n", keyring.display()));
         text
@@ -336,8 +294,15 @@ impl<S: System> Apt<'_, S> {
         let wanted = vec![repository.signing_key.fingerprint.clone()];
         let scratch = Scratch::new()?;
 
-        // Read and verify a missing or different key before anything is written.
-        let current = if keyring.exists() {
+        // Verify the existing keyring and source paths via openat2(NO_SYMLINKS) before reading or writing.
+        let keyring_present =
+            apt_file_present(self.system, &self.keyring_abs(name)).map_err(|f| {
+                ToolError::new("tool.repository_failed", format!("keyring: {}", f.detail))
+            })?;
+        apt_file_present(self.system, &self.sources_abs(name)).map_err(|f| {
+            ToolError::new("tool.repository_failed", format!("sources: {}", f.detail))
+        })?;
+        let current = if keyring_present {
             self.primaries(&scratch, &keyring)?.unwrap_or_default()
         } else {
             Vec::new()
@@ -423,12 +388,7 @@ impl<S: System> Apt<'_, S> {
 
     /// `tool.apt_repository_remove`: removes the source, keyring, preference and login of `name`.
     pub fn unpublish(&self, name: &str) -> Result<Value, ToolError> {
-        let valid = (1..=63).contains(&name.len())
-            && name.starts_with(|c: char| c.is_ascii_lowercase())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !valid {
+        if !apt_repository::valid_name(name) {
             return Err(ToolError::new("tool.repository_invalid", "name"));
         }
         let mut removed = Vec::new();
@@ -509,7 +469,16 @@ mod tests {
                 "signing_key",
                 json!({"url": "https://x/k", "fingerprint": "abc"}),
             ),
+            ("name", json!("caddy")),
+            ("name", json!("php")),
+            ("uris", json!(["http://apt.example.com/rex"])),
+            ("uris", json!(["https://user:pass@apt.example.com/rex"])),
+            ("uris", json!(["https://apt.example.com/a\"b"])),
+            ("uris", json!(["https://apt.example.com/a\\b"])),
+            ("architectures", json!([])),
             ("auth", json!({"login": "u", "password": "has space"})),
+            ("auth", json!({"login": "u", "password": "p".repeat(1025)})),
+            ("auth", json!({"login": "u".repeat(256), "password": "ok"})),
         ] {
             let error = with(field, value).validate().unwrap_err();
             assert_eq!(error.code, "tool.repository_invalid");
@@ -518,6 +487,15 @@ mod tests {
                 "errors never echo a password"
             );
         }
+        // Matches Orbit's AptRepositoryRules: up to 16 URIs, 2048-byte URLs, 1024-byte passwords.
+        let uris_16: Vec<String> = (0..16)
+            .map(|i| format!("https://apt-{i}.example.com/rex"))
+            .collect();
+        let mut def = definition();
+        def["uris"] = json!(uris_16);
+        def["auth"] = json!({"login": "deploy", "password": "t".repeat(1024)});
+        let ok: Repository = serde_json::from_value(def).unwrap();
+        assert!(ok.validate().is_ok());
     }
 
     #[test]

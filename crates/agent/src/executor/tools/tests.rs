@@ -9,8 +9,8 @@ use serde_json::json;
 
 use super::*;
 
-#[derive(Default)]
 struct Fake {
+    root: PathBuf,
     /// package → (version, held)
     packages: RefCell<BTreeMap<String, (String, bool)>>,
     /// package → offered versions; the first is the candidate.
@@ -27,6 +27,30 @@ struct Fake {
     unit_fails: RefCell<bool>,
     calls: RefCell<Vec<Vec<String>>>,
     stdins: RefCell<Vec<String>>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self::in_root(PathBuf::from("/"))
+    }
+}
+
+impl Fake {
+    fn in_root(root: PathBuf) -> Self {
+        Self {
+            root,
+            packages: RefCell::default(),
+            offered: RefCell::default(),
+            removes_too: RefCell::default(),
+            key: RefCell::default(),
+            update_fails: RefCell::default(),
+            gpg_missing: RefCell::default(),
+            tarball: RefCell::default(),
+            unit_fails: RefCell::default(),
+            calls: RefCell::default(),
+            stdins: RefCell::default(),
+        }
+    }
 }
 
 impl Fake {
@@ -72,6 +96,10 @@ fn last(argv: &[String]) -> &str {
 }
 
 impl System for Fake {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn run_clean(&self, _: Duration, argv: &[String]) -> Result<String, String> {
         self.calls.borrow_mut().push(argv.to_vec());
         let has = |a: &str| argv.iter().any(|x| x == a);
@@ -119,7 +147,11 @@ impl System for Fake {
                 .unwrap_or_default());
         }
         if has("--simulate") && has("remove") {
-            let package = last(argv);
+            let raw = last(argv);
+            let package = raw
+                .strip_prefix("?exact-name(")
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(raw);
             let mut text = format!("Remv {package} [1]\n");
             for other in self.removes_too.borrow().iter() {
                 text.push_str(&format!("Remv {other}:amd64 [1]\n"));
@@ -414,13 +446,14 @@ fn repository_value() -> Value {
         "uris": ["https://apt.example.com/rex"],
         "suites": ["stable"],
         "components": ["main"],
-        "signing_key": {"url": "https://user:tok3n@apt.example.com/rex.asc", "fingerprint": FP},
+        "signing_key": {"url": "https://apt.example.com/tok3n/rex.asc", "fingerprint": FP},
     })
 }
 
 #[test]
 fn install_writes_the_candidate_and_a_repeat_changes_nothing() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.offer("ripgrep", &["14.1.1-1"]);
     let apt = apt(&fake, &root);
     let out = write(&apt, Kind::Install, &tool(json!({})), true).unwrap();
@@ -444,7 +477,8 @@ fn install_writes_the_candidate_and_a_repeat_changes_nothing() {
 
 #[test]
 fn install_never_takes_over_a_package_orbit_does_not_own() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.has("ripgrep", "14.0");
     let error = write(&apt(&fake, &root), Kind::Install, &tool(json!({})), true).unwrap_err();
     assert_eq!(error.code, "tool.package_already_installed");
@@ -458,7 +492,8 @@ fn install_never_takes_over_a_package_orbit_does_not_own() {
 
 #[test]
 fn a_pin_installs_exactly_that_version_or_refuses() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.offer("ripgrep", &["14.1.1-1", "13.0.0-4"]);
     let apt = apt(&fake, &root);
     let out = write(
@@ -482,7 +517,8 @@ fn a_pin_installs_exactly_that_version_or_refuses() {
 
 #[test]
 fn update_moves_an_owned_package_to_the_candidate() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.has("ripgrep", "13.0.0-4");
     fake.offer("ripgrep", &["14.1.1-1"]);
     let apt = apt(&fake, &root);
@@ -523,7 +559,8 @@ fn update_moves_an_owned_package_to_the_candidate() {
 
 #[test]
 fn a_held_package_changes_only_when_it_is_already_right() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.hold("ripgrep", "13.0");
     fake.offer("ripgrep", &["14.0"]);
     let apt = apt(&fake, &root);
@@ -551,7 +588,8 @@ fn a_held_package_changes_only_when_it_is_already_right() {
 
 #[test]
 fn a_failed_index_refresh_writes_nothing() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.offer("ripgrep", &["14.0"]);
     *fake.update_fails.borrow_mut() = true;
     let error = write(&apt(&fake, &root), Kind::Install, &tool(json!({})), true).unwrap_err();
@@ -561,7 +599,8 @@ fn a_failed_index_refresh_writes_nothing() {
 
 #[test]
 fn only_apt_writes_and_input_is_checked_first() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let error = write(&apt, Kind::Install, &tool(json!({"manager": "brew"})), true).unwrap_err();
     assert_eq!(error.code, "tool.manager_unsupported");
@@ -578,7 +617,8 @@ fn only_apt_writes_and_input_is_checked_first() {
 
 #[test]
 fn removal_removes_only_the_package_and_refuses_a_wider_plan() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     fake.has("ripgrep", "14.0");
     fake.removes_too.borrow_mut().push("libpcre2".into());
@@ -598,7 +638,8 @@ fn removal_removes_only_the_package_and_refuses_a_wider_plan() {
 
 #[test]
 fn removal_never_touches_a_package_orbit_does_not_own_or_one_that_is_held() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     fake.has("ripgrep", "14.0");
     let out = remove(&apt, &tool(json!({}))).unwrap();
@@ -617,7 +658,8 @@ fn read(path: PathBuf) -> String {
 
 #[test]
 fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let repo: Repository = serde_json::from_value(repository_value()).unwrap();
     *fake.key.borrow_mut() = Some(ARMORED.to_vec());
@@ -648,7 +690,7 @@ fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
         fake.stdins
             .borrow()
             .iter()
-            .any(|s| s.contains("url = \"https://user:tok3n@"))
+            .any(|s| s.contains("url = \"https://apt.example.com/tok3n/"))
     );
     let update = fake
         .calls
@@ -674,7 +716,8 @@ fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
 #[test]
 fn a_keyring_with_two_primary_keys_publishes_only_the_recorded_one() {
     for (recorded, subkey) in [(FP, SUBKEY), (OLD_FP, OLD_SUBKEY)] {
-        let (fake, root) = (Fake::default(), root());
+        let root = root();
+        let fake = Fake::in_root(root.0.clone());
         let apt = apt(&fake, &root);
         let mut value = repository_value();
         value["signing_key"]["fingerprint"] = json!(recorded);
@@ -697,7 +740,8 @@ fn a_keyring_with_two_primary_keys_publishes_only_the_recorded_one() {
 
 #[test]
 fn a_key_with_another_fingerprint_writes_nothing() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let mut value = repository_value();
     value["signing_key"]["fingerprint"] = json!("AB".repeat(20));
@@ -721,7 +765,8 @@ fn a_key_with_another_fingerprint_writes_nothing() {
 
 #[test]
 fn a_private_repository_login_goes_to_a_root_only_file() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let mut value = repository_value();
     value["auth"] = json!({"login": "robot", "password": "pa55word"});
@@ -748,8 +793,10 @@ fn a_private_repository_login_goes_to_a_root_only_file() {
 
 #[test]
 fn a_tool_from_a_repository_is_preferred_only_once_verified() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
+    write_file(&apt.sources("rex"), b"Types: deb\n", 0o644).unwrap();
     fake.offer("rex", &["0.9.0"]);
     let input = tool(
         json!({"package": "rex", "repository": repository_value(), "repository_packages": ["rex"]}),
@@ -769,7 +816,7 @@ fn a_tool_from_a_repository_is_preferred_only_once_verified() {
     );
 
     // A refused write leaves the package out of the preference.
-    let fresh = Fake::default();
+    let fresh = Fake::in_root(apt.root.clone());
     fresh.offer("rex", &["0.9.0"]);
     *fresh.update_fails.borrow_mut() = true;
     let apt = Apt {
@@ -797,7 +844,8 @@ fn a_tool_from_a_repository_is_preferred_only_once_verified() {
 
 #[test]
 fn converge_publishes_first_judges_each_tool_and_refreshes_once() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     fake.offer("ripgrep", &["14.0"]);
     fake.offer("jq", &["1.7"]);
@@ -835,7 +883,8 @@ fn converge_publishes_first_judges_each_tool_and_refreshes_once() {
 
 #[test]
 fn a_node_without_gpg_is_told_so_and_nothing_is_written() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let repo: Repository = serde_json::from_value(repository_value()).unwrap();
     *fake.key.borrow_mut() = Some(TWO_KEYS.to_vec());
@@ -886,7 +935,8 @@ fn release_tool(version: &str, sha: &str, owned: bool) -> ToolInput {
 
 #[test]
 fn a_release_tool_installs_checks_its_digest_switches_and_restarts() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let (bytes, sha) = tarball("0.7.1");
     *fake.tarball.borrow_mut() = Some(bytes);
@@ -928,7 +978,8 @@ fn a_release_tool_installs_checks_its_digest_switches_and_restarts() {
 
 #[test]
 fn a_release_with_another_digest_or_layout_keeps_the_old_link() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let (old, old_sha) = tarball("0.7.0");
     *fake.tarball.borrow_mut() = Some(old);
@@ -977,7 +1028,8 @@ fn a_release_with_another_digest_or_layout_keeps_the_old_link() {
 
 #[test]
 fn a_unit_that_does_not_come_back_gets_the_old_binary() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let (old, old_sha) = tarball("0.7.0");
     *fake.tarball.borrow_mut() = Some(old);
@@ -1012,7 +1064,8 @@ fn a_unit_that_does_not_come_back_gets_the_old_binary() {
 
 #[test]
 fn a_release_link_orbit_did_not_make_is_refused_and_removal_drops_only_orbits_folders() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let bin = root.0.join("opt/orbit/tools/bin");
     fs::create_dir_all(&bin).unwrap();
@@ -1052,7 +1105,8 @@ fn agent_tool() -> serde_json::Value {
 
 #[test]
 fn the_agent_tool_is_core_and_is_never_removed() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let input: ToolInput = serde_json::from_value(agent_tool()).unwrap();
     let error = remove(&apt, &input).unwrap_err();
@@ -1094,7 +1148,8 @@ fn with_processes(mut tool: ToolInput) -> ToolInput {
 
 #[test]
 fn a_release_update_restarts_and_checks_every_process_that_uses_the_tool() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let link = root.0.join("opt/orbit/tools/bin/conn-server");
     let watched = link.clone();
     // A Process runs whatever the link points at; 0.7.1's binary exits at once.
@@ -1158,7 +1213,8 @@ fn a_release_update_restarts_and_checks_every_process_that_uses_the_tool() {
 
 #[test]
 fn an_apt_update_that_breaks_a_process_reinstalls_the_previous_version_when_offered() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let checks = FakeChecks::new(|| fake.version("jq").as_deref() != Some("1.8"));
     let apt = Apt {
         checks: &checks,
@@ -1188,7 +1244,8 @@ fn an_apt_update_that_breaks_a_process_reinstalls_the_previous_version_when_offe
 
 #[test]
 fn a_tool_names_its_processes_by_their_units() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     let apt = apt(&fake, &root);
     let mut bad = tool(json!({"package": "jq", "package_owned": true}));
     bad.processes = serde_json::from_value(json!([{"process_id": 0, "name": "web"}])).unwrap();
@@ -1208,7 +1265,8 @@ fn guarded<'a>(fake: &'a Fake, root: &Root) -> Apt<'a, Fake> {
 
 #[test]
 fn a_tool_never_writes_a_role_owned_package() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.has("caddy", "2.11.7");
     fake.offer("caddy", &["2.11.8"]);
     let apt = guarded(&fake, &root);
@@ -1240,7 +1298,8 @@ fn a_tool_never_writes_a_role_owned_package() {
 
 #[test]
 fn a_tool_never_writes_a_host_protected_package() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.offer("openssh-server", &["1:10.0p1-5"]);
     let apt = guarded(&fake, &root);
     let error = write(
@@ -1269,7 +1328,8 @@ fn a_tool_never_writes_a_host_protected_package() {
 
 #[test]
 fn a_constrained_install_takes_the_candidate_only_inside_the_constraint() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.offer("ripgrep", &["14.1.1-1", "13.0.0-4"]);
     let apt = apt(&fake, &root);
     let error = write(
@@ -1301,7 +1361,8 @@ fn a_constrained_install_takes_the_candidate_only_inside_the_constraint() {
 
 #[test]
 fn a_constrained_update_stops_at_a_candidate_outside_it() {
-    let (fake, root) = (Fake::default(), root());
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
     fake.has("ripgrep", "14.0.0-1");
     fake.offer("ripgrep", &["15.0.0-1", "14.0.0-1"]);
     let apt = apt(&fake, &root);
@@ -1344,4 +1405,211 @@ fn a_constrained_update_stops_at_a_candidate_outside_it() {
     )
     .unwrap_err();
     assert_eq!(error.code, "tool.installed_version_unparseable");
+}
+
+#[test]
+fn switching_or_clearing_a_repository_rewrites_the_old_pin_and_installs_from_the_new_source() {
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
+    let apt = apt(&fake, &root);
+    let repo_a = repository_value();
+    let mut repo_b = repository_value();
+    repo_b["name"] = json!("beta");
+    repo_b["uris"] = json!(["https://beta.example.com/pkg"]);
+    write_file(&apt.sources("rex"), b"Types: deb\n", 0o644).unwrap();
+    write_file(&apt.sources("beta"), b"Types: deb\n", 0o644).unwrap();
+
+    // Start with ripgrep and sibling both pinned to repo-a (rex).
+    fake.has("ripgrep", "14.0-1~rex");
+    let repo_a_typed: Repository = serde_json::from_value(repo_a.clone()).unwrap();
+    apt.pin(&repo_a_typed, &["ripgrep".into(), "sibling".into()])
+        .unwrap();
+    assert!(read(apt.preferences_file("rex")).contains("Package: ripgrep sibling\n"));
+
+    // 1. Switch ripgrep from repo-a to repo-b: repo-a keeps only sibling, repo-b pins ripgrep.
+    fake.offer("ripgrep", &["13.5-1~beta"]);
+    let out = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({
+            "package_owned": true,
+            "repository": repo_b,
+            "repository_packages": ["ripgrep"],
+            "previous_repository": {"repository": repo_a, "packages": ["sibling"]},
+            "repository_changed": true,
+        })),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "applied");
+    assert_eq!(out["installed_version"], "13.5-1~beta");
+    assert_eq!(out["source"], "beta");
+    assert_eq!(
+        read(apt.preferences_file("rex")),
+        "Package: sibling\nPin: origin \"apt.example.com\"\nPin-Priority: 990\n\nPackage: *\nPin: origin \"apt.example.com\"\nPin-Priority: 1\n"
+    );
+    assert!(
+        read(apt.preferences_file("beta"))
+            .starts_with("Package: ripgrep\nPin: origin \"beta.example.com\"\nPin-Priority: 990\n")
+    );
+
+    // 2. Clear repository (repo-b -> null/archive): repo-b drops to Priority 1 for *,
+    //    apt-cache policy ignores installed status so lower archive version wins, and archive installs.
+    fake.calls.borrow_mut().clear();
+    fake.offer("ripgrep", &["13.0-1ubuntu1"]);
+    let out = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({
+            "package_owned": true,
+            "repository": null,
+            "repository_packages": [],
+            "previous_repository": {"repository": repo_b, "packages": []},
+            "repository_changed": true,
+        })),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "applied");
+    assert_eq!(out["installed_version"], "13.0-1ubuntu1");
+    assert_eq!(out["source"], "archive");
+    assert_eq!(
+        read(apt.preferences_file("beta")),
+        "Package: *\nPin: origin \"beta.example.com\"\nPin-Priority: 1\n"
+    );
+    let policy = fake
+        .calls
+        .borrow()
+        .iter()
+        .find(|a| a.iter().any(|x| x == "policy"))
+        .cloned()
+        .unwrap();
+    assert!(
+        policy.iter().any(|a| a == "Dir::State::status=/dev/null"),
+        "clearing repository ignores installed status so archive candidate wins: {policy:?}"
+    );
+
+    // 3. Switching repository when the version string is identical still moves the pin.
+    let out = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({
+            "package_owned": true,
+            "desired_version": "13.0-1ubuntu1",
+            "repository": repo_b,
+            "repository_packages": ["ripgrep"],
+            "repository_changed": true,
+        })),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "applied");
+    assert!(read(apt.preferences_file("beta")).starts_with("Package: ripgrep\n"));
+}
+
+#[test]
+fn rolling_back_a_repository_switch_restores_the_previous_pin() {
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
+    let checks = FakeChecks::new(|| fake.version("ripgrep").as_deref() == Some("14.0-1~rex"));
+    let apt = Apt {
+        system: &fake,
+        root: root.0.clone(),
+        prefix: "orbit".into(),
+        checks: &checks,
+        reserved: reserved::Reserved::new(),
+    };
+    let repo_a = repository_value();
+    let mut repo_b = repository_value();
+    repo_b["name"] = json!("beta");
+    repo_b["uris"] = json!(["https://beta.example.com/pkg"]);
+    write_file(&apt.sources("rex"), b"Types: deb\n", 0o644).unwrap();
+    write_file(&apt.sources("beta"), b"Types: deb\n", 0o644).unwrap();
+    fake.has("ripgrep", "14.0-1~rex");
+    fake.offer("ripgrep", &["15.0-1~beta", "14.0-1~rex"]);
+
+    let err = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({
+            "package_owned": true,
+            "repository": repo_b,
+            "repository_packages": ["ripgrep"],
+            "previous_repository": {"repository": repo_a, "packages": ["sibling"]},
+            "repository_changed": true,
+            "processes": [{"process_id": 1, "name": "worker"}],
+        })),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.upgrade_rolled_back");
+    assert_eq!(fake.version("ripgrep").as_deref(), Some("14.0-1~rex"));
+    assert!(
+        read(apt.preferences_file("rex")).contains("Package: sibling ripgrep\n"),
+        "old pin is restored on rollback: {}",
+        read(apt.preferences_file("rex"))
+    );
+    assert_eq!(
+        read(apt.preferences_file("beta")),
+        "Package: *\nPin: origin \"beta.example.com\"\nPin-Priority: 1\n",
+        "new repository never pinned the rolled-back package"
+    );
+}
+
+#[test]
+fn converge_reports_key_changed_for_ready_repositories() {
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
+    let apt = apt(&fake, &root);
+    *fake.key.borrow_mut() = Some(ARMORED.to_vec());
+    let input: ConvergeInput = serde_json::from_value(json!({
+        "repositories": [{"repository": repository_value(), "packages": []}],
+        "tools": [],
+    }))
+    .unwrap();
+    let first = converge(&apt, &input).unwrap();
+    assert_eq!(
+        first["repositories"][0],
+        json!({"name": "rex", "status": "ready", "key_changed": true})
+    );
+    let second = converge(&apt, &input).unwrap();
+    assert_eq!(
+        second["repositories"][0],
+        json!({"name": "rex", "status": "ready", "key_changed": false})
+    );
+}
+
+#[test]
+fn openat2_refuses_symlinks_for_sources_keyrings_and_preferences() {
+    use std::os::unix::fs::symlink;
+    let root = root();
+    let fake = Fake::in_root(root.0.clone());
+    let apt = apt(&fake, &root);
+    let decoy = root.0.join("decoy");
+    fs::write(&decoy, b"decoy").unwrap();
+    let repo: Repository = serde_json::from_value(repository_value()).unwrap();
+
+    // Symlinked keyring is refused by publish before gpg runs.
+    fs::create_dir_all(apt.keyring("rex").parent().unwrap()).unwrap();
+    symlink(&decoy, apt.keyring("rex")).unwrap();
+    let err = apt.publish(&repo, &[]).unwrap_err();
+    assert_eq!(err.code, "tool.repository_failed");
+    assert_eq!(fake.ran("/usr/bin/gpg"), 0);
+    fs::remove_file(apt.keyring("rex")).unwrap();
+
+    // Symlinked preferences file is refused by pin.
+    fs::create_dir_all(apt.preferences_file("rex").parent().unwrap()).unwrap();
+    symlink(&decoy, apt.preferences_file("rex")).unwrap();
+    let err = apt.pin(&repo, &["rex".into()]).unwrap_err();
+    assert_eq!(err.code, "tool.repository_failed");
+    fs::remove_file(apt.preferences_file("rex")).unwrap();
+
+    // Symlinked sources file is refused by candidate (openat2 NO_SYMLINKS).
+    fs::create_dir_all(apt.sources("rex").parent().unwrap()).unwrap();
+    symlink(&decoy, apt.sources("rex")).unwrap();
+    let err = apt
+        .candidate("rex", None, CandidateSource::Repository(&repo))
+        .unwrap_err();
+    assert_eq!(err.code, "tool.candidate_version_probe_failed");
+    assert_eq!(fake.ran("/usr/bin/apt-cache"), 0);
 }

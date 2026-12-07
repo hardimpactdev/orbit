@@ -19,6 +19,7 @@ use chrono::Utc;
 use laravel::{container::Inject, routing::Router};
 use orbit_proto::{
     action,
+    apt_repository::{self, DefinitionFields},
     state::{PROTECTED, ROLE_OWNED},
     version::{Constraint, normalize_debian},
 };
@@ -126,16 +127,9 @@ fn valid_release_version(v: &str) -> bool {
         && v != "current"
 }
 
-/// An `https` URL without a login, spaces, query or fragment.
+/// An `https` URL matching Orbit's `AptRepositoryRules`.
 fn valid_https(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split('/').next().unwrap_or_default();
-    url.len() <= 2048
-        && !host.is_empty()
-        && !host.contains('@')
-        && !url.contains(|c: char| c.is_whitespace() || c == '?' || c == '#')
+    apt_repository::valid_https_url(url)
 }
 
 fn check_release(release: &Release, core: bool) -> ApiResult<()> {
@@ -289,15 +283,7 @@ fn check_reserved(state: &AppState, node: &str, manager: &str, package: &str) ->
 
 /// A repository name: lowercase words joined by `-`, at most 63, not `caddy` or `php`.
 fn valid_repository_name(name: &str) -> bool {
-    let words_ok = name.split('-').all(|w| {
-        !w.is_empty()
-            && w.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    });
-    name.len() <= 63
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && words_ok
-        && !matches!(name, "caddy" | "php")
+    apt_repository::valid_name(name)
 }
 
 /// The node's ready repository named `name`, for an apt Tool.
@@ -439,10 +425,15 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     };
     let claim = hold(&state, &b.node)?;
     // An installed Tool installed again comes back to this when a Process check rolls it back.
-    let previous = tdb::find(&b.node, &b.manager, &b.package)
-        .await?
+    let before = tdb::find(&b.node, &b.manager, &b.package).await?;
+    let previous = before
+        .as_ref()
         .filter(|t| t.status == "installed" && t.owned)
-        .map(|t| t.intent());
+        .map(Tool::intent);
+    let previous_repository_id = before
+        .as_ref()
+        .filter(|t| t.owned)
+        .map(|t| t.apt_repository_id);
     let now = Utc::now();
     let tool = super::transaction(async || {
         let id = match tdb::find(&b.node, &b.manager, &b.package).await? {
@@ -493,11 +484,17 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         Ok(id)
     })
     .await?;
-    let input = json!({"tool_id": tool, "manager": b.manager, "package": b.package,
+    let mut input = json!({"tool_id": tool, "manager": b.manager, "package": b.package,
         "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository,
         "previous": previous});
+    if previous.is_none()
+        && let Some(old_repo) = previous_repository_id
+        && old_repo != repository.as_ref().map(|r| r.id)
+    {
+        input["previous_repository_id"] = json!(old_repo);
+    }
     let op = operations::start(&state, &b.node, jobs::INSTALL, input, move |s| {
-        jobs::write(s, tool, "install", previous, claim)
+        jobs::write(s, tool, "install", previous, previous_repository_id, claim)
     })
     .await?;
     Ok(accepted(op))
@@ -568,8 +565,16 @@ async fn update(
     let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package,
         "desired_version": desired, "repository": repository_name, "previous": previous});
     let id = tool.id;
+    let previous_repository_id = Some(previous.apt_repository_id);
     let op = operations::start(&state, &tool.node, jobs::UPDATE, input, move |s| {
-        jobs::write(s, id, "update", Some(previous), claim)
+        jobs::write(
+            s,
+            id,
+            "update",
+            Some(previous),
+            previous_repository_id,
+            claim,
+        )
     })
     .await?;
     Ok(accepted(op))
@@ -965,71 +970,34 @@ struct RepositoryBody {
     definition: Definition,
 }
 
-fn list_of(field: &str, items: &[String], ok: impl Fn(&str) -> bool) -> ApiResult<()> {
-    let bad = || invalid("tool.repository_invalid", format!("definition.{field}"));
-    if items.is_empty() || items.len() > 16 || !items.iter().all(|i| ok(i)) {
-        return Err(bad());
-    }
-    let mut seen = items.to_vec();
-    seen.sort();
-    seen.dedup();
-    if seen.len() != items.len() {
-        return Err(bad());
-    }
-    Ok(())
-}
-
-/// The definition as stored and shown, without its login. Checks Orbit's `AptRepositoryRules`.
+/// The definition as stored and shown, without its login. Checks the shared Orbit
+/// [`apt_repository`] rules so the Gateway refuses up front everything the agent would refuse.
 fn check_definition(d: &Definition) -> ApiResult<Value> {
-    let word = |s: &str| {
-        (1..=128).contains(&s.len())
-            && s.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    let fields = DefinitionFields {
+        uris: &d.uris,
+        suites: &d.suites,
+        components: &d.components,
+        architectures: d.architectures.as_deref(),
+        signing_key_url: &d.signing_key.url,
+        signing_key_fingerprint: &d.signing_key.fingerprint,
+        auth: d
+            .auth
+            .as_ref()
+            .map(|a| (a.login.as_str(), a.password.as_str())),
     };
-    list_of("uris", &d.uris, valid_https)?;
-    list_of("suites", &d.suites, word)?;
-    list_of("components", &d.components, word)?;
-    if let Some(arch) = &d.architectures {
-        list_of("architectures", arch, |a| {
-            (1..=32).contains(&a.len())
-                && a.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-                && a.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })?;
-    }
-    if !valid_https(&d.signing_key.url) {
-        return Err(invalid(
-            "tool.repository_invalid",
-            "definition.signing_key.url",
-        ));
-    }
-    let fp = &d.signing_key.fingerprint;
-    if !matches!(fp.len(), 40 | 64)
-        || !fp
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
-    {
-        return Err(invalid(
-            "tool.repository_invalid",
-            "definition.signing_key.fingerprint must be 40 or 64 uppercase hex characters",
-        ));
-    }
-    if let Some(a) = &d.auth
-        && (a.login.is_empty()
-            || a.password.is_empty()
-            || a.login.len() > 255
-            || a.password.len() > 1024
-            || a.login.contains(char::is_whitespace)
-            || a.password.contains(['\n', '\r', '\0']))
-    {
-        return Err(invalid("tool.repository_invalid", "definition.auth"));
-    }
+    apt_repository::validate_definition(fields).map_err(|field| {
+        let message = if field == "signing_key.fingerprint" {
+            "definition.signing_key.fingerprint must be 40 or 64 uppercase hex characters".into()
+        } else {
+            format!("definition.{field}")
+        };
+        invalid("tool.repository_invalid", message)
+    })?;
     let mut out = json!({
         "uris": d.uris,
         "suites": d.suites,
         "components": d.components,
-        "signing_key": {"url": d.signing_key.url, "fingerprint": fp},
+        "signing_key": {"url": d.signing_key.url, "fingerprint": d.signing_key.fingerprint},
     });
     if let Some(arch) = &d.architectures {
         out["architectures"] = json!(arch);

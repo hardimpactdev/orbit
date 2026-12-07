@@ -970,3 +970,434 @@ async fn a_tool_write_sends_each_process_health_check(app: Application) {
             "health_check": {"command": ["/usr/bin/true"], "timeout_seconds": 5}}])
     );
 }
+
+fn run_with_agent(
+    answer: crate::bus::fake::Answer,
+    work: impl AsyncFnOnce(TestState, std::sync::Arc<crate::bus::fake::Agent>),
+) {
+    use laravel::crypt::{Cipher, Encrypter};
+    let dir = std::env::temp_dir().join(format!("orbit-tools-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(answer);
+    let app = crate::app::testing_on(&path, &key, std::sync::Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        work(state, agent).await;
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn online_node(agent: &crate::bus::fake::Agent, name: &str) {
+    let now = Utc::now();
+    db::insert_node(name, "10.0.0.10", &[], now).await.unwrap();
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+    db::record_heartbeat(name, "0.1.0", now).await.unwrap();
+}
+
+#[test]
+fn converge_records_repository_outcomes_ready_failed_and_removed() {
+    use orbit_proto::action;
+
+    // 1. A failed repository that publishes fine on converge becomes ready and unlocks tool:install.
+    run_with_agent(
+        |kind, params| {
+            Ok(match kind {
+                action::TOOL_CONVERGE => json!({
+                    "repositories": [{"name": "github-cli", "status": "ready", "key_changed": true}],
+                    "tools": params["tools"].as_array().unwrap().iter().map(|t| {
+                        json!({"id": t["id"], "status": "installed", "installed_version": "2.60.0"})
+                    }).collect::<Vec<_>>(),
+                    "changed": 1,
+                }),
+                action::TOOL_INSTALL => {
+                    json!({"status": "installed", "installed_version": "2.60.0"})
+                }
+                _ => json!({}),
+            })
+        },
+        async |state, agent| {
+            online_node(&agent, "n1").await;
+            let now = Utc::now();
+            let repo = tdb::upsert_repository("n1", "github-cli", &definition(), None, now)
+                .await
+                .unwrap();
+            tdb::set_repository_status(repo.id, "failed", Some("tool.repository_unavailable"), now)
+                .await
+                .unwrap();
+            let gh = tdb::insert(
+                &tdb::NewTool {
+                    node: "n1",
+                    manager: "apt",
+                    package: "gh",
+                    desired_version: None,
+                    version_constraint: None,
+                    apt_repository_id: Some(repo.id),
+                    release: None,
+                    status: "installed",
+                    installed_version: Some("2.59.0"),
+                    owned: true,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+            // While failed, installing another Tool from github-cli is refused.
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({"node": "n1", "manager": "apt", "package": "gh-extra", "repository": "github-cli"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], "tool.repository_not_ready");
+
+            // Converge publishes github-cli and records status = ready, error_code = None.
+            let (status, answer) = post(
+                &state,
+                "/api/v1/nodes/n1/tools/converge",
+                json!({"tool_ids": [gh.id]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            let done = finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert_eq!(done["result"]["repositories"][0]["key_changed"], true);
+
+            let updated = tdb::get_repository(repo.id).await.unwrap().unwrap();
+            assert_eq!(updated.status, "ready");
+            assert_eq!(updated.error_code, None);
+
+            // Installing from github-cli now succeeds.
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({"node": "n1", "manager": "apt", "package": "gh-extra", "repository": "github-cli"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            let done = finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        },
+    );
+
+    // 2. A ready repository that fails on converge becomes failed with its error_code and blocks tool:install.
+    run_with_agent(
+        |kind, params| {
+            Ok(match kind {
+                action::TOOL_CONVERGE => json!({
+                    "repositories": [
+                        {"name": "github-cli", "status": "failed", "error_code": "tool.repository_key_mismatch", "error": "wrong key"},
+                        {"name": "unused-old", "status": "removed"},
+                    ],
+                    "tools": params["tools"].as_array().unwrap().iter().map(|t| {
+                        json!({"id": t["id"], "status": "failed", "error_code": "tool.repository_failed", "error": "did not publish"})
+                    }).collect::<Vec<_>>(),
+                    "changed": 0,
+                }),
+                _ => json!({}),
+            })
+        },
+        async |state, agent| {
+            online_node(&agent, "n1").await;
+            let now = Utc::now();
+            let repo = tdb::upsert_repository("n1", "github-cli", &definition(), None, now)
+                .await
+                .unwrap();
+            tdb::set_repository_status(repo.id, "ready", None, now)
+                .await
+                .unwrap();
+            let mut old_def = definition();
+            old_def["uris"] = json!(["https://old.example.com/packages"]);
+            let unused = tdb::upsert_repository("n1", "unused-old", &old_def, None, now)
+                .await
+                .unwrap();
+            tdb::set_repository_status(unused.id, "ready", None, now)
+                .await
+                .unwrap();
+            let gh = tdb::insert(
+                &tdb::NewTool {
+                    node: "n1",
+                    manager: "apt",
+                    package: "gh",
+                    desired_version: None,
+                    version_constraint: None,
+                    apt_repository_id: Some(repo.id),
+                    release: None,
+                    status: "installed",
+                    installed_version: Some("2.60.0"),
+                    owned: true,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+            let (status, answer) = post(
+                &state,
+                "/api/v1/nodes/n1/tools/converge",
+                json!({"tool_ids": [gh.id]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            let done = finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+
+            let failed = tdb::get_repository(repo.id).await.unwrap().unwrap();
+            assert_eq!(failed.status, "failed");
+            assert_eq!(
+                failed.error_code.as_deref(),
+                Some("tool.repository_key_mismatch")
+            );
+            assert!(
+                tdb::get_repository(unused.id).await.unwrap().is_none(),
+                "a removed unused repository is deleted"
+            );
+
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({"node": "n1", "manager": "apt", "package": "gh-extra", "repository": "github-cli"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], "tool.repository_not_ready");
+        },
+    );
+}
+
+#[test]
+fn updating_a_tools_repository_sends_the_previous_repository_and_remaining_packages() {
+    use orbit_proto::action;
+
+    run_with_agent(
+        |kind, _| {
+            Ok(match kind {
+                action::TOOL_UPDATE => json!({"status": "installed", "installed_version": "2.0"}),
+                _ => json!({}),
+            })
+        },
+        async |state, agent| {
+            online_node(&agent, "n1").await;
+            let now = Utc::now();
+            let repo_a = tdb::upsert_repository("n1", "repo-a", &definition(), None, now)
+                .await
+                .unwrap();
+            tdb::set_repository_status(repo_a.id, "ready", None, now)
+                .await
+                .unwrap();
+            let mut def_b = definition();
+            def_b["uris"] = json!(["https://beta.example.com/packages"]);
+            let repo_b = tdb::upsert_repository("n1", "repo-b", &def_b, None, now)
+                .await
+                .unwrap();
+            tdb::set_repository_status(repo_b.id, "ready", None, now)
+                .await
+                .unwrap();
+
+            let gh = tdb::insert(
+                &tdb::NewTool {
+                    node: "n1",
+                    manager: "apt",
+                    package: "gh",
+                    desired_version: None,
+                    version_constraint: None,
+                    apt_repository_id: Some(repo_a.id),
+                    release: None,
+                    status: "installed",
+                    installed_version: Some("1.0"),
+                    owned: true,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            tdb::insert(
+                &tdb::NewTool {
+                    node: "n1",
+                    manager: "apt",
+                    package: "sibling",
+                    desired_version: None,
+                    version_constraint: None,
+                    apt_repository_id: Some(repo_a.id),
+                    release: None,
+                    status: "installed",
+                    installed_version: Some("1.0"),
+                    owned: true,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+            // 1. Switch repo-a -> repo-b: sends previous_repository with remaining package "sibling".
+            let (status, answer) = post(
+                &state,
+                &format!("/api/v1/tools/{}/update", gh.id),
+                json!({"repository": "repo-b"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            let done = finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+
+            // 2. Clear repo-b -> null: sends previous_repository = repo-b with packages = [].
+            let (status, answer) = post(
+                &state,
+                &format!("/api/v1/tools/{}/update", gh.id),
+                json!({"repository": null}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            let done = finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+
+            // 3. Repeat update without repository change: no repository_changed or previous_repository.
+            let (status, answer) = post(
+                &state,
+                &format!("/api/v1/tools/{}/update", gh.id),
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            let done = finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+
+            let runs = agent.runs();
+            assert_eq!(runs.len(), 3);
+            let switch = &runs[0].params;
+            assert_eq!(switch["repository"]["name"], "repo-b");
+            assert_eq!(switch["repository_packages"], json!(["gh"]));
+            assert_eq!(switch["repository_changed"], true);
+            assert_eq!(
+                switch["previous_repository"]["repository"]["name"],
+                "repo-a"
+            );
+            assert_eq!(
+                switch["previous_repository"]["packages"],
+                json!(["sibling"])
+            );
+
+            let clear = &runs[1].params;
+            assert_eq!(clear["repository"], Value::Null);
+            assert_eq!(clear["repository_packages"], json!([]));
+            assert_eq!(clear["repository_changed"], true);
+            assert_eq!(clear["previous_repository"]["repository"]["name"], "repo-b");
+            assert_eq!(clear["previous_repository"]["packages"], json!([]));
+
+            let same = &runs[2].params;
+            assert!(same.get("repository_changed").is_none());
+            assert!(same.get("previous_repository").is_none());
+        },
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn apt_repository_validation_matches_the_agent_limits(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+
+    // Cases the Gateway must refuse up front with 422 tool.repository_invalid.
+    let mut bad_cases: Vec<(&str, Value)> = vec![
+        ("password with space", {
+            let mut d = definition();
+            d["auth"] = json!({"login": "deploy", "password": "has space"});
+            d
+        }),
+        ("password with control byte", {
+            let mut d = definition();
+            d["auth"] = json!({"login": "deploy", "password": "bad\x1ftoken"});
+            d
+        }),
+        ("password with DEL", {
+            let mut d = definition();
+            d["auth"] = json!({"login": "deploy", "password": "bad\x7ftoken"});
+            d
+        }),
+        ("password over 1024 bytes", {
+            let mut d = definition();
+            d["auth"] = json!({"login": "deploy", "password": "p".repeat(1025)});
+            d
+        }),
+        ("login over 255 bytes", {
+            let mut d = definition();
+            d["auth"] = json!({"login": "u".repeat(256), "password": "ok"});
+            d
+        }),
+        ("URI with quote", {
+            let mut d = definition();
+            d["uris"] = json!(["https://apt.example.com/a\"b"]);
+            d
+        }),
+        ("URI with backslash", {
+            let mut d = definition();
+            d["uris"] = json!(["https://apt.example.com/a\\b"]);
+            d
+        }),
+        ("signing key URL with quote", {
+            let mut d = definition();
+            d["signing_key"]["url"] = json!("https://apt.example.com/a\"b.gpg");
+            d
+        }),
+        ("more than 16 URIs", {
+            let mut d = definition();
+            d["uris"] = json!(
+                (0..17)
+                    .map(|i| format!("https://apt-{i}.example.com/pkg"))
+                    .collect::<Vec<_>>()
+            );
+            d
+        }),
+        ("URL over 2048 bytes", {
+            let mut d = definition();
+            d["uris"] = json!([format!("https://apt.example.com/{}", "a".repeat(2049))]);
+            d
+        }),
+        ("empty architectures", {
+            let mut d = definition();
+            d["architectures"] = json!([]);
+            d
+        }),
+    ];
+    for (label, def) in bad_cases.drain(..) {
+        let (status, answer) = post(
+            &state,
+            "/api/v1/apt-repositories",
+            json!({"node": "n1", "name": "bad-repo", "definition": def}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}: {answer}"
+        );
+        assert_eq!(
+            answer["error"]["code"], "tool.repository_invalid",
+            "{label}"
+        );
+    }
+
+    // Valid values at Orbit's upper bounds (16 URIs, 2048-byte URL, 513-1024-byte token) are accepted.
+    let mut big = definition();
+    let long_url = format!(
+        "https://apt-0.example.com/{}",
+        "a".repeat(2048 - "https://apt-0.example.com/".len())
+    );
+    let mut uris = vec![long_url];
+    uris.extend((1..16).map(|i| format!("https://apt-{i}.example.com/pkg")));
+    big["uris"] = json!(uris);
+    big["auth"] = json!({"login": "deploy", "password": "t".repeat(1024)});
+    let (status, answer) = post(
+        &state,
+        "/api/v1/apt-repositories",
+        json!({"node": "n1", "name": "big-repo", "definition": big}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+}

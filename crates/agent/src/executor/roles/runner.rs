@@ -287,6 +287,8 @@ fn release(
         package_owned: true,
         repository: None,
         repository_packages: Vec::new(),
+        previous_repository: None,
+        repository_changed: false,
         processes: Vec::new(),
         release: Some(release::ReleaseInput {
             url: artifact.url.into(),

@@ -22,6 +22,7 @@
 //! [`NodeSystem`] ([`NodeSystem::blob`]), checked by its SHA-256.
 
 mod account;
+mod apt;
 mod at;
 mod dotenv;
 mod file;
@@ -67,6 +68,11 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
+pub use apt::{
+    apt_apply, apt_candidate, apt_candidates_install, apt_file_present, apt_file_read,
+    apt_index_refresh, apt_manager_version, apt_plan, AptCandidateSource, Install as AptInstall,
+    ManagerVersion as AptManagerVersion, Plan as AptPlan,
+};
 pub use dotenv::{
     dotenv_check, dotenv_edit, dotenv_ensure, Pair as DotenvPair, Report as DotenvReport,
     Written as DotenvWritten,
