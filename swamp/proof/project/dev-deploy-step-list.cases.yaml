@@ -1,0 +1,54 @@
+# Swamp proof cases for Slice 5 `project` family: `project:dev-deploy-step:list`.
+# Ported from orbit-omega-panel-old (review/first-pass/project/dev-deploy-step-list.json)
+# and aligned with crates/gateway/src/api/projects/dev_deploy_steps.rs.
+command: project:dev-deploy-step:list
+chart: project/dev-deploy-step-list
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-returns-steps-in-execution-order
+    batch: fresh-fleet
+    covers: [main, order]
+    summary: GET /api/v1/projects/{project}/dev-deploy-steps returns the Project's dev deploy steps in order.
+    setup:
+      - project_fixture: {as: proj, type: generic}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/dev-deploy-steps"
+          body: {name: build, command: "npm run build", timeout_seconds: 300}
+          expect: {status: 201}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/dev-deploy-steps"
+          body: {name: deps, command: "composer install", before: build, inputs: [composer.lock]}
+          expect: {status: 201}
+    act:
+      - api:
+          method: GET
+          path: "projects/${proj.slug}/dev-deploy-steps"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 2}
+              - {path: data.0.name, equals: deps}
+              - {path: data.0.inputs, equals: [composer.lock]}
+              - {path: data.1.name, equals: build}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-project-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Listing dev deploy steps for a nonexistent Project returns 404 not_found.
+    act:
+      - api:
+          method: GET
+          path: projects/no-such-project/dev-deploy-steps
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -1,0 +1,532 @@
+# Swamp proof cases for Slice 5 `firewall-rule` family: `firewall-rule:create` (`firewall.allow`, `firewall.deny`).
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/firewall/allow.cases.yaml & deny.cases.yaml)
+# and orbit-omega-panel-old (review/first-pass/firewall/allow.json & deny.json), adapted to Omega's unified
+# firewall-rule resource (POST /api/v1/nodes/{node}/firewall-rules, native nftables via NATS -> agent,
+# firewall_rule.* error codes; no ufw, CLI prompts, Idempotency-Key, MCP-only, or executor-report cases).
+command: firewall-rule:create
+chart: firewall-rule/create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: new-restricted-allow
+    batch: enrolled-nodes
+    covers: [main, allow, normalize, nftables]
+    summary: >-
+      An allow for one source normalizes the source, applies via firewall.allow on native nftables ahead of a broad
+      deny, records an active in_sync rule, and cleans up cleanly.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: deny, port: "19410", protocol: tcp, source: any, label: broad-deny}
+          save: {data.input.rule_id: deny_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: firewall.deny}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: applied}
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "19410", protocol: tcp, source: "10.232.2.13/32", label: allow-prod}
+          save: {data.input.rule_id: allow_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: firewall.allow}
+              - {path: data.input.source, equals: "10.232.2.13"}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: applied}
+              - {path: result.drift, equals: in_sync}
+    expect:
+      - api:
+          method: GET
+          path: firewall-rules
+          query: {node: app-dev, live: "true"}
+          expect:
+            status: 200
+            json:
+              - {path: data.0.node, equals: app-dev}
+              - {path: data.0.live.status, equals: present}
+              - {path: data.0.rules.0.id, equals: "${allow_id}"}
+              - {path: data.0.rules.0.source, equals: "10.232.2.13"}
+              - {path: data.0.rules.0.drift, equals: in_sync}
+              - {path: data.0.rules.1.id, equals: "${deny_id}"}
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${allow_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${deny_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: repeat-allow-reuses-rule-and-updates-label
+    batch: enrolled-nodes
+    covers: [repeat, label, rule_exists]
+    summary: >-
+      Repeating an existing allow reuses its rule id, updates only its label in the Gateway, and answers outcome
+      rule_exists without changing the node table.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "19411", protocol: tcp, source: "10.232.2.13", label: first-label}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: applied}
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "19411", protocol: tcp, source: "10.232.2.13/32", label: updated-label}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.rule_id, equals: "${rule_id}"}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: rule_exists}
+    expect:
+      - api:
+          method: GET
+          path: firewall-rules
+          query: {node: app-dev}
+          expect:
+            status: 200
+            json:
+              - {path: data.0.rules.0.id, equals: "${rule_id}"}
+              - {path: data.0.rules.0.label, equals: updated-label}
+      - node_sh:
+          on: app-dev
+          cmd: nft list table inet orbit_firewall
+          lacks: [updated-label, first-label]
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: protocols-and-defaults
+    batch: enrolled-nodes
+    covers: [protocol, defaults]
+    variants:
+      - {name: tcp, protocol: tcp, expect_proto: tcp, port: "19412"}
+      - {name: udp, protocol: udp, expect_proto: udp, port: "19413"}
+      - {name: any, protocol: any, expect_proto: any, port: "19414"}
+    summary: Explicit tcp, udp and any protocols apply cleanly and record the canonical protocol.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "${port}", protocol: "${protocol}", source: "10.232.2.13"}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.protocol, equals: "${expect_proto}"}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: applied}
+    expect:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: required-only-defaults-any-source-and-protocol
+    batch: enrolled-nodes
+    covers: [defaults, allow]
+    summary: Omitting protocol and source records an any-source, any-protocol allow with a null label.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "19415"}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.protocol, equals: any}
+              - {path: data.input.source, equals: any}
+              - {path: data.input.label, is_null: true}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: applied}
+    expect:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: ipv6-source-and-host-cidr-normalized
+    batch: enrolled-nodes
+    covers: [ipv6, normalize]
+    summary: An IPv6 /128 host CIDR normalizes to the canonical IPv6 address and applies cleanly.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "19416", protocol: tcp, source: "2001:0db8::0001/128"}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.source, equals: "2001:db8::1"}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: applied}
+    expect:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: port-range-and-single-port-range
+    batch: enrolled-nodes
+    covers: [port-range, normalize]
+    summary: An ordered port range applies as start:end, and an equal-bounds range normalizes to one port.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "019420:019425", protocol: tcp, source: "10.232.2.13"}
+          save: {data.input.rule_id: range_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.port, equals: "19420:19425"}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "19426:19426", protocol: tcp, source: "10.232.2.13"}
+          save: {data.input.rule_id: single_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.port, equals: "19426"}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${range_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${single_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: allow-on-protected-port-repeats-protected-access
+    batch: enrolled-nodes
+    covers: [protected, allow]
+    variants:
+      - {name: ssh-port, port: "22", protocol: tcp, source: any}
+      - {name: ssh-contained-range, port: "22:22", protocol: any, source: "10.232.2.13"}
+    summary: >-
+      An allow contained within protected SSH port 22 returns an immediately succeeded Operation with protected: true
+      and outcome: rule_exists without inserting an operator rule.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "${port}", protocol: "${protocol}", source: "${source}"}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: firewall.allow}
+              - {path: data.status, equals: succeeded}
+              - {path: data.result.outcome, equals: rule_exists}
+              - {path: data.result.protected, equals: true}
+              - {path: data.result.rule_id, is_null: true}
+    expect:
+      - api:
+          method: GET
+          path: firewall-rules
+          query: {node: app-dev}
+          expect:
+            status: 200
+            json:
+              - {path: data.0.rules, len: 0}
+
+  - id: range-beyond-protected-port-is-normal-allow
+    batch: enrolled-nodes
+    covers: [protected, port-range, allow]
+    variants:
+      - {name: extends-above, port: "22:23"}
+      - {name: extends-below, port: "21:22"}
+    summary: A range extending past SSH port 22 is recorded and applied as a normal operator allow.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "${port}", protocol: tcp, source: "10.232.2.13"}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.rule_id, not_null: true}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: applied}
+    expect:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: deny-and-repeat-reuse
+    batch: enrolled-nodes
+    covers: [main, deny, repeat]
+    summary: >-
+      A deny for one source starts firewall.deny and applies to native nftables; repeating it reuses the same rule id
+      and answers rule_exists.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: deny, port: "19430", protocol: tcp, source: "10.232.2.13", label: block-prod}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: firewall.deny}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: applied}
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: deny, port: "19430", protocol: tcp, source: "10.232.2.13"}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.rule_id, equals: "${rule_id}"}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: rule_exists}
+    expect:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: deny-protected-port-refused
+    batch: enrolled-nodes
+    covers: [refused, protected, deny]
+    variants:
+      - {name: ssh-22, port: "22", protocol: tcp, source: any}
+      - {name: wireguard-range, port: "51800:51830", protocol: udp, source: "10.232.2.13"}
+    summary: A deny covering SSH 22 or WireGuard 51820 is refused with 422 firewall_rule.protected_port and no Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: deny, port: "${port}", protocol: "${protocol}", source: "${source}"}
+          expect: {status: 422, code: firewall_rule.protected_port, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: opposite-action-conflict-refused
+    batch: enrolled-nodes
+    covers: [refused, conflict]
+    summary: Creating an opposite action for the exact same normalized scope returns 409 firewall_rule.conflict.
+    setup:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "19431", protocol: tcp, source: "10.232.2.13"}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: deny, port: "19431", protocol: tcp, source: "10.232.2.13/32"}
+          expect: {status: 409, code: firewall_rule.conflict, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: protocol-overlap-refused
+    batch: enrolled-nodes
+    covers: [refused, overlap]
+    variants:
+      - {name: any-then-tcp, first_action: deny, first_proto: any, second_action: allow, second_proto: tcp, port: "19432"}
+      - {name: tcp-then-any, first_action: deny, first_proto: tcp, second_action: allow, second_proto: any, port: "19433"}
+      - {name: allow-any-then-udp, first_action: allow, first_proto: any, second_action: allow, second_proto: udp, port: "19434"}
+      - {name: allow-udp-then-any, first_action: allow, first_proto: udp, second_action: allow, second_proto: any, port: "19435"}
+    summary: A both-protocol (any) rule beside a single-protocol rule on the same port and source returns 409 firewall_rule.overlap.
+    setup:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: "${first_action}", port: "${port}", protocol: "${first_proto}", source: "10.232.2.13"}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: "${second_action}", port: "${port}", protocol: "${second_proto}", source: "10.232.2.13"}
+          expect: {status: 409, code: firewall_rule.overlap, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: invalid-input-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, validation]
+    variants:
+      - {name: missing-action, body: {port: "8080"}}
+      - {name: bad-action, body: {action: reject, port: "8080"}}
+      - {name: port-zero, body: {action: allow, port: "0"}}
+      - {name: port-high, body: {action: deny, port: "65536"}}
+      - {name: range-reversed, body: {action: allow, port: "9000:8000"}}
+      - {name: service-name, body: {action: allow, port: smtp}}
+      - {name: bad-protocol, body: {action: deny, port: "8080", protocol: icmp}}
+      - {name: source-text, body: {action: allow, port: "8080", source: example.com}}
+      - {name: cidr-v4-out-of-range, body: {action: allow, port: "8080", source: "10.0.0.1/33"}}
+      - {name: empty-cidr-prefix, body: {action: allow, port: "8080", source: "10.0.0.1/"}}
+      - {name: cidr-v6-out-of-range, body: {action: allow, port: "8080", source: "2001:db8::1/129"}}
+      - {name: unknown-field, body: {action: allow, port: "8080", extra: true}}
+    summary: Invalid firewall-rule input returns 422 validation_failed and records no rule or Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: "${body}"
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Creating a firewall rule on an unknown node returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes/no-such-node/firewall-rules
+          body: {action: allow, port: "19440"}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: offline-agent-marks-rule-failed
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [failed, offline]
+    summary: >-
+      When the target node's agent is stopped, firewall.allow fails with node.offline and records the rule as failed;
+      repeating after recovery applies cleanly.
+    stages:
+      - act:
+          - node_sh:
+              on: app-prod
+              cmd: systemctl stop orbit-agent
+          - node_sh:
+              on: gateway
+              cmd: sleep 17
+          - api:
+              method: POST
+              path: nodes/app-prod/firewall-rules
+              body: {action: allow, port: "19441", protocol: tcp, source: "10.232.2.12"}
+              save: {data.input.rule_id: rule_id}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: failed}
+        expect:
+          - api:
+              method: GET
+              path: firewall-rules
+              query: {node: app-prod}
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.rules.0.id, equals: "${rule_id}"}
+                  - {path: data.0.rules.0.status, equals: failed}
+                  - {path: data.0.rules.0.error_code, equals: node.offline}
+      - act:
+          - node_sh:
+              on: app-prod
+              cmd: systemctl start orbit-agent && sleep 3
+          - api:
+              method: POST
+              path: nodes/app-prod/firewall-rules
+              body: {action: allow, port: "19441", protocol: tcp, source: "10.232.2.12"}
+              expect:
+                status: 202
+                json:
+                  - {path: data.input.rule_id, equals: "${rule_id}"}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.outcome, equals: applied}
+        expect:
+          - api:
+              method: DELETE
+              path: "nodes/app-prod/firewall-rules/${rule_id}"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}

@@ -1,0 +1,81 @@
+# Swamp proof cases for Slice 5 `tool` family: `tool:converge` (`tool.converge`).
+# Ported from orbit-omega-panel-old (review/first-pass/tool/converge.json) and aligned with
+# dev/converge-contract.md and crates/gateway/src/api/tools.rs.
+command: tool:converge
+chart: tool/converge
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: converge-node-tools-and-subset
+    batch: enrolled-nodes
+    covers: [main, converge]
+    timeout: 300
+    summary: >-
+      POST /api/v1/nodes/{node}/tools/converge converges all desired Tools on the node or a named tool_ids subset
+      via tool.converge.
+    setup:
+      - api:
+          method: POST
+          path: tools
+          body: {node: app-dev, manager: apt, package: tree}
+          save: {data.input.tool_id: tool_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/tools/converge
+          body: {}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: tool.converge}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: nodes/app-dev/tools/converge
+          body: {tool_ids: ["${tool_id}"]}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: tool.converge}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: DELETE
+          path: "tools/${tool_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: validation-and-unknown-node-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, validation]
+    summary: Empty or unknown tool_ids return 422 validation_failed and an unknown node returns 404 not_found.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/tools/converge
+          body: {tool_ids: []}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: nodes/app-dev/tools/converge
+          body: {tool_ids: [999999]}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: nodes/no-such-node/tools/converge
+          body: {}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -1,0 +1,67 @@
+# Swamp proof cases for Slice 5 `schedule` family: `schedule:disable` (`schedule.disable`).
+# Ported from orbit-omega-panel-old (review/first-pass/schedule/disable.json) and aligned with
+# dev/schedules-contract.md and crates/gateway/src/api/schedules.rs.
+command: schedule:disable
+chart: schedule/disable
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: disable-enabled-schedule-timer
+    batch: enrolled-nodes
+    covers: [main, disable]
+    timeout: 600
+    summary: POST /api/v1/schedules/{schedule}/disable starts schedule.disable and transitions desired_timer_state to disabled.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: schedules
+          body: {target_type: instance, target_id: "${inst.id}", name: disable-check, calendar: daily, command: "true", start: true}
+          save: {data.input.schedule_id: sched_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: POST
+          path: "schedules/${sched_id}/disable"
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: schedule.disable}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.timer.enabled, equals: false}
+    expect:
+      - api:
+          method: GET
+          path: "schedules/${sched_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.desired_timer_state, equals: disabled}
+      - api:
+          method: DELETE
+          path: "schedules/${sched_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: unknown-schedule-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Disabling a nonexistent Schedule returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: schedules/00000000-0000-4000-8000-000000000099/disable
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

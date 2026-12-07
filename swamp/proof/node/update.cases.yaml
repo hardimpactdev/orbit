@@ -1,0 +1,87 @@
+# Swamp proof cases for Slice 5 `node` family: `node:update` (with folded node settings and operator WireGuard key).
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/node/update.cases.yaml)
+# and orbit-omega-panel-old (review/first-pass/node/update.json & settings.json), adapted to Omega's
+# PATCH /api/v1/nodes/{node} (name, platform, wireguard_public_key; lan_ip, ci_places, nested_fleet and
+# reboot_hold are dropped with their features).
+command: node:update
+chart: node/update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unchanged-value-reports-skipped-without-operation
+    batch: enrolled-nodes
+    read_only: true
+    covers: [main, unchanged]
+    summary: Sending a node's current platform returns 200 with meta.skipped = node.unchanged and starts no Operation.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev
+          body: {platform: linux}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: app-dev}
+              - {path: data.platform, equals: linux}
+              - {path: meta.skipped, equals: node.unchanged}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: managed-node-guards-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, managed]
+    variants:
+      - {name: platform-managed, body: {platform: macos}, code: node.platform_managed}
+      - {name: wireguard-key-managed, body: {wireguard_public_key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}, code: node.wireguard_key_managed}
+      - {name: rename-managed, body: {name: app-dev-renamed}, code: node.rename_managed}
+    summary: >-
+      Changing platform, operator WireGuard public key, or name on a managed Linux node whose agent has connected
+      returns 409 with the specific node.* conflict code and starts no Operation.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev
+          body: "${body}"
+          expect: {status: 409, code: "${code}", request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-input-and-dropped-fields-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, validation]
+    variants:
+      - {name: empty-body, body: {}}
+      - {name: dropped-lan-ip, body: {lan_ip: "192.168.6.20"}}
+      - {name: dropped-nested-fleet, body: {nested_fleet: true}}
+      - {name: invalid-platform, body: {platform: windows}}
+      - {name: invalid-wireguard-key, body: {wireguard_public_key: "not-a-valid-key"}}
+      - {name: invalid-name, body: {name: "bad name!"}}
+    summary: Empty bodies, dropped Orbit fields, or invalid values return 422 validation_failed with no Operation.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev
+          body: "${body}"
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Updating a nonexistent node returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/no-such-node
+          body: {platform: macos}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

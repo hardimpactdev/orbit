@@ -1,0 +1,90 @@
+# Swamp proof cases for Slice 5 `schedule` family: `schedule:logs`.
+# Ported from orbit-omega-panel-old (review/first-pass/schedule/logs.json) and aligned with
+# dev/schedules-contract.md and crates/gateway/src/api/schedules.rs (redacts Instance .env values and command).
+command: schedule:logs
+chart: schedule/logs
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: logs-returns-output-and-redacts-command
+    batch: enrolled-nodes
+    covers: [main, redaction]
+    timeout: 600
+    summary: GET /api/v1/schedules/{schedule}/logs returns bounded journal output with the Schedule command redacted.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: schedules
+          body: {target_type: instance, target_id: "${inst.id}", name: logs-check, calendar: daily, command: "echo schedule-logs-proof-line", start: false}
+          save: {data.input.schedule_id: sched_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: "schedules/${sched_id}/run"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - node_sh:
+          on: app-dev
+          cmd: sleep 2
+    act:
+      - api:
+          method: GET
+          path: "schedules/${sched_id}/logs"
+          query: {lines: "50"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${sched_id}"}
+              - {path: data.name, equals: logs-check}
+              - {path: data.lines, equals: 50}
+              - {path: data.output, type: string, not_contains: "echo schedule-logs-proof-line"}
+              - {path: data.truncated, type: boolean}
+    expect:
+      - api:
+          method: DELETE
+          path: "schedules/${sched_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: invalid-lines-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation]
+    variants:
+      - {name: zero, lines: "0"}
+      - {name: above-max, lines: "1001"}
+    summary: Requesting schedule logs outside 1..=1000 lines returns 422 validation_failed with no Operation.
+    act:
+      - api:
+          method: GET
+          path: schedules/00000000-0000-4000-8000-000000000099/logs
+          query: {lines: "${lines}"}
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-schedule-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Reading logs for a nonexistent Schedule returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: GET
+          path: schedules/00000000-0000-4000-8000-000000000099/logs
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

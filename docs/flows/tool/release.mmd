@@ -1,0 +1,64 @@
+%% source: hardimpactdev/orbit:main:docs/cli/tool/release.mmd
+sequenceDiagram
+  %% command: tool:install · tool:update · tool:remove · tool:converge
+  %% kind: tool.release
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>/opt/orbit/tools · /opt/orbit-agent
+  C->>GW: tool:install · tool:update<br/>POST /api/v1/tools · POST /api/v1/tools/{tool}/update
+  %%> Request:
+  %%> - `manager`: `release` (or `agent` via `tool:update`)
+  %%> - exact `desired_version` and `release` (`url`, `sha256`, `source`, optional `unit` for `release` only)
+  Note over GW: Validate pin and hold node<br/>Tool: installing or updating
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and node (`404 not_found`)
+  %%> - `desired_version` is a safe version folder name (not `current`) and `release.url` is `https` without login, query, or fragment (`422 tool.release_invalid`)
+  %%> - `release.sha256` is 64 lowercase hex characters and `release.source` is a relative path in the tarball (`422 tool.release_invalid`)
+  %%> - the core `agent` Tool cannot be installed anew or removed (`409 tool.core`) and never takes `release.unit` (`422 tool.release_invalid`)
+  %%> - no other Operation holds the node (`409 node.busy`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Failure:
+    %%> - records nothing and contacts no node
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW->>A: Publish sealed order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online (`tool.node_offline`), sends the release pin and every Process on the node whose `tool` names this Tool
+    alt release Tool
+      A->>N: Download, verify SHA-256, stage folder<br/>/opt/orbit/tools/{package}/{version}
+      %%> What it does:
+      %%> - downloads the tarball over HTTPS (`tool.release_download_failed`), checks its SHA-256 before unpacking (`tool.release_checksum_mismatch`), verifies executable `source` (`tool.release_layout_mismatch`), and writes `.orbit-version` and `.orbit-sha256`
+      A->>N: Flip symlink and check dependent Processes<br/>/opt/orbit/tools/bin/{package}
+      %%> What it does:
+      %%> - moves the symlink atomically in one rename, cycles `unit` when configured, restarts every dependent systemd Process, and verifies each stays active for 5 s and passes its health check
+      %%> Rollback:
+      %%> - on check failure, restores the previous version symlink, removes the failed version folder, restarts and rechecks Processes (`tool.upgrade_rolled_back` or `tool.rollback_failed`)
+      A-->>GW: Publish receipt<br/>orbit.agent.{node}.receipts
+    else core agent Tool
+      A->>N: Download, verify SHA-256, build next folder<br/>/opt/orbit-agent/{version}
+      %%> What it does:
+      %%> - verifies the agent runs from a writable runtime folder under systemd (`tool.agent_not_in_runtime`, `tool.agent_runtime_read_only`, `tool.agent_not_under_systemd`, `tool.agent_version_conflict`)
+      %%> - stages the next runtime folder and journals the `swapping` answer before starting the swap
+      A-->>GW: Publish receipt<br/>status: swapping · install_id
+      Note over N: Transient swap unit<br/>flip current · restart orbit-agent
+      %%> What it does:
+      %%> - flips `/opt/orbit-agent/current`, restarts `orbit-agent.service`, waits up to 30 s for a heartbeat plus 5 s active stability, then restarts container agents
+      %%> Rollback:
+      %%> - on any failure, flips `current` back, restarts the previous agent, and reports `rolled_back` (`tool.agent_health_check_failed`) or `rollback_failed` (`tool.agent_rollback_failed`)
+      N-->>GW: Heartbeat on orbit.agent.{node}.heartbeat<br/>install.id · outcome · runtime_version
+      %%> What it does:
+      %%> - the Gateway waits up to 80 s for the matching `install.id` outcome
+    end
+    Note over GW: Record outcome<br/>installed · restored intent · failed
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

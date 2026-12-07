@@ -1,0 +1,47 @@
+# Swamp proof cases for Slice 5 `tool` family: `tool:apt-repository-list`.
+# Ported from orbit-omega-panel-old (review/first-pass/tool/apt-repository-list.json) and aligned with
+# crates/gateway/src/api/tools.rs (GET /api/v1/apt-repositories?node={node}, strips auth credentials).
+command: tool:apt-repository-list
+chart: tool/apt-repository-list
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-empty-and-recorded-repositories-without-auth
+    batch: enrolled-nodes
+    covers: [main, redaction]
+    summary: >-
+      GET /api/v1/apt-repositories?node=app-dev lists recorded repositories without exposing auth credentials and
+      starts no Operation.
+    act:
+      - api:
+          method: GET
+          path: apt-repositories
+          query: {node: app-dev}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: missing-query-or-unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Omitting node returns 422 validation_failed and naming an unknown node returns 404 not_found.
+    act:
+      - api:
+          method: GET
+          path: apt-repositories
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: GET
+          path: apt-repositories
+          query: {node: no-such-node}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

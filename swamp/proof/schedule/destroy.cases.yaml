@@ -1,0 +1,57 @@
+# Swamp proof cases for Slice 5 `schedule` family: `schedule:destroy` (`schedule.destroy`).
+# Ported from orbit-omega-panel-old (review/first-pass/schedule/destroy.json) and aligned with
+# dev/schedules-contract.md and crates/gateway/src/api/schedules.rs.
+command: schedule:destroy
+chart: schedule/destroy
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: destroy-active-schedule-removes-units-and-record
+    batch: enrolled-nodes
+    covers: [main, destroy]
+    timeout: 600
+    summary: DELETE /api/v1/schedules/{schedule} starts schedule.destroy, removes the container units, and deletes the record.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: schedules
+          body: {target_type: instance, target_id: "${inst.id}", name: destroy-check, calendar: daily, command: "true", start: false}
+          save: {data.input.schedule_id: sched_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: DELETE
+          path: "schedules/${sched_id}"
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: schedule.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.removed, equals: true}
+    expect:
+      - api:
+          method: GET
+          path: "schedules/${sched_id}"
+          expect: {status: 404, code: not_found, request: none}
+
+  - id: unknown-schedule-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Destroying a nonexistent Schedule returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: schedules/00000000-0000-4000-8000-000000000099
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

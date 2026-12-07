@@ -1,0 +1,66 @@
+# Swamp proof cases for Slice 5 `tool` family: `tool:apt-repository-remove` (`tool.apt_repository_remove`).
+# Ported from orbit-omega-panel-old (review/first-pass/tool/apt-repository-remove.json) and aligned with
+# crates/gateway/src/api/tools.rs.
+command: tool:apt-repository-remove
+chart: tool/apt-repository-remove
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: remove-recorded-apt-repository
+    batch: enrolled-nodes
+    covers: [main, remove]
+    summary: DELETE /api/v1/apt-repositories/{repository} runs tool.apt_repository_remove and deletes the record.
+    setup:
+      - api:
+          method: POST
+          path: apt-repositories
+          body:
+            node: app-dev
+            name: proof-rm-repo
+            definition:
+              uris: ["https://packages.example.test/rm"]
+              suites: [stable]
+              components: [main]
+              signing_key:
+                url: "https://packages.example.test/rm/key.gpg"
+                fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567"
+          save: {data.input.repository_id: repo_id}
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: tool.apt_repository_add}
+    act:
+      - api:
+          method: DELETE
+          path: "apt-repositories/${repo_id}"
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: tool.apt_repository_remove}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "apt-repositories/${repo_id}"
+          expect: {status: 404, code: not_found, request: none}
+
+  - id: invalid-or-unknown-repository-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Deleting an invalid or nonexistent apt repository id returns 422 validation_failed or 404 not_found.
+    act:
+      - api:
+          method: DELETE
+          path: apt-repositories/not-an-id
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: DELETE
+          path: apt-repositories/999999
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

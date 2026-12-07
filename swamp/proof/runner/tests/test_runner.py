@@ -82,7 +82,23 @@ class CasesValidationTest(unittest.TestCase):
             defs, _ = selection.definitions(path.read_text(), (PROOF_ROOT / 'batches.yaml').read_text())
             self.assertEqual(len(defs), len(loaded.cases))
             commands.add(loaded.command)
-        for expected in ('mcp:tools', 'conn:environment:session', 'env:update', 'env:sync', 'github:token', 'node:access:add', 'node:access:remove', 'instance:setup', 'project:source', 'project:detect'):
+        for expected in (
+            'mcp:tools', 'conn:environment:session', 'env:update', 'env:sync', 'github:token',
+            'node:access:add', 'node:access:remove', 'instance:setup', 'project:source', 'project:detect',
+            'firewall-rule:create', 'firewall-rule:destroy', 'firewall-rule:list',
+            'schedule:create', 'schedule:list', 'schedule:show', 'schedule:enable',
+            'schedule:disable', 'schedule:run', 'schedule:destroy', 'schedule:logs',
+            'project:schedule:list', 'project:schedule:show', 'project:schedule:create',
+            'project:schedule:update', 'project:schedule:destroy',
+            'project:dev-deploy-step:list', 'project:dev-deploy-step:create',
+            'project:dev-deploy-step:update', 'project:dev-deploy-step:destroy',
+            'tool:list', 'tool:show', 'tool:install', 'tool:update', 'tool:remove',
+            'tool:converge', 'tool:adopt', 'tool:scan', 'tool:manager:list',
+            'tool:apt-repository-list', 'tool:apt-repository-show',
+            'tool:apt-repository-add', 'tool:apt-repository-remove',
+            'node:converge', 'node:update', 'node:role:relocate',
+            'websocket:app:rotate',
+        ):
             self.assertIn(expected, commands)
 
     def test_yaml_12_on_key_not_boolean(self):

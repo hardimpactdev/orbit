@@ -1,0 +1,174 @@
+# Swamp proof cases for Slice 5 `schedule` family: `schedule:create` (`schedule.create`).
+# Ported from orbit-omega-panel-old (review/first-pass/schedule/create.json) and aligned with
+# dev/schedules-contract.md and crates/gateway/src/api/schedules.rs (Instance systemd timers only,
+# cron expressions refused, encrypted command omitted from Operation input).
+command: schedule:create
+chart: schedule/create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: create-enabled-and-repeat-same-spec
+    batch: enrolled-nodes
+    covers: [main, create, repeat, secret-redaction]
+    timeout: 600
+    summary: >-
+      POST /api/v1/schedules creates an enabled systemd timer in a dev Instance container via schedule.create,
+      omits the command from Operation input, and allows repeating the exact same specification.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+    act:
+      - api:
+          method: POST
+          path: schedules
+          body:
+            target_type: instance
+            target_id: "${inst.id}"
+            name: proof-heartbeat
+            calendar: hourly
+            command: "echo proof-secret-marker"
+            timeout_seconds: 120
+            start: true
+          save: {data.input.schedule_id: sched_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: schedule.create}
+              - {path: data.input, lacks_keys: [command]}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.schedule_id, equals: "${sched_id}"}
+              - {path: result.timer.enabled, equals: true}
+              - {path: result.timer.active, equals: true}
+      - api:
+          method: POST
+          path: schedules
+          body:
+            target_type: instance
+            target_id: "${inst.id}"
+            name: proof-heartbeat
+            calendar: hourly
+            command: "echo proof-secret-marker"
+            timeout_seconds: 120
+            start: true
+          expect:
+            status: 202
+            json:
+              - {path: data.input.schedule_id, equals: "${sched_id}"}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "schedules/${sched_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.id, equals: "${sched_id}"}
+              - {path: data.status, equals: active}
+              - {path: data.desired_timer_state, equals: enabled}
+              - {path: data.command, equals: "echo proof-secret-marker"}
+      - api:
+          method: DELETE
+          path: "schedules/${sched_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: create-disabled-and-retry-conflict
+    batch: enrolled-nodes
+    covers: [disabled, conflict]
+    timeout: 600
+    summary: >-
+      Creating a Schedule with start: false installs a disabled timer; re-creating the same name with a different
+      calendar returns 409 schedule.retry_conflict.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+    act:
+      - api:
+          method: POST
+          path: schedules
+          body:
+            target_type: instance
+            target_id: "${inst.id}"
+            name: proof-disabled
+            calendar: daily
+            command: "true"
+            start: false
+          save: {data.input.schedule_id: sched_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.timer.enabled, equals: false}
+      - api:
+          method: POST
+          path: schedules
+          body:
+            target_type: instance
+            target_id: "${inst.id}"
+            name: proof-disabled
+            calendar: hourly
+            command: "true"
+            start: false
+          expect: {status: 409, code: schedule.retry_conflict, request: none}
+    expect:
+      - api:
+          method: DELETE
+          path: "schedules/${sched_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: invalid-specification-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation]
+    variants:
+      - name: node-target-refused
+        body: {target_type: node, target_id: 1, name: ok-name, calendar: daily, command: "true"}
+        code: schedule.target_invalid
+      - name: zero-target-id
+        body: {target_type: instance, target_id: 0, name: ok-name, calendar: daily, command: "true"}
+        code: schedule.target_invalid
+      - name: bad-name
+        body: {target_type: instance, target_id: 1, name: Bad_Name, calendar: daily, command: "true"}
+        code: schedule.name_invalid
+      - name: cron-calendar-refused
+        body: {target_type: instance, target_id: 1, name: ok-name, calendar: "*/5 * * * *", command: "true"}
+        code: schedule.calendar_invalid
+      - name: newline-in-command
+        body: {target_type: instance, target_id: 1, name: ok-name, calendar: daily, command: "echo a\necho b"}
+        code: schedule.command_invalid
+      - name: timeout-too-high
+        body: {target_type: instance, target_id: 1, name: ok-name, calendar: daily, command: "true", timeout_seconds: 90000}
+        code: schedule.timeout_invalid
+    summary: Invalid Schedule target, name, calendar (including cron), command, or timeout is refused with 422 and no Operation.
+    act:
+      - api:
+          method: POST
+          path: schedules
+          body: "${body}"
+          expect: {status: 422, code: "${code}", request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-instance-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Creating a Schedule for a nonexistent Instance returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: schedules
+          body: {target_type: instance, target_id: 999999, name: proof-missing, calendar: daily, command: "true"}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

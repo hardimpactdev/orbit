@@ -1,0 +1,73 @@
+# Swamp proof cases for Slice 5 `tool` family: `tool:apt-repository-show`.
+# Ported from orbit-omega-panel-old (review/first-pass/tool/apt-repository-show.json) and aligned with
+# crates/gateway/src/api/tools.rs (GET /api/v1/apt-repositories/{repository}, auth never shown).
+command: tool:apt-repository-show
+chart: tool/apt-repository-show
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: show-recorded-repository-omits-auth
+    batch: enrolled-nodes
+    covers: [main, redaction]
+    summary: GET /api/v1/apt-repositories/{repository} returns the definition and status without auth credentials.
+    setup:
+      - api:
+          method: POST
+          path: apt-repositories
+          body:
+            node: app-dev
+            name: proof-show-repo
+            definition:
+              uris: ["https://packages.example.test/apt"]
+              suites: [stable]
+              components: [main]
+              signing_key:
+                url: "https://packages.example.test/key.gpg"
+                fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567"
+              auth: {login: deploy, password: secret-repo-password}
+          save: {data.input.repository_id: repo_id}
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: tool.apt_repository_add}
+    act:
+      - api:
+          method: GET
+          path: "apt-repositories/${repo_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${repo_id}"}
+              - {path: data.node, equals: app-dev}
+              - {path: data.name, equals: proof-show-repo}
+              - {path: data.definition, lacks_keys: [auth]}
+              - {path: data.tool_count, equals: 0}
+    expect:
+      - api:
+          method: DELETE
+          path: "apt-repositories/${repo_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: invalid-or-unknown-repository-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Reading an invalid or nonexistent apt repository id returns 422 validation_failed or 404 not_found.
+    act:
+      - api:
+          method: GET
+          path: apt-repositories/not-an-id
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: GET
+          path: apt-repositories/999999
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -1,0 +1,63 @@
+# Swamp proof cases for Slice 5 `schedule` family: `schedule:list`.
+# Ported from orbit-omega-panel-old (review/first-pass/schedule/list.json) and aligned with
+# crates/gateway/src/api/schedules.rs (commands omitted from list responses, instance target only).
+command: schedule:list
+chart: schedule/list
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-filters-by-instance-and-omits-command
+    batch: enrolled-nodes
+    covers: [main, redaction]
+    timeout: 600
+    summary: GET /api/v1/schedules filters by target_id and leaves the secret command out of every row.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: schedules
+          body: {target_type: instance, target_id: "${inst.id}", name: list-check, calendar: daily, command: "echo hidden-cmd", start: false}
+          save: {data.input.schedule_id: sched_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: GET
+          path: schedules
+          query: {target_type: instance, target_id: "${inst.id}"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+              - {path: data.0.id, equals: "${sched_id}"}
+              - {path: data.0.name, equals: list-check}
+              - {path: data.0, lacks_keys: [command]}
+    expect:
+      - api:
+          method: DELETE
+          path: "schedules/${sched_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: invalid-target-type-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation]
+    summary: Filtering schedules with target_type=node returns 422 schedule.target_invalid with no Operation.
+    act:
+      - api:
+          method: GET
+          path: schedules
+          query: {target_type: node}
+          expect: {status: 422, code: schedule.target_invalid, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -1,0 +1,88 @@
+# Swamp proof cases for Slice 5 `node` family: `node:role:relocate` (`node.role_relocate`).
+# Ported from orbit-omega-panel-old (review/first-pass/node/role-relocate.json & scripts/check/endpoints/node_role_relocate.ts)
+# and aligned with crates/gateway/src/api/node_settings.rs & operations/relocate.rs.
+command: node:role:relocate
+chart: node/role-relocate
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: relocate-websocket-role-and-restore
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [main, relocate, websocket]
+    timeout: 600
+    summary: >-
+      POST /api/v1/nodes/app-prod/roles/websocket/relocate with force: true moves the websocket role from app-dev to
+      app-prod with one active holder throughout, then relocates it back to app-dev.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-prod/roles/websocket/relocate
+          body: {force: true, from: app-dev}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.role_relocate}
+              - {path: data.node, equals: app-prod}
+              - {path: data.input.role, equals: websocket}
+              - {path: data.input.from, equals: app-dev}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.role, equals: websocket}
+              - {path: result.from, equals: app-dev}
+              - {path: result.to, equals: app-prod}
+      - api:
+          method: POST
+          path: nodes/app-dev/roles/websocket/relocate
+          body: {force: true, from: app-prod}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.to, equals: app-dev}
+    expect:
+      - api:
+          method: GET
+          path: nodes/app-dev/roles
+          expect:
+            status: 200
+            json:
+              - {path: data, min_len: 1}
+
+  - id: validation-guards-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, validation]
+    variants:
+      - {name: missing-force, node: app-prod, role: websocket, body: {}}
+      - {name: non-relocatable-role, node: app-prod, role: database, body: {force: true}}
+      - {name: unknown-role, node: app-prod, role: not-a-role, body: {force: true}}
+      - {name: unknown-body-field, node: app-prod, role: websocket, body: {role: websocket, force: true}}
+      - {name: same-source-and-target, node: app-dev, role: websocket, body: {force: true, from: app-dev}}
+      - {name: source-does-not-hold-role, node: app-dev, role: websocket, body: {force: true, from: app-prod}}
+    summary: Missing force, non-relocatable or unknown role, unknown body keys, or wrong source returns 422 validation_failed.
+    act:
+      - api:
+          method: POST
+          path: "nodes/${node}/roles/${role}/relocate"
+          body: "${body}"
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Relocating a role onto a nonexistent node returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes/no-such-node/roles/websocket/relocate
+          body: {force: true}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

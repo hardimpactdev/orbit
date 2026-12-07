@@ -1,0 +1,116 @@
+# Swamp proof cases for Slice 5 `firewall-rule` family: `firewall-rule:destroy` (`firewall.remove`).
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/firewall/remove.cases.yaml)
+# and orbit-omega-panel-old (review/first-pass/firewall/remove.json), adapted to Omega's
+# DELETE /api/v1/nodes/{node}/firewall-rules/{firewall_rule} (native nftables via NATS -> agent,
+# firewall_rule.not_found; no ufw, CLI prompts, Idempotency-Key, MCP-only, or executor-report cases).
+command: firewall-rule:destroy
+chart: firewall-rule/destroy
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: destroy-deletes-rule-and-record
+    batch: enrolled-nodes
+    covers: [main, remove, nftables]
+    summary: Destroying an active rule runs firewall.remove, deletes the rule from nftables and removes its record.
+    setup:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: deny, port: "19460", protocol: tcp, source: "10.232.2.13"}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: firewall.remove}
+              - {path: data.input.rule_id, equals: "${rule_id}"}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: removed}
+    expect:
+      - api:
+          method: GET
+          path: firewall-rules
+          query: {node: app-dev}
+          expect:
+            status: 200
+            json:
+              - {path: data.0.rules, len: 0}
+
+  - id: destroy-hand-deleted-rule-succeeds-rule-absent
+    batch: enrolled-nodes
+    covers: [drift, rule_absent]
+    summary: >-
+      Destroying a rule whose nftables table was already removed by hand succeeds with outcome rule_absent and deletes
+      the Gateway record.
+    setup:
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, port: "19461", protocol: tcp, source: "10.232.2.13"}
+          save: {data.input.rule_id: rule_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - node_sh:
+          on: app-dev
+          cmd: nft delete table inet orbit_firewall
+    act:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: rule_absent}
+    expect:
+      - api:
+          method: GET
+          path: firewall-rules
+          query: {node: app-dev}
+          expect:
+            status: 200
+            json:
+              - {path: data.0.rules, len: 0}
+
+  - id: destroy-missing-or-invalid-rule-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused]
+    variants:
+      - {name: nonexistent-id, rule: "999999"}
+      - {name: zero-id, rule: "0"}
+      - {name: non-numeric-id, rule: not-a-number}
+    summary: Destroying a nonexistent or invalid firewall rule id returns 404 firewall_rule.not_found with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule}"
+          expect: {status: 404, code: firewall_rule.not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: destroy-unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Destroying a firewall rule on an unknown node returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: nodes/no-such-node/firewall-rules/1
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
