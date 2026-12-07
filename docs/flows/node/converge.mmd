@@ -38,7 +38,7 @@ sequenceDiagram
     GW--xC: Refused<br/>404 not_found
   else invalid body, unassigned role, or no node
     %% path: unassigned-role
-    GW--xC: Refused<br/>422 validation_failed
+    GW--xC: Refused<br/>422 validation.failed
   else node busy
     %% path: target-busy
     GW--xC: Refused<br/>409 operation.target_busy · node.busy

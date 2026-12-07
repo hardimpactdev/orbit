@@ -80,7 +80,7 @@ A role that matches or converges becomes `active`, including one that was `faile
 | `404` | `not_found` | No node has this name, or a node in `nodes` does not exist. |
 | `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds a target node. No node is converged. |
 | `409` | `node.busy` | A target node has a role left `pending` or `removing` with no Operation running for it. No node is converged. |
-| `422` | `validation_failed` | The body is invalid, has an unknown field, names a role the node does not have, or there is no node to converge. |
+| `422` | `validation.failed` | The body is invalid, has an unknown field, names a role the node does not have, or there is no node to converge. |
 | `500` | `internal` | Internal database error. |
 
 A node that needs work but is offline fails with `node is offline`. A Tool that fails records its own code on the Tool, as in [`tool:converge`](/api/tool/converge).
