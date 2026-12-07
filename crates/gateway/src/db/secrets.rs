@@ -86,6 +86,20 @@ const TEXT: [Column; 4] = [
     },
 ];
 
+/// The GitHub App's private key and webhook secret, added after the baseline.
+const GITHUB_APP: [Column; 2] = [
+    Column {
+        name: "github_app.private_key",
+        select: "SELECT rowid, private_key FROM github_app",
+        update: "UPDATE github_app SET private_key = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "github_app.webhook_secret",
+        select: "SELECT rowid, webhook_secret FROM github_app WHERE webhook_secret IS NOT NULL",
+        update: "UPDATE github_app SET webhook_secret = ?2 WHERE rowid = ?1",
+    },
+];
+
 /// The secrets of running Operations, added after the baseline too.
 const OPERATION: Column = Column {
     name: "operation_secrets.payload",
@@ -114,7 +128,7 @@ pub async fn reencrypt() -> Result<usize> {
         let mut written = ADMIN.reencrypt::<String>().await?;
         written += LATER_JSON.reencrypt::<Value>().await?;
         written += OPERATION.reencrypt::<Value>().await?;
-        for column in TEXT.iter().chain(&LATER_TEXT) {
+        for column in TEXT.iter().chain(&LATER_TEXT).chain(&GITHUB_APP) {
             written += column.reencrypt::<String>().await?;
         }
         for column in &JSON {
@@ -369,6 +383,17 @@ mod tests {
         assert_eq!(read_back().await, PLAIN);
     }
 
+    fn github_identity() -> db::github::Identity {
+        db::github::Identity {
+            app_id: 7,
+            slug: "orbit".into(),
+            name: "Orbit".into(),
+            owner: "acme".into(),
+            owner_type: db::github::OwnerType::Organization,
+            url: "https://github.com/apps/orbit".into(),
+        }
+    }
+
     /// A Gateway on a database file with these keys.
     fn gateway(path: &std::path::Path, key: &str, previous: Option<&str>) -> Application {
         let mut env = vec![("APP_KEY", key.to_owned())];
@@ -412,6 +437,20 @@ mod tests {
                 .try_get(1)
                 .unwrap();
             assert!(!raw.contains("intent-plain"));
+            assert!(
+                db::github::insert_app(
+                    &github_identity(),
+                    "app-key-plain",
+                    Some("hook-plain"),
+                    chrono::Utc::now()
+                )
+                .await
+                .unwrap()
+            );
+            let raw: String = sql(GITHUB_APP[0].select).unwrap().select().await.unwrap()[0]
+                .try_get(1)
+                .unwrap();
+            assert!(!raw.contains("app-key-plain"));
         }));
 
         // The new key alone cannot read what the old key wrote.
@@ -424,8 +463,9 @@ mod tests {
         let rotated = gateway(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
             assert_eq!(read_back().await, PLAIN);
-            // Every column, the server's admin password and the running Operation's secret.
-            assert_eq!(reencrypt().await.unwrap(), PLAIN.len() + 2);
+            // Every column, the server's admin password, the running Operation's secret and the GitHub App's key and
+            // webhook secret.
+            assert_eq!(reencrypt().await.unwrap(), PLAIN.len() + 4);
             assert_eq!(reencrypt().await.unwrap(), 0);
         }));
 
@@ -439,6 +479,9 @@ mod tests {
                 "admin-plain"
             );
             assert_no_plaintext(&stored().await);
+            let app = db::github::app().await.unwrap().unwrap();
+            assert_eq!(app.private_key.as_str(), "app-key-plain");
+            assert_eq!(app.webhook_secret.unwrap().as_str(), "hook-plain");
             let op = db::running_operations().await.unwrap().remove(0);
             assert_eq!(
                 db::operation_secret(op.id).await.unwrap(),

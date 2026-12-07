@@ -1,0 +1,712 @@
+//! The GitHub App family against recorded GitHub answers (laravel-rust's HTTP fake): no request leaves the test.
+
+use axum::http::{Method, StatusCode};
+use chrono::{TimeDelta, Utc};
+use hmac::{Hmac, Mac};
+use laravel::Application;
+use laravel::http::client::{self, Request};
+use laravel::testing::MakesHttpRequests;
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+use crate::api::tests::{TestState, call, state};
+use crate::db::{self, github as gdb};
+use crate::github::checks::{RequiredCheckState, required_check};
+use crate::github::{DEFAULT_API, GitHubError};
+
+const TEST_KEY: &str = include_str!("../github/test_app_key.pem");
+const WEBHOOK_SECRET: &str = "whsec-test-0123456789abcdef";
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// GitHub's answer to a manifest conversion.
+fn conversion() -> Value {
+    json!({
+        "id": 77, "slug": "orbit-acme", "name": "Orbit Acme", "node_id": "x",
+        "owner": {"login": "acme", "type": "Organization"},
+        "html_url": "https://github.com/apps/orbit-acme",
+        "client_id": "Iv1.x", "client_secret": "client-secret-not-kept",
+        "webhook_secret": WEBHOOK_SECRET,
+        "pem": TEST_KEY,
+    })
+}
+
+/// GitHub's `GET /app` answer for App 77.
+fn app_answer() -> Value {
+    let mut a = conversion();
+    for k in ["pem", "webhook_secret", "client_secret", "client_id"] {
+        a.as_object_mut().unwrap().remove(k);
+    }
+    a
+}
+
+fn installations_page() -> Value {
+    json!([
+        {"id": 8, "app_id": 77, "account": {"login": "acme", "type": "Organization"},
+         "repository_selection": "selected", "suspended_at": null},
+        {"id": 9, "app_id": 77, "account": {"login": "nick", "type": "User"},
+         "repository_selection": "all", "suspended_at": "2026-12-01T00:00:00Z"},
+    ])
+}
+
+/// The App JWT a request carries verifies against the test key and names App 77.
+fn signed_by_app(request: &Request) -> bool {
+    let Some(jwt) = request
+        .header("authorization")
+        .and_then(|h| h.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    crate::github::tests::verified_claims(jwt, TEST_KEY)["iss"] == "77"
+}
+
+async fn store_app(webhook_secret: Option<&str>) {
+    let identity = gdb::Identity {
+        app_id: 77,
+        slug: "orbit-acme".into(),
+        name: "Orbit Acme".into(),
+        owner: "acme".into(),
+        owner_type: gdb::OwnerType::Organization,
+        url: "https://github.com/apps/orbit-acme".into(),
+    };
+    assert!(
+        gdb::insert_app(&identity, TEST_KEY, webhook_secret, Utc::now())
+            .await
+            .unwrap()
+    );
+}
+
+/// No answer of the family holds the key, the webhook secret or a token.
+fn holds_no_secret(body: &Value) {
+    let text = body.to_string();
+    for secret in [
+        "PRIVATE KEY",
+        WEBHOOK_SECRET,
+        "client-secret-not-kept",
+        "ghs_",
+    ] {
+        assert!(!text.contains(secret), "an answer holds a secret: {text}");
+    }
+}
+
+fn state_of(url: &str) -> String {
+    url.split_once("state=").unwrap().1.to_owned()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn install_registers_through_the_manifest_page_and_the_callback(app: Application) {
+    let s = state(&app).await;
+    let (status, body) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "github.app_missing");
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/github/app/install",
+        Some(
+            json!({"name": "Orbit Acme", "owner": "acme", "gateway_url": "https://gw.example/",
+            "webhook_url": "https://hooks.example/api/v1/github/webhook"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["step"], "register");
+    let url = body["data"]["url"].as_str().unwrap();
+    assert!(url.starts_with("https://gw.example/api/v1/github/app/register?state="));
+    let given = state_of(url);
+    assert_eq!(given.len(), 64);
+    // Only a hash of the state is stored.
+    let stored = gdb::registration().await.unwrap().unwrap();
+    assert_ne!(stored.state_hash, given);
+    let (_, show) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    assert_eq!(show["data"]["status"], "pending");
+
+    // The browser opens the manifest page without a bearer token.
+    let page = s
+        .app
+        .get(format!("/api/v1/github/app/register?state={given}"))
+        .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.header("cache-control"), Some("no-store"));
+    let html = page.text();
+    assert!(html.contains(&format!(
+        "action=\"https://github.com/organizations/acme/settings/apps/new?state={given}\""
+    )));
+    assert!(html.contains(
+        "&quot;redirect_url&quot;:&quot;https://gw.example/api/v1/github/app/callback&quot;"
+    ));
+    let manifest: Value = serde_json::from_str(
+        &html
+            .split_once("name=\"manifest\" value=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .replace("&quot;", "\""),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["hook_attributes"],
+        json!({"url": "https://hooks.example/api/v1/github/webhook", "active": true})
+    );
+    assert_eq!(manifest["default_permissions"]["checks"], "read");
+    let wrong = s.app.get("/api/v1/github/app/register?state=nope").await;
+    assert_eq!(wrong.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // GitHub redirects back with a one-time code; the Gateway exchanges it once.
+    let http = client::fake()
+        .with(
+            "api.github.com/app-manifests/code-1/conversions",
+            conversion(),
+        )
+        .prevent_stray_requests();
+    let res = s
+        .app
+        .get(format!(
+            "/api/v1/github/app/callback?state={given}&code=code-1"
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text());
+    assert_eq!(res.header("cache-control"), Some("no-store"));
+    let body: Value = serde_json::from_str(&res.text()).unwrap();
+    holds_no_secret(&body);
+    assert_eq!(body["data"]["status"], "registered");
+    assert_eq!(body["data"]["app_id"], 77);
+    assert_eq!(body["data"]["webhook_configured"], true);
+    assert_eq!(
+        body["data"]["settings_url"],
+        "https://github.com/organizations/acme/settings/apps/orbit-acme"
+    );
+    http.assert_sent_count(1);
+
+    // The key and webhook secret are stored encrypted.
+    let raw: String = db::sql("SELECT private_key || coalesce(webhook_secret, '') FROM github_app")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!raw.contains("PRIVATE KEY") && !raw.contains(WEBHOOK_SECRET));
+    assert!(gdb::registration().await.unwrap().is_none());
+
+    // A replayed redirect is refused without calling GitHub.
+    let replay = s
+        .app
+        .get(format!(
+            "/api/v1/github/app/callback?state={given}&code=code-1"
+        ))
+        .await;
+    assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    http.assert_sent_count(1);
+
+    // With an App, install answers the App's install page.
+    let (_, body) = call(&s, Method::POST, "/api/v1/github/app/install", None).await;
+    assert_eq!(body["data"]["step"], "install");
+    assert_eq!(
+        body["data"]["url"],
+        "https://github.com/apps/orbit-acme/installations/new"
+    );
+    assert_eq!(body["data"]["accounts_status"], "unknown");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_failed_exchange_or_an_expired_registration_stores_no_app(app: Application) {
+    let s = state(&app).await;
+    let (_, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/github/app/install",
+        Some(json!({"gateway_url": "http://10.0.0.1:8080"})),
+    )
+    .await;
+    let given = state_of(body["data"]["url"].as_str().unwrap());
+    // Without a webhook URL the manifest asks for none, as Orbit's.
+    let html = s
+        .app
+        .get(format!("/api/v1/github/app/register?state={given}"))
+        .await
+        .text();
+    assert!(!html.contains("hook_attributes"));
+    assert!(html.contains("action=\"https://github.com/settings/apps/new?state="));
+
+    let _http = client::fake().with("api.github.com/app-manifests/*", 422);
+    let res = s
+        .app
+        .get(format!("/api/v1/github/app/callback?state={given}&code=c"))
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    let body: Value = serde_json::from_str(&res.text()).unwrap();
+    assert_eq!(body["error"]["code"], "github.registration_failed");
+    assert!(gdb::app().await.unwrap().is_none());
+    // The state was used up.
+    assert!(gdb::registration().await.unwrap().is_none());
+
+    // An expired registration is refused.
+    gdb::begin_registration(&gdb::Registration {
+        state_hash: super::state_hash("old-state"),
+        name: "orbit".into(),
+        owner: None,
+        gateway_url: "http://gw".into(),
+        webhook_url: None,
+        expires_at: Utc::now() - TimeDelta::seconds(1),
+    })
+    .await
+    .unwrap();
+    let res = s
+        .app
+        .get("/api/v1/github/app/callback?state=old-state&code=c")
+        .await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let res = s
+        .app
+        .get("/api/v1/github/app/register?state=old-state")
+        .await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn install_checks_its_input(app: Application) {
+    let s = state(&app).await;
+    for body in [
+        json!({"name": "-bad"}),
+        json!({"name": "a".repeat(35)}),
+        json!({"owner": "ac me"}),
+        json!({"gateway_url": "ftp://x"}),
+        json!({"gateway_url": "https://u:p@gw"}),
+        json!({"webhook_url": "http://hooks.example"}),
+        json!({"other": 1}),
+    ] {
+        let (status, _) = call(
+            &s,
+            Method::POST,
+            "/api/v1/github/app/install",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    assert!(gdb::registration().await.unwrap().is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_family_needs_the_bearer_token_except_browser_and_webhook_routes(app: Application) {
+    let s = state(&app).await;
+    for (method, uri) in [
+        (Method::GET, "/api/v1/github/app"),
+        (Method::POST, "/api/v1/github/app/install"),
+        (Method::POST, "/api/v1/github/app/sync"),
+        (Method::POST, "/api/v1/github/app/adopt"),
+        (Method::DELETE, "/api/v1/github/app"),
+    ] {
+        let res = s.app.request(method, uri).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    let res = s.app.get("/api/v1/github/app/register?state=x").await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn sync_stores_the_installations_and_keeps_the_last_list_when_github_fails(app: Application) {
+    let s = state(&app).await;
+    let (status, body) = call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "github.app_missing");
+
+    store_app(None).await;
+    let http = client::fake()
+        .with("api.github.com/app/installations?*", installations_page())
+        .prevent_stray_requests();
+    let (status, body) = call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    holds_no_secret(&body);
+    assert_eq!(body["data"]["installations_status"], "current");
+    assert_eq!(
+        body["data"]["installations"],
+        json!([
+            {"id": 8, "account": "acme", "type": "organization", "repositories": "selected", "suspended": false},
+            {"id": 9, "account": "nick", "type": "user", "repositories": "all", "suspended": true},
+        ])
+    );
+    http.assert_sent(|r| signed_by_app(r) && r.url().contains("per_page=100"));
+    drop(http);
+
+    let _http = client::fake().with("api.github.com/*", 500);
+    let (status, body) = call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "github.unavailable");
+    let (_, show) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    assert_eq!(show["data"]["installations"].as_array().unwrap().len(), 2);
+
+    // An answer that holds another App's installation is not stored.
+    let mut foreign = installations_page();
+    foreign[1]["app_id"] = json!(1);
+    let _http = client::fake().with("api.github.com/app/installations?*", foreign);
+    let (status, _) = call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // install now lists the accounts that had installed the App.
+    let (_, body) = call(&s, Method::POST, "/api/v1/github/app/install", None).await;
+    assert_eq!(body["data"]["accounts"], json!(["acme", "nick"]));
+    assert_eq!(body["data"]["accounts_status"], "current");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn destroy_forgets_the_app_and_names_github_s_delete_page(app: Application) {
+    let s = state(&app).await;
+    let (status, _) = call(&s, Method::DELETE, "/api/v1/github/app", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    store_app(Some(WEBHOOK_SECRET)).await;
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/github/app", None).await;
+    assert_eq!(status, StatusCode::OK);
+    holds_no_secret(&body);
+    assert_eq!(
+        body["data"]["settings_url"],
+        "https://github.com/organizations/acme/settings/apps/orbit-acme"
+    );
+    assert!(gdb::app().await.unwrap().is_none());
+    let (status, _) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn adopt_keeps_an_existing_app_s_key_once_github_accepts_it(app: Application) {
+    let s = state(&app).await;
+    let body = json!({"app_id": 77, "private_key": TEST_KEY, "webhook_secret": WEBHOOK_SECRET});
+
+    // GitHub refuses the key: nothing is stored.
+    let http = client::fake().with("api.github.com/app", 401);
+    let (status, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/github/app/adopt",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    holds_no_secret(&res);
+    assert!(gdb::app().await.unwrap().is_none());
+    drop(http);
+
+    // GitHub names another App for the key: refused.
+    let mut other = app_answer();
+    other["id"] = json!(78);
+    let http = client::fake().with("api.github.com/app", other);
+    let (status, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/github/app/adopt",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    drop(http);
+
+    for bad in [
+        json!({"app_id": 0, "private_key": TEST_KEY}),
+        json!({"app_id": 77, "private_key": "nope"}),
+        json!({"app_id": 77, "private_key": TEST_KEY, "webhook_secret": "short"}),
+        json!({"app_id": 77, "private_key": TEST_KEY, "extra": true}),
+    ] {
+        let (status, res) = call(&s, Method::POST, "/api/v1/github/app/adopt", Some(bad)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        holds_no_secret(&res);
+    }
+
+    let http = client::fake()
+        .with("api.github.com/app", app_answer())
+        .prevent_stray_requests();
+    let (status, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/github/app/adopt",
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    holds_no_secret(&res);
+    assert_eq!(res["data"]["slug"], "orbit-acme");
+    assert_eq!(res["data"]["webhook_configured"], true);
+    http.assert_sent(signed_by_app);
+    let stored = gdb::app().await.unwrap().unwrap();
+    assert_eq!(stored.private_key.as_str(), TEST_KEY);
+
+    let (status, res) = call(&s, Method::POST, "/api/v1/github/app/adopt", Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(res["error"]["code"], "github.app_exists");
+}
+
+fn signature(body: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    mac.update(body);
+    format!(
+        "sha256={}",
+        data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
+    )
+}
+
+async fn deliver(
+    s: &TestState,
+    event: &str,
+    body: &str,
+    signature: Option<String>,
+) -> (StatusCode, Value) {
+    let mut req = s
+        .app
+        .request(Method::POST, "/api/v1/github/webhook")
+        .header("x-github-event", event)
+        .header("content-type", "application/json")
+        .body(body.to_owned());
+    if let Some(sig) = signature {
+        req = req.header("x-hub-signature-256", sig);
+    }
+    let res = req.await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn webhooks_are_signature_checked_and_installation_events_sync(app: Application) {
+    let s = state(&app).await;
+    let body = r#"{"action":"created","installation":{"id":8,"app_id":77}}"#;
+    let (status, res) = deliver(&s, "installation", body, Some(signature(body.as_bytes()))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(res["error"]["code"], "github.webhook_unconfigured");
+
+    store_app(Some(WEBHOOK_SECRET)).await;
+    let http = client::fake()
+        .with("api.github.com/app/installations?*", installations_page())
+        .prevent_stray_requests();
+    for bad in [None, Some(signature(b"{}")), Some("sha256=00".into())] {
+        let (status, res) = deliver(&s, "installation", body, bad).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(res["error"]["code"], "github.signature_invalid");
+    }
+    http.assert_nothing_sent();
+
+    let (status, res) = deliver(&s, "ping", "{}", Some(signature(b"{}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["data"]["handled"], "pong");
+
+    let (status, res) = deliver(&s, "push", "{}", Some(signature(b"{}"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(res["data"]["handled"], "ignored");
+    http.assert_nothing_sent();
+
+    for event in ["installation", "installation_repositories"] {
+        let (status, res) = deliver(&s, event, body, Some(signature(body.as_bytes()))).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["data"]["handled"], "synced");
+        assert_eq!(res["data"]["installations"], 2);
+    }
+    http.assert_sent_count(2);
+    let stored = gdb::app().await.unwrap().unwrap();
+    assert_eq!(stored.installations.unwrap().len(), 2);
+    drop(http);
+
+    // GitHub cannot be read: the delivery fails, so GitHub shows it failed and it can be redelivered.
+    let _http = client::fake().with("api.github.com/*", client::failed_connection());
+    let (status, _) = deliver(&s, "installation", body, Some(signature(body.as_bytes()))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+fn check_runs(runs: Value) -> Value {
+    json!({"total_count": runs.as_array().unwrap().len(), "check_runs": runs})
+}
+
+fn ci_run(app: &str, conclusion: &str) -> Value {
+    json!({"name": "CI", "status": "completed", "conclusion": conclusion, "head_sha": SHA,
+        "app": {"slug": app}, "html_url": "https://github.com/acme/shop/runs/1"})
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_merge_check_reads_the_required_check_through_the_app(_app: Application) {
+    let read = || required_check(DEFAULT_API, "github.com/acme/shop", SHA, "CI");
+    assert_eq!(read().await, Err(GitHubError::Missing));
+    store_app(None).await;
+
+    let token = |perms: Value| {
+        json!({"token": "ghs_checks", "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+            "permissions": perms})
+    };
+    let http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/installation",
+            json!({"id": 8}),
+        )
+        .with(
+            "api.github.com/app/installations/8/access_tokens",
+            token(json!({"checks": "read", "metadata": "read"})),
+        )
+        .with(
+            "api.github.com/repos/acme/shop/commits/*/check-runs?*",
+            check_runs(json!([ci_run("github-actions", "success")])),
+        )
+        .prevent_stray_requests();
+    let check = read().await.unwrap();
+    assert_eq!(check.state, RequiredCheckState::Passed);
+    assert_eq!(check.runs.len(), 1);
+    // The token asks for checks: read on this one repository only, and the check runs are read with it.
+    http.assert_sent(|r| {
+        r.url().ends_with("/access_tokens")
+            && signed_by_app(r)
+            && r.json::<Value>().unwrap()
+                == json!({"repositories": ["shop"], "permissions": {"checks": "read"}})
+    });
+    http.assert_sent(|r| {
+        r.url()
+            .contains("/commits/0123456789abcdef0123456789abcdef01234567/check-runs?")
+            && r.url().contains("check_name=CI")
+            && r.header("authorization") == Some("Bearer ghs_checks")
+    });
+    drop(http);
+
+    // A run of the name from another App fails the check.
+    let _http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/installation",
+            json!({"id": 8}),
+        )
+        .with(
+            "api.github.com/app/installations/8/access_tokens",
+            token(json!({"checks": "read"})),
+        )
+        .with(
+            "api.github.com/repos/acme/shop/commits/*/check-runs?*",
+            check_runs(json!([
+                ci_run("github-actions", "success"),
+                ci_run("impostor", "success")
+            ])),
+        );
+    assert_eq!(read().await.unwrap().state, RequiredCheckState::Failed);
+    drop(_http);
+
+    // A token that grants more than asked is never used.
+    let http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/installation",
+            json!({"id": 8}),
+        )
+        .with(
+            "api.github.com/app/installations/8/access_tokens",
+            token(json!({"checks": "read", "contents": "write"})),
+        )
+        .with("*", 500);
+    assert_eq!(read().await, Err(GitHubError::Unavailable));
+    http.assert_not_sent(|r| r.url().contains("check-runs"));
+    drop(http);
+
+    let _http = client::fake().with("api.github.com/repos/acme/shop/installation", 404);
+    assert_eq!(read().await, Err(GitHubError::NotInstalled));
+    assert_eq!(
+        required_check(DEFAULT_API, "github.com/acme/shop", "abc", "CI").await,
+        Err(GitHubError::Invalid("commit"))
+    );
+}
+
+async fn mcp(s: &TestState, method: &str, params: Value) -> Value {
+    let res = s
+        .app
+        .request(Method::POST, "/mcp")
+        .token("t")
+        .json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        .await;
+    serde_json::from_str(&res.text()).unwrap()
+}
+
+async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
+    let res = mcp(
+        s,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    )
+    .await;
+    let result = &res["result"];
+    (
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+        result["isError"].as_bool().unwrap(),
+    )
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn mcp_serves_the_family_but_never_takes_a_key(app: Application) {
+    let s = state(&app).await;
+    let names: Vec<String> = mcp(&s, "tools/list", json!({})).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    for name in [
+        "github-app-show",
+        "github-app-install",
+        "github-app-sync",
+        "github-app-destroy",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name}");
+    }
+    assert!(!names.iter().any(|n| n == "github-app-adopt"));
+
+    let (body, error) = tool(&s, "github-app-show", json!({})).await;
+    assert!(error);
+    assert_eq!(body["error"]["code"], "github.app_missing");
+    // Without the HTTP Host, a first registration needs gateway_url.
+    let (body, error) = tool(&s, "github-app-install", json!({})).await;
+    assert!(error);
+    assert_eq!(body["status"], 422);
+    let (body, error) = tool(
+        &s,
+        "github-app-install",
+        json!({"gateway_url": "https://gw.example"}),
+    )
+    .await;
+    assert!(!error, "{body}");
+    assert_eq!(body["data"]["step"], "register");
+
+    store_app(None).await;
+    let _http = client::fake().with("api.github.com/app/installations?*", installations_page());
+    let (body, error) = tool(&s, "github-app-sync", json!({})).await;
+    assert!(!error, "{body}");
+    assert_eq!(body["data"]["installations"].as_array().unwrap().len(), 2);
+    let (body, error) = tool(&s, "github-app-destroy", json!({})).await;
+    assert!(!error);
+    holds_no_secret(&body);
+    assert!(gdb::app().await.unwrap().is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn activity_records_the_family_without_the_key(app: Application) {
+    let s = state(&app).await;
+    let _http = client::fake().with("api.github.com/app", app_answer());
+    let (status, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/github/app/adopt",
+        Some(json!({"app_id": 77, "private_key": TEST_KEY, "webhook_secret": WEBHOOK_SECRET})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _http = client::fake().with("api.github.com/app/installations?*", installations_page());
+    call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
+    let rows = db::sql("SELECT command, properties FROM activities ORDER BY id")
+        .unwrap()
+        .select()
+        .await
+        .unwrap();
+    let commands: Vec<String> = rows.iter().map(|r| r.try_get(0).unwrap()).collect();
+    assert!(
+        commands.contains(&"github:app:adopt".to_owned()),
+        "{commands:?}"
+    );
+    assert!(
+        commands.contains(&"github:app:sync".to_owned()),
+        "{commands:?}"
+    );
+    for row in rows {
+        let properties: String = row.try_get(1).unwrap();
+        holds_no_secret(&json!(properties));
+        assert!(!properties.contains("MII"), "{properties}");
+    }
+}

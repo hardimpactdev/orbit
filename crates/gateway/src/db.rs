@@ -14,6 +14,7 @@ pub mod databases;
 pub mod deployments;
 pub mod extensions;
 pub mod firewall;
+pub mod github;
 pub mod instances;
 pub mod node_settings;
 pub mod processes;

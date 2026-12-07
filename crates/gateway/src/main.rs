@@ -8,6 +8,7 @@ mod converge;
 mod db;
 mod extensions;
 mod firewall;
+mod github;
 mod heartbeats;
 mod import;
 mod logs;
@@ -44,6 +45,8 @@ pub struct Config {
     /// The origin nodes reach the Gateway's API on, such as `http://10.6.0.1:8080`: a Route's wake handler sends a
     /// sleeping Instance's visit there.
     pub gateway_url: String,
+    /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
+    pub github_api: String,
 }
 
 /// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
@@ -84,6 +87,7 @@ impl Config {
                 .ok()
                 .filter(|u| !u.is_empty()),
             gateway_url: var("ORBIT_GATEWAY_URL", &format!("http://{listen}")),
+            github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
         })
     }
 
@@ -117,6 +121,15 @@ impl Config {
                 .any(|scheme| url.starts_with(scheme))
                 && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\''),
             "ORBIT_AGENT_NATS_URL must be a nats, tls, ws or wss URL"
+        );
+        anyhow::ensure!(
+            ["https://", "http://"]
+                .iter()
+                .any(|scheme| self.github_api.starts_with(scheme))
+                && !self
+                    .github_api
+                    .contains(|c: char| c.is_whitespace() || c.is_control()),
+            "ORBIT_GITHUB_API_URL must be an http or https URL"
         );
         anyhow::ensure!(
             self.bootstrap.key_dir.is_absolute(),
@@ -160,6 +173,8 @@ pub struct AppState {
     pub gateway_url: Arc<str>,
     /// Every node's open live log streams.
     pub log_streams: logs::Streams,
+    /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
+    pub github_api: Arc<str>,
 }
 
 impl AppState {
@@ -191,6 +206,7 @@ impl AppState {
             realtime_url: config.realtime_url.as_deref().map(Into::into),
             gateway_url: config.gateway_url.trim_end_matches('/').into(),
             log_streams: logs::Streams::default(),
+            github_api: config.github_api.as_str().into(),
         })
     }
 }
@@ -230,6 +246,7 @@ impl AppState {
             realtime_url: None,
             gateway_url: "http://10.0.0.1:8080".into(),
             log_streams: logs::Streams::default(),
+            github_api: github::DEFAULT_API.into(),
         }
     }
 }

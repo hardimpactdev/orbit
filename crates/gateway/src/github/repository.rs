@@ -1,0 +1,130 @@
+//! Repository access through the App: a repository's installation and an installation token that holds only the read
+//! permissions asked for, on that one repository.
+//!
+//! Ported from the Rust Gateway's `github_app.rs` (`repository_token`, `read_token_permissions`) and Orbit's
+//! `HttpGitHubApi::repositoryInstallation` and `repositoryToken`.
+
+use chrono::{DateTime, Utc};
+use laravel::http::client;
+use serde_json::{Value, json};
+
+use super::{Credentials, GitHubError, Result, ok_json, request, send};
+
+/// A repository on github.com: owner and name, each GitHub's own characters only, so they go into a path as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repository {
+    pub owner: String,
+    pub name: String,
+}
+
+impl Repository {
+    /// From a Project's repository identity (`github.com/owner/name`) or `owner/name`.
+    pub fn parse(identity: &str) -> Result<Self> {
+        let path = identity.strip_prefix("github.com/").unwrap_or(identity);
+        let (owner, name) = path
+            .split_once('/')
+            .ok_or(GitHubError::Invalid("repository"))?;
+        let part = |s: &str| {
+            (1..=100).contains(&s.len())
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        if !part(owner) || !part(name) {
+            return Err(GitHubError::Invalid("repository"));
+        }
+        Ok(Self {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
+    pub(super) fn path(&self) -> String {
+        format!("/repos/{}/{}", self.owner, self.name)
+    }
+}
+
+/// The App's installation on `repository` (`GET /repos/{owner}/{name}/installation`).
+pub async fn repository_installation(
+    api: &str,
+    credentials: &Credentials,
+    repository: &Repository,
+) -> Result<i64> {
+    let jwt = credentials.jwt()?;
+    let response = send(
+        request(
+            client::reqwest::Method::GET,
+            api,
+            &format!("{}/installation", repository.path()),
+        )
+        .token(&jwt),
+    )
+    .await?;
+    if response.status() == 404 {
+        return Err(GitHubError::NotInstalled);
+    }
+    ok_json(&response)?["id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or(GitHubError::Unavailable)
+}
+
+/// An installation token for one repository with exactly the read `permissions` asked for (and metadata), for at
+/// most an hour. A token that grants more, or a write, is refused and never used.
+pub async fn repository_read_token(
+    api: &str,
+    credentials: &Credentials,
+    installation: i64,
+    repository: &Repository,
+    permissions: &[&str],
+) -> Result<String> {
+    let jwt = credentials.jwt()?;
+    let grants: serde_json::Map<String, Value> = permissions
+        .iter()
+        .map(|name| ((*name).to_owned(), json!("read")))
+        .collect();
+    let response = send(
+        request(
+            client::reqwest::Method::POST,
+            api,
+            &format!("/app/installations/{installation}/access_tokens"),
+        )
+        .token(&jwt)
+        .json(json!({"repositories": [repository.name], "permissions": grants})),
+    )
+    .await?;
+    read_token(&ok_json(&response)?, permissions, Utc::now())
+}
+
+/// The token of a mint answer, when it grants exactly the requested read permissions (and metadata) for at most an
+/// hour from `now`.
+pub(super) fn read_token(
+    reply: &Value,
+    permissions: &[&str],
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let expires = reply["expires_at"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .ok_or(GitHubError::Unavailable)?;
+    let lifetime = (expires.with_timezone(&Utc) - now).num_seconds();
+    let grants = reply["permissions"]
+        .as_object()
+        .ok_or(GitHubError::Unavailable)?;
+    if !(1..=3600).contains(&lifetime)
+        || permissions
+            .iter()
+            .any(|name| reply["permissions"][name] != "read")
+        || grants.iter().any(|(name, level)| {
+            (!permissions.contains(&name.as_str()) && name != "metadata") || level != "read"
+        })
+    {
+        return Err(GitHubError::Unavailable);
+    }
+    reply["token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .ok_or(GitHubError::Unavailable)
+}

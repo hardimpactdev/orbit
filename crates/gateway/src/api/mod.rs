@@ -8,6 +8,7 @@ pub(crate) mod databases;
 pub(crate) mod extensions;
 mod firewall_rules;
 mod gateway;
+pub(crate) mod github;
 pub(crate) mod instances;
 mod node_settings;
 pub(crate) mod nodes;
@@ -42,10 +43,13 @@ use serde_json::json;
 
 use crate::AppState;
 
-/// Registers `/health` and every family's routes under `/api/v1`, behind the bearer token.
+/// Registers `/health` and every family's routes under `/api/v1`, behind the bearer token, and the GitHub App's
+/// browser and webhook routes without it.
 pub fn routes(route: &mut Router) {
     route.get("/health", async || Json(json!({"status": "ok"})));
     instances::power::activation_routes(route);
+    // Opened by the operator's browser and by GitHub, which carry no bearer token.
+    route.prefix("/api/v1").group(github::public_routes);
     route
         .prefix("/api/v1")
         .middleware(audit::record_activity)
@@ -54,6 +58,7 @@ pub fn routes(route: &mut Router) {
             activity::routes(route);
             realtime::routes(route);
             gateway::routes(route);
+            github::routes(route);
             nodes::routes(route);
             caddy::routes(route);
             node_settings::routes(route);

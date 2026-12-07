@@ -5509,6 +5509,464 @@
         }
       }
     },
+    "/api/v1/github/app": {
+      "get": {
+        "operationId": "github-app-show",
+        "summary": "Show the GitHub App",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Answers the stored App and its last installation list; `pending` while a registration waits for GitHub's redirect.",
+        "responses": {
+          "200": {
+            "description": "The App's public state; never the key, the webhook secret or a token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The Gateway has no GitHub App (`github.app_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "github-app-destroy",
+        "summary": "Forget the GitHub App",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Deletes the App's identity, key, webhook secret and installation list from the Gateway, and answers the GitHub page where the owner deletes the App registration.",
+        "responses": {
+          "200": {
+            "description": "The App's public state; never the key, the webhook secret or a token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The Gateway has no GitHub App (`github.app_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/app/install": {
+      "post": {
+        "operationId": "github-app-install",
+        "summary": "Register or install the GitHub App",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Without an App, starts a registration and answers the Gateway page that sends the App manifest to GitHub (`step: register`). With one, answers the App's install page on GitHub (`step: install`).",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "owner": {
+                    "type": "string"
+                  },
+                  "gateway_url": {
+                    "type": "string"
+                  },
+                  "webhook_url": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The browser step: `step`, `url`, `accounts`, `accounts_status`, `observed_at`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/github/app/adopt": {
+      "post": {
+        "operationId": "github-app-adopt",
+        "summary": "Adopt an existing GitHub App",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Takes over an existing App with its current key, after GitHub confirms the key signs for that App ID (`GET /app`). The key is never rotated.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "app_id",
+                  "private_key"
+                ],
+                "properties": {
+                  "app_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "private_key": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "webhook_secret": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The App's public state; never the key, the webhook secret or a token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The Gateway already has a GitHub App (`github.app_exists`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "GitHub could not be read (`github.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/app/sync": {
+      "post": {
+        "operationId": "github-app-sync",
+        "summary": "Read the GitHub App installations",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Reads the App's installations from GitHub with an App JWT, stores them and answers like show. When GitHub fails the last list stays.",
+        "responses": {
+          "200": {
+            "description": "The App's public state; never the key, the webhook secret or a token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The Gateway has no GitHub App (`github.app_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub could not be read (`github.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/app/register": {
+      "get": {
+        "operationId": "github-app-register",
+        "summary": "Send the App manifest to GitHub",
+        "tags": [
+          "GitHub"
+        ],
+        "security": [],
+        "description": "The page the operator's browser opens from `github:app:install`. It posts the App manifest to GitHub. No bearer token: the registration's single-use state guards it.",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "An HTML page that posts the manifest (`Cache-Control: no-store`).",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The state does not match a pending registration (`github.registration_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/app/callback": {
+      "get": {
+        "operationId": "github-app-callback",
+        "summary": "Finish the App registration",
+        "tags": [
+          "GitHub"
+        ],
+        "security": [],
+        "description": "GitHub's redirect after the operator confirms the App. The Gateway consumes the registration once, exchanges the one-time code and stores the key and webhook secret encrypted. No bearer token: the state guards it.",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The registered App, as show answers it (`Cache-Control: no-store`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The state does not match a pending registration (`github.registration_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "GitHub refused to exchange the code (`github.registration_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/webhook": {
+      "post": {
+        "operationId": "github-webhook",
+        "summary": "Receive a GitHub App webhook",
+        "tags": [
+          "GitHub"
+        ],
+        "security": [],
+        "description": "GitHub's deliveries for the App, checked against `X-Hub-Signature-256` with the stored webhook secret. Installation events read the installations again, as sync does; `ping` is answered; other events are accepted and ignored.",
+        "responses": {
+          "200": {
+            "description": "Handled (`pong` or `synced`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted and ignored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The signature does not match (`github.signature_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No webhook secret is stored (`github.webhook_unconfigured`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub could not be read (`github.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/github/token": {
       "get": {
         "operationId": "github-token",

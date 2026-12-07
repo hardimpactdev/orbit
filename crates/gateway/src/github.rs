@@ -1,0 +1,391 @@
+//! The Gateway's GitHub App: the App JWT it signs with the stored key, the calls that register, identify and list
+//! the App's installations, repository-scoped read tokens, the Required check on a commit, and webhook signatures.
+//!
+//! Ported from Orbit's `HttpGitHubAppManagement`, `HttpGitHubApi` (installation, scoped tokens, check runs),
+//! `RequiredCheckState` and the Rust Gateway's `github_app.rs` (the RS256 JWT and the read-token check). The key, the
+//! JWT and every installation token stay in the Gateway's memory: no log line, error or answer carries them.
+
+// The auto-deploy merge check and `instance:deployment-source:checks` (prod-pipeline) call these; until they land, only
+// the tests do.
+#[allow(dead_code, reason = "the auto-deploy merge check calls required_check")]
+pub mod checks;
+#[allow(dead_code, reason = "the auto-deploy merge check calls required_check")]
+pub mod repository;
+
+pub use repository::Repository;
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use laravel::http::client::{self, PendingRequest, Response};
+use laravel::time::ToSpan;
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+use crate::db::github::{self as gdb, Identity, Installation, OwnerType, RepositorySelection};
+
+/// GitHub's REST API, unless `ORBIT_GITHUB_API_URL` names another (a GitHub Enterprise host, or a recorded fixture).
+pub const DEFAULT_API: &str = "https://api.github.com";
+
+/// The most a GitHub answer may be before the Gateway reads it as a failure.
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Installations and check runs per page, GitHub's largest page.
+const PAGE_SIZE: usize = 100;
+
+/// Pages of installations or check runs read before the Gateway gives up.
+const PAGES: usize = 10;
+
+/// Why a GitHub App call failed. None of them carries a key, a token or GitHub's own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubError {
+    /// The Gateway has no GitHub App.
+    Missing,
+    /// The stored App key does not read as an RSA key, so no JWT can be signed.
+    Key,
+    /// The App is not installed on the repository.
+    #[allow(dead_code, reason = "the auto-deploy merge check calls required_check")]
+    NotInstalled,
+    /// An argument is malformed (a SHA, a check name or a repository).
+    Invalid(&'static str),
+    /// GitHub could not be reached, refused, or answered with something the Gateway does not accept.
+    Unavailable,
+}
+
+impl std::fmt::Display for GitHubError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("the Gateway has no GitHub App"),
+            Self::Key => f.write_str("the stored GitHub App key is not a usable RSA key"),
+            Self::NotInstalled => f.write_str("the GitHub App is not installed on the repository"),
+            Self::Invalid(what) => write!(f, "invalid {what}"),
+            Self::Unavailable => f.write_str("GitHub did not give a usable answer"),
+        }
+    }
+}
+
+impl std::error::Error for GitHubError {}
+
+pub type Result<T> = std::result::Result<T, GitHubError>;
+
+/// The App ID and key the Gateway signs with, read from the store. The key never leaves this value.
+pub struct Credentials {
+    pub app_id: i64,
+    private_key: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("app_id", &self.app_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Credentials {
+    pub fn new(app_id: i64, private_key: String) -> Self {
+        Self {
+            app_id,
+            private_key,
+        }
+    }
+
+    /// The key, handed over to be stored.
+    pub fn into_key(self) -> String {
+        self.private_key
+    }
+
+    /// The stored App's credentials.
+    pub async fn stored() -> Result<Self> {
+        let app = gdb::app()
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "read the GitHub App");
+                GitHubError::Unavailable
+            })?
+            .ok_or(GitHubError::Missing)?;
+        Ok(Self::new(app.identity.app_id, app.private_key.into_inner()))
+    }
+
+    /// A fresh App JWT, valid for nine minutes and backdated one for clock skew.
+    pub fn jwt(&self) -> Result<String> {
+        app_jwt(self.app_id, &self.private_key, Utc::now().timestamp())
+    }
+}
+
+/// An RS256 App JWT for App `app_id` at Unix time `now`: issued a minute back, expiring nine minutes on (GitHub's limit
+/// is ten). The key is PKCS#1 (`BEGIN RSA PRIVATE KEY`, as GitHub hands it out) or PKCS#8.
+pub fn app_jwt(app_id: i64, pem: &str, now: i64) -> Result<String> {
+    use ring::signature::RSA_PKCS1_SHA256;
+    let key = rsa_key(pem).ok_or(GitHubError::Key)?;
+    let input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#),
+        URL_SAFE_NO_PAD.encode(
+            json!({"iat": now - 60, "exp": now + 540, "iss": app_id.to_string()}).to_string()
+        )
+    );
+    let mut signature = vec![0; key.public().modulus_len()];
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &ring::rand::SystemRandom::new(),
+        input.as_bytes(),
+        &mut signature,
+    )
+    .map_err(|_| GitHubError::Key)?;
+    Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
+}
+
+/// The RSA key in `pem`, PKCS#1 or PKCS#8.
+pub(crate) fn rsa_key(pem: &str) -> Option<ring::signature::RsaKeyPair> {
+    use ring::signature::RsaKeyPair;
+    const PKCS1: (&str, &str) = (
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+    );
+    const PKCS8: (&str, &str) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+    let pem = pem.trim();
+    let (pkcs8, (begin, end)) = if pem.starts_with(PKCS1.0) {
+        (false, PKCS1)
+    } else {
+        (true, PKCS8)
+    };
+    let body = pem.strip_prefix(begin)?.strip_suffix(end)?;
+    let der = STANDARD
+        .decode(
+            body.chars()
+                .filter(|ch| !ch.is_ascii_whitespace())
+                .collect::<String>(),
+        )
+        .ok()?;
+    if pkcs8 {
+        RsaKeyPair::from_pkcs8(&der).ok()
+    } else {
+        RsaKeyPair::from_der(&der).ok()
+    }
+}
+
+/// A request to GitHub's REST API with its version headers.
+fn request(method: client::reqwest::Method, api: &str, path: &str) -> PendingRequest {
+    client::request(method, format!("{}{path}", api.trim_end_matches('/')))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .user_agent("orbit-gateway")
+        .timeout(15.seconds())
+}
+
+/// Sends a request; any failure to get an answer, or an answer over [`BODY_LIMIT`], is [`GitHubError::Unavailable`].
+async fn send(request: PendingRequest) -> Result<Response> {
+    let response = request.await.map_err(|err| {
+        // The client's error names only the URL, which holds no secret except a manifest code, consumed by then.
+        tracing::warn!(timeout = err.is_timeout(), "GitHub request failed");
+        GitHubError::Unavailable
+    })?;
+    if response.bytes().len() > BODY_LIMIT {
+        return Err(GitHubError::Unavailable);
+    }
+    Ok(response)
+}
+
+/// The JSON of a 2xx answer.
+fn ok_json(response: &Response) -> Result<Value> {
+    if !response.successful() {
+        return Err(GitHubError::Unavailable);
+    }
+    response.json().map_err(|_| GitHubError::Unavailable)
+}
+
+/// What a manifest conversion gave: the App, its key and its webhook secret, once.
+pub struct Registered {
+    pub identity: Identity,
+    pub private_key: String,
+    pub webhook_secret: Option<String>,
+}
+
+impl std::fmt::Debug for Registered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registered")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A one-time manifest code as GitHub sends it: short, letters, digits, `-` and `_`.
+pub fn valid_code(code: &str) -> bool {
+    (1..=4096).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Exchanges a manifest's one-time `code` for the App GitHub just created (`POST /app-manifests/{code}/conversions`).
+pub async fn convert_manifest(api: &str, code: &str) -> Result<Registered> {
+    if !valid_code(code) {
+        return Err(GitHubError::Invalid("code"));
+    }
+    let response = send(request(
+        client::reqwest::Method::POST,
+        api,
+        &format!("/app-manifests/{code}/conversions"),
+    ))
+    .await?;
+    let data = ok_json(&response)?;
+    let identity = identity(&data)?;
+    let pem = data["pem"]
+        .as_str()
+        .filter(|pem| (64..=32768).contains(&pem.len()) && rsa_key(pem).is_some())
+        .ok_or(GitHubError::Unavailable)?;
+    let webhook_secret = data["webhook_secret"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(Registered {
+        identity,
+        private_key: pem.to_owned(),
+        webhook_secret,
+    })
+}
+
+/// The App's identity from a conversion or `GET /app` answer.
+fn identity(data: &Value) -> Result<Identity> {
+    let text = |value: &Value, most: usize| {
+        value
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= most)
+            .map(str::to_owned)
+    };
+    let app_id = data["id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or(GitHubError::Unavailable)?;
+    let slug = text(&data["slug"], 100)
+        .filter(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .ok_or(GitHubError::Unavailable)?;
+    let name = text(&data["name"], 255).ok_or(GitHubError::Unavailable)?;
+    let owner = text(&data["owner"]["login"], 100).ok_or(GitHubError::Unavailable)?;
+    let owner_type = account_type(&data["owner"]["type"])?;
+    let url = text(&data["html_url"], 2048)
+        .filter(|u| u.starts_with("https://github.com/apps/"))
+        .ok_or(GitHubError::Unavailable)?;
+    Ok(Identity {
+        app_id,
+        slug,
+        name,
+        owner,
+        owner_type,
+        url,
+    })
+}
+
+fn account_type(value: &Value) -> Result<OwnerType> {
+    match value.as_str() {
+        Some("User") => Ok(OwnerType::User),
+        Some("Organization") => Ok(OwnerType::Organization),
+        _ => Err(GitHubError::Unavailable),
+    }
+}
+
+/// The identity of the App `credentials` sign for (`GET /app`), so an adopted key is checked against GitHub.
+pub async fn app_identity(api: &str, credentials: &Credentials) -> Result<Identity> {
+    let jwt = credentials.jwt()?;
+    let response = send(request(client::reqwest::Method::GET, api, "/app").token(&jwt)).await?;
+    let identity = identity(&ok_json(&response)?)?;
+    if identity.app_id != credentials.app_id {
+        return Err(GitHubError::Unavailable);
+    }
+    Ok(identity)
+}
+
+/// Every installation of the App (`GET /app/installations`), up to [`PAGES`] pages. A row of another App, a repeated
+/// installation or a malformed row fails the whole read, so a partial list is never stored.
+pub async fn installations(api: &str, credentials: &Credentials) -> Result<Vec<Installation>> {
+    let jwt = credentials.jwt()?;
+    let mut rows_seen = std::collections::HashSet::new();
+    let mut installations = Vec::new();
+    for page in 1..=PAGES {
+        let response = send(
+            request(client::reqwest::Method::GET, api, "/app/installations")
+                .token(&jwt)
+                .query([("per_page", PAGE_SIZE), ("page", page)]),
+        )
+        .await?;
+        let data = ok_json(&response)?;
+        let rows = data
+            .as_array()
+            .filter(|rows| rows.len() <= PAGE_SIZE)
+            .ok_or(GitHubError::Unavailable)?;
+        for row in rows {
+            let installation = installation(row, credentials.app_id)?;
+            if !rows_seen.insert(installation.id) {
+                return Err(GitHubError::Unavailable);
+            }
+            installations.push(installation);
+        }
+        if rows.len() < PAGE_SIZE {
+            return Ok(installations);
+        }
+    }
+    Err(GitHubError::Unavailable)
+}
+
+fn installation(row: &Value, app_id: i64) -> Result<Installation> {
+    let id = row["id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or(GitHubError::Unavailable)?;
+    if row["app_id"].as_i64() != Some(app_id) {
+        return Err(GitHubError::Unavailable);
+    }
+    let account = row["account"]["login"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 100)
+        .ok_or(GitHubError::Unavailable)?
+        .to_owned();
+    let account_type = account_type(&row["account"]["type"])?;
+    let repositories = match row["repository_selection"].as_str() {
+        Some("all") => RepositorySelection::All,
+        Some("selected") => RepositorySelection::Selected,
+        _ => return Err(GitHubError::Unavailable),
+    };
+    let suspended = match row.get("suspended_at") {
+        Some(Value::Null) => false,
+        Some(Value::String(_)) => true,
+        _ => return Err(GitHubError::Unavailable),
+    };
+    Ok(Installation {
+        id,
+        account,
+        account_type,
+        repositories,
+        suspended,
+    })
+}
+
+/// Whether `header` (`X-Hub-Signature-256: sha256=<hex>`) is the HMAC-SHA256 of `body` under the webhook `secret`.
+/// The comparison takes the same time whatever the header holds.
+pub fn signature_valid(secret: &[u8], body: &[u8], header: Option<&str>) -> bool {
+    let Some(given) = header
+        .and_then(|h| h.strip_prefix("sha256="))
+        .and_then(|hex| {
+            data_encoding::HEXLOWER_PERMISSIVE
+                .decode(hex.as_bytes())
+                .ok()
+        })
+    else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(body);
+    mac.verify_slice(&given).is_ok()
+}

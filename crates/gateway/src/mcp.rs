@@ -120,6 +120,7 @@ fn catalogue() -> Vec<Entry> {
             call: Call::Core(|arguments| Box::pin(crate::api::activity::show_tool(arguments))),
         },
     ];
+    entries.extend(github_tools());
     for extension in registry().iter() {
         entries.extend(extension.tools().into_iter().map(|tool| Entry {
             name: tool.name,
@@ -131,6 +132,66 @@ fn catalogue() -> Vec<Entry> {
         }));
     }
     entries
+}
+
+/// The GitHub App family. `github:app:adopt` is HTTP only, so an App key never lands in an MCP transcript; `register`,
+/// `callback` and the webhook are a browser's and GitHub's.
+fn github_tools() -> Vec<Entry> {
+    use crate::api::github as gh;
+    vec![
+        Entry {
+            name: "github-app-show",
+            description: "Show the Gateway's GitHub App: name, slug, App ID, owner, settings page, whether a webhook secret is set, and the installations from the last sync (installations_status unknown, current or stale). Never shows the key or a token.",
+            input_schema: json!({"type": "object", "properties": {}}),
+            read_only: true,
+            extension: None,
+            call: Call::Core(|_| Box::pin(gh::show_data())),
+        },
+        Entry {
+            name: "github-app-install",
+            description: "Without an App, start a registration and answer the URL the operator opens in a browser to create the App on GitHub (step register; gateway_url is the address the browser reaches the Gateway at, webhook_url the public https address GitHub delivers webhooks to). With an App, answer its install page on GitHub (step install).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The App name for a first registration; default orbit."},
+                    "owner": {"type": "string", "description": "The GitHub organization that owns a first registration; default the operator's account."},
+                    "gateway_url": {"type": "string", "description": "The Gateway address the operator's browser reaches, such as https://gateway.omega:8443. Required for a first registration."},
+                    "webhook_url": {"type": "string", "description": "The public https URL GitHub sends the App's webhooks to (…/api/v1/github/webhook)."},
+                },
+                "additionalProperties": false,
+            }),
+            read_only: false,
+            extension: None,
+            call: Call::Core(|arguments| {
+                Box::pin(async move {
+                    let body = serde_json::from_value(arguments)
+                        .map_err(|e| ApiError::validation(e.to_string()))?;
+                    gh::install_data(body, None).await
+                })
+            }),
+        },
+        Entry {
+            name: "github-app-sync",
+            description: "Read the App's installations from GitHub now, store them and show the App. When GitHub fails the last list stays (github.unavailable).",
+            input_schema: json!({"type": "object", "properties": {}}),
+            read_only: false,
+            extension: None,
+            call: Call::Core(|_| {
+                Box::pin(async move {
+                    let state = laravel::container::resolve::<crate::AppState>().await?;
+                    gh::sync_data(&state.github_api).await
+                })
+            }),
+        },
+        Entry {
+            name: "github-app-destroy",
+            description: "Forget the GitHub App on this Gateway: its identity, key, webhook secret and installations. The App stays on GitHub; the answer's settings_url is where its owner deletes it.",
+            input_schema: json!({"type": "object", "properties": {}}),
+            read_only: false,
+            extension: None,
+            call: Call::Core(|_| Box::pin(gh::destroy_data())),
+        },
+    ]
 }
 
 fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Response {
