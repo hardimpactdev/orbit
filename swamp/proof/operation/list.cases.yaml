@@ -87,28 +87,28 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: Invalid status, out-of-range limit, or malformed cursor returns 422 validation_failed.
+    summary: Invalid status, out-of-range limit, or malformed cursor returns 422 validation.failed.
     act:
       - api:
           method: GET
           path: operations
           query: {status: bogus}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: GET
           path: operations
           query: {limit: 0}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: GET
           path: operations
           query: {limit: 201}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: GET
           path: operations
           query: {cursor: not-hex-z}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

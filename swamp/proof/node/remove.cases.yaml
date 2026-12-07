@@ -22,16 +22,30 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: role-shedding-requires-force
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, confirmation]
+    summary: DELETE /api/v1/nodes/app-prod without force refuses a role-holding node with 422 node.confirmation_required and starts no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: nodes/app-prod
+          expect: {status: 422, code: node.confirmation_required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: remove-online-node
     batch: enrolled-nodes
     exclusive: true
     covers: [main, succeeded]
     timeout: 300
-    summary: DELETE /api/v1/nodes/app-prod runs node.remove on an unused enrolled node and removes its Gateway record.
+    summary: DELETE /api/v1/nodes/app-prod with force runs node.remove on an online node, contacts its agent, and removes its Gateway record.
     act:
       - api:
           method: DELETE
           path: nodes/app-prod
+          body: {force: true}
           operation_seconds: 180
           expect:
             status: 202
@@ -39,6 +53,7 @@ cases:
               - {path: data.kind, equals: node.remove}
             operation:
               - {path: status, equals: succeeded}
+              - {path: result.contacted, equals: true}
     expect:
       - api:
           method: GET

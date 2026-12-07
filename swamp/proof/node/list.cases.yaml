@@ -77,12 +77,12 @@ cases:
           method: GET
           path: nodes
           query: {limit: 0}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: GET
           path: nodes
           query: {limit: 201}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

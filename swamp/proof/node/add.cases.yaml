@@ -22,7 +22,7 @@ cases:
             name: "bad name!"
             host: "10.232.2.99"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: nodes
@@ -30,7 +30,7 @@ cases:
             name: test-bad-fp
             host: "10.232.2.99"
             ssh_host_fingerprint: not-a-fingerprint
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: nodes
@@ -39,7 +39,7 @@ cases:
             host: "10.232.2.99"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             login_user: root
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: nodes
@@ -48,7 +48,7 @@ cases:
             host: "10.232.2.99"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             instance_proxy: "https://proxy.example/path"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -92,10 +92,43 @@ cases:
     exclusive: true
     covers: [main, succeeded]
     timeout: 300
-    summary: Enrolling app-prod via POST /api/v1/nodes succeeds and the node reports online via NATS heartbeat.
+    summary: Removing and re-enrolling app-prod via POST /api/v1/nodes runs node.add over SSH and the node reports online via NATS heartbeat.
     setup:
       - node_enroll: {nodes: [app-prod]}
+      - api:
+          method: DELETE
+          path: nodes/app-prod
+          body: {force: true}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - node_sh:
+          on: app-prod
+          cmd: "for i in $(seq 1 30); do systemctl is-active --quiet orbit-agent.service || systemctl is-active --quiet orbit-agent-remove.service || exit 0; sleep 0.5; done; exit 1"
+      - node_sh:
+          on: app-prod
+          cmd: "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'"
+          save_stdout: fp
     act:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: app-prod
+            host: "${app-prod.ip}"
+            ssh_host_fingerprint: "${fp}"
+            ssh_user: orbit
+            harden_ssh: false
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.add}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
       - api:
           method: GET
           path: nodes/app-prod
@@ -106,5 +139,4 @@ cases:
               - {path: data.name, equals: app-prod}
               - {path: data.online, equals: true}
               - {path: data.nats_key, not_null: true}
-    expect:
-      - unchanged: {since: act, what: [operations]}
+              - {path: data.seal_key, not_null: true}

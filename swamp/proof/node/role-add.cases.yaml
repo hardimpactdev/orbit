@@ -27,18 +27,18 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: POST /api/v1/nodes/app-dev/roles refuses an unknown role name or missing role field with 422 validation_failed.
+    summary: POST /api/v1/nodes/app-dev/roles refuses an unknown role name or missing role field with 422 validation.failed.
     act:
       - api:
           method: POST
           path: nodes/app-dev/roles
           body: {role: not-a-real-role}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: nodes/app-dev/roles
           body: {}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
