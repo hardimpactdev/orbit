@@ -1,0 +1,46 @@
+sequenceDiagram
+  %% command: mcp:tools
+  %% kind: mcp.tools
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane H icon=server pill=handlers tone=amber
+  participant C as HTTP / MCP<br/>MCP client
+  participant G as Gateway<br/>orbit-gateway /mcp
+  participant H as API handlers<br/>route table
+  C->>G: JSON-RPC request<br/>POST /mcp
+  %%> Request:
+  %%> - sends a JSON-RPC 2.0 request (`initialize`, `tools/list`, or `tools/call`) with a bearer token in `Authorization`
+  %%> Transport:
+  %%> - streamable HTTP on `POST /mcp` only; no `GET` event stream
+  Note over G: Check bearer token<br/>Authorization header
+  %%> Validation:
+  %%> - verifies the bearer token before reading the catalog or dispatching any tool
+  alt token missing or invalid
+    G--xC: 401 unauthorized
+    %%> Result:
+    %%> - returns HTTP `401` with the standard `unauthorized` error envelope
+  else method is tools/list
+    G->>H: Read tool catalog<br/>route table
+    %%> What it does:
+    %%> - builds the tool list from the Gateway's HTTP API route table as `<family>-<verb>` tools
+    %%> - flattens path, query, header, and body parameters into each tool's input schema and marks `GET` as read-only and `DELETE` as destructive
+    H-->>G: Tool definitions<br/>schemas · annotations
+    %%> Returns:
+    %%> - the complete list of public API tools with `tools.listChanged: false`
+    G-->>C: 200 JSON-RPC result<br/>tools[]
+    %%> Result:
+    %%> - returns every available tool name, description, input schema, and read-only/destructive hints
+  else method is tools/call
+    G->>H: Dispatch matching handler<br/>flattened arguments
+    %%> What it does:
+    %%> - maps the tool name to its API handler and runs the same validation, redaction, and Activity recording as `/api/v1`
+    %%> - unknown tool names are rejected with HTTP `400` JSON-RPC `-32602`
+    H-->>G: API response or error<br/>2xx · 4xx · 5xx
+    %%> Returns:
+    %%> - returns the JSON payload (including `202` Operation handles with `poll_after_seconds`) or an API error envelope
+    G-->>C: 200 MCP tool result<br/>content · isError
+    %%> Result:
+    %%> - returns the API JSON as text content on success
+    %%> - returns `isError: true` with the HTTP status and error envelope when the handler refuses or fails
+  end

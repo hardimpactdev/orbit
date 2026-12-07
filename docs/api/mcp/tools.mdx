@@ -1,0 +1,39 @@
+---
+title: "mcp:tools"
+sidebarTitle: "mcp:tools"
+openapi: "/openapi.json POST /mcp"
+description: "List and invoke the Gateway's HTTP API operations as MCP tools over streamable HTTP."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header. Unauthenticated requests receive HTTP `401` (`unauthorized`) before listing or calling tools.
+- **Transport**: Single streamable-HTTP JSON-RPC 2.0 endpoint at `POST /mcp`. No `GET` event stream and no separate search endpoint are served.
+- **Tool catalog (`tools/list`)**:
+  - Lists every public Gateway API operation generated from the same route table as `/api/v1`.
+  - Tool names match API operation IDs (`<family>-<verb>`, such as `node-list`, `instance-show`, or `process-stop`).
+  - Path, query, header, and JSON body parameters flatten into one input object per tool.
+  - `GET` tools carry the read-only annotation; `DELETE` tools carry the destructive annotation.
+  - Declares `tools.listChanged: false` and does not push list-change notifications.
+- **Tool invocation (`tools/call`)**:
+  - Dispatches through the matching Gateway API handler, applying the same validation, secret redaction, and Activity recording.
+  - Successful calls return the API JSON as text content.
+  - Operation-starting tools return HTTP `202` payloads immediately with the Operation and its `poll_after_seconds` hint for [`operation:show`](/api/operation/show), without streaming.
+  - API errors return a normal MCP tool result with `isError: true` containing the HTTP status and standard Gateway error envelope.
+  - Calling an unknown or removed tool returns HTTP `400` with JSON-RPC error `-32602`.
+
+## Flow
+
+<div className="flow-at" data-chart="mcp/tools"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `400` | `-32602` | JSON-RPC invalid params, including calling a tool name not in the catalog. |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `500` | `internal` | Internal Gateway error. |
