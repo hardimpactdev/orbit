@@ -495,6 +495,98 @@
         }
       }
     },
+    "/api/v1/nodes/{serving_node_id}/access/{consumer_node_id}": {
+      "put": {
+        "operationId": "node-access-add",
+        "summary": "Grant node service access",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Grants `consumer_node_id` access to services hosted on `serving_node_id`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ServingNodeId"
+          },
+          {
+            "$ref": "#/components/parameters/ConsumerNodeId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node access grant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AddedNodeAccess"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "node-access-remove",
+        "summary": "Revoke node service access",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Revokes `consumer_node_id`'s access to services hosted on `serving_node_id` and withdraws its held Conn sessions there.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ServingNodeId"
+          },
+          {
+            "$ref": "#/components/parameters/ConsumerNodeId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The removed node access grant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RemovedNodeAccess"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "operationId": "project-list",
@@ -2440,6 +2532,52 @@
         }
       }
     },
+    "/api/v1/processes/{process}/restart": {
+      "post": {
+        "operationId": "process-restart",
+        "summary": "Run process:restart",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Starts a `process.restart` Operation to cycle the Process and set its desired state to `running`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProcessId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `process.restart` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/processes/{process}/logs": {
       "get": {
         "operationId": "process-logs",
@@ -3758,6 +3896,437 @@
           }
         }
       }
+    },
+    "/api/v1/activities": {
+      "get": {
+        "operationId": "activity-list",
+        "summary": "List Activity records",
+        "tags": [
+          "Activity"
+        ],
+        "description": "Lists Activity records newest first with optional filters and cursor pagination. Shows changes and failures by default.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of rows to return (1 to 200, default 25).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 25
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "Return rows with `created_at >= since`. Accepts an explicit timezone offset or `Z`, or a local date/timestamp in the Gateway timezone.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "example": "2026-12-07T08:00:00Z"
+          },
+          {
+            "name": "target_type",
+            "in": "query",
+            "required": false,
+            "description": "Filter by target entity kind. Pair with `target_id` to narrow to one entity.",
+            "schema": {
+              "$ref": "#/components/schemas/TargetKind"
+            },
+            "example": "node"
+          },
+          {
+            "name": "target_id",
+            "in": "query",
+            "required": false,
+            "description": "Narrow `target_type` to one entity by positive integer ID. Requires `target_type`.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "caller_node_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by calling node's positive integer ID.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "command",
+            "in": "query",
+            "required": false,
+            "description": "Exact command name, such as `route:create`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filter by Activity outcome.",
+            "schema": {
+              "$ref": "#/components/schemas/ActivityStatus"
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by API or MCP request UUID.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "include_reads",
+            "in": "query",
+            "required": false,
+            "description": "Include successful `GET` and `HEAD` read rows. Defaults to `false`.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of Activity rows.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ActivityRow"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/activities/{activity}": {
+      "get": {
+        "operationId": "activity-show",
+        "summary": "Show an Activity record",
+        "tags": [
+          "Activity"
+        ],
+        "description": "Returns one Activity record in full, including redacted `properties`, `request_id`, `caller_ip`, and `exit_code`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ActivityId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The full Activity record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ActivityRecord"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/mcp": {
+      "post": {
+        "operationId": "mcp-tools",
+        "summary": "List and invoke MCP tools",
+        "tags": [
+          "MCP"
+        ],
+        "description": "Streamable-HTTP JSON-RPC 2.0 endpoint exposing the Gateway's HTTP API operations as `<family>-<verb>` MCP tools.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpJsonRpcRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "JSON-RPC 2.0 response (`tools/list` catalog or `tools/call` tool result).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "JSON-RPC error such as `-32602` when a tool name is unknown.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/v1/conn/environments/{environment}/session": {
+      "get": {
+        "operationId": "conn-environment-session",
+        "summary": "Read a held Conn Server session",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Returns the calling node's held bearer session for an Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint one.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ConnEnvironmentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The calling node's held bearer session (`Cache-Control: no-store`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConnHeldSession"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running `conn.session_hold` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`conn.environment_not_instance`, `conn.environment_asleep`, `conn.session_expired`, `conn.executor_unavailable`, or `instance.removal_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/environment/{key}": {
+      "put": {
+        "operationId": "env-update",
+        "summary": "Update an Instance environment variable",
+        "tags": [
+          "Environment"
+        ],
+        "description": "Stores one environment variable encrypted in SQLite and starts `instance.sync_environment` to write that line into the Instance's `.env`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/EnvironmentKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "value"
+                ],
+                "properties": {
+                  "value": {
+                    "type": "string",
+                    "maxLength": 65535,
+                    "writeOnly": true,
+                    "description": "Exact string value to store encrypted and write to `.env`. Supports `{{instance.domain}}` and `{{instance.environment}}` placeholders."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.sync_environment` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`instance.lifecycle_busy`, `process.target_inactive`, or `node.offline`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation or configuration error (`validation_failed` or `env.configuration_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/token": {
+      "get": {
+        "operationId": "github-token",
+        "summary": "Mint a GitHub App installation token",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Mints a short-lived GitHub App installation token for repository operations (`Cache-Control: no-store`).",
+        "responses": {
+          "200": {
+            "description": "The minted GitHub App installation token (`Cache-Control: no-store`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GitHubToken"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "description": "Rate limit exceeded (`github_token.rate_limited`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub App unconfigured or GitHub unavailable (`github_token.unconfigured` or `github_token.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3913,6 +4482,63 @@
           "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
         },
         "example": "app-postgres"
+      },
+      "ServingNodeId": {
+        "name": "serving_node_id",
+        "in": "path",
+        "required": true,
+        "description": "Positive numeric ID of the serving node whose services are accessed.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "example": 1
+      },
+      "ConsumerNodeId": {
+        "name": "consumer_node_id",
+        "in": "path",
+        "required": true,
+        "description": "Positive numeric ID of the consumer node granted or revoked access.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "example": 2
+      },
+      "ActivityId": {
+        "name": "activity",
+        "in": "path",
+        "required": true,
+        "description": "Positive numeric Activity ID from `activity:list`.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "example": 481
+      },
+      "ConnEnvironmentId": {
+        "name": "environment",
+        "in": "path",
+        "required": true,
+        "description": "Conn Server environment identifier recorded on an Instance.",
+        "schema": {
+          "type": "string",
+          "minLength": 1
+        },
+        "example": "env-acme-dev"
+      },
+      "EnvironmentKey": {
+        "name": "key",
+        "in": "path",
+        "required": true,
+        "description": "Uppercase environment variable key.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "^[A-Z][A-Z0-9_]*$"
+        },
+        "example": "APP_NAME"
       }
     },
     "responses": {
@@ -4138,7 +4764,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.run_steps`, `instance.start`, `process.create`, `process.start`, `process.stop`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, or `websocket.app_destroy`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.run_steps`, `instance.start`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
             "type": "object",
@@ -4437,12 +5063,36 @@
             },
             "description": "Volume mounts for `docker`. Omitted `read_only` values default to `false`."
           },
+          "restart_policy": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "never",
+                  "on-failure",
+                  "always",
+                  "unless-stopped"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Process restart_policy (`never`, `on-failure`, `always`, `unless-stopped`, or `null`)."
+          },
           "keep_alive": {
             "type": [
               "boolean",
               "null"
             ],
             "description": "Whether to keep the process running continuously."
+          },
+          "restart_on_deploy": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether restart_on_deploy is enabled (supported only by development-only `systemd` processes)."
           },
           "environment_file": {
             "type": [
@@ -4527,7 +5177,29 @@
               "$ref": "#/components/schemas/ProjectProcessVolume"
             }
           },
+          "restart_policy": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "never",
+                  "on-failure",
+                  "always",
+                  "unless-stopped"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "keep_alive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "restart_on_deploy": {
             "type": [
               "boolean",
               "null"
@@ -4617,7 +5289,29 @@
               "$ref": "#/components/schemas/ProjectProcessVolume"
             }
           },
+          "restart_policy": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "never",
+                  "on-failure",
+                  "always",
+                  "unless-stopped"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "keep_alive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "restart_on_deploy": {
             "type": [
               "boolean",
               "null"
@@ -5530,6 +6224,515 @@
               "type": "integer"
             },
             "description": "IDs of Instances currently attaching this app, in ascending order."
+          }
+        }
+      },
+      "TargetKind": {
+        "type": "string",
+        "enum": [
+          "cluster",
+          "conn_environment",
+          "conn_pairing",
+          "conn_pairing_node",
+          "database_connection",
+          "database_server",
+          "firewall_rule",
+          "gateway_release",
+          "instance",
+          "instance_schedules",
+          "node",
+          "node_schedules",
+          "operation",
+          "process",
+          "project",
+          "route",
+          "schedule",
+          "task",
+          "task_group",
+          "tool",
+          "vault",
+          "websocket_revision"
+        ],
+        "description": "Target entity kind."
+      },
+      "ActivityStatus": {
+        "type": "string",
+        "enum": [
+          "running",
+          "succeeded",
+          "failed"
+        ],
+        "description": "Activity outcome."
+      },
+      "ActivityRow": {
+        "type": "object",
+        "required": [
+          "id",
+          "command",
+          "status",
+          "error_code",
+          "message",
+          "caller_node_id",
+          "target_node_id",
+          "target_type",
+          "target_id",
+          "operation_id",
+          "duration_ms",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric Activity row ID. Pass to `activity:show` for the full record."
+          },
+          "command": {
+            "type": "string",
+            "description": "Command or endpoint name, such as `route:create`."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ActivityStatus"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Machine-readable error code on failure, or null."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Redacted error message on failure, or null."
+          },
+          "caller_node_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Node ID that made the call, or null for system-recorded rows."
+          },
+          "target_node_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Node ID where the action took effect, or null."
+          },
+          "target_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TargetKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Target entity kind, or null."
+          },
+          "target_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Target entity ID, or null."
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Operation UUID started by this request, or null."
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Request duration in milliseconds, or null."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Activity occurred."
+          }
+        }
+      },
+      "ActivityRecord": {
+        "type": "object",
+        "required": [
+          "id",
+          "request_id",
+          "command",
+          "status",
+          "error_code",
+          "message",
+          "caller_node_id",
+          "caller_ip",
+          "target_node_id",
+          "target_type",
+          "target_id",
+          "operation_id",
+          "duration_ms",
+          "exit_code",
+          "properties",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric Activity row ID."
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Request ID of the API or MCP call recorded by this row."
+          },
+          "command": {
+            "type": "string",
+            "description": "Command or endpoint name, such as `route:create`."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ActivityStatus"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Machine-readable error code on failure, or null."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Full redacted error message on failure, or null."
+          },
+          "caller_node_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Node ID that made the call, or null for system-recorded rows."
+          },
+          "caller_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recorded caller network address, or null for system rows."
+          },
+          "target_node_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Node ID where the action took effect, or null."
+          },
+          "target_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TargetKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Target entity kind, or null."
+          },
+          "target_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Target entity ID, or null."
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Operation UUID started by this request, or null."
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Request duration in milliseconds, or null."
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Process exit code when applicable, or null."
+          },
+          "properties": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Sanitized request and command details with secrets redacted; `{}` when empty."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Activity occurred."
+          }
+        }
+      },
+      "McpJsonRpcRequest": {
+        "type": "object",
+        "required": [
+          "jsonrpc",
+          "method"
+        ],
+        "properties": {
+          "jsonrpc": {
+            "type": "string",
+            "enum": [
+              "2.0"
+            ],
+            "description": "JSON-RPC protocol version."
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-assigned JSON-RPC request ID."
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "initialize",
+              "tools/list",
+              "tools/call"
+            ],
+            "description": "MCP JSON-RPC method name."
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Method parameters (for `tools/call`: `name` and `arguments`)."
+          }
+        }
+      },
+      "McpTool": {
+        "type": "object",
+        "required": [
+          "name",
+          "description",
+          "inputSchema"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Tool name matching the API operation ID (`<family>-<verb>`)."
+          },
+          "description": {
+            "type": "string",
+            "description": "Summary of what the tool does."
+          },
+          "inputSchema": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "JSON Schema describing the flattened path, query, header, and body arguments."
+          },
+          "annotations": {
+            "type": "object",
+            "properties": {
+              "readOnlyHint": {
+                "type": "boolean",
+                "description": "True for read-only (`GET`) operations."
+              },
+              "destructiveHint": {
+                "type": "boolean",
+                "description": "True for destructive (`DELETE`) operations."
+              }
+            }
+          }
+        }
+      },
+      "McpJsonRpcResponse": {
+        "type": "object",
+        "required": [
+          "jsonrpc",
+          "id"
+        ],
+        "properties": {
+          "jsonrpc": {
+            "type": "string",
+            "enum": [
+              "2.0"
+            ]
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "JSON-RPC result payload (`tools[]` for `tools/list`, or `{ content, isError }` for `tools/call`)."
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "description": "JSON-RPC error object on protocol-level failure such as `-32602`."
+          }
+        }
+      },
+      "ConnHeldSession": {
+        "type": "object",
+        "required": [
+          "environment_id",
+          "url",
+          "pairing_id",
+          "token_type",
+          "access_token",
+          "expires_at"
+        ],
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "description": "Conn Server environment identifier."
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Direct URL of the Instance's Conn Server."
+          },
+          "pairing_id": {
+            "type": "integer",
+            "description": "Gateway pairing record ID for this held session."
+          },
+          "token_type": {
+            "type": "string",
+            "enum": [
+              "Bearer"
+            ],
+            "description": "Authentication scheme for `access_token`."
+          },
+          "access_token": {
+            "type": "string",
+            "description": "Held bearer token presented directly to `url`. Returned with `Cache-Control: no-store`."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC expiry timestamp of the held session."
+          }
+        }
+      },
+      "GitHubToken": {
+        "type": "object",
+        "required": [
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 255,
+            "description": "Short-lived GitHub App installation token. Returned with `Cache-Control: no-store`."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the token expires."
+          }
+        }
+      },
+      "NodeAccessNode": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric node ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Node name."
+          }
+        }
+      },
+      "AddedNodeAccess": {
+        "type": "object",
+        "required": [
+          "consumer_node",
+          "serving_node",
+          "already_exists"
+        ],
+        "properties": {
+          "consumer_node": {
+            "$ref": "#/components/schemas/NodeAccessNode",
+            "description": "Node granted access to the serving node's services."
+          },
+          "serving_node": {
+            "$ref": "#/components/schemas/NodeAccessNode",
+            "description": "Node whose services are accessed."
+          },
+          "already_exists": {
+            "type": "boolean",
+            "description": "True when the grant already existed before this request."
+          }
+        }
+      },
+      "RemovedNodeAccess": {
+        "type": "object",
+        "required": [
+          "consumer_node",
+          "serving_node",
+          "already_absent",
+          "self_lockout"
+        ],
+        "properties": {
+          "consumer_node": {
+            "$ref": "#/components/schemas/NodeAccessNode",
+            "description": "Consumer node whose access was revoked."
+          },
+          "serving_node": {
+            "$ref": "#/components/schemas/NodeAccessNode",
+            "description": "Serving node whose services were revoked."
+          },
+          "already_absent": {
+            "type": "boolean",
+            "description": "True when no grant existed to delete."
+          },
+          "self_lockout": {
+            "type": "boolean",
+            "description": "True when the caller removed its own access to the Gateway node."
           }
         }
       }

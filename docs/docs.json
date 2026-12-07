@@ -112,7 +112,9 @@
               "api/node/converge",
               "api/node/role-list",
               "api/node/role-add",
-              "api/node/role-remove"
+              "api/node/role-remove",
+              "api/node/access-add",
+              "api/node/access-remove"
             ]
           },
           {
@@ -160,6 +162,7 @@
               "api/process/create",
               "api/process/start",
               "api/process/stop",
+              "api/process/restart",
               "api/process/logs",
               "api/process/destroy"
             ]
@@ -201,6 +204,37 @@
             "pages": [
               "api/operation/list",
               "api/operation/show"
+            ]
+          },
+          {
+            "group": "Activity",
+            "pages": [
+              "api/activity/list",
+              "api/activity/show"
+            ]
+          },
+          {
+            "group": "MCP",
+            "pages": [
+              "api/mcp/tools"
+            ]
+          },
+          {
+            "group": "Conn",
+            "pages": [
+              "api/conn/environment-session"
+            ]
+          },
+          {
+            "group": "Environment",
+            "pages": [
+              "api/env/update"
+            ]
+          },
+          {
+            "group": "GitHub",
+            "pages": [
+              "api/github/token"
             ]
           }
         ]

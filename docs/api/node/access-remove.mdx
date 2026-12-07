@@ -1,0 +1,34 @@
+---
+title: "node:access:remove"
+sidebarTitle: "node:access:remove"
+openapi: "/openapi.json DELETE /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}"
+description: "Revoke one node's access to another node's services and withdraw its held Conn sessions there."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Purpose**: Revokes `consumer_node_id`'s access to services hosted on `serving_node_id`.
+- **Execution**:
+  1. Verifies both `serving_node_id` and `consumer_node_id` exist as registered nodes (`404 not_found`).
+  2. Deletes the `node_access` grant in the Gateway database in one transaction and records an Activity row.
+  3. Immediately withdraws any held Conn sessions that `consumer_node_id` holds on `serving_node_id`'s Instance Conn Servers so [`conn:environment:session`](/api/conn/environment-session) stops serving them at once, and schedules `conn.pairing_revoke` Operations to revoke them on those Conn Servers.
+  4. Returns HTTP `200 OK` with `consumer_node` (`id`, `name`), `serving_node` (`id`, `name`), `already_absent`, and `self_lockout` (`true` if the caller removed its own access to the Gateway node).
+- **Idempotency**: Removing a grant that is already absent returns HTTP `200 OK` with `already_absent: true` and deletes nothing.
+
+## Flow
+
+<div className="flow-at" data-chart="node/access-remove"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | Either `serving_node_id` or `consumer_node_id` does not exist. |
+| `422` | `validation_failed` | A path parameter is not a positive integer. |
+| `500` | `internal` | Internal database error. |

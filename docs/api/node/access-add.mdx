@@ -1,0 +1,34 @@
+---
+title: "node:access:add"
+sidebarTitle: "node:access:add"
+openapi: "/openapi.json PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}"
+description: "Grant one node access to another node's services."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Purpose**: Grants `consumer_node_id` access to services hosted on `serving_node_id`, including Conn Servers running in its Instances.
+- **Execution**:
+  1. Verifies both `serving_node_id` and `consumer_node_id` exist as registered nodes (`404 not_found`).
+  2. Inserts the `node_access` grant in the Gateway database in one transaction and records an Activity row.
+  3. Returns HTTP `200 OK` with `consumer_node` (`id`, `name`), `serving_node` (`id`, `name`), and `already_exists`.
+- **Idempotency**: Repeating a grant that already exists returns HTTP `200 OK` with `already_exists: true` and makes no change.
+- **Scope**: Contacts no node and starts no Operation, so it succeeds even when either node is offline.
+
+## Flow
+
+<div className="flow-at" data-chart="node/access-add"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | Either `serving_node_id` or `consumer_node_id` does not exist. |
+| `422` | `validation_failed` | A path parameter is not a positive integer. |
+| `500` | `internal` | Internal database error. |

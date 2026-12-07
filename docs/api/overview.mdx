@@ -36,7 +36,7 @@ Single-resource endpoints return a `data` object:
 }
 ```
 
-Paginated list endpoints ([`node:list`](/api/node/list), [`project:list`](/api/project/list), [`project:process:list`](/api/project-process/list), [`instance:list`](/api/instance/list), and [`operation:list`](/api/operation/list)) include `meta.next_cursor`:
+Paginated list endpoints ([`node:list`](/api/node/list), [`project:list`](/api/project/list), [`project:process:list`](/api/project-process/list), [`instance:list`](/api/instance/list), [`operation:list`](/api/operation/list), and [`activity:list`](/api/activity/list)) include `meta.next_cursor`:
 
 ```json
 {
@@ -51,7 +51,7 @@ Pass `limit` (1 to 200, default 50) and `cursor` to read the next page. `meta.ne
 
 ## Asynchronous Operations
 
-Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](/api/node/remove), [`node:converge`](/api/node/converge), [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), [`instance:create`](/api/instance/create), [`instance:destroy`](/api/instance/destroy), [`instance:deploy`](/api/instance/deploy), [`process:create`](/api/process/create), [`process:start`](/api/process/start), [`process:stop`](/api/process/stop), [`process:destroy`](/api/process/destroy), [`route:create`](/api/route/create), [`route:target:set`](/api/route/target-set), [`route:destroy`](/api/route/destroy), [`database:server:create`](/api/database/server-create), [`database:create`](/api/database/create) for managed databases, [`database:destroy`](/api/database/destroy) for managed databases, [`database:user:create`](/api/database/user-create), [`websocket:app:create`](/api/websocket/app-create), and [`websocket:app:destroy`](/api/websocket/app-destroy)) return HTTP `202 Accepted` with the new Operation:
+Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](/api/node/remove), [`node:converge`](/api/node/converge), [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), [`instance:create`](/api/instance/create), [`instance:destroy`](/api/instance/destroy), [`instance:deploy`](/api/instance/deploy), [`process:create`](/api/process/create), [`process:start`](/api/process/start), [`process:stop`](/api/process/stop), [`process:restart`](/api/process/restart), [`process:destroy`](/api/process/destroy), [`route:create`](/api/route/create), [`route:target:set`](/api/route/target-set), [`route:destroy`](/api/route/destroy), [`database:server:create`](/api/database/server-create), [`database:create`](/api/database/create) for managed databases, [`database:destroy`](/api/database/destroy) for managed databases, [`database:user:create`](/api/database/user-create), [`websocket:app:create`](/api/websocket/app-create), [`websocket:app:destroy`](/api/websocket/app-destroy), [`conn:environment:session`](/api/conn/environment-session) when minting a held session, and [`env:update`](/api/env/update)) return HTTP `202 Accepted` with the new Operation:
 
 ```json
 {
@@ -119,6 +119,8 @@ Common HTTP statuses and error codes:
 | [`node:role:list`](/api/node/role-list) | `GET /api/v1/nodes/{node}/roles` | List role assignments and statuses for one node. |
 | [`node:role:add`](/api/node/role-add) | `POST /api/v1/nodes/{node}/roles` | Add a role to a node. |
 | [`node:role:remove`](/api/node/role-remove) | `DELETE /api/v1/nodes/{node}/roles/{role}` | Remove a role from a node. |
+| [`node:access:add`](/api/node/access-add) | `PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}` | Grant one node access to another node's services. |
+| [`node:access:remove`](/api/node/access-remove) | `DELETE /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}` | Revoke one node's access to another node's services. |
 
 ### Projects
 
@@ -166,6 +168,7 @@ Common HTTP statuses and error codes:
 | [`process:create`](/api/process/create) | `POST /api/v1/processes` | Create an individual Process on an Instance or node. |
 | [`process:start`](/api/process/start) | `POST /api/v1/processes/{process}/start` | Start a Process and set its desired state to running. |
 | [`process:stop`](/api/process/stop) | `POST /api/v1/processes/{process}/stop` | Stop a Process and set its desired state to stopped. |
+| [`process:restart`](/api/process/restart) | `POST /api/v1/processes/{process}/restart` | Run `process:restart` to cycle a Process and set its desired state to running. |
 | [`process:logs`](/api/process/logs) | `GET /api/v1/processes/{process}/logs` | Read recent redacted log lines from a Process. |
 | [`process:destroy`](/api/process/destroy) | `DELETE /api/v1/processes/{process}` | Stop and remove a Process from its Instance or node. |
 
@@ -207,3 +210,34 @@ Common HTTP statuses and error codes:
 | --- | --- | --- |
 | [`operation:list`](/api/operation/list) | `GET /api/v1/operations` | List Operations newest first with filters and cursor pagination. |
 | [`operation:show`](/api/operation/show) | `GET /api/v1/operations/{id}` | Show one Operation by UUID. |
+
+### Activity
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`activity:list`](/api/activity/list) | `GET /api/v1/activities` | List Activity records newest first with filters and cursor pagination. |
+| [`activity:show`](/api/activity/show) | `GET /api/v1/activities/{activity}` | Show one Activity record in full, including redacted properties. |
+
+### MCP
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`mcp:tools`](/api/mcp/tools) | `POST /mcp` | List and invoke the Gateway's HTTP API operations as MCP tools over streamable HTTP. |
+
+### Conn
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`conn:environment:session`](/api/conn/environment-session) | `GET /api/v1/conn/environments/{environment}/session` | Read the calling node's held bearer session for an Instance's Conn Server, or mint one. |
+
+### Environment
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`env:update`](/api/env/update) | `PUT /api/v1/instances/{instance}/environment/{key}` | Store one encrypted environment variable for an Instance and write that line to its `.env` file. |
+
+### GitHub
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`github:token`](/api/github/token) | `GET /api/v1/github/token` | Mint a short-lived GitHub App installation token for repository access. |
