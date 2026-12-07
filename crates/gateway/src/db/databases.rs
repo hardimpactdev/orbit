@@ -100,7 +100,8 @@ async fn port_owner(node: &str, port: i64) -> Result<Option<String>> {
     }
 }
 
-/// Records a pending server, or resets a failed one with the same slug and node for a retry.
+/// Records a pending server, or resets a failed one with the same slug, node, driver, tag and port
+/// for a retry.
 pub async fn upsert_server(
     slug: &str,
     driver: &str,
@@ -111,7 +112,12 @@ pub async fn upsert_server(
 ) -> Result<std::result::Result<i64, ServerTaken>> {
     laravel::db::transaction(async |_| {
         if let Some(s) = get_server(slug).await? {
-            if s.status != "failed" || s.node != node {
+            if s.status != "failed"
+                || s.node != node
+                || s.driver != driver
+                || s.tag != tag
+                || s.port != port
+            {
                 return Ok(Err(ServerTaken::Slug));
             }
             if let Some(other) = sql(
@@ -128,11 +134,8 @@ pub async fn upsert_server(
             if let Some(owner) = port_owner(node, port).await? {
                 return Ok(Err(ServerTaken::Port(owner)));
             }
-            sql("UPDATE database_servers SET driver = ?2, tag = ?3, port = ?4, status = 'pending', updated_at = ?5 WHERE id = ?1")?
+            sql("UPDATE database_servers SET status = 'pending', updated_at = ?2 WHERE id = ?1")?
                 .bind(s.id)
-                .bind(driver)
-                .bind(tag)
-                .bind(port)
                 .bind(ts(now))
                 .update()
                 .await?;
@@ -1104,13 +1107,31 @@ mod tests {
         set_server_default_open(vk_id, false, now).await.unwrap();
         assert!(!get_server("vk").await.unwrap().unwrap().default_open);
 
-        // Failed server retries on its port, and refuses moving onto another server's port.
+        // Failed server retries with identical node, driver, tag and port, and refuses changing any of them.
         set_server_status(pg_id, "failed", None, now).await.unwrap();
         assert_eq!(
             upsert_server("pg", "pgsql", "n1", "18", 3306, now)
                 .await
                 .unwrap(),
-            Err(ServerTaken::ServerPort("my".into()))
+            Err(ServerTaken::Slug)
+        );
+        assert_eq!(
+            upsert_server("pg", "mysql", "n1", "8.4", 5432, now)
+                .await
+                .unwrap(),
+            Err(ServerTaken::Slug)
+        );
+        assert_eq!(
+            upsert_server("pg", "pgsql", "n1", "17", 5432, now)
+                .await
+                .unwrap(),
+            Err(ServerTaken::Slug)
+        );
+        assert_eq!(
+            upsert_server("pg", "pgsql", "n1", "18", 5433, now)
+                .await
+                .unwrap(),
+            Err(ServerTaken::Slug)
         );
         assert_eq!(
             upsert_server("pg", "pgsql", "n1", "18", 5432, now)

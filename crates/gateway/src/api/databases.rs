@@ -453,7 +453,10 @@ async fn server_create(
         .map_err(|taken| match taken {
             ServerTaken::Slug => ApiError::conflict(
                 "database.server_slug_conflict",
-                format!("database server {} already exists", body.slug),
+                format!(
+                    "Database server [{}] already exists, or differs in Node, driver, tag or port.",
+                    body.slug
+                ),
             ),
             ServerTaken::ServerPort(other) => ApiError::conflict(
                 "database.server_port_in_use",
@@ -3174,5 +3177,55 @@ mod tests {
         let users = destroy.params["users"].as_array().unwrap();
         assert_eq!(users.len(), 1, "remaining users: {users:?}");
         assert_eq!(users[0]["username"], "vk-keep");
+    }
+
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn failed_server_retry_refuses_changing_driver_or_port(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let _pg = active_agent_pg_server(&agent).await;
+
+        let failed_id = ddb::upsert_server("retry-pg", "pgsql", "db", "18", 5433, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::root_password(failed_id, "retry-pw").await.unwrap();
+        ddb::set_server_status(failed_id, "failed", None, Utc::now())
+            .await
+            .unwrap();
+
+        // Changing driver on a failed retry -> 409 database.server_slug_conflict.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-servers",
+            Some(json!({"slug": "retry-pg", "node": "db", "driver": "mysql", "port": 5433})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "database.server_slug_conflict");
+
+        // Changing port on a failed retry -> 409 database.server_slug_conflict.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-servers",
+            Some(json!({"slug": "retry-pg", "node": "db", "driver": "pgsql", "port": 5434})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "database.server_slug_conflict");
+
+        // Identical node, driver, tag and port retries cleanly.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-servers",
+            Some(json!({"slug": "retry-pg", "node": "db", "driver": "pgsql", "port": 5433})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
     }
 }
