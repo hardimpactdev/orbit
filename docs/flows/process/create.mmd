@@ -1,5 +1,5 @@
-%% source: hardimpactdev/orbit:main:docs/cli/process/create.mmd
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/process/create.mmd
   %% command: process:create
   %% kind: process.create
   autonumber
@@ -24,11 +24,12 @@ sequenceDiagram
   %% not built yet: Docker port guard for Instance dev band 5173-5199 (instance.dev_band_reserved) and production release directory validation
   Note over GW: Validate and record<br/>Process: creating · process.create
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and strict JSON body (`422 validation.failed`)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and strict JSON body (`422 validation.failed`)
   %%> - `docker` runs on a node only (refused for an Instance); target node or Instance exists (`404 not_found`) and `name` is free (`409 process.name_taken`)
+  %%> - for an Instance, waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
   %%> Result:
-  %%> - stores the spec encrypted at rest (no secrets in Operation input), defaults `working_directory` to the application folder for an Instance
-  %%> - records the Process as `creating` and starts a `process.create` Operation as `running`
+  %%> - stores the spec encrypted at rest (no secrets in Operation input), defaults `working_directory` to the application folder and `environment_file` to `{application}/.env` for an Instance
+  %%> - records the Process as `creating` and starts a `process.create` Operation as `running` (before a production Instance's first release, completes without node contact with `release: "pending"`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:

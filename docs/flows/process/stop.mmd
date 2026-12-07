@@ -1,5 +1,5 @@
-%% source: hardimpactdev/orbit:main:docs/cli/process/stop.mmd
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/process/stop.mmd
   %% command: process:stop
   %% kind: process.stop
   autonumber
@@ -20,10 +20,10 @@ sequenceDiagram
   %% not built yet: refusal when a node service endpoint depends on the Process, or when a Process is removing after its Project process was deleted
   Note over GW: Validate and record Operation<br/>process.stop · record unchanged
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and positive integer `process` (`422 validation.failed`)
-  %%> - the Process exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and positive integer `process` (`422 validation.failed`)
+  %%> - the Process exists (`404 not_found`), no other Operation holds it (`409 operation.target_busy`), and for an Instance waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
   %%> Result:
-  %%> - starts a `process.stop` Operation as `running`; Process `status` and `desired_state` do not change yet
+  %%> - starts a `process.stop` Operation as `running`; Process `status` and `desired_state` do not change yet (before a production Instance's first release, records `desired_state: "stopped"` without node contact with `release: "pending"`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:

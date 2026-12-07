@@ -1,5 +1,5 @@
-%% source: hardimpactdev/orbit:main:docs/cli/process/logs.mmd
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/process/logs.mmd
   %% command: process:logs
   %% kind: process.logs
   autonumber
@@ -20,10 +20,10 @@ sequenceDiagram
   %%> Guards:
   %%> - checks bearer authentication (`401 unauthorized`)
   %%> - validates `process` and `lines` in `1..1000` (`422 validation.failed`)
-  %%> - looks up the Process by numeric ID (`404 not_found`)
+  %%> - looks up the Process by numeric ID (`404 not_found`) and refuses a production Instance Process before its first release (`409 process.target_unavailable`)
   %%> - checks the Process's node is online (`503 node.unavailable` or `503 node.liveness_unknown`)
   alt refused or node offline
-    GW--xC: Error reply<br/>401 · 404 · 422 · 503 · 500
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else bounded snapshot (node systemd or docker)
