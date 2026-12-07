@@ -29,7 +29,7 @@ use data_encoding::HEXLOWER;
 use futures::StreamExt as _;
 use laravel::http::{IntoResponse as _, Next, Request, middleware};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
@@ -352,8 +352,7 @@ pub(crate) fn select_idempotency_key<'a>(
     {
         return Ok(Some(key));
     }
-    Err(ApiError::validation(INVALID_KEY_MESSAGE)
-        .with_details(json!({"Idempotency-Key": [INVALID_KEY_MESSAGE]})))
+    Err(ApiError::validation("Idempotency-Key", INVALID_KEY_MESSAGE))
 }
 
 fn header_key(headers: &HeaderMap) -> ApiResult<Option<&str>> {
@@ -554,9 +553,11 @@ fn stream_fingerprint(
     compute_digest(endpoint.method, endpoint.path, target, query, &input)
 }
 
+type KeyLockMap = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+
 /// Serializes concurrent in-flight admissions sharing the same `(caller, key)`.
 struct InFlight {
-    locks: Mutex<HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>>,
+    locks: Mutex<KeyLockMap>,
 }
 
 static IN_FLIGHT: LazyLock<InFlight> = LazyLock::new(|| InFlight {

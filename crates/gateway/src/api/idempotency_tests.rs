@@ -537,7 +537,8 @@ async fn invalid_or_duplicate_header_is_refused_before_target_lookup(app: Applic
             StatusCode::UNPROCESSABLE_ENTITY,
             "key={bad:?}: {body}"
         );
-        assert_eq!(body["error"]["code"], "validation_failed");
+        assert_eq!(body["error"]["code"], "validation.failed");
+        assert_eq!(body["error"]["message"], "The request data is invalid.");
         assert!(body["error"]["details"]["Idempotency-Key"][0].is_string());
     }
 
