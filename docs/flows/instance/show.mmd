@@ -1,0 +1,31 @@
+sequenceDiagram
+  %% kind: instance.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Show an Instance<br/>GET /api/v1/instances/{instance}
+  %%> Request:
+  %%> - `GET /api/v1/instances/{instance}` with a bearer token and Instance identifier
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  G->>D: Read Instance and Project<br/>instances · projects
+  %%> What it does:
+  %%> - looks up the Instance record and its owning Project from the Gateway database (never returning stored `.env` secret values)
+  %%> Not included:
+  %%> - makes no node contact and starts no Operation
+  D-->>G: Instance row or missing
+  alt found
+    G-->>C: 200 OK<br/>data
+    %%> Returns:
+    %%> - HTTP `200 OK` with the Instance record in `data`
+  else missing or unauthorized
+    G--xC: Error reply<br/>401 · 404
+    %%> Errors:
+    %%> - `401 unauthorized` on missing or invalid bearer token
+    %%> - `404 not_found` when no Instance matches this identifier
+  end

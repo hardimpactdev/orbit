@@ -1,60 +1,64 @@
 sequenceDiagram
   %% kind: instance.deploy
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Target node<br/>app-prod
-  Caller->>Gateway: POST /api/v1/instances/{instance}/deploy<br/>commit
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  participant N as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  C->>G: Deploy an Instance<br/>POST /api/v1/instances/{instance}/deploy
   %%> Request:
-  %%> - checks bearer authentication, confirms the Instance exists (`404 not_found`), validates optional 40-character lowercase hex `commit` (`422`), and checks no other Operation holds the Instance (`409 operation.target_busy`)
+  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token and optional 40-character lowercase hex `commit`
   %%> - when `commit` is omitted, deploys the head of the Instance's branch
-  Note over Gateway: Record Operation<br/>instance.deploy · status: running
-  %%> What it does:
-  %%> - records an `instance.deploy` Operation as `running` in SQLite
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Send deploy actions<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - dispatches release build, step execution, process startup, and Route switch actions over NATS to `orbit-agent`
-  NATS->>Agent: Deliver deploy actions
-  %%> What it does:
-  %%> - delivers the deploy actions to `orbit-agent` on the target node
-  Agent->>Node: Build release container<br/>commit or branch head
-  %%> What it does:
-  %%> - builds the requested commit in a release container on the node
-  Agent->>Node: Run deploy steps<br/>instance.run_steps
-  %%> What it does:
-  %%> - runs the configured deployment steps inside the release container
-  Agent->>Node: Start Processes and switch Route<br/>instance.start · web proxy converge
-  %%> What it does:
-  %%> - starts the Instance's Processes (`instance.start`) and switches the Route to the new release
-  Node-->>Agent: Release live
-  %%> Returns:
-  %%> - confirms the release container is serving traffic
-  alt deploy succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Save release and finish<br/>status: succeeded
-    %%> Result:
-    %%> - records the active release in SQLite and marks `instance.deploy` as `succeeded`
-  else deploy fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `instance.deploy` as `failed` with the error message
-  end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  Note over G: Authenticate and check guards<br/>bearer token · commit · busy
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`) and validates `commit` (`422 validation_failed`)
+  %%> - confirms the Instance exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
+  alt allowed
+    G->>D: Record Operation<br/>instance.deploy · status: running
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> - records an `instance.deploy` Operation as `running` in the Gateway database
+    D-->>G: Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation record and poll hint
+    G->>N: Send deploy actions<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - dispatches release build, step execution, process startup, and Route switch actions over NATS to `orbit-agent`
+    N->>A: Deliver deploy actions
+    Note over A: Build release and run steps<br/>release container · instance.run_steps
+    %%> What it does:
+    %%> - builds the requested commit (or branch head) in a release container on the node
+    %%> - runs the configured deployment steps inside the release container (`instance.run_steps`)
+    Note over A: Start processes and switch Route<br/>instance.start · web proxy converge
+    %%> What it does:
+    %%> - starts the Instance's Processes (`instance.start`), checks readiness, switches the Route to the new release via web proxy converge, and drains and stops the previous live release
+    alt deploy succeeds
+      A-->>N: ActionResult ok<br/>live commit · previous commit
+      N-->>G: Deliver ActionResult
+      G->>D: Save release and finish<br/>Operation succeeded
+      %%> Result:
+      %%> - records the active release in the Gateway database and marks `instance.deploy` as `succeeded`
+    else deploy fails or times out
+      A--xN: ActionResult error or timeout
+      N--xG: Deliver failure
+      G->>D: Record failure<br/>Operation failed
+      %%> Result:
+      %%> - marks `instance.deploy` as `failed` with the error message
+    end
+    loop until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, or `422 validation_failed`
   end

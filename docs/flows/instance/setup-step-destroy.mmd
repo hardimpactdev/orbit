@@ -1,0 +1,35 @@
+sequenceDiagram
+  %% kind: instance.setup_step.destroy
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Remove a setup step<br/>DELETE /api/v1/projects/{project}/setup-steps/{step}
+  %%> Request:
+  %%> - `DELETE /api/v1/projects/{project}/setup-steps/{step}` with a bearer token, Project `slug`, and step `name`
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  G->>D: Load Project and setup steps<br/>projects · setup_steps
+  %%> What it does:
+  %%> - looks up the Project by `slug` and finds the named setup step (`404 not_found` if either is missing)
+  D-->>G: Project and step list
+  alt found
+    G->>D: Remove step and save list<br/>setup_steps
+    %%> What it does:
+    %%> - removes the named step from the Project's setup step list and saves the remaining order
+    %%> Not included:
+    %%> - changes Project configuration only; makes no node contact and starts no Operation
+    D-->>G: Saved
+    G-->>C: 200 OK<br/>data
+    %%> Returns:
+    %%> - HTTP `200 OK` with the deleted setup step in `data`
+  else missing or unauthorized
+    G--xC: Error reply<br/>401 · 404
+    %%> Errors:
+    %%> - `401 unauthorized` on missing or invalid bearer token
+    %%> - `404 not_found` when the Project or named step does not exist
+  end

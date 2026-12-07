@@ -1,56 +1,60 @@
 sequenceDiagram
   %% kind: instance.destroy
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Target node<br/>app-dev · app-prod
-  Caller->>Gateway: DELETE /api/v1/instances/{instance}<br/>force
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  participant N as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  C->>G: Destroy an Instance<br/>DELETE /api/v1/instances/{instance}
   %%> Request:
-  %%> - checks bearer authentication, confirms the Instance exists (`404 not_found`), validates optional `force` (`422`), and confirms no other Operation holds the Instance (`409 operation.target_busy`)
-  Note over Gateway: Record Operation<br/>instance.destroy · status: running
-  %%> What it does:
-  %%> - records an `instance.destroy` Operation as `running` in SQLite
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Send Instance destroy actions<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - dispatches teardown actions over NATS to `orbit-agent` on the Instance's node
-  NATS->>Agent: Deliver destroy actions
-  %%> What it does:
-  %%> - delivers the teardown actions to `orbit-agent`
-  Agent->>Node: Withdraw Routes and stop Processes
-  %%> What it does:
-  %%> - withdraws the Instance's Routes from the web proxy and stops and removes its Processes
-  Agent->>Node: Remove container and attachments<br/>force skips dirty check
-  %%> What it does:
-  %%> - removes the Instance container and attachments; when `force` is `true`, removes source even with uncommitted or unpushed changes
-  Node-->>Agent: Cleanup finished
-  %%> Returns:
-  %%> - confirms Routes, Processes, container, and attachments were removed
-  alt destroy succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Delete Instance and finish<br/>status: succeeded
-    %%> Result:
-    %%> - deletes the Instance record from SQLite and marks `instance.destroy` as `succeeded`
-  else destroy fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `instance.destroy` as `failed` with the error message
-  end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  %%> - `DELETE /api/v1/instances/{instance}` with a bearer token and optional `force` boolean
+  Note over G: Authenticate and check guards<br/>bearer token · busy · copies
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`) and validates `force` if sent (`422 validation_failed`)
+  %%> - loads the Instance (`404 not_found`), checks no other Operation holds it (`409 operation.target_busy`), and refuses to remove a `default` Instance while copies remain (`409 instance.default_has_copies`)
+  alt allowed
+    G->>D: Mark destroying and start Operation<br/>status: destroying · instance.destroy
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> - sets the Instance status to `destroying` and records an `instance.destroy` Operation as `running`
+    D-->>G: Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation record and poll hint
+    G->>N: Request instance.destroy<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - verifies the node is online and sends `instance.destroy` over NATS to `orbit-agent`
+    N->>A: Deliver instance.destroy
+    Note over A: Remove container and mirror<br/>routes · processes · snapshots
+    %%> What it does:
+    %%> - withdraws the Instance's Routes, stops and removes its Processes, deletes the container with its snapshots, and removes the node's mirror directory
+    %%> - an already-removed container counts as removed
+    alt destroy succeeds
+      A-->>N: ActionResult ok<br/>container · removed
+      N-->>G: Deliver ActionResult
+      G->>D: Delete Instance and finish<br/>Operation succeeded
+      %%> Result:
+      %%> - deletes the Instance record from the Gateway database and marks `instance.destroy` as `succeeded`
+    else destroy fails or times out
+      A--xN: ActionResult error or timeout
+      N--xG: Deliver failure
+      G->>D: Record failure<br/>status: failed · Operation failed
+      %%> Result:
+      %%> - marks the Instance `failed` and finishes `instance.destroy` as `failed` with the error message
+    end
+    loop every 2 s until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, or `422 validation_failed`
   end

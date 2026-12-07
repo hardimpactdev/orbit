@@ -18,6 +18,10 @@ description: "Detach a database connection from an Instance and clear its enviro
   - Detaches the database connection from the Instance, removes the `<PREFIX>_*` keys from its stored environment and `.env`, and leaves all other environment keys intact.
   - Returns HTTP `200 OK` with the cleared key names and change status.
 
+## Flow
+
+<div className="flow-at" data-chart="instance/database-remove"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

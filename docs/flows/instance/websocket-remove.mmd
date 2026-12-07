@@ -1,0 +1,29 @@
+sequenceDiagram
+  %% kind: instance.websocket.remove
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Detach a WebSocket app<br/>DELETE /api/v1/instances/{instance}/websocket-apps/{app}
+  %%> Request:
+  %%> - `DELETE /api/v1/instances/{instance}/websocket-apps/{websocket_app}` with a bearer token
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  alt allowed
+    G->>D: Remove attachment and Reverb keys<br/>instance_websocket_apps · .env
+    %%> What it does:
+    %%> - confirms the Instance and WebSocket app exist (`404 not_found`) and that this app is attached (`404 websocket.attachment_missing`)
+    %%> - detaches the WebSocket app and clears `BROADCAST_CONNECTION` and `REVERB_*` keys from the Instance's stored environment and `.env`, keeping all other keys intact
+    D-->>G: Attachment removed
+    G-->>C: 200 OK<br/>cleared keys · changed
+    %%> Returns:
+    %%> - HTTP `200 OK` with the cleared key names and change status
+  else refused
+    G--xC: Error reply<br/>401 · 404
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, or `404 websocket.attachment_missing`
+  end

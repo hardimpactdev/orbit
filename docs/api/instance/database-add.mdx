@@ -15,11 +15,15 @@ description: "Attach a database connection to an Instance and write its environm
 - **Request body** (optional):
   - `replace`: when `true`, allows replacing existing stored connection keys for the prefix. Defaults to `false`.
   - `shared`: when `true`, marks the attachment shared so cloned containers keep it (never used for an Instance's own database). Defaults to `false`.
-  - `network`: `wireguard` (default) or `lan`.
+  - `network`: selects the private fleet network (default) or `lan` for the database host address.
   - `prefix`: uppercase environment key prefix matching `^[A-Z][A-Z0-9_]{0,31}$`. Defaults to `DB`.
 - **Execution**:
   - Attaches the database connection to the Instance and writes `<PREFIX>_*` keys (such as `DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, and `DB_PASSWORD`) into the Instance's stored environment and `.env`.
   - Returns HTTP `200 OK` with the key names written, host, port, and change status. Secret values are never returned.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/database-add"></div>
 
 ## Error codes
 

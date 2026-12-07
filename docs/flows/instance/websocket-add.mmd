@@ -1,0 +1,31 @@
+sequenceDiagram
+  %% kind: instance.websocket.add
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Attach a WebSocket app<br/>PUT /api/v1/instances/{instance}/websocket-apps/{app}
+  %%> Request:
+  %%> - `PUT /api/v1/instances/{instance}/websocket-apps/{websocket_app}` with a bearer token and optional `public` boolean
+  Note over G: Authenticate and validate<br/>bearer token · public · reserved check
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`) and validates `public` (`422 validation_failed`)
+  %%> - refuses attaching the reserved `gateway` app (`409 websocket.app_reserved`)
+  alt allowed
+    G->>D: Save attachment and Reverb keys<br/>instance_websocket_apps · .env · web proxy
+    %%> What it does:
+    %%> - confirms the Instance and WebSocket app exist (`404 not_found`)
+    %%> - attaches the app (replacing any previously attached app) and writes `BROADCAST_CONNECTION`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` into stored environment and `.env`
+    %%> - when `public` is `true`, checks for conflicting `/app` or `/apps` routes and updates the serving node's web proxy configuration (using `REVERB_PORT=443`); otherwise uses `reverb.orbit` (`REVERB_PORT=8443`)
+    D-->>G: Attachment saved
+    G-->>C: 200 OK<br/>key names · changed
+    %%> Returns:
+    %%> - HTTP `200 OK` with the written key names and change status; secret values are never returned
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 websocket.app_reserved`, or `422 validation_failed`
+  end

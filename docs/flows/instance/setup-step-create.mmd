@@ -1,0 +1,40 @@
+sequenceDiagram
+  %% kind: instance.setup_step.create
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Add a setup step<br/>POST /api/v1/projects/{project}/setup-steps
+  %%> Request:
+  %%> - `POST /api/v1/projects/{project}/setup-steps` with a bearer token
+  %%> - body: `name`, `command`, optional `timeout_seconds` (1 to 540, default 240), `before` or `after`, and `rebalance`
+  Note over G: Authenticate and validate fields<br/>bearer token · name · command · timeout
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks `name` format, `command` (1 to 4096 characters, no NUL), `timeout_seconds` (1 to 540), and that `before` and `after` are not both set (`422 validation_failed`)
+  G->>D: Load Project and current steps<br/>projects · setup_steps
+  %%> What it does:
+  %%> - looks up the Project by `slug` (`404 not_found` if missing) and reads the current step list
+  D-->>G: Project and step list
+  Note over G: Place step, rebalance, check budget<br/>max 32 steps · max 540 s total
+  %%> Checks:
+  %%> - confirms `name` is unique within the Project (`409 setup_step.name_taken`)
+  %%> - places the step before or after the referenced step (or at the end), applies any `rebalance` timeouts atomically, and checks the 32-step limit and 540-second timeout budget
+  alt valid
+    G->>D: Save updated step list<br/>setup_steps
+    %%> What it does:
+    %%> - persists the ordered setup step list in the Gateway database
+    %%> Not included:
+    %%> - changes Project configuration only; makes no node contact and starts no Operation
+    D-->>G: Saved
+    G-->>C: 201 Created<br/>data
+    %%> Returns:
+    %%> - HTTP `201 Created` with the created setup step in `data`
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 setup_step.name_taken`, or `422 validation_failed`
+  end

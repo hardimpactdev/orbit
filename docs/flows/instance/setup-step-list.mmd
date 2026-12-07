@@ -1,0 +1,32 @@
+sequenceDiagram
+  %% kind: instance.setup_step.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: List setup steps<br/>GET /api/v1/projects/{project}/setup-steps
+  %%> Request:
+  %%> - `GET /api/v1/projects/{project}/setup-steps` with a bearer token and Project `slug`
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  G->>D: Load Project and setup steps<br/>projects · setup_steps
+  %%> What it does:
+  %%> - looks up the Project by `slug` (`404 not_found` if missing)
+  %%> - reads the Project's setup steps in run order (used by `instance.run_steps` during `instance:create`)
+  %%> Not included:
+  %%> - makes no node contact and starts no Operation
+  D-->>G: Ordered setup steps
+  alt found
+    G-->>C: 200 OK<br/>data[]
+    %%> Returns:
+    %%> - HTTP `200 OK` with the ordered setup step list in `data`
+  else missing or unauthorized
+    G--xC: Error reply<br/>401 · 404
+    %%> Errors:
+    %%> - `401 unauthorized` on missing or invalid bearer token
+    %%> - `404 not_found` when no Project has this slug
+  end

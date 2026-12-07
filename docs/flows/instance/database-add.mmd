@@ -1,0 +1,33 @@
+sequenceDiagram
+  %% kind: instance.database.add
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Attach a database connection<br/>PUT /api/v1/instances/{instance}/database-connections/{connection}
+  %%> Request:
+  %%> - `PUT /api/v1/instances/{instance}/database-connections/{database_connection}` with a bearer token
+  %%> - optional body: `replace` (default `false`), `shared` (default `false`), `network`, and `prefix` (default `DB`)
+  Note over G: Authenticate and validate<br/>bearer token · prefix · options
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`) and validates `replace`, `shared`, `network`, and `prefix` (`^[A-Z][A-Z0-9_]{0,31}$`) (`422 validation_failed`)
+  alt allowed
+    G->>D: Load Instance and connection, save attachment<br/>instance_database_connections · .env keys
+    %%> What it does:
+    %%> - confirms the Instance and database connection exist (`404 not_found`)
+    %%> - refuses with `409 database.attachment_conflict` if keys for the prefix already exist and `replace` is `false`
+    %%> - records the attachment and writes `<PREFIX>_*` keys (`DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`) into the Instance's stored environment and `.env`
+    %%> Not included:
+    %%> - starts no Operation
+    D-->>G: Attachment saved
+    G-->>C: 200 OK<br/>key names · host · port · changed
+    %%> Returns:
+    %%> - HTTP `200 OK` with the written key names, host, port, and change status; secret values are never returned
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 database.attachment_conflict`, or `422 validation_failed`
+  end

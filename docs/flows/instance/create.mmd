@@ -1,68 +1,86 @@
 sequenceDiagram
   %% kind: instance.create
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Target node<br/>app-dev · app-prod
-  Caller->>Gateway: POST /api/v1/instances<br/>project · node · name
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  participant N as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  C->>G: Create an Instance<br/>POST /api/v1/instances
   %%> Request:
-  %%> - checks bearer authentication and validates `project`, `node`, `name`, and optional `branch`, `root`, `domain`, and `database_server`
-  %%> Guards:
-  %%> - confirms the Project and node exist (`404`), the Project is a repository Project (`409 project.repository_required`), the Instance name is free (`409 instance.exists`), and the target is not busy (`409 operation.target_busy`)
-  Note over Gateway: Record Operation<br/>instance.create · status: running
-  %%> What it does:
-  %%> - records an `instance.create` Operation as `running` in SQLite
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Send Instance create actions<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - dispatches the creation steps over NATS to `orbit-agent` on the target node
-  NATS->>Agent: Deliver create actions
-  %%> What it does:
-  %%> - delivers the actions to `orbit-agent` on the target node
-  Agent->>Node: Create container and checkout<br/>stock image or seed clone · branch
-  %%> What it does:
-  %%> - creates the container from the stock image for the Project's first seed Instance, or clones the seed container for further development Instances
-  %%> - checks out the requested branch (or the Project's `default_branch`)
-  opt database_server or domain supplied
-    Agent->>Node: Provision database and Route<br/>before setup steps
+  %%> - `POST /api/v1/instances` with a bearer token
+  %%> - body: `project`, `node`, `name`, optional `branch`, `root`, `domain`, and `database_server`
+  Note over G: Authenticate and check guards<br/>bearer token · fields · eligibility
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`) and validates body fields (`422 validation_failed`)
+  %%> - confirms the Project exists (`404`) and holds a repository (`409 project.repository_required`), the target node exists with an active host role (`409 instance.host_unavailable`), and the Instance name is free (`409 instance.exists`)
+  %%> - for non-default copies, confirms the Project's `default` Instance is active with a seed snapshot on the same node, and confirms no conflicting Operation holds the target (`409 operation.target_busy`)
+  alt valid request
+    G->>D: Save Instance and Operation<br/>status: creating · instance.create
     %%> What it does:
-    %%> - provisions a database on `database_server` when requested before setup steps run, and sets up the requested Route domain
-  end
-  Agent->>Node: Run setup steps<br/>instance.run_steps
-  %%> What it does:
-  %%> - executes the Project's ordered setup steps inside the Instance
-  Agent->>Node: Install Project processes and start<br/>instance.start
-  %%> What it does:
-  %%> - runs installing an Instance's Project processes (`process.install_instance_definitions`) for matching environments
-  %%> - starts the Instance (`instance.start`)
-  Node-->>Agent: Instance running
-  %%> Returns:
-  %%> - reports that setup steps, Project processes, and startup completed
-  alt create succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Save state and finish<br/>status: succeeded
-    %%> Result:
-    %%> - saves the active Instance state and marks `instance.create` as `succeeded`
-  else a step fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `instance.create` as `failed` with the error message
-  end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> - inserts the Instance record as `creating` with its initial `.env` values
+    %%> - starts an `instance.create` Operation as `running`
+    D-->>G: Instance ID · Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation record and poll hint
+    G->>N: Request instance.create<br/>orbit.agent.{node}.action
     %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> - confirms the target node is online and dispatches `instance.create` over NATS
+    N->>A: Deliver instance.create
+    Note over A: Fetch, create container, write .env<br/>stock image or seed copy · branch
+    %%> What it does:
+    %%> - fetches the requested branch (or Project default branch) into the node's mirror
+    %%> - creates the container from the stock image for the `default` Instance, or copies the `default` seed snapshot for copies
+    %%> - starts the container, checks out the branch, and writes `.env` in the application folder
+    A-->>N: ActionResult<br/>container · address · branch · commit
+    N-->>G: Deliver ActionResult
+    G->>D: Save container and address<br/>container · address · commit
+    opt Project has setup steps
+      G->>N: Request instance.run_steps<br/>ordered steps · timeouts
+      %%> What it does:
+      %%> - dispatches the Project's ordered setup steps (see `instance.run_steps` below)
+      N->>A: Deliver instance.run_steps
+      A-->>N: ActionResult<br/>step timings
+      N-->>G: Deliver ActionResult
+    end
+    G->>N: Request instance.start<br/>web server · Project processes
+    %%> What it does:
+    %%> - dispatches `instance.start` to configure the web server and run installing an Instance's Project processes (see `instance.start` below)
+    N->>A: Deliver instance.start
+    A-->>N: ActionResult<br/>active units · address
+    N-->>G: Deliver ActionResult
+    opt default Instance
+      G->>N: Request instance.seed<br/>snapshot seed-{commit}
+      %%> What it does:
+      %%> - stops active units briefly, captures the `seed-{commit}` snapshot for fast copies, starts the units again, and prunes older seeds
+      N->>A: Deliver instance.seed
+      A-->>N: ActionResult<br/>snapshot
+      N-->>G: Deliver ActionResult
+      G->>D: Save seed snapshot<br/>seed_snapshot · seed_commit
+    end
+    alt all phases pass
+      G->>D: Mark active and succeed<br/>status: active · Operation succeeded
+      %%> Result:
+      %%> - updates the Instance to `active` and finishes `instance.create` as `succeeded` with phase timings
+    else a phase fails or times out
+      G->>D: Record failure<br/>status: failed · Operation failed
+      %%> Result:
+      %%> - marks the Instance `failed` and finishes `instance.create` as `failed` with the error message
+    end
+    loop every 2 s until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409` (`project.repository_required`, `instance.exists`, `operation.target_busy`), or `422 validation_failed`
   end

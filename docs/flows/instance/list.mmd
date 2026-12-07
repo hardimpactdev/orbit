@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% kind: instance.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: List Instances<br/>GET /api/v1/instances
+  %%> Request:
+  %%> - `GET /api/v1/instances` with a bearer token
+  %%> - optional query parameters: `project` (Project slug), `node` (node name), `limit` (1 to 200, default 50), and `cursor`
+  Note over G: Authenticate and parse query<br/>bearer token · limit · cursor
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - validates `limit` (1 to 200) and decodes `cursor` (`422 validation_failed`)
+  alt valid request
+    G->>D: Read Instances page<br/>ordered by id
+    %%> What it does:
+    %%> - resolves `project` by slug when provided and queries matching Instances ordered by `id` (fetching `limit + 1` rows)
+    %%> - omits stored `.env` secret values from every item
+    %%> Not included:
+    %%> - makes no node contact and starts no Operation
+    D-->>G: Instance rows
+    G-->>C: 200 OK<br/>data[] · meta.next_cursor
+    %%> Returns:
+    %%> - HTTP `200 OK` with the page in `data` and `meta.next_cursor` (`null` on the last page)
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found` when a filtered `project` does not exist
+    %%> - `422 validation_failed` when `limit` or `cursor` is invalid
+  end

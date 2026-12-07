@@ -1,0 +1,31 @@
+sequenceDiagram
+  %% kind: instance.database.remove
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Detach a database connection<br/>DELETE /api/v1/instances/{instance}/database-connections/{connection}
+  %%> Request:
+  %%> - `DELETE /api/v1/instances/{instance}/database-connections/{database_connection}` with a bearer token and optional `prefix` (default `DB`)
+  Note over G: Authenticate and validate<br/>bearer token · prefix
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`) and validates `prefix` (`^[A-Z][A-Z0-9_]{0,31}$`) (`422 validation_failed`)
+  alt allowed
+    G->>D: Remove attachment and clear keys<br/>instance_database_connections · <PREFIX>_*
+    %%> What it does:
+    %%> - confirms the Instance and database attachment exist (`404 not_found`)
+    %%> - detaches the connection and removes `<PREFIX>_*` keys from the Instance's stored environment and `.env`, keeping all other environment keys intact
+    %%> Not included:
+    %%> - starts no Operation
+    D-->>G: Attachment removed
+    G-->>C: 200 OK<br/>cleared keys · changed
+    %%> Returns:
+    %%> - HTTP `200 OK` with the cleared key names and change status
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, or `422 validation_failed`
+  end

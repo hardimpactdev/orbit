@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% kind: instance.run_steps
+  autonumber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane I icon=server pill=container tone=purple
+  participant G as Gateway<br/>orbit-gateway
+  participant N as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant I as Instance container<br/>/srv/workspace
+  G->>N: Request instance.run_steps<br/>orbit.agent.{node}.action
+  %%> Inputs:
+  %%> - `instance_id`, `instance_name`, application `directory`, and the Project's ordered `steps` (each with `name`, `command`, and `timeout_seconds`)
+  %%> Budget:
+  %%> - each step timeout is 1 to 540 seconds; the list total stays within 540 seconds
+  N->>A: Deliver instance.run_steps
+  Note over A: Validate directory and timeouts<br/>inside /srv/workspace · 1..540 s
+  %%> Checks:
+  %%> - verifies `directory` is inside `/srv/workspace` and every step's `timeout_seconds` is between 1 and 540
+  loop each setup step in order
+    A->>I: Run step as agent<br/>timeout · bash -eu
+    %%> What it does:
+    %%> - runs the step command in `directory` as the non-root `agent` user under `bash -eu` with `ORBIT_INSTANCE_ID` and `ORBIT_INSTANCE_NAME` set
+    %%> - enforces the step's timeout so no command keeps running past its budget
+    %%> - drops standard output; stops at the first failure with a redacted standard error tail
+    I-->>A: Exit status and timing
+  end
+  alt all steps pass
+    A-->>N: ActionResult ok<br/>steps[] timings
+    %%> Returns:
+    %%> - reports each completed step's name and duration in seconds
+    N-->>G: Deliver ActionResult
+  else a step fails or times out
+    A--xN: ActionResult error<br/>failed step · stderr tail
+    %%> Returns:
+    %%> - stops immediately and returns the failing step's name and redacted error tail
+    N--xG: Deliver failure
+  end
