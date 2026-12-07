@@ -29,7 +29,7 @@ Files on the node: markers and access logs in `/var/lib/<prefix>/caddy/hibernati
 
 ## Transfer
 
-The archive is the container's `incus export --instance-only --compression zstd`. It travels through the JetStream object store bucket `<prefix>-transfers` (`orbit_proto::subject::transfer_bucket`, max age 1 day), so the NATS server needs JetStream and room for one export (at most 16 GiB). The node needs `zstd` and a project that allows backups; the app-dev role sets up both. The Gateway waits up to 2 hours for an export or an import (`TRANSFER_ACTION_TIMEOUT`), since the agent gives each move up to an hour.
+The archive is the container's `incus export --instance-only --compression zstd`. It travels through the JetStream object store bucket `<prefix>-transfers` (`orbit_proto::subject::transfer_bucket`, max age 1 day), which the Gateway makes at start; agents may only put and read objects in it (README, "NATS authentication and sealed orders"), so the NATS server needs JetStream and room for one export (at most 16 GiB). The node needs `zstd` and a project that allows backups; the app-dev role sets up both. The Gateway waits up to 2 hours for an export or an import (`TRANSFER_ACTION_TIMEOUT`), since the agent gives each move up to an hour.
 
 | Kind | Node | Params | Output |
 | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ The archive is the container's `incus export --instance-only --compression zstd`
 | `instance.transfer_import` | destination | `{"instance_id", "transfer", "sha256", "bytes"}` | `{"container", "address"}` |
 | `instance.transfer_restore` | source | `{"instance_id", "transfer"}` | `{"container", "address"}` |
 
-`transfer` is 8 to 64 letters, digits, `-` or `_` (use the Operation id). Export stops the container (a frozen one is started first) and drops its sleep state; it stays on the source, stopped. Import refuses an existing container (`instance.transfer_destination_exists`), checks SHA-256 and size (`instance.transfer_archive_mismatch`), imports into the destination's pool, starts it, deletes the object, and deletes only its own container when the start fails. Restore starts the source container and deletes the object; it answers once the container has an address, before its units finish starting.
+`transfer` is 8 to 64 letters, digits, `-` or `_` (use the Operation id). Export stops the container (a frozen one is started first) and drops its sleep state; it stays on the source, stopped. Import refuses an existing container (`instance.transfer_destination_exists`), checks SHA-256 and size (`instance.transfer_archive_mismatch`), imports into the destination's pool, starts it, and deletes only its own container when the start fails. Restore starts the source container. Agents may not delete objects: the Gateway deletes the transfer's object once the import or the restore ends; it answers once the container has an address, before its units finish starting.
 
 Gateway flow, as Orbit's `instance:transfer` chart with Swamp replaced by NATS:
 

@@ -26,7 +26,9 @@ line of at most 1024 bytes.
 - Output: `{"container", "removed", "volume", "backend": "absent"}`. `removed` is false when the container was already
   gone.
 - Errors: `database.server_remove_failed`, `database.server_remove_incomplete`.
-- The data volume stays, as in Orbit. The Gateway refuses with `database.server_in_use` while a connection points to
+- The data volume stays, as in Orbit. A later `database_server.create` on the node finds the old cluster and sets the
+  new admin password over the socket, as a SCRAM verifier, in one transaction with statement logging off, and reads
+  it back before its login check (Orbit's `postgres_create.rs` guard and read-back, branch `feat/gateway-rust-migration`). The Gateway refuses with `database.server_in_use` while a connection points to
   the server, and deletes the server record on success.
 
 ### `database.import` and `database.import_read`
@@ -34,7 +36,8 @@ line of at most 1024 bytes.
 How the dump reaches the agent:
 
 1. The caller uploads the dump to the Gateway, as a plain `.sql` or `.sql.gz` file (`pg_dump` plain format).
-2. The Gateway streams it into the JetStream object store bucket `<prefix>-database-dumps`, as object
+2. The Gateway streams it into the JetStream object store bucket `<prefix>-database-dumps-<node>` of the server's node
+   (only that node's NATS user may read it), as object
    `<import key>.sql[.gz]`. The Gateway computes the SHA-256 while it streams.
 3. The Gateway sends `database.import`. The agent streams the object through the statement splitter into one
    transaction. Nothing is held in memory or written to disk on the node. A 199 MB dump peaked at 89 MiB agent RSS.
@@ -50,7 +53,7 @@ Limits:
 
 ```json
 {"import": "<32 lowercase hex>", "address": "10.0.0.5", "database": "shop", "username": "shop", "password": "…",
- "dump": {"bucket": "<prefix>-database-dumps", "name": "<import>.sql.gz", "size": 198671543, "sha256": "<64 hex>"}}
+ "dump": {"bucket": "<prefix>-database-dumps-<node>", "name": "<import>.sql.gz", "size": 198671543, "sha256": "<64 hex>"}}
 ```
 
 `database.import` output, one of:

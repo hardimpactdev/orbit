@@ -1,7 +1,7 @@
 //! `POST /seed-archives`: takes a seed archive, an Incus export of a container that becomes a Project's default
 //! (`seed_archive` on `POST /instances`), and keeps it in the transfer object store, where the agent that creates the
 //! default reads it. The body is the archive itself; the answer is its name, SHA-256 and size. The archive leaves the
-//! store once a create imported it, or after a day.
+//! store once a create that imported it succeeded ([`delete`]; agents may only read it), or after a day.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -120,6 +120,19 @@ async fn upload(state: Inject<AppState>, body: Body) -> ApiResult<Response> {
         data(json!({"name": name, "sha256": sha256, "bytes": bytes})),
     )
         .into_response())
+}
+
+/// Deletes seed archive `name` from the transfer store after the create that imported it succeeded. A failure only
+/// logs: the store's age limit takes the archive after a day.
+pub(crate) async fn delete(state: &AppState, name: &str) {
+    let bucket = orbit_proto::subject::transfer_bucket(&state.subject_prefix);
+    let deleted = match store(&state.nats, bucket).await {
+        Ok(store) => store.delete(name).await.map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    if let Err(err) = deleted {
+        tracing::warn!(%err, %name, "delete seed archive; it expires in a day");
+    }
 }
 
 fn too_large() -> ApiError {

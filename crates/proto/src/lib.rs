@@ -423,9 +423,16 @@ pub mod subject {
         format!("{prefix}.logs.{node}.{stream}")
     }
 
-    /// `<prefix>-transfers`: the JetStream object store bucket that carries Instance exports between nodes.
+    /// `<prefix>-transfers`: the JetStream object store bucket that carries Instance exports between nodes. The
+    /// Gateway makes it; agents only put and read objects in it.
     pub fn transfer_bucket(prefix: &str) -> String {
         format!("{prefix}-transfers")
+    }
+
+    /// `<prefix>-database-dumps-<node>`: the JetStream object store bucket the Gateway puts database dumps for `node`
+    /// in. One bucket per node, so a node's NATS user may read only the dumps sent to it.
+    pub fn database_dump_bucket(prefix: &str, node: &str) -> String {
+        format!("{prefix}-database-dumps-{node}")
     }
 }
 
@@ -706,6 +713,10 @@ mod tests {
             "omega.logs.beast.3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"
         );
         assert_eq!(subject::transfer_bucket("omega"), "omega-transfers");
+        assert_eq!(
+            subject::database_dump_bucket("omega", "beast"),
+            "omega-database-dumps-beast"
+        );
         assert_eq!(subject::inbox("beast"), "_INBOX.beast");
     }
 

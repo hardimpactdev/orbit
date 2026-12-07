@@ -156,9 +156,10 @@ fn valid_key(key: &str) -> bool {
     key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// A JetStream bucket name.
+/// A JetStream bucket name (`<prefix>-database-dumps-<node>`); its stream `OBJ_<bucket>` stays within the server's
+/// 255-byte name limit.
 fn valid_bucket(bucket: &str) -> bool {
-    (1..=64).contains(&bucket.len())
+    (1..=251).contains(&bucket.len())
         && bucket
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -790,7 +791,7 @@ mod tests {
 
     fn params() -> Value {
         json!({"import": "0123456789abcdef0123456789abcdef", "address": "10.0.0.5", "database": "shop", "username": "shop",
-            "password": "pw", "dump": {"bucket": "orbit-database-dumps", "name": "shop.sql.gz", "size": 10,
+            "password": "pw", "dump": {"bucket": "orbit-database-dumps-node-with-a-long-name-of-sixty-three-characters-x", "name": "shop.sql.gz", "size": 10,
             "sha256": "ab".repeat(32)}})
     }
 

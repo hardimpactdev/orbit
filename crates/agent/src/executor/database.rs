@@ -4,7 +4,8 @@
 //! verifiers. Each login check runs as the new login over TCP, with its password on stdin.
 //!
 //! - `database_server.create`: the server container runs the pinned image on the node's private address and the
-//!   Instance bridge, initialized with the Gateway's admin password, which then leaves the container.
+//!   Instance bridge, initialized with the Gateway's admin password, which then leaves the container. On a kept data
+//!   volume the admin password is set over the socket, as a SCRAM verifier.
 //! - `database.create`: the owner login and its database, owned by it, closed to PUBLIC.
 //! - `database.destroy`: refused while sessions use the database; else the database and its
 //!   logins go.
@@ -168,9 +169,10 @@ fn lines(out: &str) -> Vec<&str> {
 /// Params `{driver: "pgsql", tag, port, address, password}`: `address` is the node's private IPv4 address, `password`
 /// the admin password the Gateway keeps encrypted. Runs the server as Orbit's `database_server.create` does
 /// ([`database::run_server`]): published on `address` and, when the node has it, the Instance bridge's address; started
-/// once with the password, checked by an admin login over TCP, then made again without it and checked again. The
-/// password reaches the node's tmpfs only while the first container is created. Answers the addresses, never the
-/// password.
+/// once with the password, which then also becomes `postgres`'s password as a SCRAM verifier over the socket (the data
+/// volume may hold the cluster of an earlier server, whose admin password is another), checked by an admin login over
+/// TCP, then made again without it and checked again. The password reaches the node's tmpfs only while the first
+/// container is created. Answers the addresses, never the password.
 pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
     if params["driver"].as_str() != Some("pgsql") {
@@ -221,6 +223,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
                 &database::first_start_env(password),
             )
         },
+        || set_admin_password(ctx, &scram(password, &salt()?)),
         check,
     )?;
     let version = admin(ctx, "SHOW server_version;\n")?;
@@ -236,6 +239,60 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridge_address": bridge.map(|b| b.to_string()),
     }))
+}
+
+/// Sets `postgres`'s password to `verifier`, a SCRAM verifier, over the container's socket, and checks that the
+/// cluster stores exactly it. The plaintext never reaches the server.
+fn set_admin_password(ctx: &Context, verifier: &str) -> Result<(), String> {
+    let out = admin(ctx, &admin_password_sql(verifier)?)
+        .map_err(|e| format!("database.server_login_failed: set the admin password: {e}"))?;
+    if lines(&out).last() == Some(&"t") {
+        Ok(())
+    } else {
+        Err("database.server_login_failed: the cluster did not take the admin password".into())
+    }
+}
+
+/// One transaction that sets `postgres`'s password to `verifier` with statement logging off, so the verifier never
+/// reaches the server log, and answers `t` when the stored password is exactly `verifier`. Ported from Orbit's
+/// `crates/host/src/postgres_create.rs` (`feat/gateway-rust-migration`): its logging guard and its read-back, over
+/// `psql` on the socket, because on a kept volume only the socket's peer login knows `postgres`.
+fn admin_password_sql(verifier: &str) -> Result<String, String> {
+    if !verifier_ok(verifier) {
+        return Err("the admin password verifier is not a SCRAM-SHA-256 verifier".into());
+    }
+    Ok(format!(
+        "BEGIN;\n\
+         SET LOCAL log_statement = 'none';\n\
+         SET LOCAL log_min_duration_statement = -1;\n\
+         SET LOCAL log_min_duration_sample = -1;\n\
+         SET LOCAL log_transaction_sample_rate = 0;\n\
+         SET LOCAL log_parameter_max_length = 0;\n\
+         SET LOCAL log_parameter_max_length_on_error = 0;\n\
+         SET LOCAL log_min_error_statement = 'panic';\n\
+         SET LOCAL log_min_messages = 'panic';\n\
+         SET LOCAL log_duration = off;\n\
+         ALTER ROLE postgres PASSWORD '{verifier}';\n\
+         SELECT coalesce(rolpassword = '{verifier}', false) FROM pg_catalog.pg_authid WHERE rolname = 'postgres';\n\
+         COMMIT;\n"
+    ))
+}
+
+/// Whether `verifier` is exactly a SCRAM-SHA-256 verifier as [`scram`] makes it (Orbit's `postgres_create.rs`
+/// `verifier_ok`): it then holds no quote and cannot leave its SQL string.
+fn verifier_ok(verifier: &str) -> bool {
+    let Some((salt, keys)) = verifier
+        .strip_prefix("SCRAM-SHA-256$4096:")
+        .and_then(|v| v.split_once('$'))
+    else {
+        return false;
+    };
+    let Some((stored, server)) = keys.split_once(':') else {
+        return false;
+    };
+    [(salt, 16), (stored, 32), (server, 32)]
+        .iter()
+        .all(|(value, len)| B64.decode(value).is_ok_and(|bytes| bytes.len() == *len))
 }
 
 // ---- database_server.destroy ----
@@ -698,6 +755,35 @@ mod tests {
         let err = user("retried", "other-pw", json!({})).unwrap_err();
         assert!(err.contains("database.name_conflict"), "{err}");
         assert!(as_login(&ctx, "intruder", "their-pw", "postgres", "SELECT 1;\n").is_ok());
+    }
+
+    #[test]
+    fn a_kept_volume_gets_the_new_admin_password_as_a_verifier_with_logging_off() {
+        let verifier = scram("new-admin-pw", &[7u8; 16]);
+        assert!(verifier_ok(&verifier));
+        let sql = admin_password_sql(&verifier).unwrap();
+        assert!(sql.starts_with("BEGIN;\n"));
+        assert!(sql.ends_with("COMMIT;\n"));
+        let alter = sql.find("ALTER ROLE postgres PASSWORD").unwrap();
+        assert!(sql.find("SET LOCAL log_statement = 'none'").unwrap() < alter);
+        assert!(sql.find("SET LOCAL log_min_messages = 'panic'").unwrap() < alter);
+        assert!(sql.contains(&format!("PASSWORD '{verifier}'")));
+        assert!(sql.contains(&format!("rolpassword = '{verifier}'")));
+        assert!(!sql.contains("new-admin-pw"));
+    }
+
+    #[test]
+    fn only_a_scram_verifier_reaches_the_sql() {
+        let valid = scram("pw", &[1u8; 16]);
+        for bad in [
+            "plain password".to_owned(),
+            valid.replace("4096", "4097"),
+            format!("{valid}'"),
+            format!("x'; DROP ROLE postgres; --{valid}"),
+        ] {
+            assert!(!verifier_ok(&bad), "{bad}");
+            assert!(admin_password_sql(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

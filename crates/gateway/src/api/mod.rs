@@ -19,7 +19,7 @@ pub(crate) mod projects;
 mod realtime;
 pub(crate) mod routes;
 pub(crate) mod schedules;
-mod seed_archives;
+pub(crate) mod seed_archives;
 mod tools;
 pub(crate) mod websockets;
 

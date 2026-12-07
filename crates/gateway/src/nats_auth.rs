@@ -97,12 +97,13 @@ pub fn issue_node_key() -> (String, String) {
 }
 
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
-/// own orders, publish its own receipts, heartbeats and observations, and receive replies on its
-/// own inbox. Nothing else: no other node's orders, no order publish, no stream changes.
+/// own orders, publish its own receipts, heartbeats and observations, read the objects of its own
+/// database dump bucket, put and read Instance transfer objects, and receive replies on its own
+/// inbox. Nothing else: no other node's orders or dumps, no order publish, no stream changes.
 pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) {
     let orders = stream::orders(prefix);
     let consumer = stream::node_consumer(node);
-    let publish = vec![
+    let mut publish = vec![
         format!("$JS.API.CONSUMER.INFO.{orders}.{consumer}"),
         format!("$JS.API.CONSUMER.MSG.NEXT.{orders}.{consumer}"),
         format!("$JS.ACK.{orders}.{consumer}.>"),
@@ -114,8 +115,34 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
         subject::schedule_runs(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
+    publish.extend(object_read(&subject::database_dump_bucket(prefix, node)));
+    let transfers = subject::transfer_bucket(prefix);
+    publish.extend(object_read(&transfers));
+    publish.extend(object_write(&transfers));
     let subscribe = vec![format!("{}.>", subject::inbox(node))];
     (publish, subscribe)
+}
+
+/// Reading an object from `bucket` as async-nats does it: the bucket's stream info, the object's
+/// metadata by direct get, an ordered push consumer on its chunks (delivered to the node's inbox,
+/// remade after a gap) and that consumer's flow control replies. The `CONSUMER.CREATE` subject
+/// without a name carries the filter in its body, so a reader of a bucket may read any object in
+/// it: NATS permissions stop at the bucket, which is why dumps go to one bucket per node.
+fn object_read(bucket: &str) -> [String; 5] {
+    let stream = format!("OBJ_{bucket}");
+    [
+        format!("$JS.API.STREAM.INFO.{stream}"),
+        format!("$JS.API.DIRECT.GET.{stream}.$O.{bucket}.M.*"),
+        format!("$JS.API.CONSUMER.CREATE.{stream}"),
+        format!("$JS.API.CONSUMER.DELETE.{stream}.*"),
+        format!("$JS.FC.{stream}.>"),
+    ]
+}
+
+/// Putting an object into `bucket`: its chunks (`C.<nuid>`) and its metadata (`M.<name>`). No
+/// purge, so an agent can neither replace nor delete an object; the Gateway deletes them.
+fn object_write(bucket: &str) -> [String; 2] {
+    [format!("$O.{bucket}.C.*"), format!("$O.{bucket}.M.*")]
 }
 
 /// What an API client may do: receive record events, nothing else.
@@ -447,15 +474,71 @@ mod tests {
         for subject in publish.iter().chain(&subscribe) {
             assert!(!subject.contains(".b."), "{subject}");
             assert!(!subject.contains("node-b"), "{subject}");
+            assert!(!subject.contains("dumps-b"), "{subject}");
             assert!(!subject.contains("orders"), "{subject}");
-            assert!(!subject.contains('*'), "{subject}");
-            assert!(!subject.starts_with("$JS.API.STREAM"), "{subject}");
+            // A wildcard only ever stands for an object, chunk or consumer of a named bucket.
+            if subject.contains('*') {
+                assert!(subject.ends_with(".*"), "{subject}");
+                assert_eq!(subject.matches('*').count(), 1, "{subject}");
+            }
         }
         assert!(
             publish
                 .iter()
-                .all(|s| s.starts_with("$JS.") || s.starts_with("omega.")),
+                .all(|s| s.starts_with("$JS.") || s.starts_with("$O.") || s.starts_with("omega.")),
             "{publish:?}"
+        );
+    }
+
+    #[test]
+    fn a_node_reads_only_its_own_dumps_and_puts_and_reads_transfers_without_stream_admin() {
+        let (publish, _) = node_permissions("omega", "a");
+        let has = |s: &str| publish.iter().any(|p| p == s);
+        let dumps = "OBJ_omega-database-dumps-a";
+        let transfers = "OBJ_omega-transfers";
+        for stream in [dumps, transfers] {
+            assert!(has(&format!("$JS.API.STREAM.INFO.{stream}")), "{stream}");
+            assert!(
+                has(&format!("$JS.API.CONSUMER.CREATE.{stream}")),
+                "{stream}"
+            );
+            assert!(
+                has(&format!("$JS.API.CONSUMER.DELETE.{stream}.*")),
+                "{stream}"
+            );
+            assert!(has(&format!("$JS.FC.{stream}.>")), "{stream}");
+        }
+        assert!(has(
+            "$JS.API.DIRECT.GET.OBJ_omega-database-dumps-a.$O.omega-database-dumps-a.M.*"
+        ));
+        assert!(has(
+            "$JS.API.DIRECT.GET.OBJ_omega-transfers.$O.omega-transfers.M.*"
+        ));
+        // Transfers are put by the source node; dumps only by the Gateway.
+        assert!(has("$O.omega-transfers.C.*"));
+        assert!(has("$O.omega-transfers.M.*"));
+        assert!(
+            !publish
+                .iter()
+                .any(|p| p.starts_with("$O.omega-database-dumps"))
+        );
+        // The only stream API is the info of these two buckets: no create, update, delete,
+        // purge or raw message access on any stream.
+        let streams: Vec<_> = publish
+            .iter()
+            .filter(|p| p.starts_with("$JS.API.STREAM."))
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                &format!("$JS.API.STREAM.INFO.{dumps}"),
+                &format!("$JS.API.STREAM.INFO.{transfers}")
+            ]
+        );
+        assert!(
+            !publish
+                .iter()
+                .any(|p| p.contains("DIRECT.GET") && !p.contains(".M."))
         );
     }
 

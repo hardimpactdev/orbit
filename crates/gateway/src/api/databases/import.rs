@@ -1,5 +1,6 @@
 //! `database:import`: the caller uploads a PostgreSQL dump (`pg_dump` plain format, `.sql` or gzipped) as the request
-//! body; the Gateway streams it into the JetStream object store `<prefix>-database-dumps`, computing its SHA-256 and
+//! body; the Gateway streams it into the JetStream object store `<prefix>-database-dumps-<node>` of the server's node
+//! (only that node's NATS user may read it), computing its SHA-256 and
 //! size as it goes, then starts `database.import` on the server's node and polls `database.import_read` until the
 //! load ends. The object is deleted at the end, whatever the outcome.
 //!
@@ -29,7 +30,7 @@ use futures::{Stream, StreamExt as _};
 use laravel::container::Inject;
 pub(super) use laravel::http::middleware::LimitBody;
 use laravel::http::middleware::Timeout;
-use orbit_proto::action;
+use orbit_proto::{action, subject};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, ReadBuf};
@@ -90,14 +91,10 @@ impl Drop for Hold {
     }
 }
 
-/// The bucket the Gateway puts dumps in.
-pub fn bucket(prefix: &str) -> String {
-    format!("{prefix}-database-dumps")
-}
-
-async fn store(state: &AppState) -> Result<object_store::ObjectStore, String> {
+/// The dump bucket of `node`, the server's node: only that node's NATS user may read it.
+async fn store(state: &AppState, node: &str) -> Result<object_store::ObjectStore, String> {
     let js = jetstream::new(state.nats.clone());
-    let name = bucket(&state.subject_prefix);
+    let name = subject::database_dump_bucket(&state.subject_prefix, node);
     if let Ok(store) = js.get_object_store(&name).await {
         return Ok(store);
     }
@@ -240,7 +237,9 @@ pub(super) async fn import(
     };
     let import = uuid::Uuid::new_v4().simple().to_string();
     let object = format!("{import}{}", if gzip { ".sql.gz" } else { ".sql" });
-    let store = store(&state).await.map_err(store_unavailable)?;
+    let store = store(&state, &server.node)
+        .await
+        .map_err(store_unavailable)?;
     if let Err(err) = store.put(object.as_str(), &mut upload).await {
         // A partial object may be left; it goes now, or with the bucket's age limit.
         let _ = store.delete(&object).await;
@@ -253,7 +252,8 @@ pub(super) async fn import(
         });
     }
     let (size, sha256) = (upload.size, upload.sha256_hex());
-    let dump = json!({"bucket": bucket(&state.subject_prefix), "name": object, "size": size, "sha256": sha256});
+    let bucket = subject::database_dump_bucket(&state.subject_prefix, &server.node);
+    let dump = json!({"bucket": bucket, "name": object, "size": size, "sha256": sha256});
     params["import"] = json!(import);
     params["dump"] = dump.clone();
     let input = json!({

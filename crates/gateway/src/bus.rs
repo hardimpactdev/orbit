@@ -11,11 +11,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use async_nats::jetstream::{self, AckKind, consumer, stream as js_stream};
+use async_nats::jetstream::{self, AckKind, consumer, object_store, stream as js_stream};
 use futures::StreamExt as _;
 use orbit_proto::{ActionResult, Order, Receipt, stream, subject};
 use tokio::sync::oneshot;
 
+/// How long an Instance export stays in the transfer bucket when nothing deletes it.
+const TRANSFER_AGE: Duration = Duration::from_secs(24 * 3600);
 /// How long the stream keeps an order no agent pulled.
 const ORDER_AGE: Duration = Duration::from_secs(24 * 3600);
 /// How long a pulled order may go without an acknowledgement or a progress acknowledgement
@@ -67,7 +69,9 @@ impl Bus {
         self.agent.as_ref()
     }
 
-    /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them.
+    /// Makes the orders and receipts streams, the Instance transfer bucket and the Gateway's
+    /// receipts consumer, or keeps them. Agents may not make streams, so every bucket they use is
+    /// the Gateway's to make.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
         let work_queue = |name: String, subjects: String| js_stream::Config {
             name,
@@ -93,6 +97,18 @@ impl Bus {
             ))
             .await
             .map_err(|e| anyhow::anyhow!("receipts stream: {e}"))?;
+        let transfers = subject::transfer_bucket(&self.prefix);
+        if self.js.get_object_store(&transfers).await.is_err() {
+            self.js
+                .create_object_store(object_store::Config {
+                    bucket: transfers,
+                    description: Some("Orbit Instance transfers".into()),
+                    max_age: TRANSFER_AGE,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("transfer bucket: {e}"))?;
+        }
         receipts
             .get_or_create_consumer(
                 stream::GATEWAY_RECEIPTS,

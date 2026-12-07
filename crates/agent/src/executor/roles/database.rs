@@ -97,13 +97,16 @@ pub fn present(server: &Server) -> bool {
 
 /// Runs the server, as Orbit's `database_server.create` steps do: the data volume and the pinned image, then the
 /// container on `binds`. A missing container starts once with `first_start` (a 0600 password file that the caller
-/// removes at once), which initializes the data; `check` then logs in, and the container is made again without the file,
-/// so `docker inspect` never shows the password. An existing container is kept and converged to the binds. Answers
+/// removes at once), which initializes the data when the volume is empty. The image ignores the password when the
+/// volume already holds a cluster (a server destroyed and made again keeps its volume), so `set_admin` then sets the
+/// admin password over the local socket; `check` logs in, and the container is made again without the file, so
+/// `docker inspect` never shows the password. An existing container is kept and converged to the binds. Answers
 /// whether anything changed.
 pub fn run_server(
     server: &Server,
     binds: &[Ipv4Addr],
     first_start: impl FnOnce() -> Result<FirstStart, String>,
+    set_admin: impl FnOnce() -> Result<(), String>,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<bool, String> {
     let at = *binds
@@ -128,6 +131,7 @@ pub fn run_server(
         drop(file);
         changes += created.map_err(docker)?;
         ready(SocketAddr::from((at, server.port)))?;
+        set_admin()?;
         check()?;
         changes += orbit_docker::container_ensure(&json!({
             "name": server.container, "state": "absent", "force": true, "timeout_seconds": 60,

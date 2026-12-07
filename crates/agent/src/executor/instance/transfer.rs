@@ -6,6 +6,8 @@
 //! Omega's Instances are containers, so the archive is the container's Incus export, and NATS carries it in place of
 //! Swamp: the source agent puts it into the JetStream object store bucket `<prefix>-transfers`, and the destination
 //! agent reads it back, checks the same SHA-256 and size, and imports it. The bytes never enter an action's answer.
+//! The Gateway makes the bucket and deletes each object once the transfer ends; a node's NATS user may only put and
+//! read objects (`nats_auth::node_permissions`).
 //!
 //! The Gateway runs the flow: export on the source (the container stops; downtime starts), import on the destination,
 //! `instance.start` there (units with the destination's values), the Route moved to the destination, then
@@ -14,7 +16,6 @@
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use async_nats::jetstream::{self, object_store};
 use serde::Deserialize;
@@ -29,8 +30,6 @@ use super::{
 
 /// The largest export a transfer moves, as Orbit's archive relay allowed.
 const BYTE_LIMIT: u64 = 16 << 30;
-/// An abandoned object leaves the bucket after a day.
-const OBJECT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest an export, upload, download or import may take.
 const MOVE_SECONDS: u64 = 3600;
 
@@ -72,23 +71,15 @@ fn bucket(ctx: &Context) -> String {
     orbit_proto::subject::transfer_bucket(&ctx.subject_prefix)
 }
 
-/// The transfer bucket, made when it does not exist yet.
+/// The transfer bucket. The Gateway makes it; the node's NATS user may only put and read objects in it.
 async fn store(
     client: &async_nats::Client,
     name: String,
 ) -> Result<object_store::ObjectStore, String> {
-    let js = jetstream::new(client.clone());
-    if let Ok(store) = js.get_object_store(&name).await {
-        return Ok(store);
-    }
-    js.create_object_store(object_store::Config {
-        bucket: name,
-        description: Some("Orbit Instance transfers".into()),
-        max_age: OBJECT_MAX_AGE,
-        ..Default::default()
-    })
-    .await
-    .map_err(|e| format!("transfer bucket: {e}"))
+    jetstream::new(client.clone())
+        .get_object_store(&name)
+        .await
+        .map_err(|e| format!("transfer bucket: {e}"))
 }
 
 /// Params [`ExportParams`]. Answers `{transfer, sha256, bytes}`.
@@ -220,14 +211,10 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     })();
     let _ = fs::remove_file(&file);
-    if result.is_ok() {
-        delete_object(ctx, &p.transfer);
-    }
     result
 }
 
-/// Params `{instance_id, transfer}`. Starts the exported source container again and drops the export. Answers
-/// `{container, address}`.
+/// Params `{instance_id, transfer}`. Starts the exported source container again. Answers `{container, address}`.
 pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: ExportParams = parse(params)?;
     if !valid_transfer(&p.transfer) {
@@ -241,15 +228,6 @@ pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> 
         start_container(&project, &name, None)?;
     }
     let address = address(&project, &name)?;
-    if let Some(nats) = &ctx.nats {
-        let _ = nats.runtime.block_on(async {
-            store(&nats.client, bucket(ctx))
-                .await?
-                .delete(&p.transfer)
-                .await
-                .map_err(|e| e.to_string())
-        });
-    }
     Ok(json!({"container": name, "address": address}))
 }
 
@@ -290,7 +268,7 @@ pub(super) fn foreign_devices(devices: &serde_json::Map<String, Value>) -> Vec<S
 /// Makes the stopped container `name` from a seed archive: receives it, checks its SHA-256 and size, imports it into
 /// the Instance pool, refuses one that carries a device other than its root disk, and gives it the project's profile,
 /// [`settings`] and a new ID map. The workspace mark of the old Instance goes, so the create checks out on its own.
-/// The archive leaves the bucket once imported.
+/// The Gateway deletes the archive once the create succeeded; agents may not delete objects.
 pub(super) fn import_seed_archive(
     ctx: &Context,
     project: &str,
@@ -333,7 +311,6 @@ pub(super) fn import_seed_archive(
         );
         return Err(e);
     }
-    delete_object(ctx, &archive.name);
     Ok("archive")
 }
 
@@ -398,21 +375,6 @@ fn shape_seed(ctx: &Context, project: &str, name: &str) -> Result<(), String> {
         name,
         &format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix),
     )
-}
-
-fn delete_object(ctx: &Context, transfer: &str) {
-    if let Some(nats) = &ctx.nats {
-        let result = nats.runtime.block_on(async {
-            store(&nats.client, bucket(ctx))
-                .await?
-                .delete(transfer)
-                .await
-                .map_err(|e| e.to_string())
-        });
-        if let Err(err) = result {
-            tracing::warn!(%err, "transfer object delete failed; it expires in a day");
-        }
-    }
 }
 
 /// Reads object `transfer` into `file`, at most `limit` bytes, and returns its SHA-256 and size.

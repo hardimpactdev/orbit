@@ -189,7 +189,15 @@ pub fn merge_names(i: &Instance, source: Option<&SeedSource>) -> Value {
 /// default. A default with `seed_archive` adopts an existing seed: its container comes from that archive in place of
 /// the Instance image. Every phase's seconds go into the result.
 pub async fn create(state: AppState, id: i64, seed_archive: Option<Value>) -> JobResult {
+    let archive = seed_archive
+        .as_ref()
+        .and_then(|a| a["name"].as_str())
+        .map(str::to_owned);
     let res = create_phases(&state, id, seed_archive).await;
+    // The agent only reads the archive; the Gateway deletes it once the default is made.
+    if let (Ok(_), Some(name)) = (&res, &archive) {
+        crate::api::seed_archives::delete(&state, name).await;
+    }
     let next = if res.is_ok() {
         status::ACTIVE
     } else {
