@@ -6,6 +6,7 @@
 pub mod agent_install;
 pub mod bus;
 mod cluster;
+mod converge;
 mod database;
 pub mod firewall;
 mod instance;
@@ -15,7 +16,7 @@ mod node_remove;
 mod ping;
 mod process;
 pub mod processes;
-mod role;
+pub(crate) mod role;
 pub mod roles;
 mod route;
 pub mod schedules;
@@ -40,6 +41,10 @@ pub struct Nats {
 /// What an action may need to know about the agent.
 pub struct Context {
     pub started_at: DateTime<Utc>,
+    /// This node's name (`ORBIT_NODE`).
+    pub node: String,
+    /// Keys the digests the agent reports (see [`crate::observer::state`]).
+    pub session_key: crate::observer::state::SessionKey,
     /// The systemd unit the agent runs as (`ORBIT_AGENT_UNIT`).
     pub agent_unit: String,
     /// Names, ports and folders the role steps use.
@@ -60,6 +65,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::ROLE_ADD => role::add(ctx, &req.params),
         action::ROLE_REMOVE => role::remove(ctx, &req.params),
         action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
+        action::NODE_CONVERGE => converge::converge(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => route::converge(ctx, &req.params),
         action::TLS_CERTIFICATE_REQUEST => tls::request(ctx, &req.params),
         action::CLUSTER_ROUTER_PREPARE => cluster::prepare(ctx, &req.params),
@@ -147,6 +153,8 @@ pub(crate) mod tests {
             .into_owned();
         Context {
             started_at: Utc::now(),
+            node: "test".into(),
+            session_key: crate::observer::state::SessionKey::new().unwrap(),
             agent_unit: "next-agent.service".into(),
             roles: roles::Settings {
                 prefix: "orbit".into(),

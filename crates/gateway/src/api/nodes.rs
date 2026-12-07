@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
 use crate::{
-    AppState,
+    AppState, converge,
     db::{self, OperationFilter, Status},
     operations::{self, is_online, kind},
 };
@@ -30,18 +30,34 @@ pub fn routes(route: &mut Router) {
     route.post("/nodes/{node}/actions", run_action);
 }
 
-/// A node as the API shows it.
-fn view(n: db::Node) -> Value {
-    let online = is_online(n.last_seen, Utc::now());
-    json!({
+/// A node as the API shows it, with its health word. `detail` adds the drift record: each item
+/// compared with the node's newest report ([`converge::items`]).
+fn view(state: &AppState, n: db::Node, detail: bool) -> Value {
+    let now = Utc::now();
+    let online = is_online(n.last_seen, now);
+    let newest = state.node_states.newest(&n.name);
+    let fresh = newest
+        .as_ref()
+        .filter(|(_, at)| converge::is_fresh(*at, now));
+    let items = converge::items(&converge::desired(&n), fresh.map(|(s, _)| s));
+    let mut out = json!({
         "name": n.name,
         "host": n.host,
         "roles": n.roles,
         "online": online,
+        "health": converge::health(online, &items),
         "last_seen": n.last_seen,
         "version": n.version,
         "created_at": n.created_at,
-    })
+    });
+    if detail {
+        out["drift"] = json!({
+            "reported_at": newest.as_ref().map(|(_, at)| at),
+            "observed_at": newest.as_ref().map(|(s, _)| s.observed_at),
+            "items": items,
+        });
+    }
+    out
 }
 
 async fn find_node(name: &str) -> ApiResult<db::Node> {
@@ -58,7 +74,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn check_role(role: &str) -> ApiResult<()> {
+pub(super) fn check_role(role: &str) -> ApiResult<()> {
     if is_role(role) {
         Ok(())
     } else {
@@ -123,7 +139,10 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
+async fn list(
+    state: Inject<AppState>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
@@ -134,11 +153,12 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     } else {
         None
     };
-    Ok(page(nodes.into_iter().map(view).collect::<Vec<_>>(), next))
+    let views: Vec<Value> = nodes.into_iter().map(|n| view(&state, n, false)).collect();
+    Ok(page(views, next))
 }
 
-async fn show(Path(node): Path<String>) -> ApiResult {
-    Ok(data(view(find_node(&node).await?)))
+async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
+    Ok(data(view(&state, find_node(&node).await?, true)))
 }
 
 async fn remove(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
@@ -205,6 +225,7 @@ async fn role_add(
         }
         _ => {}
     }
+    let claim = claim(&state, &node)?;
     db::set_role(&node, &role, "pending", Utc::now()).await?;
     let (n2, r2) = (node.clone(), role.clone());
     let op = operations::start(
@@ -212,7 +233,11 @@ async fn role_add(
         &node,
         kind::ROLE_ADD,
         json!({"role": role}),
-        move |s| operations::role_add(s, n2, r2),
+        move |s| async move {
+            let res = operations::role_add(s, n2, r2).await;
+            drop(claim);
+            res
+        },
     )
     .await?;
     Ok(accepted(op))
@@ -255,6 +280,7 @@ async fn role_remove(
             format!("role {role} on node {node} is changing"),
         ));
     }
+    let claim = claim(&state, &node)?;
     db::set_role(&node, &role, "removing", Utc::now()).await?;
     let (n2, r2) = (node.clone(), role.clone());
     let op = operations::start(
@@ -262,10 +288,21 @@ async fn role_remove(
         &node,
         kind::ROLE_REMOVE,
         json!({"role": role, "purge_data": purge}),
-        move |s| operations::role_remove(s, n2, r2, purge, current.status),
+        move |s| async move {
+            let res = operations::role_remove(s, n2, r2, purge, current.status).await;
+            drop(claim);
+            res
+        },
     )
     .await?;
     Ok(accepted(op))
+}
+
+/// Holds `node` for a role change, so no converge runs beside it.
+fn claim(state: &AppState, node: &str) -> ApiResult<crate::converge::Claim> {
+    state.node_locks.claim(&[node.to_string()]).map_err(|_| {
+        ApiError::conflict("node.busy", format!("another Operation holds node {node}"))
+    })
 }
 
 #[derive(Deserialize)]
@@ -284,7 +321,13 @@ async fn run_action(
     body: Result<Json<ActionBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    if [action::NODE_REMOVE, action::ROLE_ADD, action::ROLE_REMOVE].contains(&body.kind.as_str())
+    if [
+        action::NODE_REMOVE,
+        action::ROLE_ADD,
+        action::ROLE_REMOVE,
+        action::NODE_CONVERGE,
+    ]
+    .contains(&body.kind.as_str())
         || body.kind.starts_with("process.")
     {
         return Err(ApiError::validation(format!(

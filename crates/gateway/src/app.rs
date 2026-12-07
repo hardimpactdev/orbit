@@ -12,7 +12,7 @@ use laravel::http::middleware::{
     ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
 };
 
-use crate::{AppState, Config, api, heartbeats, operations};
+use crate::{AppState, Config, api, converge, heartbeats, operations};
 
 /// The encryption settings, the only variables laravel-rust reads from the process. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
@@ -177,6 +177,14 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 // The Gateway cannot work without heartbeats; systemd restarts it.
                 if let Err(err) = heartbeats::run(heartbeats).await {
                     tracing::error!(%err, "heartbeat listener ended");
+                }
+                std::process::exit(1);
+            });
+            let states = (*state).clone();
+            laravel::task::spawn(async move {
+                // Without node states every converge sends all work; systemd restarts it.
+                if let Err(err) = converge::listen(states).await {
+                    tracing::error!(%err, "node state listener ended");
                 }
                 std::process::exit(1);
             });

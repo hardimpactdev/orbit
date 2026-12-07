@@ -1,0 +1,272 @@
+//! The node state digest ([`NodeState`]) on `<prefix>.agent.<node>.state`: each installed role's
+//! plan digests and drift, the installed apt packages and a digest of the agent settings.
+//!
+//! The observer reads the node again when an action finished, when dpkg's status or the role
+//! marks changed (checked every heartbeat), and at least every [`STATE_INTERVAL_SECS`]. It
+//! publishes when the state changed or was not sent for that interval, the rule of
+//! `FactSender` in `apps/agent/src/facts.rs` (hardimpactdev/orbit `main`).
+//!
+//! Role and settings digests are keyed with a random key made at agent start that never leaves
+//! the process. They compare equal only within one message stream, which is all the Gateway
+//! needs, and reveal nothing about what they cover (the Instance proxy may carry a login).
+
+use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hmac::{Hmac, Mac};
+use orbit_proto::{
+    HEARTBEAT_INTERVAL_SECS,
+    state::{NodeState, RoleState, STATE_INTERVAL_SECS},
+};
+use sha2::{Digest, Sha256};
+
+use crate::executor::role;
+use crate::executor::roles::{self, Settings, check};
+
+const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
+
+/// The per-process key for reported digests.
+#[derive(Clone)]
+pub struct SessionKey([u8; 32]);
+
+impl SessionKey {
+    /// 32 random bytes.
+    pub fn new() -> std::io::Result<Self> {
+        use std::io::Read;
+        let mut key = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+        Ok(Self(key))
+    }
+
+    /// The keyed digest of `value`: 32 hex characters of HMAC-SHA256.
+    pub fn mark(&self, value: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC takes any key length");
+        mac.update(value.as_bytes());
+        check::hex(&mac.finalize().into_bytes()[..16])
+    }
+}
+
+/// Reads the node's state. Every read is local and starts at most one program
+/// (`systemctl show`, for the units the installed roles run).
+pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
+    let packages = super::packages::installed();
+    let plans: Vec<(String, Vec<roles::Step>)> = role::installed_roles(&s.role_marks())
+        .into_iter()
+        .map(|r| {
+            let steps = roles::install(&r, s);
+            (r, steps)
+        })
+        .collect();
+    let facts = check::Facts::read(
+        packages.keys().cloned().collect(),
+        &plans.iter().map(|(_, p)| p.as_slice()).collect::<Vec<_>>(),
+    );
+    let roles = plans
+        .iter()
+        .map(|(r, steps)| {
+            let state = RoleState {
+                planned: key.mark(&check::plan_digest(steps)),
+                applied: role::applied(s, r).map(|d| key.mark(&d)),
+                drift: check::drift(steps, &facts),
+            };
+            (r.clone(), state)
+        })
+        .collect();
+    NodeState {
+        node: node.into(),
+        observed_at: chrono::Utc::now(),
+        roles,
+        tools: [("apt".to_string(), packages)].into(),
+        settings: key.mark(&format!("{s:?}")),
+    }
+}
+
+/// Decides when to publish: a state whose content changed, or any state not sent for
+/// [`STATE_INTERVAL`].
+#[derive(Default)]
+struct Sender {
+    last: Option<(String, Instant)>,
+}
+
+impl Sender {
+    fn due(&self, state: &NodeState, now: Instant) -> bool {
+        match &self.last {
+            Some((digest, at)) => {
+                *digest != content(state) || now.duration_since(*at) >= STATE_INTERVAL
+            }
+            None => true,
+        }
+    }
+
+    fn sent(&mut self, state: &NodeState, now: Instant) {
+        self.last = Some((content(state), now));
+    }
+}
+
+/// A digest of everything but the observation time.
+fn content(state: &NodeState) -> String {
+    let body = serde_json::to_vec(&(&state.roles, &state.tools, &state.settings))
+        .expect("state serializes");
+    check::hex(&Sha256::digest(body))
+}
+
+/// What changes when dpkg installs or removes a package, a role mark changes, or a file, folder
+/// or link an installed role writes is edited, moved or gets another owner or mode: the status
+/// change time (`ctime`) of each, read without opening the file.
+fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
+    let changed = |p: &str| {
+        std::fs::symlink_metadata(p)
+            .ok()
+            .map(|m| (m.ctime(), m.ctime_nsec()))
+    };
+    let mut paths = vec![super::packages::DPKG_STATUS.to_string()];
+    for r in role::installed_roles(&s.role_marks()) {
+        paths.push(format!("{}/{r}", s.role_marks()));
+        paths.extend(check::watched_paths(&roles::install(&r, s)));
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let c = changed(&p);
+            (p, c)
+        })
+        .collect()
+}
+
+/// Publishes the node's state to `subject` on change and every [`STATE_INTERVAL`]. `changed`
+/// wakes it after an action.
+pub async fn run(
+    client: async_nats::Client,
+    subject: String,
+    settings: Settings,
+    node: String,
+    key: SessionKey,
+    changed: Arc<tokio::sync::Notify>,
+) -> anyhow::Result<()> {
+    let settings = Arc::new(settings);
+    let mut sender = Sender::default();
+    let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+    let mut last_stamp = None;
+    let mut last_read: Option<Instant> = None;
+    loop {
+        let woken = tokio::select! {
+            _ = tick.tick() => false,
+            () = changed.notified() => true,
+        };
+        let s = settings.clone();
+        let now_stamp = tokio::task::spawn_blocking(move || stamp(&s)).await?;
+        let stale = last_read.is_none_or(|at| at.elapsed() >= STATE_INTERVAL);
+        if !woken && !stale && last_stamp.as_ref() == Some(&now_stamp) {
+            continue;
+        }
+        last_stamp = Some(now_stamp);
+        let (s, n, k) = (settings.clone(), node.clone(), key.clone());
+        let state = tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await?;
+        let now = Instant::now();
+        last_read = Some(now);
+        if !sender.due(&state, now) {
+            continue;
+        }
+        match client
+            .publish(subject.clone(), serde_json::to_vec(&state)?.into())
+            .await
+        {
+            Ok(()) => sender.sent(&state, now),
+            Err(err) => tracing::warn!(%err, "state publish failed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn settings(name: &str) -> Settings {
+        let mut s = roles::tests::settings("orbit");
+        s.state = std::env::temp_dir()
+            .join(format!("orbit-state-{name}-{}", std::process::id()))
+            .to_str()
+            .unwrap()
+            .into();
+        let _ = fs::remove_dir_all(&s.state);
+        fs::create_dir_all(s.role_marks()).unwrap();
+        s
+    }
+
+    #[test]
+    fn a_role_is_in_sync_only_after_its_current_steps_were_applied() {
+        let s = settings("sync");
+        let key = SessionKey::new().unwrap();
+        // gateway installs nothing, so applying it touches nothing on the host.
+        role::apply(&s, "gateway", &roles::install("gateway", &s)).unwrap();
+        // A mark without a digest: installed before digests were recorded, or its apply failed.
+        fs::write(format!("{}/websocket", s.role_marks()), b"").unwrap();
+
+        let state = observe(&s, "n1", &key);
+        assert_eq!(state.node, "n1");
+        assert!(state.roles["gateway"].in_sync());
+        assert!(!state.roles["websocket"].in_sync());
+        assert_eq!(state.roles["websocket"].applied, None);
+        assert!(state.tools.contains_key("apt"));
+
+        // A digest recorded for other steps (older code or settings) is not in sync.
+        fs::write(format!("{}/gateway", s.role_marks()), b"0000").unwrap();
+        assert!(!observe(&s, "n1", &key).roles["gateway"].in_sync());
+        fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    #[test]
+    fn reported_digests_are_keyed_and_leak_no_setting() {
+        let mut s = settings("keyed");
+        s.instance_proxy = Some("http://user:sekret-proxy-login@proxy:3128".into());
+        role::apply(&s, "gateway", &[]).unwrap();
+        let (a, b) = (SessionKey::new().unwrap(), SessionKey::new().unwrap());
+        let (sa, sb) = (observe(&s, "n1", &a), observe(&s, "n1", &b));
+        let body = serde_json::to_string(&sa).unwrap();
+        assert!(!body.contains("sekret"), "{body}");
+        assert!(!body.contains(&check::plan_digest(&[])));
+        // Another key gives other digests for the same node.
+        assert_ne!(sa.settings, sb.settings);
+        assert_ne!(sa.roles["gateway"].planned, sb.roles["gateway"].planned);
+        fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    #[test]
+    fn the_stamp_changes_when_a_role_file_changes() {
+        let s = settings("stamp");
+        role::apply(&s, "gateway", &[]).unwrap();
+        let before = stamp(&s);
+        assert_eq!(before, stamp(&s));
+        // The stamp covers the role marks (and through them, each role's files).
+        std::thread::sleep(Duration::from_millis(10));
+        fs::write(format!("{}/gateway", s.role_marks()), b"edited").unwrap();
+        assert_ne!(before, stamp(&s));
+        fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    #[test]
+    fn state_is_sent_on_change_and_again_after_the_interval() {
+        let mut sender = Sender::default();
+        let start = Instant::now();
+        let s = settings("sender");
+        let state = observe(&s, "n1", &SessionKey::new().unwrap());
+        assert!(sender.due(&state, start));
+        sender.sent(&state, start);
+
+        let mut later = state.clone();
+        later.observed_at += chrono::TimeDelta::seconds(10);
+        assert!(!sender.due(&later, start + Duration::from_secs(10)));
+
+        let mut changed = later.clone();
+        changed
+            .tools
+            .get_mut("apt")
+            .unwrap()
+            .insert("new-package".into(), "1".into());
+        assert!(sender.due(&changed, start + Duration::from_secs(10)));
+        assert!(sender.due(&later, start + STATE_INTERVAL));
+        fs::remove_dir_all(&s.state).unwrap();
+    }
+}

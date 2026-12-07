@@ -2,34 +2,75 @@
 title: "node:converge"
 sidebarTitle: "node:converge"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/converge"
-description: "Re-apply a node's base state and assigned roles."
+description: "Bring a node's roles and Tools back to what Orbit expects, doing work only where the node differs."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
+Use `node:converge` to repair a node: after a manual change, after an agent upgrade changed what a role installs, or to retry a role that failed. Orbit compares the state the node last reported with what it should have and sends work only for the roles and Tools that differ. A node that already matches gets no work, and the Operation ends at once.
 
-## Behavior
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{}' https://gateway.example/api/v1/nodes/web-1/converge
+```
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body** (optional):
-  - `base`: when `true`, converges only Orbit-owned files, systemd units, and `orbit-agent` without roles. Cannot be combined with `roles`.
-  - `roles`: list of assigned roles to converge along with the base. Cannot be combined with `base`.
-  - `full`: when `true`, runs every phase even if its input did not change. Defaults to `false`.
-- **Execution**:
-  1. Checks that the node exists and is not busy with another Operation.
-  2. Starts a `node.converge` Operation and returns HTTP `202 Accepted`.
-  3. Sends role convergence actions (`node.role_converge`) over NATS to `orbit-agent` so the node installs and reconciles what each role needs (such as Incus and Caddy for `app-dev` and `app-prod`, Docker for `database`, and Reverb for `websocket`). Unchanged phases are skipped unless `full` is `true`.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+To converge several nodes at once, use [`fleet:converge`](/api/fleet/converge).
+
+## Request body
+
+The body is optional. An empty body converges every assigned role and Tool.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `roles` | array of role names | all assigned roles | Converge only these assigned roles, and no Tools. |
+| `full` | boolean | `false` | Run every role and Tool, even one the node reports as matching. |
+
+## How Orbit decides what to run
+
+Every node's agent reports its state at least every 30 seconds and right after each change. For each installed role, the report says whether the role was last applied with the steps the agent would run now and whether any of those steps drifted: a changed file, a stopped service, a missing package. It also lists the installed packages with their versions.
+
+- A role **matches** when it was applied with its current steps and nothing drifted. A new agent version or changed node settings can change a role's steps, so the role runs again.
+- A Tool **matches** when its package is installed at its desired version, or at any version when it has none.
+- A node with no report from the last 75 seconds matches nothing, so every item runs.
+
+For the items that differ, Orbit sends the node one request. The agent checks again, skips a role that matches by now, and runs the rest in order. Within a role, each step checks first and acts only when its result is not in place, so a role with one changed file rewrites that file and restarts only the services that depend on it.
+
+## Result
+
+The Operation's `result.nodes.<node>` describes the node:
+
+| Field | Description |
+| --- | --- |
+| `status` | `unchanged` when the node got no work, `converged` when it did. |
+| `unchanged` | Items that matched and did not run, such as `role:websocket` or `tool:apt/jq`. |
+| `roles` | For each role sent: `status` (`unchanged`, `converged` or `failed`), the `changed` steps, `steps` (how many ran), `duration_ms`, and `error` on failure. |
+| `observed_at` | When the node made the report Orbit compared against, or `null`. |
+| `duration_ms` | Time spent on the node. |
+
+## Role status
+
+A role that matches or converges becomes `active`, including one that was `failed`. A role that fails stays `active` when it was active, so a failed repair never takes a working role out of service; a `failed` role stays `failed`. The first failing role stops the run: later roles do not run, and the Operation fails with `role <name>: <error>`. Finished changes stay on the node, and a new converge runs the failed role again.
+
+## Errors
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `node.busy` | Another converge or a role change holds this node, or one of its roles is being added or removed. |
+| `422` | `validation_failed` | The body is invalid, has an unknown field, or names a role the node does not have. |
+| `500` | `internal` | Internal database error. |
+
+A node that needs work but is offline fails the Operation with `node is offline`.
 
 ## Flow
 
 <div className="flow-at" data-chart="node/converge"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP` and removed CLI flags and Laravel API naming.
-- Replaced shared WireGuard node authority (`node_access.required`), WireGuard hub/peer network phases, and Swamp/Ansible/SSH execution with bearer token authentication (`401 unauthorized`) and actions sent over NATS (`orbit.agent.<node>.action`) to `orbit-agent`.
-- Removed Tool helper, CI seed listener, Conn Server deferral, and run-folder cleanup steps, aligned error codes (`404 not_found`, `409 node.busy`, `422 validation_failed`, `500 internal`), and added the `operation:show` polling loop.
+- Replaced Swamp, Ansible phases and SSH with one order over NATS JetStream to `orbit-agent`, carrying only the roles that differ.
+- Replaced phase digests stored by the Gateway with the state the agent reports: the digest of each role's last successful apply, recorded on the node, and a drift check of its steps. Drift makes a role run again instead of failing an end check.
+- A node whose roles and Tools all match gets no request at all.
+- Removed `base`: Swamp sets up the node's base layer when the node is added, and converge has no base phase.
+- Removed the network phase, the CI seed listener, the CLI plan and run-folder cleanup.
 </Accordion>
 
 ### node.role_converge
@@ -37,16 +78,6 @@ description: "Re-apply a node's base state and assigned roles."
 <div className="flow-at" data-chart="node/role-converge"></div>
 
 <Accordion title="Changes from Orbit">
-- Drawn as a role convergence action started by `node:converge` rather than a standalone `node:role:add --converge` CLI call.
-- Replaced Swamp, Ansible phases, SSH checks, Swamp worker renewal, PHP pools, Analytics storage, Metrics Prometheus publication, private DNS, and CI seed-copy steps with `orbit-agent` executing role convergence over NATS (`orbit.agent.<node>.action`).
+- Runs inside the agent's `node.converge` action, one role after another, instead of as its own Swamp run per role.
+- A role runs its install steps again; each step checks before it acts. Site publication, the firewall, certificates and Metrics are not role steps in Orbit Omega.
 </Accordion>
-
-## Error codes
-
-| Status | Code | Meaning |
-| --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No node has this name. |
-| `409` | `node.busy` | Another Operation already holds this node. |
-| `422` | `validation_failed` | A field is invalid, a role is not assigned to the node, or `base` and `roles` are combined. |
-| `500` | `internal` | Internal database error. |

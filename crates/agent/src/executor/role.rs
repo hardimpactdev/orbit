@@ -1,28 +1,69 @@
 //! `role.add` and `role.remove`: the node takes on or drops a role.
 //!
 //! The steps of each role live in [`super::roles`]. The agent records each role it installed
-//! as an empty file under `/var/lib/<prefix>/agent/roles/`, so a removal keeps the parts
-//! another installed role still uses. One role action runs at a time on a node: each holds the
+//! as a file under `/var/lib/<prefix>/agent/roles/`, so a removal keeps the parts another
+//! installed role still uses. The file holds the plan digest of the role's last successful apply
+//! ([`roles::check::plan_digest`]), so a converge can skip a role whose steps did not change. One
+//! role action runs at a time on a node: each holds the
 //! exclusive lock `/var/lib/<prefix>/agent/roles.lock` (`orbit-host`'s `lock_exclusive`), as
 //! apt, Caddy and the role records are shared.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use orbit_proto::is_role;
 use serde_json::{Value, json};
 
-use super::{Context, roles};
+use super::{
+    Context,
+    roles::{self, Settings, Step, check},
+};
 
 /// Params `{"role": ...}`. Installs and starts what the role needs.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
     let s = &ctx.roles;
     let _lock = lock(s)?;
-    let steps = roles::run(&roles::install(role, s))?;
-    let marks = s.role_marks();
-    fs::create_dir_all(&marks).map_err(|e| format!("create {marks}: {e}"))?;
-    fs::write(format!("{marks}/{role}"), b"").map_err(|e| format!("record role {role}: {e}"))?;
+    let steps = apply(s, role, &roles::install(role, s))?;
     Ok(report(role, "installed", steps))
+}
+
+/// Runs a role's install `steps` and records their digest in the role mark. An existing mark is
+/// emptied first, so a failed or interrupted run leaves the role installed but with no record,
+/// and the next converge runs it again. The caller holds the role lock.
+pub fn apply(s: &Settings, role: &str, steps: &[Step]) -> Result<Vec<Value>, String> {
+    let marks = s.role_marks();
+    let mark = format!("{marks}/{role}");
+    if Path::new(&mark).exists() {
+        write_mark(&mark, "")?;
+    }
+    let report = roles::run(steps)?;
+    fs::create_dir_all(&marks).map_err(|e| format!("create {marks}: {e}"))?;
+    write_mark(&mark, &check::plan_digest(steps))?;
+    Ok(report)
+}
+
+/// The plan digest of the role's last successful apply, if its mark holds one.
+pub fn applied(s: &Settings, role: &str) -> Option<String> {
+    let digest = fs::read_to_string(format!("{}/{role}", s.role_marks())).ok()?;
+    let digest = digest.trim();
+    (!digest.is_empty()).then(|| digest.to_string())
+}
+
+/// Writes a mark through a new file and a rename; only root reads it.
+fn write_mark(mark: &str, digest: &str) -> Result<(), String> {
+    let tmp = format!("{mark}.new");
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(digest.as_bytes()))
+        .and_then(|()| fs::rename(&tmp, mark));
+    written.map_err(|e| format!("record {mark}: {e}"))
 }
 
 /// Params `{"role": ..., "purge": bool}`. Stops and removes what the role installed. Data a
@@ -62,7 +103,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 /// Takes the node's role lock; it holds until the returned file drops.
-fn lock(s: &roles::Settings) -> Result<fs::File, String> {
+pub fn lock(s: &roles::Settings) -> Result<fs::File, String> {
     fs::create_dir_all(&s.state).map_err(|e| format!("create {}: {e}", s.state))?;
     let path = format!("{}/roles.lock", s.state);
     orbit_host::lock_exclusive(&orbit_host::NodeSystem::new(), &path, orbit_host::LOCK_WAIT)
@@ -75,7 +116,7 @@ fn report(role: &str, done: &str, steps: Vec<Value>) -> Value {
 }
 
 /// The roles recorded under `dir`. A missing folder means none.
-fn installed_roles(dir: &str) -> Vec<String> {
+pub fn installed_roles(dir: &str) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -132,5 +173,34 @@ mod tests {
         drop(held);
         assert!(lock(&settings).is_ok());
         fs::remove_dir_all(&settings.state).unwrap();
+    }
+
+    #[test]
+    fn apply_records_the_plan_digest_only_after_success() {
+        let mut s = roles::tests::settings("orbit");
+        s.state = std::env::temp_dir()
+            .join(format!("orbit-role-apply-{}", std::process::id()))
+            .to_str()
+            .unwrap()
+            .into();
+        let ok = [Step::Script {
+            name: "noop",
+            body: "echo unchanged",
+            args: vec![],
+            user: None,
+        }];
+        apply(&s, "websocket", &ok).unwrap();
+        assert_eq!(applied(&s, "websocket"), Some(check::plan_digest(&ok)));
+
+        let failing = [Step::Script {
+            name: "boom",
+            body: "exit 1",
+            args: vec![],
+            user: None,
+        }];
+        assert!(apply(&s, "websocket", &failing).is_err());
+        assert_eq!(applied(&s, "websocket"), None);
+        assert_eq!(installed_roles(&s.role_marks()), ["websocket"]);
+        fs::remove_dir_all(&s.state).unwrap();
     }
 }

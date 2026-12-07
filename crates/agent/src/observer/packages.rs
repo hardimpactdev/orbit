@@ -42,10 +42,28 @@ pub fn apt_packages(status: &str) -> Vec<Value> {
     packages.into_values().collect()
 }
 
+/// dpkg's status database.
+pub const DPKG_STATUS: &str = "/var/lib/dpkg/status";
+
+/// Each installed or held package with its version, from one read of dpkg's status. A node
+/// without dpkg has none.
+pub fn installed() -> BTreeMap<String, String> {
+    let status = std::fs::read_to_string(DPKG_STATUS).unwrap_or_default();
+    apt_packages(&status)
+        .into_iter()
+        .filter_map(|row| {
+            Some((
+                row["name"].as_str()?.to_owned(),
+                row["version"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 /// The apt fact: installed packages, the source files and the public signing keys, which the Gateway compares with a
 /// Tool's repository.
 pub fn apt() -> Value {
-    let status = std::fs::read_to_string("/var/lib/dpkg/status").unwrap_or_default();
+    let status = std::fs::read_to_string(DPKG_STATUS).unwrap_or_default();
     let mut sources = small_files(Path::new("/etc/apt/sources.list.d"), &[".list", ".sources"]);
     if let Some(main) = small_file(Path::new("/etc/apt/sources.list")) {
         sources.insert(0, main);

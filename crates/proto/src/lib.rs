@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod state;
+
 /// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Gateway and every agent
 /// must use the same prefix.
 pub const DEFAULT_SUBJECT_PREFIX: &str = "orbit";
@@ -44,6 +46,10 @@ pub mod action {
     pub const ROLE_REMOVE: &str = "role.remove";
     /// The node leaves the fleet: the agent answers, then stops and disables its own systemd unit.
     pub const NODE_REMOVE: &str = "node.remove";
+    /// Params `{"roles": [...], "full": bool}`. Converges each named role (`node.role_converge`), in
+    /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
+    /// and the node's fresh state digest.
+    pub const NODE_CONVERGE: &str = "node.converge";
     /// Params `{"sites": [{"id", "domain", "publication", "upstream", "wake"?, "tls"?, "router_sources"?}],
     /// "certificates"?: [{"domain", "certificate"}]}`: every Route the node's Caddy serves. The agent installs the
     /// certificates, writes one site file per Route, validates, swaps and reloads. A site with `"tls": "orbit"` serves
@@ -222,6 +228,16 @@ pub mod subject {
     /// Wildcard that matches every node's heartbeat.
     pub fn heartbeat_all(prefix: &str) -> String {
         format!("{prefix}.agent.*.heartbeat")
+    }
+
+    /// `<prefix>.agent.<node>.state`: the observer's [`crate::state::NodeState`].
+    pub fn state(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.state")
+    }
+
+    /// Wildcard that matches every node's state.
+    pub fn state_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.state")
     }
 
     /// `<prefix>.agent.<node>.orders`: the node's orders, one per whole action, on the orders stream.
@@ -425,6 +441,8 @@ mod tests {
             "orbit.agent.local.heartbeat"
         );
         assert_eq!(subject::heartbeat_all(p), "orbit.agent.*.heartbeat");
+        assert_eq!(subject::state(p, "local"), "orbit.agent.local.state");
+        assert_eq!(subject::state_all(p), "orbit.agent.*.state");
         assert_eq!(subject::orders(p, "local"), "orbit.agent.local.orders");
         assert_eq!(
             subject::receipts("next", "local"),

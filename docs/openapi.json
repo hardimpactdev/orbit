@@ -267,7 +267,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation that re-applies the node's base state and assigned roles.",
+        "description": "Starts a `node.converge` Operation. Orbit compares the node's last reported state with its assigned roles and Tools and sends work only for the items that differ; a node that matches gets no work.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -280,10 +280,6 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "base": {
-                    "type": "boolean",
-                    "description": "Apply only Orbit-owned files, systemd units, and `orbit-agent`, without roles. Cannot be combined with `roles`."
-                  },
                   "roles": {
                     "type": "array",
                     "minItems": 1,
@@ -291,14 +287,15 @@
                     "items": {
                       "$ref": "#/components/schemas/RoleName"
                     },
-                    "description": "Apply the base and these assigned roles. Cannot be combined with `base`."
+                    "description": "Converge only these assigned roles, and no Tools."
                   },
                   "full": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Run every phase even when its input has not changed."
+                    "description": "Run every role and Tool, even one the node reports as matching."
                   }
-                }
+                },
+                "additionalProperties": false
               }
             }
           }
@@ -321,7 +318,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds this node (`node.busy`).",
+            "description": "Another converge or a role change holds this node, or one of its roles is being added or removed (`node.busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4415,6 +4412,74 @@
           }
         }
       }
+    },
+    "/api/v1/fleet/converge": {
+      "post": {
+        "operationId": "fleet-converge",
+        "summary": "Converge many nodes",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Starts a `fleet.converge` Operation that converges every node, or the named ones, at the same time. Each node gets work only for the roles and Tools that differ.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nodes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The nodes to converge; every node when absent."
+                  },
+                  "full": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Run every role and Tool, even one the node reports as matching."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `fleet.converge` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another converge or a role change holds one of the nodes (`node.busy`). No node is converged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4773,7 +4838,8 @@
           "online",
           "last_seen",
           "version",
-          "created_at"
+          "created_at",
+          "health"
         ],
         "properties": {
           "name": {
@@ -4814,6 +4880,75 @@
             "type": "string",
             "format": "date-time",
             "description": "UTC timestamp when the node was added."
+          },
+          "health": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "drifted",
+              "unverified",
+              "offline"
+            ],
+            "description": "One word for the node: no heartbeat (`offline`), an item that does not match (`drifted`), an item that cannot be checked (`unverified`), or `healthy`."
+          },
+          "drift": {
+            "type": "object",
+            "description": "node:show only. The node's newest state report compared with what it should have, item by item.",
+            "properties": {
+              "reported_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "observed_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "family": {
+                      "type": "string",
+                      "enum": [
+                        "role",
+                        "tool"
+                      ]
+                    },
+                    "resource": {
+                      "type": "string"
+                    },
+                    "expected": {
+                      "type": "string"
+                    },
+                    "observed": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "matches": {
+                      "type": "boolean"
+                    },
+                    "unverifiable": {
+                      "type": "boolean"
+                    },
+                    "drift": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       },

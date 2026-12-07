@@ -3,6 +3,7 @@
 mod api;
 mod app;
 mod bus;
+mod converge;
 mod db;
 mod heartbeats;
 mod operations;
@@ -72,6 +73,10 @@ pub struct AppState {
     pub node_add_timeout: chrono::TimeDelta,
     /// The domain every private Route ends in (`ORBIT_DOMAIN_SUFFIX`), such as `orbit`.
     pub domain_suffix: Arc<str>,
+    /// The newest state each node reported.
+    pub node_states: converge::NodeStates,
+    /// Nodes a converge or role change holds.
+    pub node_locks: converge::NodeLocks,
 }
 
 impl AppState {
@@ -88,6 +93,8 @@ impl AppState {
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
             domain_suffix: config.domain_suffix.as_str().into(),
+            node_states: converge::NodeStates::default(),
+            node_locks: converge::NodeLocks::default(),
         })
     }
 }
@@ -113,6 +120,8 @@ impl AppState {
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(600),
             domain_suffix: "orbit".into(),
+            node_states: converge::NodeStates::default(),
+            node_locks: converge::NodeLocks::default(),
         }
     }
 }

@@ -153,8 +153,20 @@ async fn serve() -> anyhow::Result<()> {
         &config.roles.state,
         executor::vpn::dns::PORT,
     );
+    let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
+    let changed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let state = tokio::spawn(observer::state::run(
+        client.clone(),
+        subject::state(&config.subject_prefix, &config.node),
+        config.roles.clone(),
+        config.node.clone(),
+        session_key.clone(),
+        changed.clone(),
+    ));
     let ctx = executor::Context {
         started_at,
+        node: config.node.clone(),
+        session_key,
         agent_unit: config.agent_unit,
         roles: config.roles,
         nats: Some(executor::Nats {
@@ -182,12 +194,14 @@ async fn serve() -> anyhow::Result<()> {
             prefix: config.subject_prefix.clone(),
             node: config.node.clone(),
             journal,
+            changed,
         },
         ctx,
     ));
 
     tokio::select! {
         res = observer => res??,
+        res = state => res??,
         res = executor => res??,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }

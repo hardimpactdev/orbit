@@ -85,7 +85,7 @@ async fn heartbeat(node: &str) {
 }
 
 /// Polls operation:show until the Operation leaves `running`.
-async fn finished(state: &TestState, id: &str) -> Value {
+pub(crate) async fn finished(state: &TestState, id: &str) -> Value {
     for _ in 0..100 {
         let (_, body) = call(
             state,

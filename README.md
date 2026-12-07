@@ -42,7 +42,7 @@ Configuration comes from environment variables:
 | `ORBIT_AGENT_UNIT` | agent | `orbit-agent.service` |
 | `ORBIT_AGENT_JOURNAL` | agent | `/var/lib/<ORBIT_NAME_PREFIX>/agent/journal` |
 
-Agents publish heartbeats on `<prefix>.agent.<node>.heartbeat`. Actions travel over NATS JetStream (start `nats-server` with `-js`): the Gateway publishes one order per action on `<prefix>.agent.<node>.orders` and the agent answers with a receipt on `<prefix>.agent.<node>.receipts`. The agent keeps a results journal (`ORBIT_AGENT_JOURNAL`, default `journal` in its state folder), so a resent order never runs twice.
+Agents publish heartbeats on `<prefix>.agent.<node>.heartbeat` and their node state on `<prefix>.agent.<node>.state` (see `dev/converge-contract.md`). Actions travel over NATS JetStream (start `nats-server` with `-js`): the Gateway publishes one order per action on `<prefix>.agent.<node>.orders` and the agent answers with a receipt on `<prefix>.agent.<node>.receipts`. The agent keeps a results journal (`ORBIT_AGENT_JOURNAL`, default `journal` in its state folder), so a resent order never runs twice.
 
 Add the node first. The Gateway ignores heartbeats from node names it does not know. Then start its agent:
 
@@ -62,6 +62,8 @@ curl -H "$A" -H "$J" -d '{"role":"database"}' $B/nodes/local/roles
 curl -H "$A" $B/nodes/local/roles
 curl -X DELETE -H "$A" $B/nodes/local/roles/database
 curl -H "$A" $B/operations                 # ?node=&kind=&status=&limit=&cursor=
+curl -X POST -H "$A" $B/nodes/local/converge                     # only what differs; {"full":true} runs all
+curl -X POST -H "$A" $B/fleet/converge                           # every node at once
 curl -H "$A" -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
 curl -X DELETE -H "$A" $B/nodes/local
 ```

@@ -114,6 +114,7 @@
               "api/node/show",
               "api/node/remove",
               "api/node/converge",
+              "api/fleet/converge",
               "api/node/role-list",
               "api/node/role-add",
               "api/node/role-remove",

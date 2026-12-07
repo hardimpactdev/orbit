@@ -222,7 +222,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
       [`node:converge`](/api/node/converge) is still being built.
     </Note>
 
-    When you want to re-apply a node's base setup and assigned roles so the machine matches expected state, call [`node:converge`](/api/node/converge) (MCP tool: `node-converge`).
+    When you want a node's roles and Tools to match what Orbit expects again, call [`node:converge`](/api/node/converge) (MCP tool: `node-converge`).
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/nodes/app-dev/converge" \

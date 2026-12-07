@@ -95,19 +95,16 @@ Guard rules keep role state consistent:
 
 ## Node converge
 
-<Note>
-  **Being built:** `node:converge` is under active development. Role software is already installed and removed by [`node:role:add`](/api/node/role-add) and [`node:role:remove`](/api/node/role-remove).
-</Note>
+**Node converge** brings a node's roles and Tools back to what Orbit expects. Start it for one node with [`node:converge`](/api/node/converge) (`POST /api/v1/nodes/{node}/converge`) or for many nodes at once with [`fleet:converge`](/api/fleet/converge) (`POST /api/v1/fleet/converge`). Both return HTTP `202` with an Operation.
 
-**Node converge** re-applies a node's base setup and assigned roles so the machine matches what Orbit expects. Start it with [`node:converge`](/api/node/converge) (`POST /api/v1/nodes/{node}/converge`), which returns HTTP `202` with a `node.converge` Operation.
+Converge is fast because it does work only where a node differs:
 
-During convergence, the node agent checks and re-applies what each active role requires (`node.role_converge`):
+- **The node reports its state.** Besides the heartbeat, `orbit-agent` reports each installed role's state at least every 30 seconds and right after each change: whether the role was last applied with the steps it would run now, and which steps drifted (a changed file, a stopped service, a missing package). It also reports the installed packages with their versions.
+- **The Gateway skips what matches.** A node whose roles and Tools all match gets no work. A node that differs gets one request naming only the roles that differ.
+- **Nodes run at the same time.** `fleet:converge` sends every node its request at once and waits for all of them.
+- **Steps check before they act.** A role that runs repeats its install steps, and each step changes something only when its result is not in place.
 
-- `app-dev` and `app-prod` — Caddy and the shared runtime.
-- `database` — PostgreSQL in Docker.
-- `websocket` — Caddy, the shared runtime, and Reverb.
-
-Convergence is **idempotent**: running [`node:converge`](/api/node/converge) a second time on a node that already matches expected state changes nothing. In the target contract, you can converge the whole node, limit convergence to base files (`base: true`) or specific active roles (`roles: [...]`), or pass `full: true` to run every phase even when inputs have not changed.
+Pass `full: true` to run every role and Tool even when the node reports a match. Running converge again on a node that matches changes nothing.
 
 ## Next steps
 

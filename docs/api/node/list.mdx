@@ -10,6 +10,7 @@ description: "List registered nodes ordered by name with cursor pagination."
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads registered nodes and their role assignments from SQLite, ordered by `name`. Makes no node contact and starts no Operation.
 - **Liveness**: Each node reports `online: true` when `last_seen` is within 15 seconds. Before the first heartbeat, `last_seen` and `version` are `null`.
+- **Health**: `health` is one word: `offline` (no heartbeat in 15 seconds), `drifted` (a role or Tool does not match what the node should have), `unverified` (no node state from the last 75 seconds, or a Tool its report does not cover) or `healthy`. It comes from the state the node's agent reports, compared with its assigned roles; see [`node:converge`](/api/node/converge#how-orbit-decides-what-to-run).
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
 ## Flow

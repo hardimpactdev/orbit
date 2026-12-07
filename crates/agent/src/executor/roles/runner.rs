@@ -5,7 +5,7 @@
 //! its `manager_ensure` and `unit_ensure`; packages, users, scripts and the HTTP wait stay
 //! commands here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -32,7 +32,7 @@ pub fn run(steps: &[Step]) -> Result<Vec<Value>, String> {
 }
 
 /// A short, secret-free description of a step.
-fn describe(step: &Step) -> String {
+pub(super) fn describe(step: &Step) -> String {
     match step {
         Step::Packages(p) => format!("packages {}", p.join(" ")),
         Step::User { name, .. } => format!("user {name}"),
@@ -61,6 +61,8 @@ struct Run {
     /// A unit file changed and systemd has not reloaded since.
     units_dirty: bool,
     apt_updated: bool,
+    /// dpkg's installed packages, read once per run and again after an install.
+    packages: Option<BTreeSet<String>>,
 }
 
 /// An `orbit-host` failure as a step error.
@@ -155,14 +157,20 @@ impl Run {
     }
 
     fn packages(&mut self, names: &[String]) -> Result<bool, String> {
+        // One read of dpkg's status per run (a held package counts as installed), not one
+        // dpkg-query per package; read again after an install.
+        let installed = self
+            .packages
+            .get_or_insert_with(|| crate::observer::packages::installed().into_keys().collect());
         let missing: Vec<&str> = names
             .iter()
-            .filter(|entry| !entry.split('|').any(installed))
+            .filter(|entry| !entry.split('|').any(|p| installed.contains(p)))
             .map(|entry| entry.split('|').next().unwrap_or(entry))
             .collect();
         if missing.is_empty() {
             return Ok(false);
         }
+        self.packages = None;
         let apt = |args: &[&str]| {
             let mut argv = vec!["apt-get", "-o", "DPkg::Lock::Timeout=300"];
             argv.extend_from_slice(args);
@@ -235,19 +243,6 @@ fn manager() -> Result<(), String> {
     .map_err(host_error)
 }
 
-fn installed(package: &str) -> bool {
-    Command::new("dpkg-query")
-        .args(["-W", "-f=${db:Status-Status}", package])
-        .output()
-        .is_ok_and(|o| o.status.success() && is_installed_state(&o.stdout))
-}
-
-/// dpkg's package state alone: a package the node holds (`hold ok installed`) is installed too,
-/// and apt would refuse to touch it.
-fn is_installed_state(state: &[u8]) -> bool {
-    state == b"installed"
-}
-
 fn exists_user(name: &str) -> bool {
     uid(name).is_ok()
 }
@@ -270,7 +265,7 @@ fn user(name: &str, home: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn uid(name: &str) -> Result<u32, String> {
+pub(super) fn uid(name: &str) -> Result<u32, String> {
     let c = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
     // SAFETY: c is a valid NUL-terminated string; getpwnam returns null or a pointer to static data we read at once.
     let pw = unsafe { libc::getpwnam(c.as_ptr()) };
@@ -403,20 +398,6 @@ fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_held_package_counts_as_installed() {
-        assert!(is_installed_state(b"installed"));
-        assert!(!is_installed_state(b"half-installed"));
-        assert!(!is_installed_state(b"config-files"));
-        assert!(!is_installed_state(b"not-installed"));
-        // A package that is installed, held or not, with dpkg-query's own answer for its state.
-        let out = Command::new("dpkg-query")
-            .args(["-W", "-f=${db:Status-Status}", "dpkg"])
-            .output()
-            .unwrap();
-        assert!(is_installed_state(&out.stdout), "{out:?}");
-    }
 
     #[test]
     fn script_reports_its_last_line() {

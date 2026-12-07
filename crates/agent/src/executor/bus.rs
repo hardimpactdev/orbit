@@ -31,6 +31,8 @@ pub struct Bus {
     pub prefix: String,
     pub node: String,
     pub journal: Journal,
+    /// Wakes the observer after each action, so the node's state is read again at once.
+    pub changed: Arc<tokio::sync::Notify>,
 }
 
 /// Pulls and runs orders until the connection ends.
@@ -125,6 +127,9 @@ async fn handle(
         tracing::warn!(%err, id = %order.id, "order ack failed");
     }
     start_swap(bus, ctx, swap).await;
+    if fresh {
+        bus.changed.notify_one();
+    }
     // Work that must happen after the Gateway has the answer.
     if fresh && order.kind == action::NODE_REMOVE && result.ok {
         let _ = bus.client.flush().await;

@@ -2,6 +2,7 @@
 //! spawns its job and returns at once; the job's outcome finishes it.
 
 pub mod attach;
+pub mod converge;
 pub mod instances;
 
 use std::{
@@ -43,7 +44,9 @@ pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
     match kind {
-        action::ROLE_ADD | action::ROLE_REMOVE => ROLE_ACTION_TIMEOUT,
+        action::ROLE_ADD | action::ROLE_REMOVE | action::NODE_CONVERGE | action::TOOL_CONVERGE => {
+            ROLE_ACTION_TIMEOUT
+        }
         action::INSTANCE_CREATE
         | action::INSTANCE_RUN_STEPS
         | action::INSTANCE_START
@@ -75,6 +78,8 @@ pub mod kind {
     pub const ROLE_ADD: &str = "node.role_add";
     pub const ROLE_REMOVE: &str = "node.role_remove";
     pub const ACTION: &str = "node.action";
+    pub const NODE_CONVERGE: &str = "node.converge";
+    pub const FLEET_CONVERGE: &str = "fleet.converge";
     pub const PROCESS_CREATE: &str = "process.create";
     pub const PROCESS_START: &str = "process.start";
     pub const PROCESS_STOP: &str = "process.stop";
@@ -393,6 +398,8 @@ mod tests {
     fn role_actions_wait_longer() {
         assert_eq!(action_timeout(action::ROLE_ADD), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::ROLE_REMOVE), ROLE_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::NODE_CONVERGE), ROLE_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::TOOL_CONVERGE), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::PING), ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_REMOVE), ACTION_TIMEOUT);
         assert_eq!(

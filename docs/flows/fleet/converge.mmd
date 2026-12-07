@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% command: fleet:converge
+  %% kind: fleet.converge
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant N as Nodes<br/>orbit-agent on each
+  C->>GW: fleet:converge<br/>POST /api/v1/fleet/converge
+  %%> Request:
+  %%> - optional `nodes` (every node when absent) and `full`
+  Note over GW: Validate, hold every node<br/>all or none
+  alt unknown node
+    %% path: unknown-node
+    GW--xC: Refused<br/>404 not_found
+  else a node is busy
+    %% path: target-busy
+    GW--xC: Refused<br/>409 node.busy
+    %%> Result:
+    %%> - no node is held and no Operation starts
+  else admitted
+    %% path: admitted
+    GW-->>C: 202 Accepted<br/>fleet.converge Operation
+    Note over GW: Compare each node's state<br/>with what it should have
+    %%> What it does:
+    %%> - the rules of node:converge, for every node at once
+    par each node that differs, at the same time
+      GW->>B: One node.converge request per node
+      B->>N: Deliver
+      N-->>GW: Outcomes and fresh state
+    end
+    %%> What it does:
+    %%> - nodes that match get no request; every request has the same deadline, so the gather ends within it
+    alt every node passes
+      %% path: succeeded
+      Note over GW: Finish Operation<br/>status: succeeded
+    else a node fails
+      %% path: failed
+      Note over GW: Finish Operation<br/>status: failed
+      %%> Result:
+      %%> - the error names each failed node; the other nodes still converge and their roles are recorded
+    end
+    loop until terminal
+      C->>GW: operation:show
+      GW-->>C: status + result
+    end
+  end

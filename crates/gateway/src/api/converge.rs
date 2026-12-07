@@ -1,0 +1,394 @@
+//! `node:converge` (`POST /nodes/{node}/converge`) and `fleet:converge` (`POST /fleet/converge`).
+//!
+//! Both admit from recorded state only (no live preflight), hold the target nodes and start one
+//! Operation that converges every target at once ([`crate::operations::converge`]).
+
+use axum::{body::Bytes, extract::Path, response::Response};
+use laravel::{container::Inject, routing::Router};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{ApiError, ApiResult, accepted, nodes::check_role};
+use crate::{
+    AppState, db,
+    operations::{self, converge::Target, kind},
+};
+
+/// The `node` an Operation over the whole fleet records; no node can have this name.
+pub const FLEET: &str = "*";
+
+pub fn routes(route: &mut Router) {
+    route.post("/nodes/{node}/converge", node_converge);
+    route.post("/fleet/converge", fleet_converge);
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct NodeBody {
+    /// Converge only these assigned roles (and no Tools).
+    roles: Option<Vec<String>>,
+    /// Run every item, even one the node reports in sync.
+    #[serde(default)]
+    full: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FleetBody {
+    /// The nodes to converge; every node when absent.
+    nodes: Option<Vec<String>>,
+    #[serde(default)]
+    full: bool,
+}
+
+/// An optional JSON body: empty means every default.
+fn body<T: for<'de> Deserialize<'de> + Default>(bytes: &Bytes) -> ApiResult<T> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes).map_err(|e| ApiError::validation(format!("invalid body: {e}")))
+}
+
+/// What converging `node` would converge: its assigned roles (only `scope` when given).
+fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
+    if let Some(r) = node
+        .roles
+        .iter()
+        .find(|r| matches!(r.status.as_str(), "pending" | "removing"))
+    {
+        return Err(ApiError::conflict(
+            "node.busy",
+            format!("role {} on node {} is changing", r.role, node.name),
+        ));
+    }
+    if let Some(scope) = scope {
+        for role in scope {
+            check_role(role)?;
+            if !node.roles.iter().any(|r| &r.role == role) {
+                return Err(ApiError::validation(format!(
+                    "node {} has no role {role}",
+                    node.name
+                )));
+            }
+        }
+    }
+    Ok(Target {
+        node: node.name.clone(),
+        roles: node
+            .roles
+            .iter()
+            .filter(|r| scope.is_none_or(|s| s.contains(&r.role)))
+            .map(|r| (r.role.clone(), r.status.clone()))
+            .collect(),
+    })
+}
+
+async fn start(
+    state: &AppState,
+    op_node: &str,
+    op_kind: &str,
+    input: serde_json::Value,
+    targets: Vec<Target>,
+    full: bool,
+) -> ApiResult<Response> {
+    let names: Vec<String> = targets.iter().map(|t| t.node.clone()).collect();
+    let claim = state.node_locks.claim(&names).map_err(|busy| {
+        ApiError::conflict("node.busy", format!("another Operation holds node {busy}"))
+    })?;
+    let op = operations::start(state, op_node, op_kind, input, move |s| {
+        operations::converge::run(s, targets, full, claim)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+async fn node_converge(
+    state: Inject<AppState>,
+    Path(node): Path<String>,
+    bytes: Bytes,
+) -> ApiResult<Response> {
+    let b: NodeBody = body(&bytes)?;
+    let n = db::get_node(&node)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
+    let target = admit(&n, b.roles.as_deref())?;
+    let input = json!({"roles": b.roles, "full": b.full});
+    start(
+        &state,
+        &node,
+        kind::NODE_CONVERGE,
+        input,
+        vec![target],
+        b.full,
+    )
+    .await
+}
+
+async fn fleet_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
+    let b: FleetBody = body(&bytes)?;
+    let all = db::list_nodes(None, i64::MAX as usize).await?;
+    let chosen: Vec<&db::Node> = match &b.nodes {
+        None => all.iter().collect(),
+        Some(names) => {
+            let mut chosen = Vec::new();
+            for name in names {
+                chosen.push(
+                    all.iter()
+                        .find(|n| &n.name == name)
+                        .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))?,
+                );
+            }
+            chosen
+        }
+    };
+    if chosen.is_empty() {
+        return Err(ApiError::validation("there is no node to converge"));
+    }
+    let targets = chosen
+        .into_iter()
+        .map(|n| admit(n, None))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let input = json!({
+        "nodes": targets.iter().map(|t| &t.node).collect::<Vec<_>>(),
+        "full": b.full,
+    });
+    start(&state, FLEET, kind::FLEET_CONVERGE, input, targets, b.full).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use axum::http::{Method, StatusCode};
+    use chrono::Utc;
+    use laravel::Application;
+    use orbit_proto::state::{NodeState, RoleState};
+    use serde_json::{Value, json};
+
+    use crate::api::tests::{TestState, call, finished, state};
+    use crate::db;
+
+    /// A node with `roles` at the given statuses.
+    async fn node(name: &str, roles: &[(&str, &str)]) {
+        db::insert_node(name, "h", &[], Utc::now()).await.unwrap();
+        for (role, status) in roles {
+            db::set_role(name, role, status, Utc::now()).await.unwrap();
+        }
+    }
+
+    /// The node reports `roles` installed, each in sync or not.
+    fn report(state: &TestState, name: &str, roles: &[(&str, bool)]) {
+        let roles = roles
+            .iter()
+            .map(|(r, in_sync)| {
+                let applied = if *in_sync { "p" } else { "old" };
+                let state = RoleState {
+                    planned: "p".into(),
+                    applied: Some(applied.into()),
+                    drift: vec![],
+                };
+                (r.to_string(), state)
+            })
+            .collect();
+        state.node_states.record(
+            NodeState {
+                node: name.into(),
+                observed_at: Utc::now(),
+                roles,
+                tools: BTreeMap::new(),
+                settings: "s".into(),
+            },
+            Utc::now(),
+        );
+    }
+
+    async fn post(state: &TestState, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        call(state, Method::POST, uri, body).await
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_node_in_sync_gets_no_work_and_its_failed_role_becomes_active(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("websocket", "active"), ("database", "failed")]).await;
+        report(&state, "n1", &[("websocket", true), ("database", true)]);
+        // The node is offline: any request to it would fail, so success proves none was sent.
+        let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["kind"], "node.converge");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let n1 = &done["result"]["nodes"]["n1"];
+        assert_eq!(n1["status"], "unchanged");
+        assert_eq!(n1["unchanged"], json!(["role:database", "role:websocket"]));
+        let roles = db::list_roles("n1").await.unwrap();
+        assert!(roles.iter().all(|r| r.status == "active"), "{roles:?}");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_node_that_differs_gets_work_and_full_ignores_the_state(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("websocket", "active")]).await;
+        report(&state, "n1", &[("websocket", false)]);
+        let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed");
+        assert_eq!(done["error"], "n1: node is offline");
+
+        report(&state, "n1", &[("websocket", true)]);
+        let (_, body) = post(
+            &state,
+            "/api/v1/nodes/n1/converge",
+            Some(json!({"full": true})),
+        )
+        .await;
+        assert_eq!(body["data"]["input"], json!({"roles": null, "full": true}));
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["error"], "n1: node is offline");
+        // A failed converge keeps an active role active.
+        let roles = db::list_roles("n1").await.unwrap();
+        assert_eq!(roles[0].status, "active");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_node_without_a_fresh_state_gets_work(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("websocket", "active")]).await;
+        let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["error"], "n1: node is offline");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn admission_refuses_bad_scope_body_and_busy_nodes(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("websocket", "active")]).await;
+        node("n2", &[("database", "pending")]).await;
+
+        let (status, body) = post(&state, "/api/v1/nodes/nope/converge", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = post(
+            &state,
+            "/api/v1/nodes/n1/converge",
+            Some(json!({"roles": ["database"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = post(
+            &state,
+            "/api/v1/nodes/n1/converge",
+            Some(json!({"roles": ["vpn"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = post(
+            &state,
+            "/api/v1/nodes/n1/converge",
+            Some(json!({"base": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        // A role change in progress holds the node.
+        let (status, body) = post(&state, "/api/v1/nodes/n2/converge", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "node.busy");
+
+        // While a converge holds n1, neither another converge nor a role change starts.
+        let claim = state.node_locks.claim(&["n1".into()]).unwrap();
+        let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = post(
+            &state,
+            "/api/v1/nodes/n1/roles",
+            Some(json!({"role": "database"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "node.busy");
+        let (status, body) = post(
+            &state,
+            "/api/v1/fleet/converge",
+            Some(json!({"nodes": ["n1"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        drop(claim);
+        let roles = db::list_roles("n1").await.unwrap();
+        assert_eq!(roles.len(), 1, "the refused role add recorded nothing");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn node_reads_show_health_and_the_drift_record_from_each_report(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("websocket", "active"), ("database", "active")]).await;
+        db::record_heartbeat("n1", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let health = |state: &TestState| {
+            let state = state.clone();
+            async move {
+                let (_, list) = call(&state, Method::GET, "/api/v1/nodes", None).await;
+                list["data"][0]["health"].clone()
+            }
+        };
+        // No report yet: nothing can be checked.
+        assert_eq!(health(&state).await, "unverified");
+        let (_, show) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+        assert_eq!(show["data"]["drift"]["reported_at"], Value::Null);
+        assert_eq!(show["data"]["drift"]["items"][0]["unverifiable"], true);
+
+        // A report where database drifted; the record follows it without any converge.
+        report(&state, "n1", &[("websocket", true), ("database", false)]);
+        assert_eq!(health(&state).await, "drifted");
+        let (_, show) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+        assert_eq!(
+            show["data"]["drift"]["items"],
+            json!([
+                {"family": "role", "resource": "database", "expected": "in_sync",
+                 "observed": "changed", "matches": false, "unverifiable": false},
+                {"family": "role", "resource": "websocket", "expected": "in_sync",
+                 "observed": "in_sync", "matches": true, "unverifiable": false},
+            ])
+        );
+        report(&state, "n1", &[("websocket", true), ("database", true)]);
+        assert_eq!(health(&state).await, "healthy");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn fleet_converge_skips_matching_nodes_and_reports_each(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("websocket", "active")]).await;
+        node("n2", &[("websocket", "active"), ("database", "active")]).await;
+        node("n3", &[("database", "active")]).await;
+        report(&state, "n1", &[("websocket", true)]);
+        report(&state, "n2", &[("websocket", true), ("database", true)]);
+
+        let (status, body) = post(
+            &state,
+            "/api/v1/fleet/converge",
+            Some(json!({"nodes": ["n1", "n2"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["node"], "*");
+        assert_eq!(body["data"]["kind"], "fleet.converge");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["nodes"]["n1"]["status"], "unchanged");
+        assert_eq!(done["result"]["nodes"]["n2"]["status"], "unchanged");
+
+        // Every node by default; n3 reports no state, so it needs work, and it is offline.
+        let (_, body) = post(&state, "/api/v1/fleet/converge", None).await;
+        assert_eq!(body["data"]["input"]["nodes"], json!(["n1", "n2", "n3"]));
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed");
+        assert_eq!(done["error"], "n3: node is offline");
+
+        let (status, _) = post(
+            &state,
+            "/api/v1/fleet/converge",
+            Some(json!({"nodes": ["nope"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

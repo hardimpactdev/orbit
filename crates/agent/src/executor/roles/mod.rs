@@ -8,6 +8,7 @@
 mod app_dev;
 mod app_prod;
 pub mod caddy;
+pub mod check;
 pub mod database;
 pub mod instances;
 pub mod pins;

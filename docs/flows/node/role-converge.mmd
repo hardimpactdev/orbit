@@ -7,43 +7,32 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
-  Note over GW: Prepare role converge<br/>role · phase digests · full
+  GW->>B: node.converge<br/>roles that differ · full
+  B->>N: Deliver node.converge
+  Note over N: Read the node<br/>role marks · drift
   %%> What it does:
-  %%> - loads the assigned role and its recorded phase digests (omitted when `full` is `true`) under the node lock held by `node.converge`
-  %%> - applies the role's packages, files, units, and services again to repair drift without changing Instances or role assignments
-  GW->>B: Request node.role_converge<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends the role convergence action over NATS to `orbit-agent` on the target node
-  B->>N: Deliver node.role_converge
-  Note over N: Compare phase digests<br/>skip unchanged unless full
-  %%> What it does:
-  %%> - compares each phase input digest with the recorded digest; unchanged phases skip unless `full` is `true`
-  %%> - the end check always runs so drift is detected
-  Note over N: Apply prerequisites<br/>packages · runtime
-  %%> What it does:
-  %%> - ensures the role's required repositories, packages, and runtime artifacts are in place
-  Note over N: Apply the role<br/>files · units · services
-  %%> What it does:
-  %%> - reconciles what the role needs (such as Incus and Caddy for `app-dev` and `app-prod`, Docker for `database`, and Reverb for `websocket`)
-  Note over N: Publish sites and firewall<br/>web proxy · rules
-  %%> What it does:
-  %%> - updates role sites and firewall rules; Caddy keeps its last valid configuration if validation fails
-  Note over N: Check the role<br/>units · ports · readiness
-  %%> What it does:
-  %%> - end check verifying the role's services, ports, sites, and rules are in place
-  alt every step passes
-    N-->>B: ActionResult reply<br/>role services ready · digests
-    B-->>GW: Deliver ActionResult
-    Note over GW: Record role active<br/>and save phase digests
-    %%> Result:
-    %%> - marks the assignment `active`, clears any earlier failure, and records the new phase digests so the next convergence skips unchanged phases
-  else a step fails or times out
-    N--xB: ActionResult error or timeout
-    B--xGW: Deliver failure
-    Note over GW: Keep the role as it was<br/>record error
-    %%> Result:
-    %%> - an `active` role stays `active` so a role such as `gateway` is never taken out of service by a failed run
-    %%> - a `failed` role stays `failed` with the new error; running services keep their last valid configuration
-    %%> On the node:
-    %%> - finished host changes stay; there is no rollback; rerun `node:converge` after fixing the cause
+  %%> - compares each role's current step digest with the digest in its role mark and checks its files, links, folders, users, packages and services
+  alt role in sync and not full
+    %% path: unchanged
+    Note over N: Skip the role<br/>status: unchanged
+  else role differs or full
+    %% path: converge
+    Note over N: Clear the role mark<br/>a failed run leaves no record
+    Note over N: Run the install steps<br/>check before act
+    %%> What it does:
+    %%> - packages: installs only those dpkg does not list, from one read of dpkg's status
+    %%> - files and links: rewrites only content that differs; owner and mode are set when they differ
+    %%> - services: start when stopped, restart only when a file they depend on changed
+    %%> - scripts: each reports `changed` or `unchanged` and acts only when needed
+    alt every step passes
+      %% path: converged
+      Note over N: Record the step digest<br/>status: converged
+    else a step fails
+      %% path: failed
+      Note over N: Stop here<br/>status: failed
+      %%> Result:
+      %%> - later roles do not run; finished changes stay
+    end
   end
+  N-->>B: Each role's outcome<br/>and the fresh node state
+  B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts

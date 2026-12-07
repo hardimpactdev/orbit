@@ -1,5 +1,6 @@
 //! HTTP API. Each resource family lives in its own module and adds its routes in `routes`.
 
+mod converge;
 mod databases;
 mod gateway;
 pub(crate) mod instances;
@@ -37,6 +38,7 @@ pub fn routes(route: &mut Router) {
         .group(|route| {
             gateway::routes(route);
             nodes::routes(route);
+            converge::routes(route);
             operations::routes(route);
             processes::routes(route);
             projects::routes(route);
