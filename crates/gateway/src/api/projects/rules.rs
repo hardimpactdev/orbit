@@ -285,21 +285,10 @@ pub fn check_source_access<'a>(e: &mut Errors, a: &'a str) -> Option<&'a str> {
     }
 }
 
-/// Git ref syntax for a branch name, at most 255 bytes.
+/// Git ref syntax for a branch name, at most 255 bytes (shared with the agent via
+/// [`orbit_proto::is_valid_branch`]).
 pub fn valid_branch(b: &str) -> bool {
-    if b.is_empty() || b.len() > 255 || b == "HEAD" || b.starts_with('-') {
-        return false;
-    }
-    if b.contains("..") || b.contains("@{") || b.ends_with('.') {
-        return false;
-    }
-    if b.bytes()
-        .any(|c| c <= 0x20 || c == 0x7f || b"~^:?*[\\".contains(&c))
-    {
-        return false;
-    }
-    b.split('/')
-        .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
+    orbit_proto::is_valid_branch(b)
 }
 
 pub fn check_branch(e: &mut Errors, b: &str) -> bool {
@@ -442,14 +431,36 @@ mod tests {
 
     #[test]
     fn branches() {
-        for ok in ["main", "release/1.2", "feature-x"] {
+        for ok in [
+            "main",
+            "release/1.2",
+            "feature-x",
+            "release/2.0+lts",
+            "dependabot/npm_and_yarn/@types/node-20",
+            "fix/#123",
+            "feature/café",
+        ] {
             assert!(valid_branch(ok), "{ok}");
         }
         for bad in [
-            "", "HEAD", "-x", "a..b", "a@{1}", "a.", "a b", "a~1", "a/.b", "a.lock", "a//b",
+            "",
+            "HEAD",
+            "@",
+            "-x",
+            "a..b",
+            "a@{1}",
+            "a.",
+            "a b",
+            "a~1",
+            "a/.b",
+            "a.lock",
+            "a.LOCK",
+            "a.lock/b",
+            "a//b",
         ] {
             assert!(!valid_branch(bad), "{bad}");
         }
+        assert!(!valid_branch(&"b".repeat(256)));
     }
 
     #[test]

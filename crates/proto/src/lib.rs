@@ -38,6 +38,31 @@ pub fn is_canonical_path(path: &str) -> bool {
         })
 }
 
+/// Whether `branch` is a Git branch name (`git check-ref-format --branch` rules, at most 255
+/// bytes) that cannot read as an option or leave `refs/heads`. Shared by the Gateway and the
+/// agent so neither accepts a branch name the other refuses (ported from Orbit's
+/// `apps/agent/crates/instance/src/fetch.rs` and `orbit-git`).
+#[must_use]
+pub fn is_valid_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 255
+        && branch != "HEAD"
+        && branch != "@"
+        && !branch.starts_with(['-', '/', '.'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.contains("@{")
+        && !branch
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b"~^:?*[\\".contains(&b))
+        && branch.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !(part.len() >= 5 && part.as_bytes()[part.len() - 5..].eq_ignore_ascii_case(b".lock"))
+        })
+}
+
 /// The name prefix when `ORBIT_NAME_PREFIX` is unset.
 pub const DEFAULT_NAME_PREFIX: &str = "orbit";
 
@@ -1079,7 +1104,7 @@ mod tests {
 
 #[cfg(test)]
 mod canonical_path_tests {
-    use super::is_canonical_path;
+    use super::{is_canonical_path, is_valid_branch};
 
     #[test]
     fn canonical_paths() {
@@ -1099,6 +1124,53 @@ mod canonical_path_tests {
             long.as_str(),
         ] {
             assert!(!is_canonical_path(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn valid_branches_match_git_ref_rules() {
+        for ok in [
+            "main",
+            "release/1.2",
+            "release/2.0+lts",
+            "dependabot/npm_and_yarn/@types/node-20",
+            "fix/#123",
+            "feature/café",
+            "orbit/unborn",
+        ] {
+            assert!(is_valid_branch(ok), "{ok}");
+        }
+        let long = "b".repeat(256);
+        for bad in [
+            "",
+            "HEAD",
+            "@",
+            "-x",
+            "/a",
+            "a/",
+            ".a",
+            "a.",
+            "a..b",
+            "a//b",
+            "a/.b",
+            "a@{1}",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a~1",
+            "a^1",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "a.lock",
+            "a.LOCK",
+            "a.lock/b",
+            "a.LOCK/b",
+            long.as_str(),
+        ] {
+            assert!(!is_valid_branch(bad), "{bad:?}");
         }
     }
 }

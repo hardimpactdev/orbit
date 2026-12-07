@@ -87,17 +87,10 @@ pub(super) fn container_name(id: u64) -> String {
     format!("instance-{id}")
 }
 
-/// A branch name Git accepts that cannot read as an option or a refspec.
+/// A branch name Git accepts that cannot read as an option or a refspec (shared with the Gateway
+/// via [`orbit_proto::is_valid_branch`]).
 fn valid_branch(b: &str) -> bool {
-    !b.is_empty()
-        && b.len() <= 255
-        && !b.starts_with(['-', '/', '.'])
-        && !b.ends_with(['/', '.'])
-        && !b.contains("..")
-        && !b.contains("//")
-        && !b.ends_with(".lock")
-        && b.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._/-".contains(&c))
+    orbit_proto::is_valid_branch(b)
 }
 
 /// A seed snapshot, `seed-<commit>`.
@@ -978,11 +971,41 @@ mod tests {
 
     #[test]
     fn shapes() {
-        assert!(valid_branch("main"));
-        assert!(valid_branch("feature/x-1"));
-        for bad in ["", "-x", "a..b", "a b", "x.lock", "/a", "a/"] {
+        for ok in [
+            "main",
+            "feature/x-1",
+            "release/2.0+lts",
+            "dependabot/npm_and_yarn/@types/node-20",
+            "fix/#123",
+            "feature/café",
+        ] {
+            assert!(valid_branch(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "HEAD",
+            "@",
+            "-x",
+            "a..b",
+            "a b",
+            "x.lock",
+            "x.LOCK",
+            "a.lock/b",
+            "a/.b",
+            "a@{1}",
+            "/a",
+            "a/",
+            "a~1",
+            "a^1",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+        ] {
             assert!(!valid_branch(bad), "{bad}");
         }
+        assert!(!valid_branch(&"b".repeat(256)));
         assert!(valid_seed("seed-0123abc"));
         assert!(!valid_seed("seed-xyz1234"));
         assert!(!valid_seed("next-0123abc"));

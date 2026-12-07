@@ -91,22 +91,10 @@ pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<V
     Value::deserialize(d).map(Some)
 }
 
-/// A Git branch name Orbit accepts: at most 255 bytes, `git check-ref-format --branch` rules.
+/// A Git branch name Orbit accepts: at most 255 bytes, shared with the agent via
+/// [`orbit_proto::is_valid_branch`].
 fn valid_branch(b: &str) -> bool {
-    !b.is_empty()
-        && b.len() <= 255
-        && !b.starts_with(['-', '/', '.'])
-        && !b.ends_with(['/', '.'])
-        && !b.ends_with(".lock")
-        && !b.contains("..")
-        && !b.contains("//")
-        && !b.contains("@{")
-        && b != "@"
-        && !b
-            .split('/')
-            .any(|c| c.starts_with('.') || c.ends_with(".lock"))
-        && b.bytes()
-            .all(|c| c > b' ' && c != 0x7f && !b"~^:?*[\\".contains(&c))
+    orbit_proto::is_valid_branch(b)
 }
 
 /// Orbit's shared path rules: at most 32 distinct, non-overlapping directory paths of at most 255 bytes relative to the
@@ -405,11 +393,18 @@ mod rule_tests {
 
     #[test]
     fn branches_follow_git() {
-        for ok in ["main", "release/2026", "feat-x_1"] {
+        for ok in [
+            "main",
+            "release/2026",
+            "release/2.0+lts",
+            "dependabot/npm_and_yarn/@types/node-20",
+            "feat-x_1",
+        ] {
             assert!(valid_branch(ok), "{ok}");
         }
         for bad in [
-            "", "-x", "a..b", "a b", "a~1", "x.lock", "a/.b", "a//b", "@", "a:b", "a\\b",
+            "", "HEAD", "-x", "a..b", "a b", "a~1", "x.lock", "x.LOCK", "a/.b", "a//b", "@",
+            "a:b", "a\\b",
         ] {
             assert!(!valid_branch(bad), "{bad:?}");
         }
