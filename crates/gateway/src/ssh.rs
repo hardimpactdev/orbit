@@ -334,8 +334,7 @@ async fn session(
         let (out, err) = tokio::join!(out, err);
         let status = child.wait().await.map_err(|e| e.to_string())?;
         let err = String::from_utf8_lossy(&err);
-        let tail = err.trim().lines().rev().take(5).collect::<Vec<_>>();
-        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("; ");
+        let tail = orbit_redact::redact_tail(&err, 5);
         match out {
             Ok(out) if status.success() => Ok(out),
             Ok(_) => Err(format!("exit {}: {tail}", status.code().unwrap_or(-1))),
@@ -438,6 +437,19 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "exit 3: boom");
+
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf '%s\\n' '-----BEGIN PRIVATE KEY-----' 'L1_SECRET' 'L2_SECRET' 'L3_SECRET' 'L4_SECRET' 'L5_SECRET' 'L6_SECRET' '-----END PRIVATE KEY-----' >&2; printf '\\033[31mghp_0123456789abcdefghijABCDEFGHIJ\\033[0m denied\\n' >&2; exit 2",
+        ]);
+        let err = session(command, &[], Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(!err.contains("_SECRET"), "{err}");
+        assert!(!err.contains("ghp_"), "{err}");
+        assert!(err.contains("[REDACTED]"), "{err}");
+        assert!(err.contains("denied"), "{err}");
 
         let mut command = Command::new("sleep");
         command.arg("20");

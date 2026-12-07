@@ -395,6 +395,55 @@ async fn a_failed_operations_error_holds_no_secret(app: Application) {
     assert_operations_hold_none_of(&SECRET_SHAPES.map(|(_, secret)| secret)).await;
 }
 
+/// An agent failing with an ANSI-colored token and a PEM tail without BEGIN is redacted end to end
+/// across operation:show, operation:list and the SQLite store.
+fn leaking_colored_and_pem_tail() -> Application {
+    crate::app::testing_with(|s| {
+        s.bootstrap = std::sync::Arc::new(FakeBootstrap {
+            outcome: Some(
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n\
+                 remote: \x1b[31mghp_0123456789abcdefghijABCDEFGHIJ\x1b[0m denied"
+                    .into(),
+            ),
+            ..FakeBootstrap::default()
+        });
+    })
+}
+
+#[laravel::test(app = leaking_colored_and_pem_tail)]
+async fn a_failed_operations_error_redacts_colored_tokens_and_pem_tails(app: Application) {
+    let state = state(&app).await;
+    let (_, body) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+    )
+    .await;
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed");
+    let (_, list) = call(&state, Method::GET, "/api/v1/operations", None).await;
+    for error in [&done["error"], &list["data"][0]["error"]] {
+        let error = error.as_str().unwrap();
+        assert!(
+            !error.contains("ghp_0123456789abcdefghijABCDEFGHIJ"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"),
+            "{error}"
+        );
+        assert!(!error.contains('\x1b'), "{error}");
+        assert!(error.contains(orbit_redact::REDACTED), "{error}");
+        assert!(error.contains("denied"), "{error}");
+    }
+    assert_operations_hold_none_of(&[
+        "ghp_0123456789abcdefghijABCDEFGHIJ",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+    ])
+    .await;
+}
+
 /// An agent that fails `database` with every secret shape in its step output.
 fn leaking_database() -> Application {
     crate::app::testing_with(|s| {

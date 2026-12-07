@@ -32,7 +32,7 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
         Err(format!(
             "{program} {}: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            orbit_redact::redact_tail(&String::from_utf8_lossy(&out.stderr), 5)
         ))
     }
 }

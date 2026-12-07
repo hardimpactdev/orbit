@@ -483,15 +483,8 @@ fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let tail: Vec<&str> = stderr.lines().rev().take(5).collect();
-    let tail: Vec<&str> = tail.into_iter().rev().collect();
-    Err(format!(
-        "{} exited with {}: {}",
-        argv[0],
-        out.status,
-        tail.join(" | ")
-    ))
+    let tail = orbit_redact::redact_tail(&String::from_utf8_lossy(&out.stderr), 5);
+    Err(format!("{} exited with {}: {tail}", argv[0], out.status))
 }
 
 #[cfg(test)]
@@ -508,6 +501,28 @@ mod tests {
         assert!(script("echo maybe", &[], None).is_err());
         let err = script("echo oops >&2; exit 3", &[], None).unwrap_err();
         assert!(err.contains("oops"), "{err}");
+    }
+
+    #[test]
+    fn failed_command_redacts_pem_block_and_colored_token_before_tail() {
+        let body = r#"
+printf '%s\n' \
+  '-----BEGIN PRIVATE KEY-----' \
+  'KEY_LINE_1_SECRET' \
+  'KEY_LINE_2_SECRET' \
+  'KEY_LINE_3_SECRET' \
+  'KEY_LINE_4_SECRET' \
+  'KEY_LINE_5_SECRET' \
+  'KEY_LINE_6_SECRET' \
+  '-----END PRIVATE KEY-----' >&2
+printf '\033[31mghp_0123456789abcdefghijABCDEFGHIJ\033[0m denied\n' >&2
+exit 1
+"#;
+        let err = script(body, &[], None).unwrap_err();
+        assert!(!err.contains("KEY_LINE_"), "{err}");
+        assert!(!err.contains("ghp_"), "{err}");
+        assert!(err.contains("[REDACTED]"), "{err}");
+        assert!(err.contains("denied"), "{err}");
     }
 
     fn me() -> (String, String) {

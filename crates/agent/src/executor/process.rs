@@ -33,9 +33,10 @@ pub fn run(argv: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> Result<String, 
 }
 
 /// The lines of `stderr` worth reporting: PostgreSQL's `ERROR:` and `FATAL:` lines, or else the
-/// last non-empty line.
+/// last non-empty line, redacted with [`orbit_redact::redact_credentials`] before cutting.
 pub fn error_lines(stderr: &str) -> String {
-    let marked: Vec<&str> = stderr
+    let redacted = orbit_redact::redact_credentials(stderr);
+    let marked: Vec<&str> = redacted
         .lines()
         .filter_map(|l| {
             l.find("ERROR:")
@@ -46,7 +47,7 @@ pub fn error_lines(stderr: &str) -> String {
     if !marked.is_empty() {
         return marked.join("; ");
     }
-    stderr
+    redacted
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
@@ -65,6 +66,12 @@ mod tests {
         assert_eq!(error_lines(stderr), "ERROR:  role \"x\" exists");
         assert_eq!(error_lines("a\nb\n\n"), "b");
         assert_eq!(error_lines(""), "no output");
+        assert_eq!(
+            error_lines(
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n\x1b[31mghp_0123456789abcdefghijABCDEFGHIJ\x1b[0m denied"
+            ),
+            "[REDACTED] denied"
+        );
     }
 
     #[test]

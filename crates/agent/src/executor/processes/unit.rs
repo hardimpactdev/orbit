@@ -199,13 +199,9 @@ impl fmt::Display for ProcessError {
             | Self::RecoveryRequired { step, output } => (step, output),
         };
         write!(f, " (step {step}, exit {})", output.exit_code)?;
-        let stderr = output.stderr.trim();
+        let stderr = orbit_redact::redact_tail_bytes(&output.stderr, MAX_ERROR_STDERR);
         if !stderr.is_empty() {
-            let start = stderr.len().saturating_sub(MAX_ERROR_STDERR);
-            let start = (start..=stderr.len())
-                .find(|i| stderr.is_char_boundary(*i))
-                .unwrap_or(stderr.len());
-            write!(f, ": {}", &stderr[start..])?;
+            write!(f, ": {stderr}")?;
         }
         Ok(())
     }
@@ -306,7 +302,10 @@ impl Programs for System {
             Ok(output) => Output {
                 exit_code: output.status.code().unwrap_or(-1),
                 stdout: tail(&output.stdout),
-                stderr: tail(&output.stderr),
+                stderr: orbit_redact::redact_tail_bytes(
+                    &String::from_utf8_lossy(&output.stderr),
+                    MAX_STREAM_BYTES,
+                ),
             },
             Err(error) => Output {
                 exit_code: 127,

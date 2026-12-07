@@ -272,17 +272,55 @@ fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'stati
     }));
 }
 
-/// Ends `op` with its job's outcome and logs it. A failure's text is redacted first, so a secret in a failed step's
-/// output (an agent's stderr, an SSH bootstrap error) reaches neither the log, the store, nor operation:show.
+/// Redacts secrets from every string in an Operation's `Ok` result before it is stored or shown.
+fn redact_result(kind: &str, value: &mut Value) {
+    redact_result_at(kind, None, value);
+}
+
+fn redact_result_at(kind: &str, key: Option<&str>, value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let field_key = match key {
+                Some("csr") if kind != kind::ACTION => None,
+                Some("certificate") => None,
+                other => other,
+            };
+            *text = orbit_redact::redact_result_field(field_key, text);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_result_at(kind, None, item);
+            }
+        }
+        Value::Object(map) => {
+            let served_fingerprints = key == Some("served") && kind.starts_with("caddy.");
+            for (k, v) in map.iter_mut() {
+                let child_key = if served_fingerprints {
+                    Some("sha256")
+                } else {
+                    Some(k.as_str())
+                };
+                redact_result_at(kind, child_key, v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Ends `op` with its job's outcome and logs it. Output and failure text are redacted first with
+/// [`orbit_redact::redact_credentials`], so a secret in a failed step's output (an agent's stderr,
+/// an SSH bootstrap error, or an `Ok` result carrying step errors) reaches neither the log, the
+/// store, nor operation:show.
 fn conclude(op: &mut Operation, outcome: JobResult) {
     match outcome {
-        Ok(result) => {
+        Ok(mut result) => {
+            redact_result(&op.kind, &mut result);
             op.status = Status::Succeeded;
             op.result = (!result.is_null()).then_some(result);
         }
         Err(error) => {
             op.status = Status::Failed;
-            op.error = Some(orbit_redact::redact_text(&error));
+            op.error = Some(orbit_redact::redact_credentials(&error));
         }
     }
     op.finished_at = Some(Utc::now());
@@ -898,6 +936,74 @@ mod tests {
             assert!(!error.contains(secret), "{error}");
         }
         assert!(log.contains(orbit_redact::REDACTED), "{log}");
+    }
+
+    #[test]
+    fn conclude_redacts_colored_tokens_pem_tails_and_ok_results() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let token = "ghp_0123456789abcdefghijABCDEFGHIJ";
+        let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        let mut op = Operation {
+            id: Uuid::new_v4(),
+            kind: kind::ACTION.into(),
+            node: "n".into(),
+            input: json!({}),
+            status: Status::Running,
+            result: None,
+            error: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        let stderr =
+            format!("{pem_body}\n-----END PRIVATE KEY-----\nremote: \x1b[31m{token}\x1b[0m denied");
+        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr)));
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let error = op.error.unwrap();
+        assert!(!log.contains(token), "{log}");
+        assert!(!log.contains(pem_body), "{log}");
+        assert!(!error.contains(token), "{error}");
+        assert!(!error.contains(pem_body), "{error}");
+        assert!(error.contains(orbit_redact::REDACTED), "{error}");
+
+        let mut ok_op = Operation {
+            id: Uuid::new_v4(),
+            kind: kind::NODE_CONVERGE.into(),
+            node: "n".into(),
+            input: json!({}),
+            status: Status::Running,
+            result: None,
+            error: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        let url_secret = "s3cr3t-converge-url";
+        conclude(
+            &mut ok_op,
+            Ok(json!({
+                "nodes": {
+                    "n": {
+                        "roles": {
+                            "app-dev": {
+                                "status": "failed",
+                                "error": format!("https://x-access-token:{url_secret}@github.com/o/r.git \x1b[31m{token}\x1b[0m")
+                            }
+                        }
+                    }
+                }
+            })),
+        );
+        let stored = serde_json::to_string(&ok_op.result).unwrap();
+        assert!(!stored.contains(url_secret), "{stored}");
+        assert!(!stored.contains(token), "{stored}");
+        assert!(
+            stored.contains("https://[REDACTED]@github.com/o/r.git"),
+            "{stored}"
+        );
     }
 
     #[test]

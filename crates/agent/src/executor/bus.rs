@@ -259,7 +259,13 @@ async fn execute(
                     publish_progress(bus, &subject, &p).await;
                 }
                 return done.unwrap_or_else(|err| {
-                    (ActionResult::failure(Uuid::nil(), orbit_redact::redact_text(&format!("action panicked: {err}"))), None)
+                    (
+                        ActionResult::failure(
+                            Uuid::nil(),
+                            orbit_redact::redact_credentials(&format!("action panicked: {err}")),
+                        ),
+                        None,
+                    )
                 });
             }
             Some(p) = phases.recv() => publish_progress(bus, &subject, &p).await,

@@ -329,3 +329,29 @@ fn errors_name_the_code_step_and_end_of_stderr() {
     assert!(text.ends_with("tail"));
     assert!(text.len() < 2200);
 }
+
+#[test]
+fn error_display_redacts_colored_tokens_and_pem_blocks_before_truncating() {
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n\x1b[31mghp_0123456789abcdefghijABCDEFGHIJ\x1b[0m denied",
+        "SECRETKEYMATERIAL\n".repeat(200)
+    );
+    let text = ProcessError::RestartFailed {
+        step: "restart".into(),
+        output: error(&pem),
+    }
+    .to_string();
+    assert!(!text.contains("SECRETKEYMATERIAL"), "{text}");
+    assert!(!text.contains("ghp_"), "{text}");
+    assert!(text.contains("[REDACTED]"), "{text}");
+    assert!(text.ends_with("denied"), "{text}");
+
+    let pem_tail = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\nafter";
+    let text = ProcessError::RestartFailed {
+        step: "restart".into(),
+        output: error(pem_tail),
+    }
+    .to_string();
+    assert!(!text.contains("MIIEvQIBADAN"), "{text}");
+    assert!(text.ends_with("after"), "{text}");
+}

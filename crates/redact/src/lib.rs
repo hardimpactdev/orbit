@@ -268,6 +268,141 @@ pub fn redact_credentials(text: &str) -> String {
     }
 }
 
+/// Maximum characters kept by [`redact_tail`].
+const MAX_TAIL_CHARS: usize = 1000;
+
+/// Redacts `text` with [`redact_credentials`] first, then keeps its last `lines` non-empty
+/// trimmed lines joined with ` | `, capped at 1,000 characters.
+///
+/// Redacting before taking the tail ensures a PEM block whose `BEGIN` line fell before the last
+/// `lines` lines and any ANSI-colored token are redacted as a whole before any cut.
+pub fn redact_tail(text: &str, lines: usize) -> String {
+    let redacted = redact_credentials(text);
+    let mut last: Vec<&str> = redacted
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(lines)
+        .collect();
+    last.reverse();
+    let joined = last.join(" | ");
+    match joined.char_indices().nth(MAX_TAIL_CHARS) {
+        Some((i, _)) => format!("{}…", &joined[..i]),
+        None => joined,
+    }
+}
+
+/// Redacts `text` with [`redact_credentials`] first, trims whitespace, then keeps at most its
+/// last `max_bytes` bytes starting on a UTF-8 character boundary.
+pub fn redact_tail_bytes(text: &str, max_bytes: usize) -> String {
+    let redacted = redact_credentials(text);
+    let trimmed = redacted.trim();
+    let start = trimmed.len().saturating_sub(max_bytes);
+    let start = (start..=trimmed.len())
+        .find(|i| trimmed.is_char_boundary(*i))
+        .unwrap_or(trimmed.len());
+    trimmed[start..].to_owned()
+}
+
+/// Whether `s` is a 64-character lowercase hex SHA-256 digest (optionally prefixed with `sha256:`).
+pub fn is_sha256_digest(s: &str) -> bool {
+    let hex = s.strip_prefix("sha256:").unwrap_or(s);
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_digest_key(key: Option<&str>) -> bool {
+    matches!(
+        key,
+        Some(
+            "sha256"
+                | "source_sha256"
+                | "binary_sha256"
+                | "caddyfile_sha256"
+                | "digest"
+                | "artifact"
+        )
+    )
+}
+
+fn is_pem_base64_line(line: &str) -> bool {
+    !line.is_empty()
+        && line
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// Whether `s` is strictly one public PEM Certificate Signing Request with no extra text,
+/// private key material, or escape sequences.
+pub fn is_public_csr(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.contains('\x1b') {
+        return false;
+    }
+    let mut lines = trimmed.lines().map(|l| l.trim_end_matches('\r'));
+    if lines.next() != Some("-----BEGIN CERTIFICATE REQUEST-----") {
+        return false;
+    }
+    let mut body = false;
+    while let Some(line) = lines.next() {
+        if line == "-----END CERTIFICATE REQUEST-----" {
+            return body && lines.next().is_none();
+        }
+        if !is_pem_base64_line(line) {
+            return false;
+        }
+        body = true;
+    }
+    false
+}
+
+/// Whether `s` is strictly one or more public PEM X.509 certificates with no extra text,
+/// private key material, or escape sequences.
+pub fn is_public_certificate_chain(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.contains('\x1b') {
+        return false;
+    }
+    let mut in_cert = false;
+    let mut has_body = false;
+    let mut certs = 0usize;
+    for line in trimmed.lines().map(|l| l.trim_end_matches('\r')) {
+        if line == "-----BEGIN CERTIFICATE-----" {
+            if in_cert {
+                return false;
+            }
+            in_cert = true;
+            has_body = false;
+        } else if line == "-----END CERTIFICATE-----" {
+            if !in_cert || !has_body {
+                return false;
+            }
+            in_cert = false;
+            certs += 1;
+        } else if in_cert {
+            if !is_pem_base64_line(line) {
+                return false;
+            }
+            has_body = true;
+        } else if !line.is_empty() {
+            return false;
+        }
+    }
+    !in_cert && certs > 0
+}
+
+/// Redacts one string value from a structured action or Operation result with [`redact_credentials`],
+/// keeping SHA-256 digests under digest keys and verified public PEM payloads (`csr`, `certificate`).
+pub fn redact_result_field(key: Option<&str>, text: &str) -> String {
+    if (is_digest_key(key) && is_sha256_digest(text))
+        || (key == Some("csr") && is_public_csr(text))
+        || (key == Some("certificate") && is_public_certificate_chain(text))
+    {
+        return text.to_owned();
+    }
+    redact_credentials(text)
+}
+
 fn redact_after_pem(text: &[u8]) -> Vec<u8> {
     let p = patterns();
     let text = p.url.replace_all(text, b"${1}[REDACTED]@".as_slice());
@@ -451,6 +586,88 @@ mod credential_tests {
         assert_eq!(
             redact_credentials("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\nnext"),
             "\nnext"
+        );
+    }
+
+    #[test]
+    fn redact_tail_redacts_before_cutting_pem_blocks_and_colored_tokens() {
+        let pem_stderr = [
+            "-----BEGIN PRIVATE KEY-----",
+            "LINE1_SECRET_KEY_MATERIAL",
+            "LINE2_SECRET_KEY_MATERIAL",
+            "LINE3_SECRET_KEY_MATERIAL",
+            "LINE4_SECRET_KEY_MATERIAL",
+            "LINE5_SECRET_KEY_MATERIAL",
+            "LINE6_SECRET_KEY_MATERIAL",
+            "-----END PRIVATE KEY-----",
+            "fatal: \x1b[31mghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\x1b[0m denied",
+        ]
+        .join("\n");
+        let got = redact_tail(&pem_stderr, 5);
+        assert_eq!(got, "[REDACTED] | fatal: [REDACTED] denied");
+        assert!(!got.contains("SECRET_KEY_MATERIAL"), "{got}");
+        assert!(!got.contains("ghp_"), "{got}");
+
+        let pem_tail = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\nnext";
+        assert_eq!(redact_tail(pem_tail, 5), "next");
+
+        assert_eq!(redact_tail("a\n\nb\nc\n", 2), "b | c");
+        assert_eq!(redact_tail(&"x".repeat(2000), 1).chars().count(), 1001);
+    }
+
+    #[test]
+    fn redact_tail_bytes_redacts_before_cutting_and_respects_utf8_boundaries() {
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n\x1b[31mghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\x1b[0m failed",
+            "SECRETKEYLINE\n".repeat(300)
+        );
+        let got = redact_tail_bytes(&pem, 2048);
+        assert_eq!(got, "[REDACTED]\n[REDACTED] failed");
+        assert!(!got.contains("SECRETKEYLINE"), "{got}");
+        assert!(!got.contains("ghp_"), "{got}");
+
+        let pem_tail = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\nafter";
+        assert_eq!(redact_tail_bytes(pem_tail, 2048), "after");
+
+        let utf8 = format!("{}étail", "x".repeat(50));
+        let cut = redact_tail_bytes(&utf8, 5);
+        assert_eq!(cut, "tail");
+    }
+
+    #[test]
+    fn redact_result_field_keeps_digests_and_public_pems_but_redacts_secrets() {
+        let digest = "a".repeat(64);
+        assert_eq!(redact_result_field(Some("sha256"), &digest), digest);
+        assert_eq!(redact_result_field(Some("source_sha256"), &digest), digest);
+        assert_eq!(
+            redact_result_field(Some("artifact"), &format!("sha256:{digest}")),
+            format!("sha256:{digest}")
+        );
+        // Same 64-hex run under an error or unknown key is treated as a credential.
+        assert_eq!(redact_result_field(Some("error"), &digest), "[REDACTED]");
+        assert_eq!(redact_result_field(None, &digest), "[REDACTED]");
+        // A secret smuggled under a digest key is still redacted.
+        assert_eq!(
+            redact_result_field(Some("sha256"), "https://u:pw@github.com/o/r"),
+            "https://[REDACTED]@github.com/o/r"
+        );
+
+        let csr = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE REQUEST-----\n";
+        assert_eq!(redact_result_field(Some("csr"), csr), csr);
+        let smuggled_csr =
+            format!("{csr}-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n");
+        assert!(!redact_result_field(Some("csr"), &smuggled_csr).contains("MII"));
+        let trailing_token_csr = format!("{csr}TOKEN=s3cr3t");
+        assert!(!redact_result_field(Some("csr"), &trailing_token_csr).contains("s3cr3t"));
+
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
+        assert_eq!(redact_result_field(Some("certificate"), cert), cert);
+        assert_eq!(
+            redact_result_field(
+                Some("certificate"),
+                "-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n"
+            ),
+            "[REDACTED]\n"
         );
     }
 }

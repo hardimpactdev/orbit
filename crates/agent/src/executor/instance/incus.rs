@@ -287,21 +287,10 @@ pub fn ensure(project: &str, name: &str, secs: u64, order: Value) -> Result<u32,
     orbit_incus::instance_ensure(&input).map_err(incus_error)
 }
 
-/// The last `lines` non-empty lines of `text`, joined with ` | `, at most 1,000 characters.
+/// Redacts `text` with [`orbit_redact::redact_credentials`], then keeps its last `lines` non-empty
+/// lines joined with ` | `, at most 1,000 characters.
 pub fn tail(text: &str, lines: usize) -> String {
-    let mut last: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .rev()
-        .take(lines)
-        .collect();
-    last.reverse();
-    let joined = last.join(" | ");
-    match joined.char_indices().nth(1000) {
-        Some((i, _)) => format!("{}…", &joined[..i]),
-        None => joined,
-    }
+    orbit_redact::redact_tail(text, lines)
 }
 
 #[cfg(test)]
@@ -312,6 +301,18 @@ mod tests {
     fn tail_keeps_the_last_lines() {
         assert_eq!(tail("a\n\nb\nc\n", 2), "b | c");
         assert_eq!(tail(&"x".repeat(2000), 1).chars().count(), 1001);
+        let pem = "-----BEGIN PRIVATE KEY-----\nL1\nL2\nL3\nL4\nL5\nL6\n-----END PRIVATE KEY-----\n\x1b[31mghp_0123456789abcdefghijABCDEFGHIJ\x1b[0m failed";
+        let got = tail(pem, 5);
+        assert!(!got.contains("L6"), "{got}");
+        assert!(!got.contains("ghp_"), "{got}");
+        assert_eq!(got, "[REDACTED] | [REDACTED] failed");
+        assert_eq!(
+            tail(
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\nafter",
+                5
+            ),
+            "after"
+        );
     }
 
     #[test]

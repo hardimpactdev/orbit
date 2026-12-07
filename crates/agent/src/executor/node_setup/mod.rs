@@ -260,17 +260,7 @@ pub fn run(
         .execute(&Invocation::new(argv, timeout_secs))
         .map_err(|detail| SetupError::failed(stage, detail))?;
     if require == RequireSuccess::Yes && out.code != 0 {
-        let tail = out
-            .stderr
-            .trim()
-            .lines()
-            .rev()
-            .take(5)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("; ");
+        let tail = orbit_redact::redact_tail(&out.stderr, 5);
         let detail = if tail.is_empty() {
             format!("exited with status {}", out.code)
         } else {

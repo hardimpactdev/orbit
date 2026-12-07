@@ -63,7 +63,10 @@ impl Container {
         Ok(Output {
             exit_code: i32::try_from(done.code).unwrap_or(-1),
             stdout: tail(&done.stdout),
-            stderr: tail(&done.stderr),
+            stderr: orbit_redact::redact_tail_bytes(
+                &String::from_utf8_lossy(&done.stderr),
+                MAX_STREAM_BYTES,
+            ),
         })
     }
 
@@ -77,7 +80,7 @@ impl Container {
             "{} in the container exited with {}: {}",
             argv[0],
             output.exit_code,
-            output.stderr.trim()
+            orbit_redact::redact_tail(&output.stderr, 5)
         )))
     }
 }

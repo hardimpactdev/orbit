@@ -353,10 +353,12 @@ pub fn preferences(repository: &Repository, packages: &[String]) -> String {
         .join("\n")
 }
 
-/// The first line of a command's error, which names the failure without echoing input.
+/// The first non-empty line of a command's redacted error, which names the failure without echoing input.
 pub fn first_line(text: &str) -> String {
-    text.lines()
-        .next()
+    orbit_redact::redact_credentials(text)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
         .unwrap_or_default()
         .chars()
         .take(500)
@@ -477,5 +479,13 @@ mod tests {
             vec!["jq".to_string(), "libjq1".to_string()]
         );
         assert!(removal_packages("Nothing to remove\n").is_empty());
+    }
+
+    #[test]
+    fn first_line_redacts_before_cutting() {
+        let got = first_line(
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n\x1b[31mghp_0123456789abcdefghijABCDEFGHIJ\x1b[0m failed\nsecond",
+        );
+        assert_eq!(got, "[REDACTED] failed");
     }
 }

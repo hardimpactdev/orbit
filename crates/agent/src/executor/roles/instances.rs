@@ -446,7 +446,7 @@ pub fn admit(
             Err(format!(
                 "ufw exited with {}: {}",
                 out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                orbit_redact::redact_tail(&String::from_utf8_lossy(&out.stderr), 5)
             ))
         }
     };
