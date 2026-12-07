@@ -187,9 +187,8 @@ jobs:
           "$STATIC/frankenphp" build-info
 
       # Laravel 11 and 12 call mb_split on every request (Str::studly). Composer, Artisan and FrankenPHP all run on the static PHP.
+      # Public packages only: Composer needs no GitHub token (2.9.5 refuses the runner token's characters).
       - name: Serve fresh Laravel 11 and 12 apps with FrankenPHP
-        env:
-          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
         run: |
           set -euo pipefail
           export PATH="$STATIC:$PATH"
