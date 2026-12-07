@@ -13,34 +13,57 @@ sequenceDiagram
   %% path: main
   C->>GW: node:role:relocate<br/>POST /api/v1/nodes/{node}/roles/{role}/relocate
   %%> Input:
-  %%> - the target node and the role: `gateway` or `websocket`
+  %%> - the target node and the role: `gateway`, `websocket`, or `ingress`
   %%> - `from` names the source; without it, the role's only holder is the source
   Note over GW: Validate, hold both nodes
   %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and consent `force: true` (`422 validation_failed`)
   %%> - the role is relocatable and assigned, `active` on the source (`409 role.busy`), and `from` owns the move (`422 validation_failed`)
   %%> - the target does not hold the role (`409 role.exists`); both nodes run Linux
-  %%> - consent: `force: true`
+  %%> - for `ingress`, the source has an active Caddy adoption (`409 ingress.sites_unknown`)
   %%> - no other Operation holds either node (`409 node.busy`)
   alt refused
     %% path: refused
-    GW--xC: 404 · 409 · 422
+    GW--xC: 401 · 404 · 409 · 422
   else admitted
     %% path: move
     Note over GW: Target role pending<br/>node.role_relocate
-    GW-->>C: 202 Accepted<br/>Operation ID
-    GW->>N: Apply the role<br/>role.add
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW->>N: Order role.add<br/>orbit.agent.{target}.orders
     %%> What it does:
-    %%> - installs what the role needs on the target, as `node:role:add` does
+    %%> - installs what the role needs on the target via JetStream order and receipt, as `node:role:add` does
+    N-->>GW: Receipt on orbit.agent.{target}.receipts
     opt role is websocket
-      GW->>N: Apply the app registry<br/>websocket.registry_apply
+      GW->>N: Order websocket.registry_apply<br/>orbit.agent.{target}.orders
       %%> What it does:
       %%> - Reverb on the target serves every WebSocket app; the check signs a request for the first app
+      N-->>GW: Receipt on orbit.agent.{target}.receipts
+    end
+    opt role is ingress
+      GW->>N: Order caddy.adopted_publish (marked)<br/>Orbit-Ingress: {target}
+      %%> What it does:
+      %%> - publishes the source's sites on the target with `Orbit-Ingress: <target>` in one validated reload
+      %%> - stops before DNS if the target lacks files (such as the Orbit root CA) or global options the sites name
+      N-->>GW: Receipt on orbit.agent.{target}.receipts
+      Note over GW: Watch public DNS + wait one TTL<br/>ORBIT_PUBLIC_DNS · up to ORBIT_INGRESS_DNS_WATCH_SECS
+      %%> What it does:
+      %%> - queries public resolvers for every public hostname's A records and requests each answered IP directly (`--noproxy '*'`), checking `Orbit-Ingress: <target>`
+      %%> - works behind a proxying CDN because it checks the response header, not IP addresses
+      %%> - polls every 15 s; after all names pass, waits the longest observed TTL (capped at 300 s)
+      %%> - times out with `ingress.dns_unchanged` and leaves the source serving if DNS never moves
+      GW->>N: Order caddy.adopted_publish (unmarked)<br/>orbit.agent.{target}.orders
+      %%> What it does:
+      %%> - republishes the sites on the target without `Orbit-Ingress` and records the target's Caddy state as `relocated`
+      N-->>GW: Receipt on orbit.agent.{target}.receipts
+      GW->>S: Order caddy.adopted_publish (empty)<br/>withdraw sites from source
+      S-->>GW: Receipt on orbit.agent.{source}.receipts
     end
     %%> Order:
-    %%> - the target serves before anything leaves the source, so the role always has an active holder
-    GW->>S: Give up the role<br/>role.remove
+    %%> - the target serves (and for `ingress`, public DNS has moved plus one TTL) before anything leaves the source
+    GW->>S: Order role.remove<br/>orbit.agent.{source}.orders
     %%> What it does:
     %%> - removes the role from the source without purging its data
+    S-->>GW: Receipt on orbit.agent.{source}.receipts
     alt every step succeeds
       %% path: succeeded
       Note over GW: Role on the target<br/>source role deleted
@@ -48,8 +71,8 @@ sequenceDiagram
       %% path: failed
       Note over GW: Operation failed
       %%> Result:
-      %%> - before the removal: the source keeps the role `active`; the target's role is `failed`
-      %%> - at the removal: both nodes hold the role, the source's `active` again; remove it with `node:role:remove`
+      %%> - before removal (including `ingress.dns_unchanged`): the source keeps the role `active` and keeps serving
+      %%> - at removal: both nodes hold the role, the source's `active` again; remove it with `node:role:remove`
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

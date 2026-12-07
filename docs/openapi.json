@@ -8731,7 +8731,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`), the role on the source is not `active` (`role.busy`), or another Operation holds either node (`node.busy`).",
+            "description": "`{node}` already has the role (`role.exists`), the role on the source is not `active` (`role.busy`), the `ingress` source has no active Caddy adoption (`ingress.sites_unknown`), or another Operation holds either node (`node.busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9071,11 +9071,41 @@
         ],
         "responses": {
           "200": {
-            "description": "`{\"adoption\": object|null, \"backups\": [...]}`.",
+            "description": "The node's recorded Caddy adoption (`object` or `null`) and backups, newest first.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "adoption",
+                        "backups"
+                      ],
+                      "properties": {
+                        "adoption": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/CaddyAdoption"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "backups": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/CaddyBackup"
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -9200,7 +9230,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node is offline or another Caddy Operation runs on it.",
+            "description": "The node is offline (`caddy.executor_unavailable`) or another Caddy or role-relocation Operation runs on it (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9208,6 +9238,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -9276,7 +9309,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Invalid upstreams (`route.upstream_invalid`), the node's Caddy is not adopted (`caddy.not_adopted`), or another Caddy Operation runs on it.",
+            "description": "Invalid upstreams (`route.upstream_invalid`), the node is offline (`caddy.executor_unavailable`), another Caddy or role-relocation Operation runs on it (`operation.target_busy`), the node's Caddy is not adopted (`caddy.not_adopted`), or the site has no `reverse_proxy` directive (`caddy.site_unsupported`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -10897,7 +10930,8 @@
           "app-prod",
           "database",
           "websocket",
-          "vpn"
+          "vpn",
+          "ingress"
         ],
         "description": "Role assigned to a node."
       },
@@ -14683,6 +14717,212 @@
             "items": {
               "type": "object"
             }
+          }
+        }
+      },
+      "CaddyAdoptedSite": {
+        "type": "object",
+        "required": [
+          "name",
+          "file",
+          "addresses",
+          "hosts",
+          "upstreams",
+          "text"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Site identifier from its `# orbit:` comment or first address."
+          },
+          "file": {
+            "type": "string",
+            "description": "Numbered site filename in `/etc/orbit/caddy/sites/` preserving Caddyfile order."
+          },
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "upstreams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": "string",
+            "description": "Full site block text as served."
+          }
+        }
+      },
+      "CaddyCertificate": {
+        "type": "object",
+        "required": [
+          "domain"
+        ],
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "authority": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_after": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CaddyAdoption": {
+        "type": "object",
+        "required": [
+          "node",
+          "status",
+          "unit",
+          "caddyfile",
+          "sha256",
+          "backup",
+          "storage",
+          "https_port",
+          "preamble",
+          "sites",
+          "certificates",
+          "error_code",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "node": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "adopted",
+              "relocated",
+              "restored"
+            ]
+          },
+          "unit": {
+            "type": "string"
+          },
+          "caddyfile": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "backup": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "storage": {
+            "type": "string"
+          },
+          "https_port": {
+            "type": "integer"
+          },
+          "preamble": {
+            "type": "string"
+          },
+          "sites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaddyAdoptedSite"
+            }
+          },
+          "certificates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaddyCertificate"
+            }
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CaddyBackup": {
+        "type": "object",
+        "required": [
+          "id",
+          "node",
+          "backup",
+          "path",
+          "caddyfile",
+          "sha256",
+          "created_at",
+          "restored_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "node": {
+            "type": "string"
+          },
+          "backup": {
+            "type": "string",
+            "description": "UTC timestamp identifier (`YYYYMMDDTHHMMSSZ`)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Backup folder path on the node (`/var/lib/orbit/adopted-caddy/backups/<stamp>`)."
+          },
+          "caddyfile": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "restored_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           }
         }
       }

@@ -1,0 +1,70 @@
+sequenceDiagram
+  %% command: node:caddy:adopt
+  %% kind: caddy.adopt
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Node Caddy<br/>systemd unit
+  C->>GW: node:caddy:adopt<br/>POST /api/v1/nodes/{node}/caddy/adopt
+  %%> Request:
+  %%> - `POST /api/v1/nodes/{node}/caddy/adopt` with optional `{"unit": "caddy.service"}`
+  Note over GW: Authenticate and admit<br/>online · single Caddy Operation · not adopted
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid `unit` service name (`422 validation_failed`)
+  %%> - node exists (`404 not_found`), is online within 15 s (`409 caddy.executor_unavailable`), has no other running `caddy.*` or `node.role_relocate` Operation (`409 operation.target_busy`), and is not already `adopted` (`409 caddy.already_adopted`)
+  alt refused
+    %% path: refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Result:
+    %%> - starts no Operation and changes nothing on the node
+  else admitted
+    %% path: adopt
+    Note over GW: Start Operation<br/>caddy.adopt
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW->>A: Order caddy.adopt_inspect<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - reads the Caddy systemd unit, splits the Caddyfile into preamble and site blocks unchanged, hashes the Caddyfile, and lists certificates in storage
+    %%> - refuses if already adopted (`caddy.already_adopted`), unit or Caddyfile missing (`caddy.adopt_unavailable`), or Caddyfile cannot be split safely (`caddy.adopt_unsupported`)
+    A->>N: Inspect unit, Caddyfile and storage
+    N-->>A: Preamble · sites · sha256 · certificates
+    A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · sha256 · sites · certificates
+    GW->>A: Order caddy.adopt<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - passes the inspected `sha256` and `unit` to the agent
+    Note over A: Lock, check digest and probe certs<br/>backup config and storage
+    %%> What it does:
+    %%> - acquires the Caddy publication lock and verifies the live Caddyfile still matches `sha256` (`caddy.adopt_changed` otherwise)
+    %%> - checks site names are unique and `/etc/orbit/caddy/sites` is empty (`caddy.adopt_unsupported`)
+    %%> - probes served TLS certificate fingerprints on `127.0.0.1:<https_port>`
+    %%> - backs up `/etc/caddy`, storage, `Caddyfile`, and `manifest.json` under `/var/lib/orbit/adopted-caddy/backups/<UTC stamp>/`
+    A->>N: Stage numbered sites and compare caddy adapt
+    %%> Why:
+    %%> - splits each site unchanged into `adopted-000-<name>.caddy` in Caddyfile order and compares `caddy adapt` JSON of old and new configurations
+    %%> - refuses with `caddy.adopt_changes_config` without touching live files if the JSON differs
+    A->>N: Publish Caddyfile and reload once<br/>guarded candidate · caddy validate · rename · reload
+    %%> What it does:
+    %%> - writes the numbered site files into `/etc/orbit/caddy/sites/` and publishes the Caddyfile over the guarded digest with one validated reload
+    A->>N: Re-probe served certificate fingerprints
+    alt reload and fingerprints match
+      %% path: succeeded
+      N-->>A: Certificates unchanged · record written
+      A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · backup · sites · certificates · served
+      Note over GW: Record adoption and backup<br/>status: adopted
+    else reload fails or certificate changed
+      %% path: failed
+      A->>N: Restore backup Caddyfile and remove site files<br/>one validated reload
+      %%> Result:
+      %%> - restores the original Caddyfile and removes written site files on `caddy.adopt_failed` or `caddy.certificate_changed`
+      A--xGW: Failure receipt<br/>orbit.agent.{node}.receipts
+      Note over GW: Record the failure<br/>status: failed
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

@@ -1,0 +1,54 @@
+sequenceDiagram
+  %% command: node:caddy:site:update
+  %% kind: caddy.site_update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Node Caddy<br/>adopted Caddy
+  C->>GW: node:caddy:site:update<br/>PUT /api/v1/nodes/{node}/caddy/sites/{site}
+  %%> Request:
+  %%> - `PUT /api/v1/nodes/{node}/caddy/sites/{site}` with `{"upstreams": ["https://..."]}`
+  Note over GW: Authenticate, validate and retarget<br/>upstreams · adopted · site exists
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and JSON body (`422 validation_failed`)
+  %%> - 1 to 16 `http://` or `https://` upstreams (`409 route.upstream_invalid`)
+  %%> - node exists (`404 not_found`), is online (`409 caddy.executor_unavailable`), has no other running Caddy Operation (`409 operation.target_busy`), and holds an active adoption (`409 caddy.not_adopted`)
+  %%> - `{site}` exists in recorded sites (`404 not_found`) and has a `reverse_proxy` directive (`409 caddy.site_unsupported`)
+  alt refused
+    %% path: refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Result:
+    %%> - starts no Operation and changes nothing on the node
+  else admitted
+    %% path: update
+    Note over GW: Start Operation<br/>caddy.site_update
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW->>A: Order caddy.adopted_publish<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - sends the full adopted site list with only `{site}`'s `reverse_proxy` upstreams updated; every other site stays byte-for-byte unchanged
+    Note over A: Lock and stage numbered site files<br/>adopted-000-<name>.caddy
+    A->>N: Validate candidate configuration<br/>caddy validate as Caddy user
+    alt validation and reload succeed
+      %% path: succeeded
+      A->>N: Swap site files and reload once
+      N-->>A: Reloaded
+      A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · sites · changed · removed · reloaded
+      Note over GW: Save updated sites<br/>status: succeeded
+    else validation or reload fails
+      %% path: failed
+      N--xA: Validation or reload error
+      A--xGW: Failure receipt<br/>caddy.publish_failed
+      Note over GW: Record the failure<br/>status: failed
+      %%> Result:
+      %%> - validation failure removes staged files and keeps live sites unchanged; Gateway keeps the previous recorded sites
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

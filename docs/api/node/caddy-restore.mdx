@@ -1,0 +1,57 @@
+---
+title: "node:caddy:restore"
+sidebarTitle: "node:caddy:restore"
+openapi: "/openapi.json POST /api/v1/nodes/{node}/caddy/restore"
+description: "Restore a node's backed-up Caddyfile in one validated reload and end the adoption."
+---
+
+Put a backed-up Caddyfile back on `{node}` in one validated reload and end Orbit's Caddy adoption on that node.
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  $GATEWAY/api/v1/nodes/ingress/caddy/restore
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**: Optional JSON object `{"backup": "<UTC stamp>"}`. An empty body is accepted (including with `Content-Type: application/json`) and defaults to the active adoption's own backup. Unknown fields return `422 validation_failed`.
+- **Guards**:
+  - The node must exist (`404 not_found`), be online within 15 seconds (`409 caddy.executor_unavailable`), and run no other Caddy or role-relocation Operation (`409 operation.target_busy`).
+  - The named `backup` (or, when omitted, the active `adopted` record's backup) must exist in the node's recorded backups (`404 not_found` otherwise).
+- **Steps**: Starts a `caddy.restore` Operation (`input: {"backup"}`) and returns `202 Accepted` with `poll_after_seconds: 2`.
+  1. Sends a `caddy.adopt_restore` order over NATS JetStream (`orbit.agent.<node>.orders`).
+  2. `orbit-agent` reads `/var/lib/orbit/adopted-caddy/backups/<backup>/manifest.json` and `Caddyfile`, verifies the backed-up Caddyfile matches its recorded SHA-256 digest (`caddy.backup_missing` otherwise), acquires the node's Caddy publication lock, and publishes the backed-up Caddyfile over the live digest with one validated reload (`caddy.restore_failed` on failure).
+  3. Removes `adopted-*.caddy` site files from `/etc/orbit/caddy/sites/` and removes the agent's adoption record (`adopted.json` and `state.json`). Certificates in Caddy's storage stay untouched, and the backup folder stays on disk.
+  4. The Gateway sets the adoption record to `status: "restored"`, stamps `restored_at` on the backup, and completes the Operation with `result`: `{"node", "backup", "caddy"}`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="node/caddy-restore"></div>
+
+<Accordion title="Changes from Orbit">
+- Drawn from Orbit's `docs/cli/route/caddy-converge.mmd` staged Caddy publication flow; Orbit had no Caddy adoption restore endpoint.
+- Replaced Swamp and SSH steps with a single `caddy.adopt_restore` JetStream order and journaled receipt, backed by guarded single-file publication (`caddy_publish`).
+- Replaced Orbit's cluster publication hold with the per-node Caddy publication lock and single Caddy Operation guard (`operation.target_busy`).
+</Accordion>
+
+## Error codes
+
+### HTTP admission errors
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | Node not found, or no matching backup exists for this node. |
+| `409` | `caddy.executor_unavailable` | The node is offline. |
+| `409` | `operation.target_busy` | Another Caddy or role-relocation Operation holds this node. |
+| `422` | `validation_failed` | Invalid JSON body or unknown field. |
+| `500` | `internal` | Internal database error. |
+
+### Operation failure codes
+
+| Code | Meaning |
+| --- | --- |
+| `caddy.backup_missing` | The backup directory, `manifest.json`, or `Caddyfile` is missing on the node, or its SHA-256 digest does not match the manifest. |
+| `caddy.restore_failed` | Guarded Caddyfile validation or reload failed while restoring the backup. |

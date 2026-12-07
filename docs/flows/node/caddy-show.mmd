@@ -1,0 +1,40 @@
+sequenceDiagram
+  %% command: node:caddy:show
+  %% kind: caddy.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  C->>GW: node:caddy:show<br/>GET /api/v1/nodes/{node}/caddy
+  %%> Request:
+  %%> - `GET /api/v1/nodes/{node}/caddy`
+  Note over GW: Check bearer token
+  %%> Requirements:
+  %%> - requires a valid bearer token in `Authorization`
+  alt caller refused
+    %% path: refused-caller
+    GW--xC: Unauthorized<br/>401 unauthorized
+    %%> Result:
+    %%> - no adoption or backup detail is disclosed and no Operation starts
+  else caller allowed
+    %% path: allowed
+    Note over GW: Read recorded adoption and backups<br/>SQLite · backups newest first
+    %%> What it does:
+    %%> - checks that `{node}` exists (`404 not_found`)
+    %%> - reads the node's recorded Caddy adoption (sites, upstreams, certificates, status) and backups from SQLite
+    %%> - contacts no node and starts no Operation
+    %%> - returns `500 internal` on a database error
+    alt node not found
+      %% path: unknown-node
+      GW--xC: Unknown node<br/>404 not_found
+      %%> Result:
+      %%> - no records change and no Operation starts
+    else node found
+      %% path: node-found
+      GW-->>C: 200 Recorded Caddy state<br/>adoption (object or null) · backups
+      %%> Result:
+      %%> - `adoption` is `null` if the node's Caddy was never adopted or relocated; otherwise its `status` is `adopted`, `relocated`, or `restored`
+      %%> - `backups` lists every recorded backup on the node, newest first
+    end
+  end

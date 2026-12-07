@@ -1,0 +1,53 @@
+sequenceDiagram
+  %% command: node:caddy:restore
+  %% kind: caddy.restore
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Node Caddy<br/>systemd unit
+  C->>GW: node:caddy:restore<br/>POST /api/v1/nodes/{node}/caddy/restore
+  %%> Request:
+  %%> - `POST /api/v1/nodes/{node}/caddy/restore` with optional `{"backup": "<UTC stamp>"}` (defaults to the active adoption's backup)
+  Note over GW: Authenticate, admit and resolve backup<br/>online · single Caddy Operation · known backup
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and optional JSON body (`422 validation_failed`)
+  %%> - node exists (`404 not_found`), is online (`409 caddy.executor_unavailable`), and has no other running Caddy Operation (`409 operation.target_busy`)
+  %%> - named backup exists for this node, or the active adoption names one (`404 not_found` otherwise)
+  alt refused
+    %% path: refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Result:
+    %%> - starts no Operation and changes nothing on the node
+  else admitted
+    %% path: restore
+    Note over GW: Start Operation<br/>caddy.restore
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW->>A: Order caddy.adopt_restore<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - reads `/var/lib/orbit/adopted-caddy/backups/<backup>/manifest.json` and `Caddyfile` and checks the backed-up digest (`caddy.backup_missing` on mismatch)
+    Note over A: Lock and verify backup digest
+    A->>N: Publish backed-up Caddyfile and reload once<br/>guarded candidate · caddy validate · rename · reload
+    alt restore succeeds
+      %% path: succeeded
+      A->>N: Remove adopted site files and adoption record
+      %%> What stays:
+      %%> - certificates in Caddy's storage stay untouched; backup directory remains on disk
+      N-->>A: Restored
+      A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · backup · sha256 · removed · reloaded
+      Note over GW: Mark adoption restored<br/>status: restored · restored_at
+    else backup missing or reload fails
+      %% path: failed
+      N--xA: Restore error
+      A--xGW: Failure receipt<br/>caddy.backup_missing · caddy.restore_failed
+      Note over GW: Record the failure<br/>status: failed
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

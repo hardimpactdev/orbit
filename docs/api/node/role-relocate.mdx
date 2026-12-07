@@ -2,40 +2,62 @@
 title: "node:role:relocate"
 sidebarTitle: "node:role:relocate"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/roles/{role}/relocate"
-description: "Move the gateway or websocket role to another node, with one active holder throughout."
+description: "Move the gateway, websocket, or ingress role to another node, with one active holder throughout."
 ---
 
 Move a role from the node that holds it to `{node}`. The role stays active on its current node until the new node has it, so it always has an active holder.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"force":true,"from":"sabre"}' $GATEWAY/api/v1/nodes/shark/roles/websocket/relocate
+  -d '{"force":true,"from":"ingress-1"}' $GATEWAY/api/v1/nodes/ingress-2/roles/ingress/relocate
 ```
 
 ## Behavior
 
-- **Roles.** `gateway` and `websocket` relocate. Any other role answers `422 validation_failed`.
-- **Consent.** `force: true` is required.
-- **Source.** `from` names the node the role leaves. Without it, the role's only holder is the source; when several nodes hold the role, `from` is required. The source must hold the role as `active` (`409 role.busy` otherwise) and differ from `{node}`, which must not hold the role (`409 role.exists`). Both nodes run Linux.
-- **Steps.** The Operation `node.role_relocate` (`input: {"role", "from"}`) holds both nodes, then:
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Roles**: `gateway`, `websocket`, and `ingress` relocate. Any other role answers `422 validation_failed`.
+- **Consent**: `force: true` is required.
+- **Source**: `from` names the node the role leaves. Without it, the role's only holder is the source; when several nodes hold the role, `from` is required. The source must hold the role as `active` (`409 role.busy` otherwise) and differ from `{node}`, which must not hold the role (`409 role.exists`). Both nodes run Linux.
+- **Source requirement for `ingress`**: The source must hold a non-`restored` Caddy adoption (`adopted` or `relocated`); otherwise admission returns `409 ingress.sites_unknown`. Adopt the source node's Caddy with [`node:caddy:adopt`](/api/node/caddy-adopt) first.
+- **Target prerequisites for `ingress`**: `{node}` must already hold any files (such as the Orbit root CA) and global Caddyfile options referenced by the source's adopted sites. Validation inside `caddy.adopted_publish` stops the move before the DNS watch starts if any file or option is missing.
+- **Steps for `gateway` and `websocket`**: The Operation `node.role_relocate` (`input: {"role", "from"}`) holds both nodes, then sends NATS JetStream orders (`orbit.agent.<node>.orders`) and waits for their journaled receipts (`orbit.agent.<node>.receipts`):
   1. Adds the role on `{node}` (`role.add`), which becomes `active`.
-  2. For `websocket`, applies the WebSocket app registry on `{node}` and checks that Reverb serves the first app.
+  2. For `websocket`, applies the WebSocket app registry on `{node}` (`websocket.registry_apply`) and checks that Reverb serves the first app.
   3. Removes the role from the source (`role.remove`, without purging data).
-- **Failure.** When step 1 or 2 fails, the source keeps the role active and the Operation fails; `{node}`'s role is `failed`. When step 3 fails, both nodes hold the role and the source's role is `active` again; remove it with [`node:role:remove`](/api/node/role-remove).
-- **What moves.** The role record and the role's software on the nodes. For `gateway` that is the marker only: the Gateway process, its database and NATS move with a Gateway release, not with this call.
+- **Steps for `ingress`**:
+  1. Adds the `ingress` role on `{node}` (`role.add`).
+  2. Publishes every site the source serves onto `{node}` (`caddy.adopted_publish`) with `mark: "<target>"`, adding an `Orbit-Ingress: <node>` response header to each site in one validated reload.
+  3. **Public DNS watch**: The Gateway extracts every public hostname from the sites (skipping wildcards, IP addresses, and single-label names) and polls every 15 seconds:
+     - Queries the configured public resolvers (`ORBIT_PUBLIC_DNS`, default `1.1.1.1:53,8.8.8.8:53`, 5-second UDP timeout per resolver) for each hostname's `A` records.
+     - Sends a direct HTTPS request (`--noproxy '*'`, `Cache-Control: no-cache`) to every answered IP address and checks for the `Orbit-Ingress: <node>` response header (the HTTP status code does not matter). Because it checks the header rather than comparing IP addresses, it works behind a proxying CDN.
+     - Once every hostname answers with `{node}`'s mark on every resolved address, waits one more TTL: the longest `A`-record TTL observed across the passed names, capped at `300` seconds, so caching resolvers expire old answers.
+     - If DNS does not move within `ORBIT_INGRESS_DNS_WATCH_SECS` (default `3600` seconds), fails with `ingress.dns_unchanged` and leaves the source holding `ingress` and still serving.
+  4. Republishes the sites onto `{node}` (`caddy.adopted_publish`) without the `Orbit-Ingress` header and records `{node}`'s Caddy state as `status: "relocated"` (with no backup of its own).
+  5. Marks the source's `ingress` role `removing`, withdraws its adopted sites (`caddy.adopted_publish` with `sites: []`), clears its recorded sites, and removes the `ingress` role from the source (`role.remove`, without purging data).
+- **Failure**: When any step before source removal fails (including validation failure on `{node}` or `ingress.dns_unchanged`), the source keeps the role `active` and keeps serving. When source removal fails, both nodes hold the role and the source's role returns to `active`; remove it with [`node:role:remove`](/api/node/role-remove).
+- **What moves**: For `gateway`, the role marker only (the Gateway process, its database, and NATS move with a Gateway release). For `ingress`, the public sites move; the production cluster's Router on ingress and private production Routes are being built.
+
+## Gateway settings for `ingress` relocation
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ORBIT_PUBLIC_DNS` | `1.1.1.1:53,8.8.8.8:53` | Comma-separated public DNS resolvers (`ip:port`) queried in order during the watch. |
+| `ORBIT_INGRESS_DNS_WATCH_SECS` | `3600` | Maximum seconds to wait for every public name to answer with the target's `Orbit-Ingress` header before failing with `ingress.dns_unchanged`. |
 
 ## Flow
 
 <div className="flow-at" data-chart="node/role-relocate"></div>
 
 <Accordion title="Changes from Orbit">
-- `gateway` and `websocket` relocate. `metrics` and `ingress` are not roles here.
-- Several nodes may hold `websocket`, so `from` is required when there is more than one.
-- The move is three agent actions instead of Orbit's Swamp run; private DNS names are not switched here.
-- `from` is a node name; bearer token authentication replaces WireGuard peer identity and node access checks.
+- Copied from Orbit's `docs/cli/node/role-relocate.mmd` and adapted for `HTTP / MCP`, NATS JetStream orders and receipts (`role.add`, `websocket.registry_apply`, `caddy.adopted_publish`, `role.remove`), and bearer token authentication (`401 unauthorized`, replacing WireGuard peer identity and node access checks).
+- `gateway`, `websocket`, and `ingress` relocate (`metrics` is not a role here); `from` is a node name and is required when several nodes hold the role.
+- For `ingress`, replaced Orbit's Swamp run and SSH probes (`ssh exec: curl`) with `caddy.adopted_publish` and the Gateway's public DNS watch checking the `Orbit-Ingress: <node>` header on public resolvers (`ORBIT_PUBLIC_DNS`, `ORBIT_INGRESS_DNS_WATCH_SECS`), plus one TTL (up to 300 s).
+- Left out from Orbit: keeping the source (`--keep-source` / `source_kept` keep-source path—the old ingress is always withdrawn once DNS names the target), Orbit's ingress firewall rules (`orbit:ingress-http` and `orbit:ingress-https`), Orbit's cluster-wide Route publication hold (replaced by the per-node Caddy publication lock and single-Operation node lock), private DNS switching, and SSH probes.
 </Accordion>
 
 ## Error codes
+
+### HTTP admission errors
 
 | Status | Code | Meaning |
 | --- | --- | --- |
@@ -43,6 +65,15 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 | `404` | `not_found` | No node has the name in the path or in `from`. |
 | `409` | `role.exists` | `{node}` already holds the role. |
 | `409` | `role.busy` | The role on the source is not `active`. |
+| `409` | `ingress.sites_unknown` | For `ingress`, the source node has no active Caddy adoption; adopt its Caddy first. |
 | `409` | `node.busy` | Another Operation holds either node. |
 | `422` | `validation_failed` | Unknown or non-relocatable role, `force` not true, an unknown field, a source that does not hold the role or is `{node}`, several holders without `from`, or a node that is not Linux. |
 | `500` | `internal` | Internal database error. |
+
+### Operation failure codes (`ingress`)
+
+| Code | Meaning |
+| --- | --- |
+| `ingress.sites_unknown` | The source node's Caddy adoption was missing or restored when the Operation ran. |
+| `caddy.publish_failed` | Validation or reload failed on the target (for example, a missing file or global option referenced by an adopted site); stops before the DNS watch and leaves the source serving. |
+| `ingress.dns_unchanged` | Public DNS did not direct every public hostname to `{node}` within `ORBIT_INGRESS_DNS_WATCH_SECS`; the source keeps the `ingress` role and keeps serving. |
