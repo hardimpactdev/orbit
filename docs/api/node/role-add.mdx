@@ -19,6 +19,13 @@ description: "Assign a role to a node."
 
 <div className="flow-at" data-chart="node/role-add"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP` and removed local CLI validation and `--converge` / Analytics / Swamp / PHP pool / Metrics / DNS / certificate phases.
+- Replaced WireGuard peer identity and node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp workflow and Ansible phases with an online heartbeat check and a `role.add` action over NATS (`orbit.agent.<node>.action`) executed by `orbit-agent`.
+- Updated role guard codes to match the current endpoint (`404 not_found`, `409 role.exists`, `409 role.busy`, `422 validation_failed`, `500 internal`).
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

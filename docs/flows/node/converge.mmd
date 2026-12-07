@@ -3,83 +3,116 @@ sequenceDiagram
   %% kind: node.converge
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=purple
+  %% lane GW icon=gateway pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
-  %% lane N icon=server pill=executes tone=amber
+  %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
-  participant N as Node executor<br/>orbit-agent
-  C->>G: Converge a node<br/>POST /api/v1/nodes/{node}/converge
+  participant N as Target node<br/>orbit-agent
+  C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/converge` with optional `base`, `roles`, and `full`
-  Note over G: Authenticate and validate<br/>base · roles · full
-  %%> Validation:
-  %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - refuses invalid fields or combining `base` and `roles` (`422 validation_failed`)
-  alt unauthorized or invalid body
-    G--xC: Error reply<br/>401 · 422
-    %%> Errors:
-    %%> - `401` (`unauthorized`) on missing or invalid bearer token
-    %%> - `422` (`validation_failed`) on invalid fields or combining `base` and `roles`
-  else valid input
-    G->>D: Check node, roles, and lock<br/>nodes · node_roles · operations
-    %%> Guards:
-    %%> - checks that the node exists (`404 not_found`), every requested role is assigned (`422 validation_failed`), and no other Operation holds the node (`409 node.busy`)
-    %%> Errors:
-    %%> - returns `500` (`internal`) on a database error
-    D-->>G: Lookup result
-    alt missing, unassigned role, or busy
-      G--xC: Error reply<br/>404 · 409 · 422
-      %%> Errors:
-      %%> - `404` (`not_found`) when no node has this name
-      %%> - `409` (`node.busy`) when another Operation already holds this node
-      %%> - `422` (`validation_failed`) when a named role is not assigned to the node
-    else allowed
-      G->>D: Record Operation<br/>node.converge · status: running
+  Note over GW: Validate, reserve target<br/>token · scope · node lock
+  %%> Requirements:
+  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
+  %%> - admission uses recorded node and role state; no live preflight; database errors return `500` (`internal`)
+  %%> - refuses combining `base` and `roles`, invalid fields, or naming an unassigned role (`422 validation_failed`)
+  alt caller refused
+    %% path: caller-refused
+    GW--xC: Refused<br/>401 unauthorized
+    %%> Result:
+    %%> - no Operation or node change
+  else unknown node
+    %% path: unknown-node
+    GW--xC: Refused<br/>404 not_found
+    %%> Result:
+    %%> - no Operation or node change
+  else invalid body or unassigned role
+    %% path: unassigned-role
+    GW--xC: Refused<br/>422 validation_failed
+    %%> Result:
+    %%> - no Operation, role assignment, or node change
+  else target busy
+    %% path: target-busy
+    GW--xC: Refused<br/>409 node.busy
+    %%> Result:
+    %%> - no new Operation; the existing holder keeps its reservation
+  else admitted
+    %% path: admitted
+    opt base: true
+      %% path: base-scope
+      Note over GW: Select base scope
       %%> What it does:
-      %%> - records `node.converge` as `running` with the requested scope (`base`, selected `roles`, or all assigned roles) and `full` flag
-      D-->>G: Operation ID
-      G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-      %%> Returns:
-      %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-      G->>B: Request base converge<br/>orbit.agent.{node}.action
+      %%> - narrows the admitted intent to Orbit-owned files, systemd units, and `orbit-agent`, without roles
+    end
+    opt roles specified
+      %% path: selected-roles
+      Note over GW: Select recorded roles
       %%> What it does:
-      %%> - sends base convergence action over NATS to reconcile Orbit-owned files, systemd units, and `orbit-agent`
-      %%> - skips phases whose input did not change unless `full` is `true`
-      B->>N: Deliver base converge
-      Note over N: Reconcile base state<br/>files · units · orbit-agent
-      N-->>B: Base ActionResult
-      B-->>G: Deliver ActionResult
-      opt base is not true
-        loop each requested or assigned role
-          G->>B: Request node.role_converge<br/>orbit.agent.{node}.action
-          %%> What it does:
-          %%> - sends role convergence (`node.role_converge`) over NATS for each role in scope (such as Incus and Caddy for `app-dev` and `app-prod`, Docker for `database`, and Reverb for `websocket`)
-          %%> - unchanged phases are skipped unless `full` is `true`
-          B->>N: Deliver node.role_converge
-          Note over N: Reconcile role phases<br/>skip unchanged unless full
-          N-->>B: Role ActionResult
-          B-->>G: Deliver ActionResult
-        end
-      end
-      alt every phase succeeds
-        G->>D: Finish Operation<br/>status: succeeded
-        %%> Result:
-        %%> - marks `node.converge` as `succeeded` and saves phase digests for future runs
-      else any phase fails or times out
-        B--xG: Action error or timeout
-        G->>D: Record failure<br/>status: failed
-        %%> Result:
-        %%> - marks `node.converge` as `failed` with the error message; running services keep their last valid configuration
-      end
-      loop until finished
-        C->>G: Show Operation<br/>GET /api/v1/operations/{id}
+      %%> - narrows the admitted intent to the selected assigned roles along with the base
+    end
+    Note over GW: Record Operation<br/>node.converge · status: running
+    %%> Inputs:
+    %%> - records the target node, scope, recorded phase digests (cleared when `full` is `true`), and reserves the node until the Operation settles
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Result:
+    %%> - execution continues asynchronously under the admitted Operation
+    GW->>B: Request base converge<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends the base convergence plan and recorded phase digests over NATS
+    B->>N: Deliver base converge
+    opt digest equals the record
+      %% path: phase-unchanged
+      Note over N: Skip an unchanged phase
+      %%> What it does:
+      %%> - skips phases whose input digest matches the last converged run unless `full` is `true`
+      %%> - the end check still reads the node so drift is caught
+    end
+    Note over N: Reconcile Orbit base layer<br/>files · units · orbit-agent
+    %%> What it does:
+    %%> - converges Orbit-owned files, systemd units, and `orbit-agent`, applying pinned software and updating only changed services
+    N-->>B: Base ActionResult
+    B-->>GW: Deliver ActionResult
+    opt base is not true
+      loop each requested or assigned role
+        GW->>B: Request node.role_converge<br/>orbit.agent.{node}.action
         %%> What it does:
-        %%> - polls `operation:show` after `poll_after_seconds` while `running`
-        G-->>C: 200 Operation<br/>running · succeeded · failed
+        %%> - sends role convergence (`node.role_converge`) over NATS so the node reconciles what each role needs (such as Incus and Caddy for `app-dev` and `app-prod`, Docker for `database`, and Reverb for `websocket`)
+        %%> - unchanged phases are skipped unless `full` is `true`
+        B->>N: Deliver node.role_converge
+        Note over N: Reconcile role phases<br/>skip unchanged unless full
+        N-->>B: Role ActionResult
+        B-->>GW: Deliver ActionResult
       end
+    end
+    GW->>B: Request end check<br/>orbit.agent.{node}.action
+    B->>N: Deliver end check
+    Note over N: Check the node<br/>units · services · readiness
+    %%> What it does:
+    %%> - checks the selected software, units, and role configuration; always runs even when earlier phases were skipped
+    alt end check passes
+      %% path: succeeded
+      N-->>B: Check passed<br/>phase digests
+      B-->>GW: Deliver ActionResult
+      Note over GW: Finish Operation<br/>status: succeeded · digests
+      %%> Result:
+      %%> - marks `node.converge` as `succeeded` and saves phase digests for future runs
+      %%> - a repeat skips unchanged phases; with `full: true`, every phase runs
+    else a phase fails or times out
+      %% path: phase-failed
+      N--xB: ActionResult error or timeout
+      B--xGW: Deliver failure
+      Note over GW: Record failure<br/>status: failed
+      %%> Result:
+      %%> - stops at the failed phase and marks `node.converge` as `failed`; later phases do not run
+      %%> On the node:
+      %%> - completed changes remain with no rollback; running services keep their last valid configuration
+      %%> Retry:
+      %%> - the node clears its phase digests so a new attempt reapplies every phase safely
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: 200 Operation<br/>status + result
     end
   end

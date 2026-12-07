@@ -3,42 +3,49 @@ sequenceDiagram
   %% kind: node.show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
+  %% lane GW icon=gateway pill=intent tone=blue
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
-  C->>G: Show a node<br/>GET /api/v1/nodes/{node}
+  participant GW as Gateway<br/>orbit-gateway
+  C->>GW: node:show<br/>GET /api/v1/nodes/{node}
   %%> Request:
-  %%> - `GET /api/v1/nodes/{node}` with a bearer token in `Authorization`
-  Note over G: Check bearer token
-  %%> Authentication:
-  %%> - verifies the bearer token in `Authorization`
-  alt token missing or invalid
-    G--xC: 401 unauthorized
+  %%> - `GET /api/v1/nodes/{node}`
+  Note over GW: Check bearer token
+  %%> Requirements:
+  %%> - requires a valid bearer token in `Authorization`
+  alt caller refused
+    %% path: refused-caller
+    GW--xC: Unauthorized<br/>401 unauthorized
     %%> Result:
-    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
-  else token valid
-    G->>D: Read node and roles<br/>ordered by role
+    %%> - no node detail is disclosed and no Operation starts
+  else caller allowed
+    %% path: allowed
+    Note over GW: Read recorded detail<br/>SQLite · roles ordered by role
     %%> What it does:
-    %%> - reads the node record and its role assignments from SQLite
-    %%> Errors:
+    %%> - reads the node record and its role assignments from SQLite; contacts no node and starts no Operation
+    %%> - uses the same role projection as `node:list` and `node:role:list`
     %%> - returns `500` (`internal`) on a database error
-    %%> Not included:
-    %%> - no node contact, no NATS action, and no Operation
     alt node not found
-      D-->>G: No row
-      G--xC: 404 not_found
+      %% path: unknown-node
+      GW--xC: Unknown node<br/>404 not_found
       %%> Result:
-      %%> - returns `404` (`not_found`) when no node has this name
+      %%> - no records change and no Operation starts
     else node found
-      D-->>G: Node row and roles
-      Note over G: Compute liveness<br/>last_seen within 15 s
-      %%> Liveness:
-      %%> - sets `online: true` when `last_seen` is within 15 seconds
-      %%> - before the first heartbeat, `last_seen` and `version` are `null` and `online` is `false`
-      G-->>C: 200 Node<br/>data
-      %%> Returns:
-      %%> - HTTP `200 OK` with `name`, `host`, `roles`, `online`, `last_seen`, `version`, and `created_at`
+      %% path: node-found
+      alt agent never seen
+        %% path: agent-not-seen
+        GW-->>C: 200 Recorded node<br/>last_seen: null · online: false
+        %%> Result:
+        %%> - before the first heartbeat, `last_seen` and `version` are `null` and `online` is `false`
+      else agent heartbeat stale
+        %% path: agent-offline
+        GW-->>C: 200 Recorded node<br/>online: false
+        %%> Result:
+        %%> - `last_seen` is older than 15 seconds; stale data is not a refusal
+      else agent heartbeat recent
+        %% path: agent-online
+        GW-->>C: 200 Recorded node<br/>online: true
+        %%> Result:
+        %%> - a recorded heartbeat arrived within the 15-second liveness window
+      end
     end
   end

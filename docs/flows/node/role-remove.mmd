@@ -3,87 +3,70 @@ sequenceDiagram
   %% kind: node.role_remove
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=purple
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane B icon=workflow pill=bus tone=green
-  %% lane N icon=server pill=executes tone=amber
+  %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
-  participant N as Node executor<br/>orbit-agent
-  C->>G: Remove a role<br/>DELETE /api/v1/nodes/{node}/roles/{role}
+  participant N as Target node<br/>orbit-agent
+  C->>GW: node:role:remove<br/>DELETE /api/v1/nodes/{node}/roles/{role}
   %%> Request:
-  %%> - `DELETE /api/v1/nodes/{node}/roles/{role}` with a bearer token in `Authorization`
-  Note over G: Check bearer token
-  %%> Authentication:
-  %%> - verifies the bearer token (`401 unauthorized`)
-  alt token missing or invalid
-    G--xC: 401 unauthorized
-    %%> Result:
-    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
-  else token valid
-    G->>D: Check node and role state<br/>nodes · node_roles
-    %%> Guards:
-    %%> - checks that the node exists and holds the role (`404 not_found`), and that the role is not `pending` or `removing` (`409 role.busy`)
-    %%> - both `active` and `failed` roles can be removed
+  %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
+  Note over GW: Validate<br/>token · node · role · status
+  %%> Requirements:
+  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
+  %%> - checks that the node exists and holds the role (`404 not_found`), and that the role is not `pending` or `removing` (`409 role.busy`)
+  %%> - both `active` and `failed` roles can be removed; database errors return `500` (`internal`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409
     %%> Errors:
-    %%> - returns `500` (`internal`) on a database error
-    D-->>G: Lookup result
-    alt missing or role busy
-      G--xC: Error reply<br/>404 · 409
-      %%> Errors:
-      %%> - `404` (`not_found`) when the node does not exist or does not hold this role
-      %%> - `409` (`role.busy`) when the role is `pending` or `removing`
-    else allowed
-      G->>D: Set role removing and record Operation<br/>node.role_remove · status: running
+    %%> - `401` (`unauthorized`), `404` (`not_found`), or `409` (`role.busy`); no Operation starts
+  else admitted
+    Note over GW: Mark removing<br/>save previous status · node.role_remove
+    %%> Result:
+    %%> - saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>"}`
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> What you get:
+    %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (2 seconds)
+    Note over GW: Check node online<br/>last_seen within 15 s
+    alt node is offline
+      Note over GW: Restore previous status<br/>status: failed
+      %%> Result:
+      %%> - sends no NATS action, restores the role's previous status, and marks `node.role_remove` as `failed`
+    else node is online
+      GW->>B: Request role.remove<br/>orbit.agent.{node}.action
       %%> What it does:
-      %%> - saves the previous role status (`active` or `failed`), sets the role to `removing` in SQLite, starts a `node.role_remove` Operation with `input: {"role": "<role>"}`, and spawns the background job
-      D-->>G: Operation ID
-      G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-      %%> Returns:
-      %%> - HTTP `202 Accepted` with the Operation record and `poll_after_seconds: 2`
-      Note over G: Check node online<br/>last_seen within 15 s
+      %%> - sends `ActionRequest` (`role.remove`, 30-minute timeout) over NATS
+      B->>N: Deliver role.remove
+      Note over N: Remove the role<br/>keep shared parts · clear marker
       %%> What it does:
-      %%> - verifies the node still exists and reported a heartbeat within 15 seconds
-      alt node is offline
-        G->>D: Restore role status and fail<br/>previous status · status: failed
+      %%> - reads remaining role markers under `/var/lib/orbit/agent/roles/` and keeps shared parts used by another installed role
+      %%> - stops and removes the role's units and files, and deletes the role marker
+      %%> Retained:
+      %%> - role data (such as database volumes and credentials) is kept unless purged
+      alt every step passes
+        N-->>B: ActionResult reply<br/>removed: true · kept_for
+        B-->>GW: Deliver ActionResult
+        Note over GW: Delete the role<br/>status: succeeded
         %%> Result:
-        %%> - sends no NATS request, restores the role's previous status, and marks `node.role_remove` as `failed`
-      else node is online
-        G->>B: Request role.remove<br/>orbit.agent.{node}.action
-        %%> What it does:
-        %%> - sends `ActionRequest` (`role.remove`, 30-minute timeout) over NATS
-        B->>N: Deliver role.remove
-        Note over N: Remove role software<br/>keep shared parts · clear marker
-        %%> What it does:
-        %%> - reads remaining role markers under `/var/lib/orbit/agent/roles/` and keeps shared parts used by another installed role
-        %%> - removes the role's units and files (keeping database data unless purged) and deletes the role marker
-        alt action succeeds
-          N-->>B: ActionResult reply<br/>removed: true · kept_for
-          %%> Returns:
-          %%> - replies with `role`, `removed`, `changed`, `purged`, `kept_for`, and `steps`
-          B-->>G: Deliver ActionResult
-          G->>D: Delete role and finish<br/>status: succeeded
-          %%> Result:
-          %%> - deletes the role assignment from SQLite and marks `node.role_remove` as `succeeded`
-        else action fails or times out
-          N--xB: ActionResult error or timeout
-          %%> When:
-          %%> - an uninstall step fails, the agent is disconnected, or the 30-minute timeout expires
-          B--xG: Deliver failure
-          G->>D: Restore role status and fail<br/>previous status · status: failed
-          %%> Result:
-          %%> - restores the role to its previous status (`active` or `failed`) and marks `node.role_remove` as `failed`
-        end
+        %%> - deletes the role assignment from SQLite and marks `node.role_remove` as `succeeded`
+      else a step fails or times out
+        N--xB: ActionResult error or timeout
+        B--xGW: Deliver failure
+        Note over GW: Restore previous status<br/>status: failed
+        %%> Result:
+        %%> - restores the role to its previous status (`active` or `failed`) and marks `node.role_remove` as `failed`
+        %%> On the node:
+        %%> - finished steps stay; there is no rollback
+        %%> Retry:
+        %%> - run `node:role:remove` again; each step is idempotent
       end
-      loop every 2 s until finished
-        C->>G: Show Operation<br/>GET /api/v1/operations/{id}
-        %%> What it does:
-        %%> - polls `operation:show` after `poll_after_seconds` while `running`
-        G-->>C: 200 Operation<br/>running · succeeded · failed
-        %%> Returns:
-        %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
-      end
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: 200 Operation<br/>status + result
+      %%> Returns:
+      %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
     end
   end

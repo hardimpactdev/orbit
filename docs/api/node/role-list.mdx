@@ -15,6 +15,12 @@ description: "List role assignments and statuses for one node."
 
 <div className="flow-at" data-chart="node/role-list"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP`.
+- Replaced shared WireGuard node authority (`node_access.required`) with bearer token authentication (`401 unauthorized`).
+- Updated role statuses to match the current SQLite schema (`pending`, `active`, `removing`, `failed`) and removed Grafana references.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

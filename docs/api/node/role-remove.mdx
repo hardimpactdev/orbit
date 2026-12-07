@@ -18,6 +18,12 @@ description: "Remove a role from a node."
 
 <div className="flow-at" data-chart="node/role-remove"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP` and removed `--force` / `--offline` CLI flags.
+- Replaced WireGuard access grants, fleet withdrawal (Caddy/PHP pools/DNS/Metrics/Router), CI seed listener retirement, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), an online check, and a `role.remove` action over NATS (`orbit.agent.<node>.action`) executed by `orbit-agent`.
+- Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 role.busy`, `500 internal`; restoring the previous role status on failure).
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

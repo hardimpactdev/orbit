@@ -3,40 +3,59 @@ sequenceDiagram
   %% kind: node.list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
+  %% lane GW icon=gateway pill=intent tone=blue
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
-  C->>G: List nodes<br/>GET /api/v1/nodes
+  participant GW as Gateway<br/>orbit-gateway
+  C->>GW: node:list<br/>GET /api/v1/nodes
   %%> Request:
-  %%> - `GET /api/v1/nodes` with optional `limit` and `cursor`
-  Note over G: Check token and query<br/>limit · cursor
-  %%> Validation:
-  %%> - checks the bearer token in `Authorization`
-  %%> - validates `limit` (1 to 200, default 50) and optional `cursor`
-  alt token missing or invalid
-    G--xC: 401 unauthorized
+  %%> - `GET /api/v1/nodes` with optional `limit` (1 to 200, default 50) and `cursor`
+  Note over GW: Check token and query<br/>bearer token · limit · cursor
+  %%> Requirements:
+  %%> - requires a valid bearer token in `Authorization`
+  %%> - `limit` must be 1 to 200 and `cursor` must be valid
+  alt caller refused
+    %% path: access-refused
+    GW--xC: Unauthorized<br/>401 unauthorized
     %%> Result:
-    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+    %%> - no records change
   else invalid query
-    G--xC: 422 validation_failed
+    %% path: invalid-query
+    GW--xC: Invalid query<br/>422 validation_failed
     %%> Result:
-    %%> - returns `422` (`validation_failed`) when `limit` is outside 1 to 200 or `cursor` is invalid
-  else valid request
-    G->>D: Read nodes and roles<br/>ordered by name · limit + 1
+    %%> - `limit` is outside 1 to 200 or `cursor` is invalid; no records change
+  else caller admitted
+    %% path: authorized
+    Note over GW: Read registered nodes<br/>ordered by name · limit + 1
     %%> What it does:
-    %%> - reads registered nodes and their role assignments from SQLite, ordered by `name`, fetching one extra row to detect another page
-    %%> Errors:
+    %%> - reads registered nodes and their role assignments from SQLite, ordered by `name`, taking one extra row to detect another page
+    %%> - starts no Operation and makes no node contact
     %%> - returns `500` (`internal`) on a database error
-    %%> Not included:
-    %%> - no node contact, no NATS action, and no Operation
-    D-->>G: Node rows and roles
-    Note over G: Compute liveness<br/>last_seen within 15 s
-    %%> Liveness:
-    %%> - sets `online: true` when `last_seen` is within 15 seconds
-    %%> - before the first heartbeat, `last_seen` and `version` are `null` and `online` is `false`
-    G-->>C: 200 Nodes<br/>data[] · meta.next_cursor
-    %%> Returns:
-    %%> - HTTP `200 OK` with the node list and `meta.next_cursor` (`null` on the last page)
+    alt no nodes
+      %% path: empty
+      GW-->>C: 200 Empty list<br/>data: [] · next_cursor: null
+      %%> Result:
+      %%> - the node list is empty
+    else nodes recorded
+      %% path: recorded
+      Note over GW: Project recorded state<br/>roles and liveness
+      %%> What it does:
+      %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)
+      %%> - uses the same role projection as `node:show` and `node:role:list`
+      opt before first heartbeat
+        %% path: agent-missing
+        Note over GW: Keep missing heartbeat fields<br/>last_seen: null · version: null
+        %%> Result:
+        %%> - before the first heartbeat, `last_seen` and `version` are `null` and `online` is `false`
+      end
+      opt stale node heartbeats
+        %% path: agent-offline
+        Note over GW: Keep offline nodes<br/>last_seen older than 15 s
+        %%> Result:
+        %%> - when `last_seen` is older than 15 seconds, `online` is `false`
+        %%> - no live probe or reachability check runs
+      end
+      GW-->>C: 200 Nodes<br/>data[] · meta.next_cursor
+      %%> Result:
+      %%> - returns the page of nodes and `meta.next_cursor` (`null` on the last page), including offline or unseen nodes
+    end
   end

@@ -3,88 +3,89 @@ sequenceDiagram
   %% kind: node.role_add
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=purple
+  %% lane GW icon=gateway pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
-  %% lane N icon=server pill=executes tone=amber
+  %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
+  participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
-  participant N as Node executor<br/>orbit-agent
-  C->>G: Add a role<br/>POST /api/v1/nodes/{node}/roles
+  participant N as Target node<br/>orbit-agent
+  %% path: main
+  C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, or `websocket`)
-  Note over G: Authenticate and validate<br/>bearer token · role
-  %%> Validation:
-  %%> - verifies the bearer token (`401 unauthorized`) and validates the role name (`422 validation_failed`)
-  alt unauthorized or invalid role
-    G--xC: Error reply<br/>401 · 422
-    %%> Errors:
-    %%> - `401` (`unauthorized`) on missing or invalid bearer token
-    %%> - `422` (`validation_failed`) when the role name is unknown or the JSON body is invalid
-  else valid input
-    G->>D: Check node and role state<br/>nodes · node_roles
-    %%> Guards:
-    %%> - checks that the node exists (`404 not_found`)
-    %%> - refuses `active` (`409 role.exists`) and `pending` or `removing` (`409 role.busy`); a `failed` role can be retried
-    %%> Errors:
-    %%> - returns `500` (`internal`) on a database error
-    D-->>G: Lookup result
-    alt node missing or role conflict
-      G--xC: Error reply<br/>404 · 409
-      %%> Errors:
-      %%> - `404` (`not_found`) when no node has this name
-      %%> - `409` (`role.exists`) when the role is already `active`
-      %%> - `409` (`role.busy`) when the role is `pending` or `removing`
-    else allowed
-      G->>D: Set role pending and record Operation<br/>node.role_add · status: running
+  Note over GW: Check recorded state<br/>token · role · node · status
+  %%> Requirements:
+  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
+  %%> - validates `role` and JSON body (`422 validation_failed`), and confirms the node exists in SQLite (`404 not_found`)
+  %%> - checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`); a `failed` role can be retried
+  %%> - returns `500` (`internal`) on a database error
+  alt caller refused
+    %% path: access-refused
+    GW--xC: 401 unauthorized
+    %%> On failure:
+    %%> - missing or invalid bearer token; no assignment or Operation changes
+  else invalid role or body
+    %% path: role-refused
+    GW--xC: 422 validation_failed
+    %%> When:
+    %%> - the role name is unknown or the JSON body is invalid
+  else unknown node
+    %% path: node-not-found
+    GW--xC: 404 not_found
+  else role already active
+    %% path: role-exists
+    GW--xC: 409 role.exists
+    %%> On failure:
+    %%> - the node already holds this role in `active` status
+  else role changing
+    %% path: target-busy
+    GW--xC: 409 role.busy
+    %%> On failure:
+    %%> - the role is currently `pending` or `removing`; no Operation or assignment change is committed
+  else addition admitted
+    %% path: add
+    Note over GW: Claim the role<br/>role: pending · node.role_add
+    %%> What it does:
+    %%> - sets the role to `pending` in SQLite, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and spawns the background job
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> Next:
+    %%> - poll `operation:show` after `poll_after_seconds` (2 seconds)
+    Note over GW: Check node online<br/>last_seen within 15 s
+    alt node is offline
+      %% path: offline
+      Note over GW: Mark role failed<br/>role: failed · status: failed
+      %%> On failure:
+      %%> - sends no NATS action, sets the role to `failed`, and marks `node.role_add` as `failed`
+    else node is online
+      GW->>B: Request role.add<br/>orbit.agent.{node}.action
       %%> What it does:
-      %%> - sets the role to `pending` in SQLite, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and spawns the background job
-      D-->>G: Operation ID
-      G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-      %%> Returns:
-      %%> - HTTP `202 Accepted` with the Operation record and `poll_after_seconds: 2`
-      Note over G: Check node online<br/>last_seen within 15 s
+      %%> - sends `ActionRequest` (`role.add`, 30-minute timeout) over NATS
+      B->>N: Deliver role.add
+      Note over N: Apply the role<br/>idempotent steps · role marker
       %%> What it does:
-      %%> - verifies the node still exists and reported a heartbeat within 15 seconds
-      alt node is offline
-        G->>D: Mark role failed and finish<br/>role: failed · status: failed
+      %%> - runs the role's idempotent steps (no host steps for `gateway`) and writes the role marker under `/var/lib/orbit/agent/roles/`
+      alt action succeeds
+        %% path: succeeded
+        N-->>B: ActionResult reply<br/>installed: true · steps
+        B-->>GW: Deliver ActionResult
+        Note over GW: Record role active<br/>role: active · status: succeeded
         %%> Result:
-        %%> - sends no NATS request, sets the role to `failed`, and marks `node.role_add` as `failed`
-      else node is online
-        G->>B: Request role.add<br/>orbit.agent.{node}.action
-        %%> What it does:
-        %%> - sends `ActionRequest` (`role.add`, 30-minute timeout) over NATS
-        B->>N: Deliver role.add
-        Note over N: Install role software<br/>idempotent steps · role marker
-        %%> What it does:
-        %%> - runs the role's idempotent steps (no host steps for `gateway`) and writes the role marker under `/var/lib/orbit/agent/roles/`
-        alt action succeeds
-          N-->>B: ActionResult reply<br/>installed: true · steps
-          %%> Returns:
-          %%> - replies with `role`, `installed`, `changed`, and `steps`
-          B-->>G: Deliver ActionResult
-          G->>D: Mark role active and finish<br/>role: active · status: succeeded
-          %%> Result:
-          %%> - sets the role to `active` in SQLite and marks `node.role_add` as `succeeded`
-        else action fails or times out
-          N--xB: ActionResult error or timeout
-          %%> When:
-          %%> - an install step fails, the agent is disconnected, or the 30-minute timeout expires
-          B--xG: Deliver failure
-          G->>D: Mark role failed and finish<br/>role: failed · status: failed
-          %%> Result:
-          %%> - sets the role to `failed` in SQLite and marks `node.role_add` as `failed`; retry with `node:role:add`
-        end
+        %%> - sets the role to `active` in SQLite and marks `node.role_add` as `succeeded`
+      else action fails or times out
+        %% path: failed
+        N--xB: ActionResult error or timeout
+        B--xGW: Deliver failure
+        Note over GW: Mark role failed<br/>role: failed · status: failed
+        %%> On failure:
+        %%> - sets the role to `failed` in SQLite and marks `node.role_add` as `failed`
+        %%> - finished host changes remain, with no rollback; retry with `node:role:add`
       end
-      loop every 2 s until finished
-        C->>G: Show Operation<br/>GET /api/v1/operations/{id}
-        %%> What it does:
-        %%> - polls `operation:show` after `poll_after_seconds` while `running`
-        G-->>C: 200 Operation<br/>running · succeeded · failed
-        %%> Returns:
-        %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
-      end
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: 200 Operation<br/>status + result
+      %%> Returns:
+      %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
     end
   end

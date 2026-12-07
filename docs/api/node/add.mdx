@@ -24,6 +24,12 @@ description: "Register a node, wait for its agent heartbeat, and apply its initi
 
 <div className="flow-at" data-chart="node/add"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP` and removed CLI flags, SSH host key fingerprint checks, and macOS steps.
+- Replaced Swamp, Ansible phases, SSH bootstrap steps, WireGuard hub peering, and private DNS publication with waiting for the node's `orbit-agent` heartbeat on `orbit.agent.<node>.heartbeat` and applying pending roles via `role.add` over NATS (`orbit.agent.<node>.action`).
+- Updated validation and error codes to match the current endpoint (`401 unauthorized`, `409 node.exists`, `422 validation_failed`, `500 internal`).
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

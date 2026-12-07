@@ -20,6 +20,12 @@ description: "Stop an online node's agent and delete the node record."
 
 <div className="flow-at" data-chart="node/remove"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP` and removed `--force` / `--offline` CLI flags.
+- Replaced WireGuard node access grants, SSH management key revocation, hub peer removal, and fleet Metrics/DNS/Router withdrawal with bearer token authentication (`401 unauthorized`) and a single `node.remove` action over NATS that stops and disables `orbit-agent` when the node is online.
+- Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `500 internal`, clearing `node` on generic Projects referencing the removed node).
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

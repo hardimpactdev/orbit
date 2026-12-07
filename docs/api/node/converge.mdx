@@ -26,9 +26,20 @@ description: "Re-apply a node's base state and assigned roles."
 
 <div className="flow-at" data-chart="node/converge"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP` and removed CLI flags and Laravel API naming.
+- Replaced shared WireGuard node authority (`node_access.required`), WireGuard hub/peer network phases, and Swamp/Ansible/SSH execution with bearer token authentication (`401 unauthorized`) and actions sent over NATS (`orbit.agent.<node>.action`) to `orbit-agent`.
+- Removed Tool helper, CI seed listener, Conn Server deferral, and run-folder cleanup steps, aligned error codes (`404 not_found`, `409 node.busy`, `422 validation_failed`, `500 internal`), and added the `operation:show` polling loop.
+</Accordion>
+
 ### node.role_converge
 
 <div className="flow-at" data-chart="node/role-converge"></div>
+
+<Accordion title="Changes from Orbit">
+- Drawn as a role convergence action started by `node:converge` rather than a standalone `node:role:add --converge` CLI call.
+- Replaced Swamp, Ansible phases, SSH checks, Swamp worker renewal, PHP pools, Analytics storage, Metrics Prometheus publication, private DNS, and CI seed-copy steps with `orbit-agent` executing role convergence over NATS (`orbit.agent.<node>.action`).
+</Accordion>
 
 ## Error codes
 

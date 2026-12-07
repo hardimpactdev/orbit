@@ -15,6 +15,12 @@ description: "Show one node with its roles, agent version, and online status."
 
 <div className="flow-at" data-chart="node/show"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP`.
+- Moved bearer token authentication (`401 unauthorized`) before the node lookup, replacing shared WireGuard node authority (`node_access.required`).
+- Simplified liveness branches to the current 15-second heartbeat states (`last_seen: null`, offline, online) and removed Grafana, reboot/image hold, and non-agent node notes.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

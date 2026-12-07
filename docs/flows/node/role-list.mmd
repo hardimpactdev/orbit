@@ -3,39 +3,46 @@ sequenceDiagram
   %% kind: node.role_list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
+  %% lane GW icon=gateway pill=intent tone=blue
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
-  C->>G: List node roles<br/>GET /api/v1/nodes/{node}/roles
+  participant GW as Gateway<br/>orbit-gateway
+  C->>GW: node:role:list<br/>GET /api/v1/nodes/{node}/roles
   %%> Request:
-  %%> - `GET /api/v1/nodes/{node}/roles` with a bearer token in `Authorization`
-  Note over G: Check bearer token
-  %%> Authentication:
-  %%> - verifies the bearer token in `Authorization`
-  alt token missing or invalid
-    G--xC: 401 unauthorized
+  %%> - `GET /api/v1/nodes/{node}/roles`
+  Note over GW: Check bearer token and resolve node
+  %%> Requirements:
+  %%> - verifies the bearer token in `Authorization` and looks up `{node}` in SQLite
+  %%> - returns `500` (`internal`) on a database error
+  alt caller refused
+    %% path: access-refused
+    GW--xC: Refused<br/>401 unauthorized
     %%> Result:
-    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
-  else token valid
-    G->>D: Read node and role rows<br/>ordered by role
+    %%> - no assignments are returned
+  else unknown node
+    %% path: node-not-found
+    GW--xC: Refused<br/>404 not_found
+    %%> Result:
+    %%> - no assignments are returned
+  else known node and authorized caller
+    %% path: main
+    Note over GW: Read role assignments<br/>SQLite · ordered by role
     %%> What it does:
-    %%> - reads the node and its role assignments from SQLite, ordered by `role`
-    %%> Errors:
-    %%> - returns `500` (`internal`) on a database error
-    %%> Not included:
-    %%> - no node contact, no NATS action, and no Operation
-    alt node not found
-      D-->>G: No row
-      G--xC: 404 not_found
+    %%> - reads all assigned roles and their recorded statuses (`pending`, `active`, `removing`, or `failed`), without pagination
+    %%> - reads records only; starts no Operation and contacts no node
+    alt no role assignments recorded
+      %% path: no-roles
+      GW-->>C: 200 Empty role list<br/>data: []
       %%> Result:
-      %%> - returns `404` (`not_found`) when no node has this name
-    else node found
-      D-->>G: Role assignments
-      G-->>C: 200 Roles<br/>data[]
-      %%> Returns:
-      %%> - HTTP `200 OK` with all assigned roles in `data` (no pagination); each status is `pending`, `active`, `removing`, or `failed`
-      %%> - an empty list is a valid response when no roles are assigned
+      %%> - an empty assignment list is a successful result
+    else node offline or never seen
+      %% path: recorded-only
+      GW-->>C: 200 Recorded role assignments<br/>data[]
+      %%> Result:
+      %%> - assignments do not depend on agent liveness; no probe or wait is needed
+    else assignments recorded
+      %% path: roles
+      GW-->>C: 200 Role assignments<br/>pending · active · removing · failed
+      %%> Result:
+      %%> - returns every role assignment ordered by `role`
     end
   end
