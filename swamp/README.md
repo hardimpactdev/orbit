@@ -1,19 +1,50 @@
 # Swamp
 
-`swamp/` is a Swamp repository with one workflow, `node-bootstrap`. Over SSH, it makes a fresh Linux node ready for Orbit Omega, then the agent does the rest. Proofs come here later.
+`swamp/` is a Swamp repository with one workflow, `node-bootstrap`. Over SSH, it sets up a Linux node for Orbit the way Orbit's node add does, then the agent does the rest. Proofs come here later.
 
 ## What node-bootstrap does
 
-Every step is idempotent. A second run changes nothing and restarts nothing.
+Every step is idempotent. Below, `<p>` is the `name_prefix` input (default `orbit`) and `<u>` is `login_user` (default `orbit`).
 
-1. Checks the inputs. It refuses `root` as the SSH user, because step 3 disables root login.
-2. Creates the system user `orbit-omega` (home `/var/lib/orbit-omega`) and adds the given public key to its `authorized_keys`.
-3. Hardens SSH with `/etc/ssh/sshd_config.d/01-orbit-omega.conf`: no root login, no password or keyboard-interactive login. It installs the file only when `sshd -t` passes and `sshd -T` shows that the connecting user can still log in by key alone. Otherwise it restores the old state and fails. It reloads sshd only when the file changed.
-4. Installs `orbit-omega-agent` to `/opt/orbit-omega/bin/` from a URL (`@swamp/cfgmgmt/fetch`) or a local file (`@swamp/cfgmgmt/copy_file`). Writes `/etc/orbit-omega/agent.env` (mode 0600) with `OMEGA_NATS_URL` and `OMEGA_NODE`.
-5. Installs, enables and starts `orbit-omega-agent.service` (runs as root, `Restart=on-failure`). Restarts it when the binary, env file or unit changed.
-6. Checks that the unit is active and does not restart within 4 seconds. The agent exits when it cannot reach NATS, so this also proves the NATS URL works.
+1. Checks the inputs.
+2. Connects as `ssh_user`: `root` on a fresh node, like Orbit's node add. It uses sudo only when `ssh_user` is not root.
+3. Creates `<u>` with home `/home/<u>` and a bash shell, and adds `public_key` to its `authorized_keys`. An existing `<u>` is reused as it is.
+4. Writes `/etc/sudoers.d/<p>-<u>` with `<u> ALL=(ALL) NOPASSWD: ALL`, mode 0440, after `visudo -cf` accepts it.
+5. Proves the login user: it opens a new SSH connection as `<u>` with `ssh_identity_file` and runs `sudo -n true`.
+6. Requires `/opt/<p>-runtime/current/bin/orbit-agent` (see below). It never downloads or copies the binary.
+7. Writes `/etc/<p>/agent.env` (mode 0600) with `ORBIT_NATS_URL`, `ORBIT_NODE`, `ORBIT_SUBJECT_PREFIX` and `ORBIT_AGENT_UNIT=<p>-agent.service`.
+8. Installs, enables and starts `<p>-agent.service`: root, `ExecStart=/opt/<p>-runtime/current/bin/orbit-agent`, `Restart=always`. It restarts the unit when the env file or unit changed, then checks it stays active for 4 seconds.
+9. Disables root SSH login, as the last step and only after step 5 passed. It installs `/etc/ssh/sshd_config.d/01-<p>.conf` (`PermitRootLogin no`) only when `sshd -t` passes, `sshd -T` shows root login off, and `<u>` can still log in by key alone. Otherwise it restores the old state and fails. It reloads sshd only when the file changed.
 
-It touches no old Orbit user, file or unit. Every step uses the official `@swamp/cfgmgmt` extension, pinned in `extensions/models/upstream_extensions.json`.
+Later runs connect as `<u>` (`"ssh_user": "orbit"`). Every step uses the official `@swamp/cfgmgmt` extension, pinned in `extensions/models/upstream_extensions.json`.
+
+## The runtime folder
+
+The agent binary lives in the runtime folder, like every tool in Orbit's `/opt/orbit-runtime`:
+
+```
+/opt/<p>-runtime/
+  <version>/bin/orbit-agent   one complete version per folder
+  current -> <version>        the version in use
+```
+
+On a host, Beast now and later Shark and Sabre, the host fills the folder. Each Instance container mounts it read-only at the same path, so the same unit runs in a container and on a real node. To update, put a new version next to the old one, flip `current` to it, and restart `<p>-agent.service` on the host and in each container. Every container sees the new binary at once, because they all read the host's folder. A real node runs the agent from its own runtime folder, filled the same way.
+
+## Orbit files followed
+
+From `hardimpactdev/orbit` (the `main` checkout at `588b50cf5c3e`):
+
+- `swamp/ansible/operation-node-add.yml`: first run as the bootstrap user, become only when it is not root; `ansible.builtin.user` with a bash shell and a home; the sudo rule validated by `visudo -cf`; the agent unit started and restarted on change.
+- `apps/gateway/app/Domain/Nodes/NodeEnrollmentPolicy.php`: the login user defaults to `orbit` and the bootstrap user to `root`.
+- `apps/gateway/app/Domain/Nodes/NativeNodeEnrollmentInput.php`: the sudo rule path `/etc/sudoers.d/orbit-<user>` and content `<user> ALL=(ALL) NOPASSWD: ALL`.
+- `apps/gateway/app/Infrastructure/Nodes/NodeAgentSshExecutor.php`: the agent unit runs as root with `Restart=always` and `RestartSec=2`.
+- `apps/gateway/app/Domain/Instances/InstanceHostIntent.php` (`RuntimeFolder = '/opt/orbit-runtime'`), `swamp/ansible/tasks/instance-folder.yml` (versions, the `current` flip, restarts after a flip) and `swamp/ansible/tasks/instance-host.yml` (the read-only `orbit-runtime` disk device at the same path in every container).
+
+Where Orbit has no way of its own:
+
+- Orbit never disables root SSH login. Step 9 and its lockout checks are this workflow's own. It sets only `PermitRootLogin no`; like Orbit, it leaves password login as the node has it.
+- Orbit installs its node agent at `/usr/local/bin/orbit-agent` with `get_url`. Here the agent runs from the runtime folder instead, as the tools in Orbit's Instance containers do.
+- Orbit's unit also sets sandboxing options (`ProtectSystem=strict` and others) tied to its own paths. This unit leaves them out until the agent's paths are known.
 
 ## Inputs
 
@@ -21,15 +52,22 @@ It touches no old Orbit user, file or unit. Every step uses the official `@swamp
 | --- | --- | --- |
 | `host` | yes | Node address. |
 | `ssh_port` | no | Default 22. |
-| `ssh_user` | yes | User the workflow connects as. Needs passwordless sudo. Not `root`. |
-| `ssh_identity_file` | yes | Private key for `ssh_user`, on the machine that runs Swamp. |
+| `ssh_user` | no | Default `root`, for a fresh node. Pass the login user on later runs. |
+| `ssh_identity_file` | yes | Private key the workflow connects with, on the machine that runs Swamp. |
+| `public_key` | yes | The public half of `ssh_identity_file`, one line. Step 5 logs in with it. |
+| `login_user` | no | Default `orbit`. Never `root`. |
 | `node` | yes | Node name, one NATS subject token: letters, digits, `_` and `-`. |
 | `nats_url` | yes | `nats://`, `tls://`, `ws://` or `wss://` URL. |
-| `agent_source` | yes | `http(s)://` URL or absolute local path of the agent binary. |
-| `agent_sha256` | no | SHA-256 of the binary at a URL. Without it, an existing binary counts as current and is not replaced. |
-| `orbit_omega_public_key` | yes | One public key line for the `orbit-omega` user. |
+| `name_prefix` | no | Default `orbit`. Names `/opt/<p>-runtime`, `/etc/<p>`, the unit, the sudo rule and the sshd drop-in. Up to 32 lowercase letters, digits and `-`; starts with a letter, does not end with `-`. |
+| `subject_prefix` | no | Default `orbit`. NATS subject prefix (`ORBIT_SUBJECT_PREFIX`). Must match the Gateway. |
 
 The first connection accepts the node's host key (`StrictHostKeyChecking=accept-new`).
+
+## Running next to the current Orbit
+
+On a node shared with the running Orbit, pass `"name_prefix": "orbit-omega"` and `"subject_prefix": "omega"`. That gives `/opt/orbit-omega-runtime/current/bin/orbit-agent`, `/etc/orbit-omega/agent.env`, `orbit-omega-agent.service`, `/etc/sudoers.d/orbit-omega-orbit` and `01-orbit-omega.conf`.
+
+The login user stays `orbit`. The running Orbit already created that user, so the workflow reuses it and adds only `public_key` to its `authorized_keys`. It does not create a second login user.
 
 ## Run
 
@@ -39,18 +77,16 @@ Swamp needs a signed-in account (`swamp auth login`). Use the version in `.swamp
 cat > /tmp/app-dev.json <<'EOF'
 {
   "host": "10.20.0.11",
-  "ssh_user": "ubuntu",
   "ssh_identity_file": "/home/me/.ssh/id_ed25519",
+  "public_key": "ssh-ed25519 AAAA... orbit",
   "node": "app-dev",
-  "nats_url": "nats://10.20.0.1:4222",
-  "agent_source": "/home/me/omega/target/release/orbit-omega-agent",
-  "orbit_omega_public_key": "ssh-ed25519 AAAA... orbit-omega"
+  "nats_url": "nats://10.20.0.1:4222"
 }
 EOF
 swamp workflow run node-bootstrap --stdin < /tmp/app-dev.json
 ```
 
-`swamp workflow evaluate node-bootstrap --input key=value ...` shows the rendered steps, including the sshd drop-in, unit file and env file, without connecting.
+`swamp workflow evaluate node-bootstrap --input key=value ...` shows the rendered steps without connecting.
 
 ## Check
 
@@ -59,7 +95,14 @@ On Linux with a signed-in Swamp, from `swamp/`:
 ```sh
 swamp workflow validate
 python3 -m unittest -v tests/test_node_bootstrap.py
-OMEGA_TEST_DOCKER=1 python3 -m unittest -v tests/test_node_bootstrap.py
+ORBIT_TEST_DOCKER=1 python3 -m unittest -v tests/test_node_bootstrap.py
 ```
 
-The tests render the workflow and check the env file, the sshd drop-in (`sshd -T`), the unit (`systemd-analyze verify`) and that bad inputs stop the run before any SSH step. With `OMEGA_TEST_DOCKER=1` they also run the SSH hardening step in throwaway Ubuntu containers: it applies once, then stays unchanged, and it rolls back when key login would break or an earlier drop-in wins. Set `SWAMP=/path/to/swamp` to use a binary that is not on `PATH`.
+The tests render the workflow with the default prefix and with the shared-node prefixes. They check the env file, the users and sudo rule, the step order, the runtime path, the sshd drop-in (`sshd -T`) and the unit (`systemd-analyze verify`), and that bad inputs stop the run before any SSH step.
+
+With `ORBIT_TEST_DOCKER=1` they also use throwaway Ubuntu 24.04 containers:
+
+- The SSH hardening step alone: it applies once, then stays unchanged. It rolls back when key login would break or an earlier drop-in wins.
+- The whole workflow through Swamp, against a container that runs sshd, accepts root by key and mounts a runtime folder read-only. A `systemctl` stand-in replaces systemd. A first run as root ends with root login refused and `orbit` able to log in and run sudo. A second run as `orbit` succeeds and does not reload sshd. When `orbit` cannot log in, or the runtime folder lacks the agent, the run stops before step 9 and root login still works.
+
+Set `SWAMP=/path/to/swamp` to use a binary that is not on `PATH`.
