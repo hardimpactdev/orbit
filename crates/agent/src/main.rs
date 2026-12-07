@@ -147,6 +147,12 @@ async fn serve() -> anyhow::Result<()> {
             .spawn(move || observer::websocket_runtime::serve(settings, client, subject, runtime))
             .context("start the websocket runtime listener")?;
     }
+    // The vpn node's private DNS; it serves the saved zone again after a restart.
+    let dns = executor::vpn::dns::Dns::start(
+        tokio::runtime::Handle::current(),
+        &config.roles.state,
+        executor::vpn::dns::PORT,
+    );
     let ctx = executor::Context {
         started_at,
         agent_unit: config.agent_unit,
@@ -157,6 +163,7 @@ async fn serve() -> anyhow::Result<()> {
         }),
         subject_prefix: config.subject_prefix.clone(),
         logs,
+        dns,
     };
     executor::firewall::restore(&ctx);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.

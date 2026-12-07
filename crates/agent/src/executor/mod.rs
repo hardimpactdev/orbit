@@ -21,6 +21,7 @@ mod route;
 pub mod schedules;
 mod tls;
 pub mod tools;
+pub mod vpn;
 mod websocket;
 
 use chrono::{DateTime, Utc};
@@ -48,6 +49,8 @@ pub struct Context {
     pub subject_prefix: String,
     /// The node's live log streams.
     pub logs: logs::Hub,
+    /// The private DNS server the `vpn` node runs.
+    pub dns: vpn::dns::Dns,
 }
 
 /// Runs one action by its kind.
@@ -121,6 +124,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::TOOL_APT_REPOSITORY_REMOVE => tools::apt_repository_remove_action(ctx, &req.params),
         action::TOOL_SCAN => crate::observer::tool_scan(ctx, &req.params),
         action::TOOL_MANAGER_LIST => crate::observer::tool_manager_list(ctx, &req.params),
+        action::VPN_CONVERGE => vpn::converge(ctx, &req.params),
+        action::NODE_WIREGUARD_CONVERGE => vpn::node_converge(ctx, &req.params),
         other => Err(format!("unknown action kind: {other}")),
     };
     match result {
@@ -136,6 +141,10 @@ pub(crate) mod tests {
     use uuid::Uuid;
 
     pub(crate) fn ctx() -> Context {
+        let state = std::env::temp_dir()
+            .join(format!("orbit-agent-test-{}", Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
         Context {
             started_at: Utc::now(),
             agent_unit: "next-agent.service".into(),
@@ -145,10 +154,7 @@ pub(crate) mod tests {
                 https_port: 443,
                 websocket_port: 8790,
                 postgres_port: 5432,
-                state: std::env::temp_dir()
-                    .join(format!("orbit-agent-test-{}", Uuid::new_v4()))
-                    .to_string_lossy()
-                    .into_owned(),
+                state: state.clone(),
                 instance_proxy: None,
                 agent: roles::AgentBinary {
                     path: "/opt/orbit-runtime/0123456789ab/bin/orbit-agent".into(),
@@ -158,6 +164,7 @@ pub(crate) mod tests {
             nats: None,
             subject_prefix: "orbit".into(),
             logs: logs::Hub::detached(),
+            dns: vpn::dns::Dns::detached(&state),
         }
     }
 
@@ -226,8 +233,8 @@ pub(crate) mod tests {
     #[test]
     fn role_add_rejects_unknown_or_missing_role() {
         let ctx = ctx();
-        let res = dispatch(&ctx, &req_with("role.add", json!({"role": "vpn"})));
-        assert_eq!(res.error.as_deref(), Some("unknown role: vpn"));
+        let res = dispatch(&ctx, &req_with("role.add", json!({"role": "relay"})));
+        assert_eq!(res.error.as_deref(), Some("unknown role: relay"));
         let res = dispatch(&ctx, &req_with("role.remove", json!({})));
         assert_eq!(res.error.as_deref(), Some("params.role is required"));
     }
@@ -336,6 +343,52 @@ pub(crate) mod tests {
             let res = dispatch(&ctx, &req_with(kind, params));
             assert_eq!(res.error.as_deref(), Some(error), "{kind}");
         }
+    }
+
+    #[test]
+    fn vpn_kinds_reach_their_actions() {
+        let ctx = ctx();
+        let res = dispatch(&ctx, &req("vpn.converge"));
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap()
+                .starts_with("vpn.input_invalid: "),
+            "{res:?}"
+        );
+        let hub = json!({"address": "10.6.0.1/24", "listen_port": 51820, "peers": [], "dns": {}});
+        let res = dispatch(&ctx, &req_with("vpn.converge", hub));
+        assert_eq!(
+            res.error.as_deref(),
+            Some("vpn.role_missing: add the vpn role first"),
+            "a node without the vpn role never becomes a hub"
+        );
+        let res = dispatch(&ctx, &req("node.wireguard_converge"));
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap()
+                .starts_with("wireguard.input_invalid: "),
+            "{res:?}"
+        );
+
+        let marks = ctx.roles.role_marks();
+        std::fs::create_dir_all(&marks).unwrap();
+        std::fs::write(format!("{marks}/vpn"), b"").unwrap();
+        let node = json!({
+            "address": "10.6.0.5/24",
+            "hub": {"public_key": "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH=", "endpoint": "vpn.example:51820", "allowed_ips": "10.6.0.0/24"},
+            "dns": null
+        });
+        let res = dispatch(&ctx, &req_with("node.wireguard_converge", node));
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap()
+                .starts_with("wireguard.node_is_hub"),
+            "{res:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
 
     #[test]

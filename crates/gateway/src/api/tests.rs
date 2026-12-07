@@ -215,7 +215,7 @@ async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let bad = [
         json!({"name": "a.b", "host": "h"}),
         json!({"name": "a", "host": ""}),
-        json!({"name": "a", "host": "h", "roles": ["vpn"]}),
+        json!({"name": "a", "host": "h", "roles": ["relay"]}),
         json!({"host": "h"}),
     ];
     for body in bad {
@@ -318,7 +318,7 @@ async fn role_add_on_offline_node_fails_and_marks_role_failed(app: Application) 
         &state,
         Method::POST,
         "/api/v1/nodes/n/roles",
-        Some(json!({"role": "vpn"})),
+        Some(json!({"role": "relay"})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");

@@ -20,7 +20,14 @@ pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 pub const ONLINE_WINDOW_SECS: i64 = 15;
 
 /// Roles a node can hold.
-pub const ROLES: &[&str] = &["gateway", "app-dev", "app-prod", "database", "websocket"];
+pub const ROLES: &[&str] = &[
+    "gateway",
+    "app-dev",
+    "app-prod",
+    "database",
+    "websocket",
+    "vpn",
+];
 
 /// Whether `role` is one of [`ROLES`].
 pub fn is_role(role: &str) -> bool {
@@ -192,6 +199,14 @@ pub mod action {
     pub const TOOL_SCAN: &str = "tool.scan";
     /// No params. Each Tool Manager's state on the node and whether the agent writes its packages.
     pub const TOOL_MANAGER_LIST: &str = "tool.manager_list";
+    /// Params `{"address", "listen_port", "peers": [{"name", "public_key", "address"}], "dns": {"records",
+    /// "suffixes", "requesters", "overrides"}}`. On the `vpn` node: makes the WireGuard hub hold exactly these peers
+    /// (live, without dropping the others) and serves the private DNS zone on the hub address.
+    pub const VPN_CONVERGE: &str = "vpn.converge";
+    /// Params `{"address", "hub": {"public_key", "endpoint", "allowed_ips"}, "dns": {"server", "domains", "check"?} |
+    /// null}`. A node's own tunnel to the hub and its split DNS, as a phase of node converge. Makes a new key pair when
+    /// the private key is missing and answers only the public key.
+    pub const NODE_WIREGUARD_CONVERGE: &str = "node.wireguard_converge";
 }
 
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.
@@ -491,7 +506,8 @@ mod tests {
     #[test]
     fn roles() {
         assert!(is_role("app-dev"));
-        assert!(!is_role("vpn"));
+        assert!(is_role("vpn"));
+        assert!(!is_role("relay"));
     }
 
     #[test]

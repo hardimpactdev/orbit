@@ -225,6 +225,8 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "app-prod" => app_prod::install(s),
         "database" => database::install(s),
         "websocket" => websocket::install(s),
+        // The hub itself comes with `vpn.converge`, which holds the peer list and zone.
+        "vpn" => vec![Step::Packages(vec!["wireguard-tools".into()])],
         // The gateway node runs the Gateway from its own bootstrap; the role installs nothing.
         _ => Vec::new(),
     }

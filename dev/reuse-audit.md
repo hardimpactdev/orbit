@@ -105,6 +105,7 @@ Verdicts: **port as is** (copy the code with at most a shim), **adapt** (take th
 | SCRAM verifier | `gw:families/database/user_create.rs` (`scram`) | `executor/database.rs` | keep new | Duplicate. Keep one copy and add the old test vectors. |
 | GitHub App token | `gw:github_app.rs` | `gateway/src/github.rs` | port as is | See `github:token`. |
 | Firewall | `crates:firewall` on `feat/gateway-rust-migration` (`nl`, `nft`, `kernel`, `policy`, `store`), `gw:firewall_policy.rs` | `crates/firewall`, `agent/src/executor/firewall.rs` | ported (slice 5) | The netlink encoder as is; the rule matches and read-back; `FirewallRuleOrder`. Left out: the ufw path, the whole-node policy (enforce and shadow, confirm, generations, `WireGuard` floor). |
+| WireGuard hub, peer and peer DNS; private DNS | `agent:commands/{wireguard,wireguard_peer,peer_dns}.rs`; PHP `WireGuardServerConfigRenderer`, `PeerDnsPolicy`, the private DNS listener and catalog; Swamp `node-converge-hub*.yml` | `agent/src/executor/vpn/` | ported (slice 5) | Hub render, keys, peer render and restore, `post_up`, uplink rules and their tests; the listener's answer rules on hickory-server. Left out: the peer transaction and recovery records, the underlay DNS migration, the hub source unit and LAN SSH, `vpn_ordering`. See `dev/vpn-contract.md`. |
 
 ## Port list (biggest win first)
 

@@ -47,7 +47,15 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("forget role {role}: {e}")),
     }
+    let vpn = if role == "vpn" {
+        Some(super::vpn::role_removed(ctx, purge)?)
+    } else {
+        None
+    };
     let mut out = report(role, "removed", steps);
+    if let Some(vpn) = vpn {
+        out["vpn"] = vpn;
+    }
     out["purged"] = json!(purge);
     out["kept_for"] = json!(remaining);
     Ok(out)

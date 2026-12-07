@@ -78,7 +78,7 @@ curl -X DELETE -H "$A" $B/processes/1
 
 With `"target_type":"instance","target_id":<id>` the unit runs inside that Instance's container as `www-data`. `instance:create` records one Process per development Project process and starts it; `process:*` then acts on each one alone.
 
-Roles are gateway, app-dev, app-prod, database and websocket. In slice 1, the agent only acknowledges `role.add` and `role.remove`. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables its unit (`ORBIT_AGENT_UNIT`), and outside systemd it keeps running.
+Roles are gateway, app-dev, app-prod, database, websocket and vpn. In slice 1, the agent only acknowledges `role.add` and `role.remove`. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables its unit (`ORBIT_AGENT_UNIT`), and outside systemd it keeps running.
 
 Tools are optional host packages (`apt`) and binary releases such as the Conn Server (`release`); the agent actions are `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `tool.scan` and `tool.manager_list` (see `docs/concepts/tools.mdx`). Host primitives the actions call live in `crates/host`.
 
