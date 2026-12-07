@@ -36,7 +36,8 @@ description: "List a database's tables, or include each table's column definitio
 
 <Accordion title="Changes from Orbit">
 - Folded `database:describe` and `database:schema` into `include=columns` on `database:tables`.
-- Replaced the CLI lane, WireGuard peer access checks, container run inspection (`docker.container.read`), and external/SQLite paths with bearer token authentication (`401 unauthorized`) and a single `database.read` order over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- Replaced WireGuard peer access checks and plain NATS request/reply with bearer token authentication (`401 unauthorized`) and a `database.read` NATS JetStream order (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), dialing PostgreSQL on the server's private address in a `READ ONLY` transaction.
+- Kept the inline `200` fast-path branch, `operation.updated` follow, and sealed order credentials in the chart as not built yet: the current handler always returns `202 Accepted` for polling via `operation:show`, and sealed order credentials are being built.
 </Accordion>
 
 ## Error codes

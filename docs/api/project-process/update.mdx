@@ -24,6 +24,12 @@ description: "Update a Project process template."
 
 <div className="flow-at" data-chart="project-process/update"></div>
 
+<Accordion title="Changes from Orbit">
+- Renamed Orbit's `project:process-definition:update` (`/projects/{project}/process-definitions/{process_definition}`, `process_definitions`) to `project:process:update` (`/projects/{project}/processes/{process}`, `project_processes`).
+- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`) and strict JSON validation.
+- Merges sent `spec` fields onto the stored `spec` (keeping omitted fields and `[REDACTED]` environment keys) and returns `{ data }` without a `meta` object.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

@@ -1,64 +1,47 @@
+%% source: panel-old:target:charts/target/database/tables.mmd
 sequenceDiagram
   %% command: database:tables
   %% kind: database.read
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
-  %% lane A icon=server pill=executes tone=amber
-  %% lane PG icon=database pill=target tone=purple
+  %% lane E icon=server pill=executes tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant A as Server node<br/>orbit-agent
-  participant PG as PostgreSQL<br/>database role
-  C->>G: database:tables<br/>GET /api/v1/database-connections/{database}/tables
+  participant E as Executor<br/>orbit-agent
+  C->>G: Request tables<br/>optional include=columns
   %%> Request:
-  %%> - `GET /api/v1/database-connections/{database}/tables` with a bearer token in `Authorization`
-  %%> Query:
-  %%> - optional `include=columns` to return each table's columns
-  Note over G: Authenticate, validate and check guards<br/>active · settled · online node
+  %%> - `GET /api/v1/database-connections/{database_connection}/tables` with bearer token
+  %%> - optional `include=columns` to return each table with its columns (replaces `database:describe` and `database:schema`)
+  %% deviation: bearer token auth (401) replaces WireGuard peer access check; guards check active/settled connection, active database role, online node, and recorded server private address
+  Note over G: Authorize connection<br/>admit database.read
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
-  %%> - `include` is `columns` when supplied, with no unknown query parameters (`422 validation_failed`)
-  %%> - database, server, and node exist (`404 not_found`)
-  %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`) and is `active` (`409 database.connection_inactive`)
-  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has a recorded private address (`409 database.server_inactive`)
+  %%> - valid bearer token (`401 unauthorized`); `include` is `columns` if set (`422 validation_failed`)
+  %%> - connection, server, and node exist (`404 not_found`); connection settled (`409 operation.target_busy`) and `active` (`409 database.connection_inactive`)
+  %%> - node has active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has private address (`409 database.server_inactive`)
+  %%> - starts `database.read` Operation (`mode: tables` or `schema`, never stores the password)
   alt refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - starts no Operation
   else admitted
-    Note over G: Start Operation<br/>database.read · mode tables or schema
+    %% deviation: NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) instead of plain NATS request/reply; agent dials PostgreSQL on server private address in READ ONLY tx (25 s)
+    %% not built yet: sealed credentials for database.read orders (owner login currently travels inside the order until per-node sealing is built)
+    G->>E: Order database.read<br/>orbit.agent.{node}.orders · tables or schema
     %%> What it does:
-    %%> - records `database.read` with `slug`, `database`, and `mode` (`tables` or `schema`) in `input` (never the password)
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
-    G->>A: Order database.read<br/>orbit.agent.{node}.orders
-    %%> What it does:
-    %%> - publishes a JetStream order with the server's private address, owner login, and `mode` on `orbit.agent.{node}.orders` (30 s timeout)
-    A->>PG: Read catalog as owner login<br/>private address · READ ONLY · 25 s
-    %%> What it does:
-    %%> - connects to PostgreSQL on the server's private address as the database owner, runs the fixed catalog query in a `READ ONLY` transaction (25 s timeout), and rolls back
-    alt catalog read succeeds
-      PG-->>A: Table names or column definitions
-      %%> Limits:
-      %%> - capped at 500 rows, 64 KiB of values, and 15,000 bytes of JSON; owner password redacted
-      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · tables result
+    %%> - publishes JetStream order `database.read` (30 s timeout) with server private address, owner login, and `mode`
+    %%> - agent runs fixed catalog query in a `READ ONLY` transaction (25 s timeout), rolls back, caps at 500 rows / 64 KiB values / 15,000 B JSON, redacts owner password, and journals receipt on `orbit.agent.{node}.receipts` (`database.connect_failed` or `database.query_failed` on error)
+    alt read ends during wait
+      %% not built yet: inline 200 wait when read finishes quickly (built handler always returns 202 Accepted immediately)
+      E-->>G: Return catalog result<br/>orbit.agent.{node}.receipts
+      G-->>C: 200 completed Operation<br/>result.tables (not built yet)
+    else admitted or still running
+      G-->>C: 202 Operation receipt<br/>Operation ID · poll_after_seconds: 2
       %%> Returns:
-      %%> - `{"tables": [...]}` or `{"tables": [{"name", "columns": [...]}]}`
-      Note over G: Record result and finish<br/>succeeded
-    else connect or query fails
-      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
-      %%> When:
-      %%> - login fails (`database.connect_failed`), query or result size limit fails (`database.query_failed`), or the 30 s order times out
-      Note over G: Record failure<br/>failed
-    end
-    loop every 2 s until terminal
-      C->>G: operation:show<br/>GET /api/v1/operations/{id}
-      %%> What it does:
-      %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
-      %%> Returns:
-      %%> - the Operation status and final `result` or `error`
+      %%> - HTTP `202 Accepted` with the Operation record
+      %% not built yet: operation.updated event stream follow (caller currently polls operation:show)
+      Note over C: Follow operation.updated<br/>or read operation:show
+      %%> Tracking:
+      %%> - poll `operation:show` every 2 s until `succeeded` (`result.tables`) or `failed`
     end
   end

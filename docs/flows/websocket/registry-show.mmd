@@ -1,28 +1,28 @@
+%% source: panel-old:target:charts/target/websocket/registry-snapshot.mmd
 sequenceDiagram
   %% command: websocket:registry:show
   %% kind: websocket.registry_show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
-  %% lane D icon=database pill=records tone=purple
+  %% deviation: operator HTTP/MCP caller (websocket:registry:show) instead of Reverb runtime pull — Gateway pushes snapshots via websocket.registry_apply orders instead of Reverb pulling from Gateway
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
-  C->>G: websocket:registry:show<br/>GET /api/v1/websocket-registry
+  C->>G: Show the registry<br/>GET /api/v1/websocket-registry
   %%> Request:
   %%> - `GET /api/v1/websocket-registry` with a bearer token in `Authorization`
+  %% deviation: bearer token auth (401 unauthorized) replaces WireGuard peer and runtime registry token check (403 websocket.runtime_unauthorized)
   Note over G: Authenticate request<br/>bearer token
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
   alt unauthorized
     G--xC: 401 unauthorized
   else authenticated
-    G->>D: Read registry version and node records<br/>websocket_registry · websocket_nodes
+    %% deviation: reads registry epoch, revision, and per-node applied revisions without decrypting secrets or ETag/304 conditional responses — Reverb receives snapshots from the node's local agent endpoint
+    Note over G: Read registry and node records<br/>websocket_registry · websocket_nodes
     %%> What it does:
-    %%> - reads the registry's `epoch` and `revision` and every recorded `websocket` node ordered by `node`; makes no node contact
-    D-->>G: Epoch, revision, and nodes<br/>no secrets or certificates
-    %%> Returns:
-    %%> - per node: `node`, `epoch`, `revision`, `address`, `bridge_address`, and `applied_at`
+    %%> - reads `epoch`, `revision`, and every recorded `websocket` node ordered by `node` (`node`, `epoch`, `revision`, `address`, `bridge_address`, `applied_at`)
+    %%> - makes no node contact; app secrets and certificates are never returned
     G-->>C: 200 OK<br/>data.epoch · data.revision · data.nodes
     %%> Returns:
     %%> - HTTP `200 OK` with registry state and each node's applied revision

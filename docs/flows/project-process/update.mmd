@@ -1,4 +1,7 @@
+%% source: panel-old:target:charts/target/project/process-definition-update.mmd
 sequenceDiagram
+  %% deviation: renamed process definition (project:process-definition:update, /process-definitions, process_definitions) to Project process (project:process:update, /processes, project_processes) — Orbit's plain Project process naming
+  %% command: project:process:update
   %% kind: project.process.update
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -6,41 +9,28 @@ sequenceDiagram
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  C->>G: Update a Project process<br/>PUT /api/v1/projects/{project}/processes/{process}
+  participant D as Database<br/>Gateway records
+  C->>G: Update a Project process<br/>PUT {project}/processes/{process}
   %%> Request:
-  %%> - `PUT /api/v1/projects/{project}/processes/{process}` with a bearer token
-  %%> - body: `name`, `environments`, and `spec`
-  Note over G: Authenticate and check JSON<br/>bearer token · strict keys · redaction
+  %%> - `PUT /api/v1/projects/{project}/processes/{process}`, parameters `project`, `process`, body `name`, `environments`, `spec`
+  %%> - MCP: `tools/call project-process-update`
+  %% deviation: bearer token auth (401 unauthorized) replaces WireGuard peer and node-access checks (403) and the PHP pass-through note; partial spec merge preserves omitted fields and [REDACTED] environment values
+  Note over G: Authenticate, merge and validate<br/>bearer · strict JSON · spec
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - rejects duplicate or unsupported JSON keys
-  %%> - rejects `[REDACTED]` anywhere in `spec` except as the exact whole value of a key in `spec.environment`
-  G->>D: Load Project and stored process<br/>projects · project_processes
-  %%> What it does:
-  %%> - looks up the Project by `slug` and the stored Project process by `name` (`404 not_found` if either is missing)
-  D-->>G: Stored Project process
-  Note over G: Merge spec, validate, keep secrets<br/>scalar null removes · runtime resets
-  %%> What it does:
-  %%> - merges sent `spec` fields onto the stored `spec` (changing `runtime` starts from an empty `spec`; `null` removes scalar fields and fails validation on collection fields)
-  %%> - validates `name`, `environments`, and the merged `spec` (including preset continuity for `vite` and `vp-dev`)
-  %%> - replaces exact `"[REDACTED]"` values in `spec.environment` with the stored secret for that key (`422` if the key does not exist)
-  %%> - normalizes omitted volume `read_only` to `false`
-  alt valid and name free
-    G->>D: Check rename and save row<br/>project_processes (spec encrypted)
+  %%> - rejects duplicate JSON object keys, unsupported keys, and invalid `[REDACTED]` values (`422 validation_failed`)
+  %%> - merges sent `spec` fields onto the stored `spec` (scalar `null` clears; runtime change starts empty; `[REDACTED]` keeps existing environment keys)
+  alt allowed
+    G->>D: Write the record<br/>project_processes
     %%> What it does:
-    %%> - if renamed, confirms the new `name` is free on the Project (`409 project_process.name_taken`)
-    %%> - saves the updated Project process with `spec` encrypted at rest
+    %%> - checks Project and Project process exist (`404 not_found`) and any new `name` is free (`409 project_process.name_taken`)
+    %%> - saves the updated `name`, `environments`, and encrypted `spec`
     %%> Not included:
-    %%> - makes no node contact and starts no Operation
-    D-->>G: Updated Project process
-    G-->>C: 200 OK<br/>data (environment redacted)
-    %%> Returns:
-    %%> - HTTP `200 OK` with the updated record (including `spec.command`, with `spec.environment` values replaced by `[REDACTED]`)
+    %%> - no node contact, no Operation, no NATS order
+    %% deviation: single-record response returns data without meta, with spec.environment values replaced by [REDACTED]
+    G-->>C: 200 Project process<br/>data (environment redacted)
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`
-    %%> - `409 project_process.name_taken` when renaming to a name already used on this Project
-    %%> - `422 validation_failed` on invalid fields, duplicate or unsupported keys, or invalid `[REDACTED]` usage; `500 internal` on database error
+    %%> - `401 unauthorized`, `404 not_found`, `409 project_process.name_taken`, `422 validation_failed`, `500 internal`
   end

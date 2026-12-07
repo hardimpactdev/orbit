@@ -1,4 +1,7 @@
+%% source: panel-old:target:charts/target/project/process-definition-list.mmd
 sequenceDiagram
+  %% deviation: renamed process definition (project:process-definition:list, /process-definitions, process_definitions) to Project process (project:process:list, /processes, project_processes) — Orbit's plain Project process naming
+  %% command: project:process:list
   %% kind: project.process.list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -6,33 +9,26 @@ sequenceDiagram
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  C->>G: List Project processes<br/>GET /api/v1/projects/{project}/processes
+  participant D as Database<br/>Gateway records
+  C->>G: List Project processes<br/>GET {project}/processes
   %%> Request:
-  %%> - `GET /api/v1/projects/{project}/processes` with a bearer token
-  %%> - optional query parameters: `limit` (1 to 200, default 50) and `cursor`
-  Note over G: Authenticate and parse query<br/>bearer token · limit · cursor
+  %%> - `GET /api/v1/projects/{project}/processes`, parameter `project`, optional query `limit` (1..200, default 50) and `cursor`
+  %%> - MCP: `tools/call project-process-list`
+  %% deviation: bearer token auth (401 unauthorized) and cursor pagination validation (422) replace WireGuard peer and node-access checks (403) and the PHP pass-through note
+  Note over G: Authenticate and check paging<br/>bearer · limit · cursor
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - validates `limit` (1 to 200) and decodes `cursor` (`422 validation_failed`)
-  alt valid request
-    G->>D: Load Project and process page<br/>projects · project_processes
+  %%> - validates `limit` (1 to 200) and opaque `cursor` (`422 validation_failed`)
+  alt allowed
+    G->>D: Read the records<br/>project_processes
     %%> What it does:
-    %%> - looks up the Project by `slug` (`404 not_found` if missing)
-    %%> - queries the Project's process templates ordered by `name` (fetching `limit + 1` rows)
+    %%> - loads the Project by slug (`404 not_found` if missing)
+    %%> - reads the Project's process templates ordered by `name`, with `spec.command` omitted and `spec.environment` redacted
     %%> Not included:
-    %%> - makes no node contact and starts no Operation
-    D-->>G: Project process rows
-    Note over G: Redact secrets and summarize<br/>omit spec.command
-    %%> What it does:
-    %%> - replaces every value in `spec.environment` with `[REDACTED]`
-    %%> - omits `spec.command` from list items (use `project:process:show` for the full `spec`)
-    G-->>C: 200 OK<br/>data[] · meta.next_cursor
-    %%> Returns:
-    %%> - HTTP `200 OK` with the page in `data` and `meta.next_cursor` (`null` on the last page)
+    %%> - no node contact, no Operation, no NATS order
+    G-->>C: 200 Project processes<br/>data[] · meta.next_cursor
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found` when the Project is missing
-    %%> - `422 validation_failed` when `limit` or `cursor` is invalid, `500 internal` on database error
+    %%> - `401 unauthorized`, `404 not_found`, `422 validation_failed`, `500 internal`
   end

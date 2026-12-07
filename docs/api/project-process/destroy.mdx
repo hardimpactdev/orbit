@@ -14,6 +14,12 @@ description: "Delete a Project process template."
 
 <div className="flow-at" data-chart="project-process/destroy"></div>
 
+<Accordion title="Changes from Orbit">
+- Renamed Orbit's `project:process-definition:destroy` (`/projects/{project}/process-definitions/{process_definition}`, `process_definitions`) to `project:process:destroy` (`/projects/{project}/processes/{process}`, `project_processes`).
+- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`).
+- Returns `{ data }` without a `meta` object, with `spec.environment` values replaced by `[REDACTED]`.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

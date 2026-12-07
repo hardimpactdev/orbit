@@ -16,6 +16,12 @@ description: "List Project processes ordered by name with cursor pagination."
 
 <div className="flow-at" data-chart="project-process/list"></div>
 
+<Accordion title="Changes from Orbit">
+- Renamed Orbit's `project:process-definition:list` (`/projects/{project}/process-definitions`, `process_definitions`) to `project:process:list` (`/projects/{project}/processes`, `project_processes`).
+- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`) and cursor pagination (`limit` and `cursor`, `422 validation_failed`).
+- Omits `spec.command` on list responses and replaces `spec.environment` values with `[REDACTED]`.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |
