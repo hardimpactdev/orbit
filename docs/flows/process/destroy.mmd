@@ -19,7 +19,7 @@ sequenceDiagram
   %% not built yet: dependency guards before destroy — attached node service (409 process.required_by_instance_node_service), Route pointing to Process (409 process.has_routes), database-server ownership, active development Project-process ownership (operation.kind_unavailable), and live executor capability check (409 process.executor_unavailable)
   Note over GW: Validate and check dependencies<br/>process.destroy · record stays
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), positive integer `process`, and valid body (`422 validation_failed`, including missing `instance_id` for an Instance Process)
+  %%> - valid bearer token (`401 unauthorized`), positive integer `process`, and valid body (`422 validation.failed`, including missing `instance_id` for an Instance Process)
   %%> - Process exists (`404 not_found`), `instance_id` matches owner (`409 process.instance_mismatch`), and no other Operation holds it (`409 operation.target_busy`)
   %%> Result:
   %%> - records a `process.destroy` Operation as `running`; the Process record stays unchanged until node removal succeeds
@@ -36,7 +36,7 @@ sequenceDiagram
     %%> - follow the Operation with `operation:show`
     %% deviation: single NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Orbit's separate Rust-worker signed-order branch and Swamp/SSH/cfgmgmt branch
     %% not built yet: scratch environment-file pruning with process.env_entry_invalid
-    GW->>A: Publish process.destroy order<br/>orbit.agent.{node}.orders
+    GW->>A: Publish process.destroy order<br/>&lt;op&gt;.process.destroy.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - checks the node is online and publishes a sealed `process.destroy` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
     %%> - agent checks its results journal first so a resent order never runs twice
@@ -68,7 +68,7 @@ sequenceDiagram
       %%> Result:
       %%> - keeps the Process record unchanged and marks `process.destroy` as `failed`
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

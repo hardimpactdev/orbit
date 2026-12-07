@@ -17,7 +17,7 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 
 ## Request body
 
-Duplicate JSON object keys and unsupported keys are refused (`422 validation_failed`).
+Duplicate JSON object keys and unsupported keys are refused (`422 validation.failed`). Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`): reusing the same key for `process.create` with the same input replays the stored Operation (`202 Accepted`), reusing it with a different input returns `409` (`operation.idempotency_conflict`), and an invalid key returns `422` (`validation.failed`). `environment` values are verified through an encrypted verifier and never stored in plain text. See [Safe retries](/concepts/operations#safe-retries).
 
 | Field | Required | Description |
 | --- | --- | --- |
@@ -48,13 +48,13 @@ An Instance's Process runs inside the Instance's container, with the same unit c
 
 1. The Gateway validates the body, checks that the owner exists and has no Process with this name, and records the Process as `creating` with `desired_state` set to `running` (or `stopped` when `start` is `false`). For an Instance, it defaults `working_directory` to the application folder.
 2. It records a `process.create` Operation and answers `202 Accepted`. The Operation input holds the Process ID (`input.process`), `name`, `target_type`, `target_id`, and `start`, with no environment values.
-3. The Gateway checks that the target node is online and publishes a sealed `process.create` order on NATS JetStream (`orbit.agent.{node}.orders`).
+3. The Gateway checks that the target node is online and publishes a sealed `process.create` order (order ID `<operation>.process.create.0`) on NATS JetStream (`orbit.agent.{node}.orders`).
 4. The node's `orbit-agent` pulls the order, checks its results journal so a resent order never runs twice, checks the unit account exists, renders the unit (in the Instance's container for an Instance), writes any root-only `0600` environment file, stages and verifies a candidate with `systemd-analyze verify`, publishes the unit, reloads systemd, and sets the desired state. If activation fails, the agent restores the previous unit or removes the new one.
 5. The agent records the outcome in its results journal and publishes a receipt on `orbit.agent.{node}.receipts`. On success the Process becomes `active` with the reported `runtime_status`. On failure it becomes `failed`; [`process:destroy`](/api/process/destroy) removes it.
 
 The agent never touches a unit that lacks the Process's `X-Orbit-Process-ID` marker (`process.name_collision`). If the unit's account does not exist on the node or in the container, the Operation fails with `process.invalid`.
 
-Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -91,5 +91,6 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The target node or Instance does not exist. |
 | `409` | `process.name_taken` | Another Process of this owner already uses this name. |
-| `422` | `validation_failed` | Body is not a JSON object, has duplicate or unsupported keys, names `runtime: "docker"` on an Instance, or one or more fields are invalid. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.create` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object, has duplicate or unsupported keys, names `runtime: "docker"` on an Instance, one or more fields are invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

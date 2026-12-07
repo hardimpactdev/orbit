@@ -19,9 +19,9 @@ sequenceDiagram
   Note over GW: Authenticate, validate, check node<br/>token · process · lines · online
   %%> Guards:
   %%> - checks bearer authentication (`401 unauthorized`)
-  %%> - validates `process` and `lines` in `1..1000` (`422 validation_failed`)
+  %%> - validates `process` and `lines` in `1..1000` (`422 validation.failed`)
   %%> - looks up the Process by numeric ID (`404 not_found`)
-  %%> - checks the Process's node is online (`503 node.unavailable`)
+  %%> - checks the Process's node is online (`503 node.unavailable` or `503 node.liveness_unknown`)
   alt refused or node offline
     GW--xC: Error reply<br/>401 · 404 · 422 · 503 · 500
     %%> Failure:

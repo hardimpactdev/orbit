@@ -11,7 +11,7 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 
 - **Query parameters**: `lines`, 1 to 1000 (default 100): how many journal entries to read. `follow=true` keeps the response open and streams new entries, as [`instance:logs`](/api/instance/logs#following) describes; it reads a Process on the node itself (`409 process.target_unsupported` for an Instance's Process). A docker Process's lines come from its container.
 - **Execution**:
-  1. The Gateway validates `process` and `lines`, looks up the Process, and checks that its node is online (`503 node.unavailable` if offline).
+  1. The Gateway validates `process` and `lines`, looks up the Process, and checks that its node is online (`503 node.liveness_unknown` when the Gateway's heartbeat subscriber is not current, `503 node.unavailable` if offline or missing).
   2. It publishes a sealed `process.logs` order on NATS JetStream (`orbit.agent.{node}.orders`) with a 30-second timeout and waits for the receipt on `orbit.agent.{node}.receipts`. For an Instance's Process, the order carries its `instance_id` so the agent reads the journal inside the Instance's container.
   3. The agent verifies the unit carries the Process's `X-Orbit-Process-ID` marker (`process.not_found` if absent, `process.target_unavailable` if the container is missing), reads the newest entries from the journal in reverse order, cuts any entry at 256 KiB (marked `[orbit] message cut at 256 KiB`), and stops after 1 MiB in all.
   4. If the agent reports an error or the order times out, the Gateway answers `502 process.logs_failed`.
@@ -35,7 +35,8 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `process.target_unsupported` | `follow=true` on an Instance's Process. |
-| `422` | `validation_failed` | `lines` is outside 1 to 1000, or the path is invalid. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or the path is invalid (per-field messages in `error.details`). |
 | `502` | `process.logs_failed` | The agent could not read the logs (such as `process.not_found` or `process.target_unavailable`) or timed out. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the Process node's liveness cannot be judged. |
 | `503` | `node.unavailable` | The Process's node is offline or not connected. |
 | `500` | `internal` | Internal database error. |

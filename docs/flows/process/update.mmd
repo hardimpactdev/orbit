@@ -22,7 +22,7 @@ sequenceDiagram
   %% not built yet: Route dependency check on Process update and live executor capability check (409 process.executor_unavailable)
   Note over GW: Merge, validate, and record spec<br/>process:create rules · same runtime
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), non-empty strict JSON object without identity members (`target_type`, `target_id`, `name`) or `start` (`422 validation_failed`)
+  %%> - valid bearer token (`401 unauthorized`), non-empty strict JSON object without identity members (`target_type`, `target_id`, `name`) or `start` (`422 validation.failed`)
   %%> - Process exists (`404 not_found`), `runtime` unchanged (`422 process.target_unsupported`), and no other Operation holds it (`409 operation.target_busy`)
   %%> - `systemd`: optional `tool` updates the linked Tool (`null` clears); `docker`: pinned `image` (`repository@sha256:<64 hex>`)
   %%> Result:
@@ -46,7 +46,7 @@ sequenceDiagram
     alt systemd
       %% deviation: systemd update reuses whole-action process.create with the merged spec and current desired_state; Gateway scheduler / Horizon release-container branch omitted
       %% not built yet: explicit stat pre-check for required_mount_paths before cycling the unit
-      GW->>A: Publish process.create order<br/>orbit.agent.{node}.orders · merged spec
+      GW->>A: Publish process.create order<br/>&lt;op&gt;.process.create.0 on orbit.agent.{node}.orders
       %%> What it does:
       %%> - checks the node is online and sends the whole merged spec with the Process's current `desired_state` (and `instance_id` for an Instance)
       Note over A: Check account and render unit<br/>orbit-process-{id}-{name}.service
@@ -69,7 +69,7 @@ sequenceDiagram
       end
     else docker (node only)
       %% deviation: agent parks the current container beside the new one instead of docker rm -f before docker run -d, so failed health checks roll back to the previous container (process.upgrade_rolled_back)
-      GW->>A: Publish process.update order<br/>orbit.agent.{node}.orders · pinned image
+      GW->>A: Publish process.update order<br/>&lt;op&gt;.process.update.0 on orbit.agent.{node}.orders
       %%> What it does:
       %%> - checks the node is online and sends `image`, `environment`, `mounts`, `ports`, `restart_policy`, `health_check`, and current `start` state
       A->>N: Pull pinned image<br/>repository@sha256 digest
@@ -97,7 +97,7 @@ sequenceDiagram
       %% not built yet: Vite listener check (ss) and awake marker file
       A->>N: Check listener and mark awake<br/>not built yet
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`
