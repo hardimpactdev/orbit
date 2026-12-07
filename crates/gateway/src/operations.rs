@@ -68,11 +68,10 @@ pub const POWER_ACTION_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
     match kind {
-        // node.setup waits for the role lock (60 s), apt's dpkg lock and install (up to 900 s) and the sshd lock (60 s).
+        // node.setup waits for its locks, apt's dpkg lock (up to 300 s) and the package update and install.
         action::NODE_SETUP
         | action::ROLE_ADD
         | action::ROLE_REMOVE
-        | action::NODE_SETUP
         | action::NODE_CONVERGE
         | action::TOOL_CONVERGE
         | action::TOOL_INSTALL
@@ -836,11 +835,10 @@ mod tests {
     #[test]
     fn role_actions_wait_longer() {
         assert_eq!(action_timeout(action::ROLE_ADD), ROLE_ACTION_TIMEOUT);
-        // The agent's own waits in node.setup: the role lock, `apt-get install` (dpkg lock included) and the sshd lock.
+        // The agent's own waits in node.setup: its locks, apt's dpkg lock and the package update and install.
         assert_eq!(action_timeout(action::NODE_SETUP), ROLE_ACTION_TIMEOUT);
-        assert!(action_timeout(action::NODE_SETUP) > Duration::from_secs(60 + 900 + 60));
+        assert!(action_timeout(action::NODE_SETUP) > Duration::from_secs(60 + 300 + 300 + 60));
         assert_eq!(action_timeout(action::ROLE_REMOVE), ROLE_ACTION_TIMEOUT);
-        assert_eq!(action_timeout(action::NODE_SETUP), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_CONVERGE), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::TOOL_CONVERGE), ROLE_ACTION_TIMEOUT);
         for kind in [
