@@ -130,3 +130,79 @@ cases:
             request: none
             json:
               - {path: data, len: 2}
+
+  - id: attach-on-create-invalid-databases-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation, not-found, attach-on-create]
+    summary: POST /api/v1/instances with a nonexistent database returns 404 not_found; duplicate attach prefixes return 422 validation.failed.
+    act:
+      - api:
+          method: POST
+          path: instances
+          body:
+            project: fixture
+            node: app-dev
+            name: feat-missing-db
+            databases: [no-such-db]
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: instances
+          body:
+            project: fixture
+            node: app-dev
+            name: feat-dup-prefix
+            databases:
+              - {slug: fixture-dev, prefix: DB}
+              - {slug: fixture-dev, prefix: DB}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: create-with-attached-database
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, attach-on-create]
+    timeout: 900
+    summary: Creating an Instance with `databases` attaches the database inside the same instance.create Operation and writes its .env keys.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-attach-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-attach-db, server: proof-attach-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: instances
+          body:
+            project: "${proj.slug}"
+            node: app-dev
+            name: default
+            databases:
+              - {slug: proof-attach-db, prefix: DB}
+          operation_seconds: 600
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.create}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: DELETE
+          path: database-connections/proof-attach-db
+          expect: {status: 409, code: database.connection_attached, request: none}
