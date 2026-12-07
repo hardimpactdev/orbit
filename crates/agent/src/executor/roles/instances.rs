@@ -773,6 +773,13 @@ exit 0
         assert_eq!(out, "changed\n");
         assert!(!folder.join("pool").exists());
         assert!(folder.exists());
+        // A run that stopped after the pool went leaves `<folder>/pool`; the next run takes it.
+        std::fs::create_dir_all(folder.join("pool")).unwrap();
+        let (out, log) = with_stubs(&dir, REMOVE, &args);
+        assert_eq!(out, "changed\n");
+        assert!(!log.contains("storage delete"), "{log}");
+        assert!(!folder.join("pool").exists());
+        assert!(folder.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 
