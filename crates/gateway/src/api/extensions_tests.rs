@@ -217,7 +217,7 @@ async fn the_extension_tools_return_the_apis_answers(app: Application) {
     let s = state(&app).await;
     let (body, is_error) = tool(&s, "extension-list", json!({})).await;
     assert!(!is_error);
-    assert_eq!(body["data"][0]["name"], "probe");
+    assert_eq!(switch_of(&body, "probe"), false);
     let (body, is_error) = tool(
         &s,
         "extension-enable",
