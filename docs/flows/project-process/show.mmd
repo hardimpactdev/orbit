@@ -21,7 +21,7 @@ sequenceDiagram
   alt allowed
     G->>D: Read the records<br/>project_processes
     %%> What it does:
-    %%> - loads the Project by slug and Project process by name (`404 not_found` if missing)
+    %%> - loads the Project by slug and Project process by the `id` the list answers (`404 not_found` if missing)
     %%> - returns one Project process including `spec.command`, with `spec.environment` redacted
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order

@@ -427,6 +427,7 @@ async fn project_processes_round_trip_with_redacted_environment(app: Application
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let d = &body["data"];
     assert_eq!(d["name"], "redis");
+    let id = d["id"].as_str().unwrap().to_owned();
     assert!(d["project_id"].is_i64());
     assert_eq!(d["spec"]["environment"]["REDIS_PASSWORD"], "[REDACTED]");
     assert_eq!(d["spec"]["volumes"][0]["read_only"], false);
@@ -440,17 +441,26 @@ async fn project_processes_round_trip_with_redacted_environment(app: Application
 
     let (_, body) = call(&s, Method::GET, &base, None).await;
     assert_eq!(body["data"][0]["name"], "redis");
+    // Show, update and destroy take the id the list answers, not the name.
+    assert_eq!(body["data"][0]["id"], id.as_str());
+    let at = format!("{base}/{id}");
+    assert_eq!(
+        call(&s, Method::GET, &format!("{base}/redis"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     assert!(body["data"][0]["spec"].get("command").is_none());
     assert_eq!(body["meta"]["next_cursor"], Value::Null);
 
-    let (status, body) = call(&s, Method::GET, &format!("{base}/redis"), None).await;
+    let (status, body) = call(&s, Method::GET, &at, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["spec"]["command"], json!(["redis-server"]));
 
     // An update sends [REDACTED] to keep a secret and changes only the members it sends.
     let update = json!({"name": "cache", "environments": ["production"], "spec": {
         "environment": {"REDIS_PASSWORD": "[REDACTED]", "EXTRA": "1"}, "ports": ["6380:6379"]}});
-    let (status, body) = call(&s, Method::PUT, &format!("{base}/redis"), Some(update)).await;
+    let (status, body) = call(&s, Method::PUT, &at, Some(update)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["name"], "cache");
     assert_eq!(body["data"]["spec"]["image"], "redis:7");
@@ -461,30 +471,22 @@ async fn project_processes_round_trip_with_redacted_environment(app: Application
             .unwrap()
             .unwrap();
     assert_eq!(stored.spec["environment"]["REDIS_PASSWORD"], "s3cret");
-    assert_eq!(
-        call(&s, Method::GET, &format!("{base}/redis"), None)
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
+    assert_eq!(stored.id, id, "a rename keeps the id");
 
     for bad in [
         json!({"name": "cache", "environments": ["production"], "spec": {"environment": {"NEW": "[REDACTED]"}}}),
         json!({"name": "cache", "environments": ["production"], "spec": {"image": "[REDACTED]"}}),
         json!({"name": "cache", "environments": ["production"]}),
     ] {
-        let (status, body) =
-            call(&s, Method::PUT, &format!("{base}/cache"), Some(bad.clone())).await;
+        let (status, body) = call(&s, Method::PUT, &at, Some(bad.clone())).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
     }
 
-    let (status, body) = call(&s, Method::DELETE, &format!("{base}/cache"), None).await;
+    let (status, body) = call(&s, Method::DELETE, &at, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["name"], "cache");
     assert_eq!(
-        call(&s, Method::GET, &format!("{base}/cache"), None)
-            .await
-            .0,
+        call(&s, Method::GET, &at, None).await.0,
         StatusCode::NOT_FOUND
     );
 }

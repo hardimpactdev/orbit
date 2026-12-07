@@ -237,6 +237,11 @@ pub async fn get_project_process(project_id: i64, name: &str) -> Result<Option<P
     sql("SELECT id, project_id, name, environments, spec FROM project_processes WHERE project_id = ?1 AND name = ?2")?.bind(project_id).bind(name).select_one().await?.as_ref().map(process_row).transpose()
 }
 
+/// The Project process `id` of the Project: the `id` its list and show answer.
+pub async fn find_project_process(project_id: i64, id: &str) -> Result<Option<ProjectProcess>> {
+    sql("SELECT id, project_id, name, environments, spec FROM project_processes WHERE project_id = ?1 AND id = ?2")?.bind(project_id).bind(id).select_one().await?.as_ref().map(process_row).transpose()
+}
+
 /// The Project processes ordered by name, starting after `after`.
 pub async fn list_project_processes(
     project_id: i64,

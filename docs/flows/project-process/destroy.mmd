@@ -21,7 +21,7 @@ sequenceDiagram
   alt allowed
     G->>D: Write the record<br/>project_processes
     %%> What it does:
-    %%> - loads the Project by slug and Project process by name (`404 not_found` if missing)
+    %%> - loads the Project by slug and Project process by the `id` the list answers (`404 not_found` if missing)
     %%> - deletes the Project process (`processes.project_process_id` on existing Instances becomes `null`)
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order

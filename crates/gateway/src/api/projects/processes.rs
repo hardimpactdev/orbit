@@ -94,10 +94,11 @@ fn view(d: ProjectProcess, with_command: bool) -> Value {
     })
 }
 
-async fn find_process(project_id: i64, name: &str) -> ApiResult<ProjectProcess> {
-    pdb::get_project_process(project_id, name)
+/// The Project process the path names by the `id` the list answers (Orbit binds the route to the id).
+async fn find_process(project_id: i64, id: &str) -> ApiResult<ProjectProcess> {
+    pdb::find_project_process(project_id, id)
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("project process {name} not found")))
+        .ok_or_else(|| ApiError::not_found(format!("project process {id} not found")))
 }
 
 // ---- body ----
@@ -786,9 +787,7 @@ async fn update(
             refuse_redacted(spec, "spec")?;
         }
         let body = parse_body(body)?;
-        let stored = pdb::get_project_process(p.id, &process)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("project process {process} not found")))?;
+        let stored = find_process(p.id, &process).await?;
         let spec = body.spec.as_ref().map(|s| merge_spec(&stored.spec, s));
         let (name, environments) = validate(
             &body.name,

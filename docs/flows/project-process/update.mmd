@@ -23,7 +23,7 @@ sequenceDiagram
   alt allowed
     G->>D: Write the record<br/>project_processes
     %%> What it does:
-    %%> - checks Project and Project process exist (`404 not_found`) and any new `name` is free (`409 project_process.name_taken`)
+    %%> - checks the Project and the Project process by `id` exist (`404 not_found`) and any new `name` is free (`409 project_process.name_taken`)
     %%> - saves the updated `name`, `environments`, and encrypted `spec`
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order

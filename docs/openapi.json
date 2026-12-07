@@ -1572,13 +1572,13 @@
         "tags": [
           "Project processes"
         ],
-        "description": "Returns one Project process template by name, including `spec.command`. Environment values are returned as `[REDACTED]`.",
+        "description": "Returns one Project process template by `id`, including `spec.command`. Environment values are returned as `[REDACTED]`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
           },
           {
-            "$ref": "#/components/parameters/ProjectProcessName"
+            "$ref": "#/components/parameters/ProjectProcessId"
           }
         ],
         "responses": {
@@ -1620,7 +1620,7 @@
             "$ref": "#/components/parameters/ProjectSlug"
           },
           {
-            "$ref": "#/components/parameters/ProjectProcessName"
+            "$ref": "#/components/parameters/ProjectProcessId"
           }
         ],
         "requestBody": {
@@ -1718,7 +1718,7 @@
             "$ref": "#/components/parameters/ProjectSlug"
           },
           {
-            "$ref": "#/components/parameters/ProjectProcessName"
+            "$ref": "#/components/parameters/ProjectProcessId"
           }
         ],
         "responses": {
@@ -11934,18 +11934,16 @@
         },
         "example": "acme"
       },
-      "ProjectProcessName": {
+      "ProjectProcessId": {
         "name": "process",
         "in": "path",
         "required": true,
-        "description": "Project process name, unique within the Project.",
+        "description": "Project process `id`, as `project:process:list` and `project:process:create` answer it.",
         "schema": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 63,
-          "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+          "format": "uuid"
         },
-        "example": "queue"
+        "example": "0b6a4f8e-3c1d-4e2a-9f7b-5d8c2a1e6f30"
       },
       "InstanceRef": {
         "name": "instance",
