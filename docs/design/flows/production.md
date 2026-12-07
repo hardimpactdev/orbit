@@ -42,19 +42,19 @@ sequenceDiagram
   participant G as Gateway
   participant B as NATS
   participant A as app-prod agent
-  C->>G: instance:create PROJECT NODE NAME
-  %%> deviation: instance:create on an app-prod node, not instance:clone CANDIDATE: slice 2 lists only instance:create, and nckrtl and the fixture are created fresh
+  C->>G: instance:clone CANDIDATE NODE NAME
+  %%> decided: as Orbit, instance:clone CANDIDATE builds the production Instance (no deviation)
   Note over G: Validate, reserve Instance<br/>render .env · Route
   %%> Requirements: an active app-prod Node with the release pool; no production Instance of the Project on it; the domain is free
   %%> Records: the Instance, its environment, its Process and Schedule copies, its Route, the rendered .env kept for the first deploy
-  %%> deviation: no candidate source check (no candidate); no SQLite copy (slice 2 uses PostgreSQL)
+  %%> decided: candidate source check as Orbit; SQLite copy as Orbit
   G-->>C: 202 Accepted
   G->>B: Create storage volume
   B->>A: incus.volume.ensure (new: empty fs volume) · file.ensure(at volume) folders · file.ensure upstream.caddy (503)
   %%> creates instance-<id>-shared with each shared path as a folder; writes the upstream file with a 503 answer, so the site can import it before the first release
   G->>B: Publish the Route
   B->>A: route.caddy_converge
-  %%> deviation: Omega renders the Node's whole site set; the Instance's site imports upstream.caddy. Orbit's CSR and signed certificate step is left out: the *.omega site's TLS comes from Omega's Caddy as the Route family decides
+  %%> deviation: Omega renders the Node's whole site set; the Instance's site imports upstream.caddy. TLS as Orbit's Route family does it (decided)
   alt all orders pass
     Note over G: Instance active · no release
   else an order fails
@@ -200,7 +200,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 
 ## Deviations
 
-- `instance:create` on app-prod instead of `instance:clone` from a dev candidate; no candidate check, no SQLite copy.
+- None for how the Instance is made: `instance:clone` from a candidate, as Orbit (decided).
 - HTTP/MCP caller; no node-access check by WireGuard identity.
 - Orders over NATS instead of Swamp ssh calls to `orbit-production-release-phase`; each phase became primitives, as
   gateway-rust's rollback plan does.
@@ -225,13 +225,15 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 
 ## Open questions
 
-1. **How a production Instance is made.** Recommendation: `instance:create` on an app-prod node with the branch head; add
-   `instance:clone` when Projects move from the old Orbit.
-2. **Upstream file against Omega's whole-site render.** Recommendation: keep the per-Instance `upstream.caddy` as the
-   switch's own file; the Route render only adds the `import` line for a production target. The Gateway never renders the
-   upstream address into the site.
-3. **TLS for the production site.** Orbit signs a leaf per Route with the Orbit CA. Omega's `*.omega` traffic arrives through
-   the old Orbit's Caddy. Recommendation: follow whatever the Route family decided for dev sites; production adds nothing.
+All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+
+1. **How a production Instance is made.** Decided: as Orbit. A new production Instance comes from a candidate through
+   `instance:clone`, built the Orbit way in the production flow's slice. The `instance:create` deviation in the chart is
+   withdrawn.
+2. **Upstream file against Omega's whole-site render.** Decided: as Orbit. The per-Instance `upstream.caddy` stays the
+   switch's own file; the Route render only adds its `import` line. The Gateway never renders the upstream address into the
+   site.
+3. **TLS for the production site.** Decided: as Orbit's Route family does it.
 
 ## Built code compared
 

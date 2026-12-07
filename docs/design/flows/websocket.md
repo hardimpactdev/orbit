@@ -108,13 +108,14 @@ sequenceDiagram
 
 ## Open questions
 
-1. **Reports.** Orbit waits for every Reverb process's report so a restarted process cannot confirm with stale state.
-   Recommendation: accept the agent's signed check for slice 2 (one Reverb process per node); add reports when a node runs
-   more than one.
-2. **Reverb on the same node as the Instances.** In the nested fleet, app-dev holds `app-dev`, `database` and `websocket`.
-   Orbit's 8443 listener refuses the node's own bridge. Recommendation: let the listener accept the Instance bridge on the
+All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+
+1. **Reports.** Decided: as Orbit. The Gateway waits for each Reverb process's runtime report, so a restarted process cannot
+   confirm with stale state.
+2. **Reverb on the same node as the Instances.** Decided: as Orbit. The 8443 listener accepts the Instance bridge on the
    websocket node, guarded by the container ACL to port 8443 only.
-3. **Parallel apply.** Recommendation: send to all websocket nodes at once and record each node's revision.
+3. **Parallel apply.** Decided: send to all websocket nodes at once and record each node's revision.
+4. **`.env` on attach.** Decided: written on add (built); the stored keys stay the source.
 
 ## Built code compared
 

@@ -156,13 +156,15 @@ From gateway-rust's `node-role-*-review.md` and this reading:
 
 ## Open questions
 
-1. **One action per role or orders per phase.** Omega's `role.add` is one action that runs idempotent steps and answers a
-   change count per step. Recommendation: keep one order per phase (prerequisites, role, sites, firewall, check), each made
-   of Orbit's primitives, so a failure names the phase and the converge can skip unchanged phases by digest.
-2. **Pool on Beast.** Orbit's real-node path creates the pool on a new dataset of the one zpool and refuses when there is
-   more than one. Beast has several. Recommendation: the Gateway names the parent dataset (`fast/omega-instances`) in the
-   order; the agent creates the dataset and the Incus pool when absent and refuses any other existing pool of that name.
-3. **Caddy port on Beast.** Recommendation: a role setting `caddy_http_port` for app-dev; the old Orbit's Caddy forwards
+All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+
+1. **One action per role or orders per phase.** Decided: one whole action per role (whole actions, see
+   [README](README.md#decided)). The action reports its phases (prerequisites, role, sites, firewall, check) as progress and
+   in the receipt, so a failure names the phase. Converges skip unchanged items by digest; that is the fast-converge work in
+   slice 5.
+2. **Pool on Beast.** Decided: the Gateway names the parent dataset (`fast/omega-instances`) in the order; the agent creates
+   the dataset and the Incus pool when absent and refuses any other existing pool of that name.
+3. **Caddy port on Beast.** Decided (slice 2): a role setting `caddy_http_port` for app-dev; the old Orbit's Caddy forwards
    `*.omega` to it.
 
 ## Built code compared

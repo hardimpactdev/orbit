@@ -189,16 +189,17 @@ Production Instances get the keys at their next deploy (the release plan renders
 
 ## Open questions
 
-1. **Server create against the role.** Omega's `database` role starts one PostgreSQL container; `database_server.create` only
-   checks it. Orbit's role installs Docker and `database:server:create` runs the container. Recommendation: follow Orbit.
-2. **Where the server listens.** Orbit binds the WireGuard (and LAN) address. Omega binds `127.0.0.1`, which an Instance
-   container cannot reach, also on the same node. Recommendation: bind the node's private address and the Instance bridge
-   gateway, and add the container's ACL rule on attach. Omega has no WireGuard yet, so use the node address the fleet routes.
-3. **Write `.env` on add or on `env:sync`.** Recommendation: write on add, as slice 2 says, and keep the stored keys as the
-   source, so a later sync or clone writes the same values.
-4. **Credentials in orders.** Gateway-rust seals each credential to the node's key. Omega sends them in the order body over an
-   unauthenticated NATS. Recommendation: accept for slice 2 inside the nested fleet; seal before Beast's real node carries
-   database work.
+All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+
+1. **Server create against the role.** Decided: as Orbit. The `database` role installs Docker only; `database:server:create`
+   runs the server container.
+2. **Where the server listens.** Decided: Orbit's shape. The server binds the node's private address and the Instance
+   bridge gateway, and attach adds the container's ACL rule. This replaces the Incus proxy device that the attach code uses
+   now as a stopgap.
+3. **Write `.env` on add or on `env:sync`.** Decided: write on add (built), for database and websocket attach. The stored
+   keys stay the source, so a later sync or clone writes the same values.
+4. **Credentials in orders.** Decided: no plaintext. Port Orbit's sealing of each secret to a per-node key, now that Beast
+   is a real node in slice 2 and NATS has authentication. Until sealing lands, no real credentials travel in orders.
 
 ## Built code compared
 

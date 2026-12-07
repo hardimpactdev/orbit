@@ -65,7 +65,7 @@ sequenceDiagram
       B->>A: instance.run_step (new)
       A->>K: run as `agent`, HOME=/home/agent
       %%> - a best-effort step (required: false) records only its exit code in best_effort_steps
-      %%> deviation: one order per step
+      %%> deviation: the steps run inside the one instance.deploy action; progress names each step
     end
     G->>B: Finish: processes
     B->>A: file.ensure(at) · systemd.manager.ensure(at) · systemd.unit.ensure(at) / restart(at)
@@ -126,13 +126,14 @@ sequenceDiagram
 
 ## Deviations
 
-- Manual `instance:deploy` first; the automatic policy follows (same admission).
+- Manual `instance:deploy` first; Orbit's automatic policy is ported in slice 4 (same admission).
 - HTTP/MCP caller; no node-access check by WireGuard identity.
 - No sleep/wake, asleep marker, app-account swap, `php` phase, nested fleet refresh or proof seed hold: Omega has none of
   them in slice 2.
 - Phpactor index: ported as in Orbit (before the seed retake, low priority, fingerprint skip) in slice 4 with the Project
   import. Decided by Nick, 2026-12-07; see [create-default](create-default.md#open-questions).
-- One order per deploy step; the Gateway decides the skip list from a read, not a run-folder file.
+- One whole `instance.deploy` action; its progress and receipt name each step. The skip list comes from a read, not a
+  run-folder file.
 
 ## Review notes on Orbit's chart
 
@@ -149,9 +150,13 @@ sequenceDiagram
 
 ## Open questions
 
-1. **Automatic deploys in slice 2.** Recommendation: manual only in slice 2; add Orbit's per-minute policy as a Gateway timer
-   once the manual path is proven.
-2. **Clone during deploy.** Orbit refuses clones for the whole deploy. Recommendation: keep it.
+All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+
+1. **Automatic deploys.** Decided: manual `instance:deploy` first. Orbit's per-minute automatic deploy policy is ported in
+   slice 4, with the same admission.
+2. **Clone during deploy.** Decided: keep Orbit's refusal (`instance.default_seed_in_flight`) for the whole deploy.
+3. **Orders.** Decided: one whole `instance.deploy` action on the agent, sent as one JetStream order with one receipt (see
+   [README](README.md#decided)). The steps above run inside it; the receipt and progress name the failed step.
 
 ## Built code compared
 
