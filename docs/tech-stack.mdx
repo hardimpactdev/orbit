@@ -42,6 +42,7 @@ Orbit combines its Rust binaries with proven Linux services on managed nodes.
 | **SQLite** | Embedded Gateway database (WAL mode) for fleet state, Operations, and encrypted secrets. No external database server is required for fleet state. |
 | **Incus** | Runs isolated Linux containers for development Instances on `app-dev` nodes and release containers on `app-prod` nodes. |
 | **FrankenPHP and static PHP** | Serves web traffic inside Instance containers (FrankenPHP) and provides the CLI PHP binary from the read-only runtime folder. |
+| **Node.js and Vite+** | Ship in the same runtime folder with `npm`, `npx` and `vp`, so Instances run Node tooling and `vite` or `vp-dev` Processes without a Project install. |
 | **Docker** | Runs managed PostgreSQL database servers on `database` nodes. |
 | **Caddy** | Serves HTTP and HTTPS traffic for Routes and Cluster Routers. |
 | **Reverb** | Runs the managed realtime websocket server (one server per `websocket` node). |

@@ -76,8 +76,8 @@ A development-only `systemd` Project process can declare the `vite` preset (`pre
 
 In the Instance container a preset runs its own command:
 
-- `vite` runs the Project's `<application>/node_modules/.bin/vite --host=0.0.0.0 --port=5173 --strictPort`. The Project installs its Node dependencies, for example in a setup step.
-- `vp-dev` runs `vp dev --host=0.0.0.0 --port=5173 --strictPort --base=/__orbit/vite/`, with `vp` from the runtime folder's `current/bin`.
+- `vite` runs the Project's `<application>/node_modules/.bin/vite --host=0.0.0.0 --port=5173 --strictPort`. The Project installs its Node dependencies, for example in a setup step; Node.js, `npm` and `npx` come with every Instance.
+- `vp-dev` runs `vp dev --host=0.0.0.0 --port=5173 --strictPort --base=/__orbit/vite/`, with `vp` from the runtime folder's `current/bin`. It works without any setup: every Instance has Node.js and Vite+ in that folder.
 
 A preset Process reads the application's `.env` like every Instance Process. A preset template with any other command fails the create or deploy with `process.container_command_unsupported`.
 
