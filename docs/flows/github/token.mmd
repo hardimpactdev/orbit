@@ -1,17 +1,22 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/github/token.mmd
   %% command: github:token
   %% kind: github.token
+  %% not built yet: GET /api/v1/github/token handler (endpoint is being built)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
+  %% deviation: mints a GitHub App installation token instead of a public-repo metadata: read token — used by development Instances and clients for repository access
   C->>G: Issue installation token<br/>GET /api/v1/github/token
   %%> Request:
   %%> - `GET /api/v1/github/token` with a bearer token in `Authorization`
   %%> - MCP: `tools/call github-token`
+  %% deviation: bearer token check (401 unauthorized) and per-caller 12/hour rate limit replace WireGuard peer verification (403) — bearer auth only
   Note over G: Check token and rate limit<br/>Authorization · 12 / hour
   %%> Validation:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -23,6 +28,7 @@ sequenceDiagram
     %%> - mints a short-lived GitHub App installation token (`503 github_token.unavailable` if GitHub fails)
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
+    %% deviation: returns data with token and expires_at and Cache-Control: no-store without meta wrapper — standard single-record API envelope
     G-->>C: 200 Token<br/>token · expires_at
     %%> Result:
     %%> - returns `{ "data": { "token", "expires_at" } }` with `Cache-Control: no-store`
