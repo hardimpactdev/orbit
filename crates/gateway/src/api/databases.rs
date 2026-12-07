@@ -6,9 +6,9 @@
 //! MysqlNames and DatabaseUserPrivileges, for PostgreSQL: a node with the database role runs one
 //! PostgreSQL 18 server, as Docker container `<prefix>-postgres`, made by `database:server:create`.
 //! As in Orbit, the Gateway generates the server's admin password and keeps it encrypted; the
-//! node gets it for the first start only. The server publishes on the node's private address
-//! (its `host`) and on the Instance bridge; the agent reaches it as `postgres` over the
-//! container's socket.
+//! server publishes on the node's private address (its `host`) and on the Instance bridge. The
+//! agent reaches it over that private address through sqlx with the admin password (only
+//! `database_server.create` resets the admin password over the container's peer-auth socket).
 //! MySQL and Valkey servers, external registration and test databases are not part of this
 //! Gateway yet. Reads, writes and imports live in `sql` and `import`.
 
@@ -375,6 +375,22 @@ async fn load(slug: &str) -> Result<Database, String> {
         .ok_or_else(|| format!("database {slug} was removed"))
 }
 
+/// The private address and encrypted admin password of a database's server, for the agent's sqlx session.
+async fn server_admin(server_id: i64) -> Result<(String, crate::db::Encrypted<String>), String> {
+    let server = ddb::get_server_by_id(server_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {server_id} was removed"))?;
+    let address = server
+        .address
+        .ok_or_else(|| format!("database server {} has no address yet", server.slug))?;
+    let root_password = ddb::admin_password(server.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
+    Ok((address, root_password))
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     limit: Option<usize>,
@@ -615,15 +631,18 @@ async fn create(
     Ok(accepted(op))
 }
 
-/// The owner's password comes from the database's encrypted column. The create tags the owner login it makes with the
-/// record's create attempt; a login or database of the name that this attempt did not make is `database.name_conflict`.
+/// The owner's password comes from the database's encrypted column and the server's admin password from the server's.
+/// The create tags the owner login it makes with the record's create attempt; a login or database of the name that this
+/// attempt did not make is `database.name_conflict`.
 async fn create_job(state: AppState, node: String, slug: String) -> JobResult {
     let d = load(&slug).await?;
+    let (address, root_password) = server_admin(d.server_id).await?;
     let attempt = d
         .create_attempt
         .as_deref()
         .ok_or("the database has no create attempt")?;
-    let params = json!({"database": d.database, "username": d.username,
+    let params = json!({"address": address, "root_password": root_password.as_str(),
+        "database": d.database, "username": d.username,
         "password": d.password.as_str(), "locale": d.locale, "attempt": attempt});
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
     let status = if res.is_ok() { "active" } else { "failed" };
@@ -820,13 +839,15 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
 /// create failed (a name another holder had, say) keeps those names on the server, and its record goes.
 async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
     let d = load(&slug).await?;
+    let (address, root_password) = server_admin(d.server_id).await?;
     let users: Vec<Value> = ddb::list_users(d.id)
         .await
         .map_err(db_err)?
         .into_iter()
         .map(|u| json!({"name": u.username, "replication": u.replication}))
         .collect();
-    let params = json!({"database": d.database, "owner": d.username, "users": users,
+    let params = json!({"address": address, "root_password": root_password.as_str(),
+        "database": d.database, "owner": d.username, "users": users,
         "attempt": d.create_attempt, "strict": previous != "failed"});
     let res = operations::send_action(&state, &node, action::DATABASE_DESTROY, params).await;
     match &res {
@@ -950,12 +971,14 @@ async fn user_create_job(
         .ok_or("the operation's secret holds no password")?
         .to_owned();
     let d = load(&slug).await?;
+    let (address, root_password) = server_admin(d.server_id).await?;
     let known = ddb::list_users(d.id)
         .await
         .map_err(db_err)?
         .iter()
         .any(|u| u.username == user.username);
     let params = json!({
+        "address": address, "root_password": root_password.as_str(),
         "database": d.database, "owner": d.username, "username": user.username,
         "password": password, "read_only": user.read_only, "replication": user.replication,
         "known_user": known,

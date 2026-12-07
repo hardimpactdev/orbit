@@ -11,6 +11,7 @@ use std::net::Ipv4Addr;
 
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
+use zeroize::Zeroizing;
 
 use super::super::Context;
 
@@ -20,10 +21,71 @@ const PASSWORD_MAX: usize = 1024;
 /// Error returned when a database password fails [`valid_password`].
 pub const PASSWORD_ERROR: &str = "params.password must be 1 to 1024 printable ASCII characters";
 
+/// Error returned when the server admin password fails [`valid_password`].
+pub const ROOT_PASSWORD_ERROR: &str =
+    "params.root_password must be 1 to 1024 printable ASCII characters";
+
 /// A PostgreSQL password Orbit sends to the server: 1 to 1024 printable ASCII characters (`' '` through `'~'`).
 pub fn valid_password(password: &str) -> bool {
     (1..=PASSWORD_MAX).contains(&password.len())
         && password.bytes().all(|b| (b' '..=b'~').contains(&b))
+}
+
+/// The server's admin password from `params.root_password`, validated under [`valid_password`].
+pub fn root_password(params: &serde_json::Value) -> Result<&str, String> {
+    let password = params["root_password"]
+        .as_str()
+        .ok_or_else(|| "params.root_password is required".to_owned())?;
+    if !valid_password(password) {
+        return Err(ROOT_PASSWORD_ERROR.into());
+    }
+    Ok(password)
+}
+
+/// The server's published address and `postgres` admin password for one admin sqlx session.
+pub struct Admin {
+    pub address: Ipv4Addr,
+    password: Zeroizing<String>,
+}
+
+impl Admin {
+    pub fn from_params(params: &serde_json::Value) -> Result<Self, String> {
+        let address = address(params)?;
+        let password = Zeroizing::new(root_password(params)?.to_owned());
+        Ok(Self { address, password })
+    }
+
+    pub fn new(address: Ipv4Addr, password: &str) -> Self {
+        Self {
+            address,
+            password: Zeroizing::new(password.to_owned()),
+        }
+    }
+
+    pub fn options(
+        &self,
+        ctx: &Context,
+        database: &str,
+        statement_timeout: Option<&str>,
+    ) -> PgConnectOptions {
+        options(
+            ctx,
+            self.address,
+            "postgres",
+            &self.password,
+            database,
+            statement_timeout,
+        )
+    }
+
+    pub async fn connect(
+        &self,
+        ctx: &Context,
+        database: &str,
+        statement_timeout: Option<&str>,
+    ) -> Result<PgConnection, String> {
+        connect(&self.options(ctx, database, statement_timeout)).await
+    }
 }
 
 /// The server's address from `params.address`: the node's private IPv4 address the server publishes on, as the Gateway
@@ -70,6 +132,22 @@ pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, String>
         .connect()
         .await
         .map_err(|_| "database.connect_failed: the database login failed".to_string())
+}
+
+/// Whether a PostgreSQL sqlx error reports object-in-use (`55006`) or dependent objects (`2BP01`).
+pub fn in_use_error(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| matches!(code.as_ref(), "55006" | "2BP01"))
+}
+
+/// Whether a PostgreSQL sqlx error reports a duplicate database (`42P04`).
+pub fn duplicate_database_error(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code.as_ref() == "42P04")
 }
 
 /// Runs one future to its end on a runtime of its own; actions run on blocking threads.

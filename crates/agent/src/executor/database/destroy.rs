@@ -1,5 +1,6 @@
 //! `database.destroy`: removes one database connection's database and logins from the node's PostgreSQL server, and
-//! only what Orbit provably made (Orbit's `database_removal_read` and `database_removal_drop`).
+//! only what Orbit provably made (Orbit's `sql_destroy.rs`: `database_removal_read` and `database_removal_drop`),
+//! through sqlx.
 //!
 //! The read classifies every name before anything changes. The owner login is Orbit's only when it carries the
 //! connection's create tag (the attempt the create put on it as the role's comment) and holds no elevated attribute.
@@ -15,8 +16,57 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
 
-use super::{Context, admin, attempt_tag, lines, name_param, valid_name};
+use super::{ADMIN_TIMEOUT, Context, attempt_tag, name_param, session, valid_name};
+
+/// Parameterized catalog read of the plan's roles (oid, elevated flags, replication, attempt tag).
+pub(super) const ROLES_READ_SQL: &str = "SELECT rolname::text, oid::bigint, \
+     rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls, \
+     rolreplication, \
+     coalesce(shobj_description(oid, 'pg_authid') = $2::text, false) \
+     FROM pg_catalog.pg_authid WHERE rolname::text = ANY($1)";
+
+/// Parameterized catalog read of the plan's database (oid, owner oid, allow_connections).
+pub(super) const DATABASE_READ_SQL: &str = "SELECT oid::bigint, datdba::bigint, datallowconn \
+     FROM pg_catalog.pg_database WHERE datname = $1::name";
+
+/// Parameterized blocker count for a database: sessions, replication slots, prepared transactions and subscriptions.
+pub(super) const DB_BLOCKERS_SQL: &str = "SELECT count(*) FROM (\
+     SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datid::bigint = $1 AND pid <> pg_backend_pid() \
+     UNION ALL SELECT 1 FROM pg_catalog.pg_replication_slots WHERE datoid::bigint = $1 \
+     UNION ALL SELECT 1 FROM pg_catalog.pg_prepared_xacts WHERE database = $2::name \
+     UNION ALL SELECT 1 FROM pg_catalog.pg_subscription WHERE subdbid::bigint = $1\
+     ) blockers";
+
+/// Parameterized blocker count for roles outside the database being dropped (what the logins own or are granted inside
+/// the database goes with it, and so does the database itself).
+pub(super) const ROLE_BLOCKERS_OUTSIDE_DB_SQL: &str = "SELECT count(*) FROM pg_catalog.pg_shdepend dep \
+     WHERE dep.refclassid = 'pg_catalog.pg_authid'::regclass \
+       AND dep.refobjid::bigint = ANY($1) \
+       AND dep.dbid::bigint <> $2 \
+       AND NOT (dep.dbid = 0 AND dep.classid = 'pg_catalog.pg_database'::regclass AND dep.objid::bigint = $2)";
+
+/// Parameterized blocker count for roles when no database is being dropped.
+pub(super) const ROLE_BLOCKERS_ALL_SQL: &str = "SELECT count(*) FROM pg_catalog.pg_shdepend dep \
+     WHERE dep.refclassid = 'pg_catalog.pg_authid'::regclass \
+       AND dep.refobjid::bigint = ANY($1)";
+
+/// Parameterized check that a database still matches the OID, name and owner the read saw.
+pub(super) const VERIFY_DB_OID_SQL: &str = "SELECT EXISTS (\
+     SELECT 1 FROM pg_catalog.pg_database WHERE oid::bigint = $1 AND datname = $2::name AND datdba::bigint = $3)";
+
+/// Parameterized check that a role name has not been replaced with another OID since the read.
+pub(super) const VERIFY_ROLE_STALE_SQL: &str = "SELECT EXISTS (\
+     SELECT 1 FROM pg_catalog.pg_authid WHERE rolname = $1::name AND oid::bigint <> $2)";
+
+/// Parameterized check that a fenced database still exists under the same OID and name before restoring it.
+const VERIFY_DB_EXISTS_FOR_RESTORE_SQL: &str = "SELECT EXISTS (\
+     SELECT 1 FROM pg_catalog.pg_database WHERE oid::bigint = $1 AND datname = $2::name)";
+
+/// Parameterized verification that neither the dropped database OID nor any dropped role OID remains.
+const REMAINING_SQL: &str = "SELECT (SELECT count(*) FROM pg_catalog.pg_database WHERE oid::bigint = $1) \
+     + (SELECT count(*) FROM pg_catalog.pg_authid WHERE oid::bigint = ANY($2))";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -62,7 +112,7 @@ fn reserved(name: &str) -> bool {
 }
 
 impl<'a> Plan<'a> {
-    fn from_params(params: &'a Value) -> Result<Self, String> {
+    pub(super) fn from_params(params: &'a Value) -> Result<Self, String> {
         let database = name_param(params, "database")?;
         let owner = name_param(params, "owner")?;
         let users = params["users"]
@@ -105,65 +155,11 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// The read of every login and the database the plan names, one line each.
-pub(super) fn read_sql(plan: &Plan) -> String {
-    let names = plan
-        .logins()
-        .map(|n| format!("'{n}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let tagged = plan.attempt.map_or_else(
-        || "false".to_string(),
-        |a| format!("coalesce(shobj_description(oid, 'pg_authid') = '{a}', false)"),
-    );
-    format!(
-        "SELECT 'role', rolname, oid, rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls, rolreplication, {tagged} \
-         FROM pg_catalog.pg_authid WHERE rolname IN ({names});\n\
-         SELECT 'database', datname, oid, datdba, datallowconn FROM pg_catalog.pg_database WHERE datname = '{}';\n",
-        plan.database
-    )
-}
-
 /// What the server holds under the plan's names.
 #[derive(Debug, Default)]
 pub(super) struct Found {
     roles: HashMap<String, Role>,
     database: Option<Held>,
-}
-
-fn parse_found(out: &str) -> Result<Found, String> {
-    let unexpected = || format!("the server answered {:?}", out.trim());
-    let flag = |v: &str| match v {
-        "t" => Ok(true),
-        "f" => Ok(false),
-        _ => Err(unexpected()),
-    };
-    let number = |v: &str| v.parse::<i64>().map_err(|_| unexpected());
-    let mut found = Found::default();
-    for line in lines(out) {
-        match line.split('|').collect::<Vec<_>>()[..] {
-            ["role", name, oid, elevated, replication, tagged] => {
-                found.roles.insert(
-                    name.to_owned(),
-                    Role {
-                        oid: number(oid)?,
-                        elevated: flag(elevated)?,
-                        replication: flag(replication)?,
-                        tagged: flag(tagged)?,
-                    },
-                );
-            }
-            ["database", _, oid, owner, allow] => {
-                found.database = Some(Held {
-                    oid: number(oid)?,
-                    owner: number(owner)?,
-                    allow_connections: flag(allow)?,
-                });
-            }
-            _ => return Err(unexpected()),
-        }
-    }
-    Ok(found)
 }
 
 /// Every name of the plan, classified.
@@ -243,77 +239,20 @@ impl<'a> Classified<'a> {
     }
 }
 
-/// Counts what still uses the database or the logins to drop: sessions, replication slots, prepared transactions and
-/// subscriptions on the database; the logins' dependencies outside it.
-pub(super) fn blockers_sql(database: Option<(&str, i64)>, roles: &[(&str, i64)]) -> String {
-    let mut parts = Vec::new();
-    if let Some((name, oid)) = database {
-        parts.push(format!(
-            "SELECT 1 FROM pg_catalog.pg_stat_activity WHERE datid = {oid} AND pid <> pg_backend_pid() \
-             UNION ALL SELECT 1 FROM pg_catalog.pg_replication_slots WHERE datoid = {oid} \
-             UNION ALL SELECT 1 FROM pg_catalog.pg_prepared_xacts WHERE database = '{name}' \
-             UNION ALL SELECT 1 FROM pg_catalog.pg_subscription WHERE subdbid = {oid}"
-        ));
-    }
-    if !roles.is_empty() {
-        let oids = roles
-            .iter()
-            .map(|(_, oid)| oid.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        // What the logins own or are granted inside the database goes with it, and so does the database itself.
-        let inside = database.map_or_else(String::new, |(_, oid)| {
-            format!(
-                " AND dep.dbid <> {oid} \
-                 AND NOT (dep.dbid = 0 AND dep.classid = 'pg_catalog.pg_database'::regclass AND dep.objid = {oid})"
-            )
-        });
-        parts.push(format!(
-            "SELECT 1 FROM pg_catalog.pg_shdepend dep WHERE dep.refclassid = 'pg_catalog.pg_authid'::regclass \
-             AND dep.refobjid = ANY (ARRAY[{oids}]::oid[]){inside}"
-        ));
-    }
-    if parts.is_empty() {
-        return "SELECT 0".into();
-    }
-    format!(
-        "SELECT count(*) FROM ({}) blockers",
-        parts.join(" UNION ALL ")
-    )
+pub(super) fn fence_database_sql(name: &str) -> String {
+    format!("ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS false")
 }
 
-/// The drop, bound to the OIDs the read saw. Nothing is dropped before the database is closed to new sessions and the
-/// blockers are counted again.
-pub(super) fn drop_sql(database: Option<(&str, Held)>, roles: &[(&str, i64)]) -> String {
-    let mut sql = String::new();
-    if let Some((name, held)) = database {
-        let Held { oid, owner, .. } = held;
-        sql.push_str(&format!(
-            "DO $orbit$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_database WHERE oid = {oid} AND datname = '{name}' \
-             AND datdba = {owner}) THEN RAISE EXCEPTION 'database.stale'; END IF; END $orbit$;\n\
-             ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS false;\n\
-             DO $orbit$ BEGIN IF ({}) > 0 THEN RAISE EXCEPTION 'database.in_use'; END IF; END $orbit$;\n\
-             DROP DATABASE \"{name}\";\n",
-            blockers_sql(Some((name, oid)), roles)
-        ));
-    }
-    for (name, oid) in roles {
-        sql.push_str(&format!(
-            "DO $orbit$ BEGIN IF EXISTS (SELECT FROM pg_catalog.pg_authid WHERE rolname = '{name}' AND oid <> {oid}) \
-             THEN RAISE EXCEPTION 'database.stale'; END IF; END $orbit$;\n\
-             DROP ROLE IF EXISTS \"{name}\";\n"
-        ));
-    }
-    sql
+pub(super) fn restore_database_sql(name: &str, allow_connections: bool) -> String {
+    format!("ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS {allow_connections}")
 }
 
-/// Gives a database that is still there its original `ALLOW_CONNECTIONS` back.
-fn restore_sql(name: &str, held: Held) -> String {
-    format!(
-        "DO $orbit$ BEGIN IF EXISTS (SELECT FROM pg_catalog.pg_database WHERE oid = {}) THEN \
-         ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS {}; END IF; END $orbit$;\n",
-        held.oid, held.allow_connections
-    )
+pub(super) fn drop_database_sql(name: &str) -> String {
+    format!("DROP DATABASE \"{name}\"")
+}
+
+pub(super) fn drop_role_sql(name: &str) -> String {
+    format!("DROP ROLE IF EXISTS \"{name}\"")
 }
 
 fn in_use(database: &str) -> String {
@@ -322,19 +261,118 @@ fn in_use(database: &str) -> String {
     )
 }
 
-/// What a failed drop means: the server's refusal because something uses the object is `database.in_use`.
-fn drop_failure(database: &str, error: String) -> String {
-    if error.contains("database.in_use")
-        || error.contains("being accessed by other users")
-        || error.contains("used by logical replication subscription")
-        || error.contains("depend on it")
-    {
+fn stale(database: &str) -> String {
+    format!("database.stale: a name changed on the server while {database} was removed")
+}
+
+fn drop_sqlx_error(database: &str, error: &sqlx::Error) -> String {
+    if session::in_use_error(error) {
         in_use(database)
-    } else if error.contains("database.stale") {
-        format!("database.stale: a name changed on the server while {database} was removed")
     } else {
-        error
+        "database.query_failed: the database drop failed".to_owned()
     }
+}
+
+async fn read_found(conn: &mut PgConnection, plan: &Plan<'_>) -> Result<Found, String> {
+    let names: Vec<String> = plan.logins().map(str::to_owned).collect();
+    let role_rows: Vec<(String, i64, bool, bool, bool)> = sqlx::query_as(ROLES_READ_SQL)
+        .bind(&names)
+        .bind(plan.attempt)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|_| "database.query_failed: failed to read role catalog".to_owned())?;
+    let mut found = Found::default();
+    for (name, oid, elevated, replication, tagged) in role_rows {
+        found.roles.insert(
+            name,
+            Role {
+                oid,
+                elevated,
+                replication,
+                tagged,
+            },
+        );
+    }
+    let db_row: Option<(i64, i64, bool)> = sqlx::query_as(DATABASE_READ_SQL)
+        .bind(plan.database)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|_| "database.query_failed: failed to read database catalog".to_owned())?;
+    if let Some((oid, owner, allow_connections)) = db_row {
+        found.database = Some(Held {
+            oid,
+            owner,
+            allow_connections,
+        });
+    }
+    Ok(found)
+}
+
+async fn blockers_count(
+    conn: &mut PgConnection,
+    database: Option<(&str, i64)>,
+    roles: &[(&str, i64)],
+) -> Result<i64, String> {
+    let mut total = 0_i64;
+    if let Some((name, oid)) = database {
+        let count: i64 = sqlx::query_scalar(DB_BLOCKERS_SQL)
+            .bind(oid)
+            .bind(name)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| "database.query_failed: failed to count database blockers".to_owned())?;
+        total += count;
+    }
+    if !roles.is_empty() {
+        let role_oids: Vec<i64> = roles.iter().map(|(_, oid)| *oid).collect();
+        let count: i64 = match database {
+            Some((_, db_oid)) => sqlx::query_scalar(ROLE_BLOCKERS_OUTSIDE_DB_SQL)
+                .bind(&role_oids)
+                .bind(db_oid)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| "database.query_failed: failed to count role blockers".to_owned())?,
+            None => sqlx::query_scalar(ROLE_BLOCKERS_ALL_SQL)
+                .bind(&role_oids)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| "database.query_failed: failed to count role blockers".to_owned())?,
+        };
+        total += count;
+    }
+    Ok(total)
+}
+
+async fn restore_database(
+    ctx: &Context,
+    admin: &session::Admin,
+    name: &str,
+    held: Held,
+) -> Result<(), String> {
+    let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+    let res = async {
+        let exists: bool = sqlx::query_scalar(VERIFY_DB_EXISTS_FOR_RESTORE_SQL)
+            .bind(held.oid)
+            .bind(name)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|_| {
+                "database.query_failed: failed to verify database for restore".to_owned()
+            })?;
+        if exists {
+            sqlx::raw_sql(AssertSqlSafe(restore_database_sql(
+                name,
+                held.allow_connections,
+            )))
+            .execute(&mut conn)
+            .await
+            .map_err(|_| "database.query_failed: failed to restore ALLOW_CONNECTIONS".to_owned())?;
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    let _ = conn.close().await;
+    res
 }
 
 /// What a removal drops, each name bound to the OID the read saw, and the foreign names that stay.
@@ -347,8 +385,17 @@ pub(super) struct Removal<'a> {
 }
 
 /// Reads and classifies every name of the plan. A strict plan with a foreign name is `database.ownership_unproven`.
-pub(super) fn prepare<'a>(ctx: &Context, plan: &Plan<'a>) -> Result<Removal<'a>, String> {
-    let found = parse_found(&admin(ctx, &read_sql(plan))?)?;
+pub(super) fn prepare<'a>(
+    ctx: &Context,
+    admin: &session::Admin,
+    plan: &Plan<'a>,
+) -> Result<Removal<'a>, String> {
+    let found = session::block_on(async {
+        let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+        let found = read_found(&mut conn, plan).await;
+        let _ = conn.close().await;
+        found
+    })??;
     let classified = classify(plan, &found);
     let kept = classified.foreign(plan);
     if plan.strict && !kept.is_empty() {
@@ -371,52 +418,125 @@ impl Removal<'_> {
     }
 
     /// Refuses while anything uses what would go; nothing has changed yet.
-    pub(super) fn check(&self, ctx: &Context) -> Result<(), String> {
-        let sql = blockers_sql(self.bound_database().map(|(n, h)| (n, h.oid)), &self.roles);
-        if lines(&admin(ctx, &format!("{sql};\n"))?) != ["0"] {
+    pub(super) fn check(&self, ctx: &Context, admin: &session::Admin) -> Result<(), String> {
+        if self.database.is_none() && self.roles.is_empty() {
+            return Ok(());
+        }
+        let blockers = session::block_on(async {
+            let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+            let count = blockers_count(
+                &mut conn,
+                self.bound_database().map(|(n, h)| (n, h.oid)),
+                &self.roles,
+            )
+            .await;
+            let _ = conn.close().await;
+            count
+        })??;
+        if blockers != 0 {
             return Err(in_use(self.name));
         }
         Ok(())
     }
 
     /// Runs the drop; on failure, restores the database's `ALLOW_CONNECTIONS`. Then proves each name is gone.
-    pub(super) fn run(&self, ctx: &Context) -> Result<(), String> {
+    pub(super) fn run(&self, ctx: &Context, admin: &session::Admin) -> Result<(), String> {
+        if self.database.is_none() && self.roles.is_empty() {
+            return Ok(());
+        }
         let database = self.bound_database();
-        if let Err(error) = admin(ctx, &drop_sql(database, &self.roles)) {
-            let error = drop_failure(self.name, error);
-            if let Some((db, held)) = database {
-                admin(ctx, &restore_sql(db, held)).map_err(|e| {
-                    format!("{error}; restoring ALLOW_CONNECTIONS on {db} failed too: {e}")
-                })?;
+        session::block_on(async {
+            let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+            let mut fenced = false;
+            let outcome = async {
+                if let Some((name, held)) = database {
+                    let matches: bool = sqlx::query_scalar(VERIFY_DB_OID_SQL)
+                        .bind(held.oid)
+                        .bind(name)
+                        .bind(held.owner)
+                        .fetch_one(&mut conn)
+                        .await
+                        .map_err(|_| {
+                            "database.query_failed: failed to verify database OID".to_owned()
+                        })?;
+                    if !matches {
+                        return Err(stale(name));
+                    }
+                    sqlx::raw_sql(AssertSqlSafe(fence_database_sql(name)))
+                        .execute(&mut conn)
+                        .await
+                        .map_err(|_| {
+                            "database.query_failed: failed to fence database".to_owned()
+                        })?;
+                    fenced = true;
+                    if blockers_count(&mut conn, Some((name, held.oid)), &self.roles).await? != 0 {
+                        return Err(in_use(name));
+                    }
+                    sqlx::raw_sql(AssertSqlSafe(drop_database_sql(name)))
+                        .execute(&mut conn)
+                        .await
+                        .map_err(|err| drop_sqlx_error(name, &err))?;
+                    fenced = false;
+                }
+                for (role_name, role_oid) in &self.roles {
+                    let changed: bool = sqlx::query_scalar(VERIFY_ROLE_STALE_SQL)
+                        .bind(*role_name)
+                        .bind(*role_oid)
+                        .fetch_one(&mut conn)
+                        .await
+                        .map_err(|_| {
+                            "database.query_failed: failed to verify role OID".to_owned()
+                        })?;
+                    if changed {
+                        return Err(stale(self.name));
+                    }
+                    sqlx::raw_sql(AssertSqlSafe(drop_role_sql(role_name)))
+                        .execute(&mut conn)
+                        .await
+                        .map_err(|err| drop_sqlx_error(self.name, &err))?;
+                }
+                let role_oids: Vec<i64> = self.roles.iter().map(|(_, oid)| *oid).collect();
+                let left: i64 = sqlx::query_scalar(REMAINING_SQL)
+                    .bind(self.database.map_or(0_i64, |h| h.oid))
+                    .bind(&role_oids)
+                    .fetch_one(&mut conn)
+                    .await
+                    .map_err(|_| {
+                        "database.query_failed: failed to verify removed objects".to_owned()
+                    })?;
+                if left != 0 {
+                    return Err(format!(
+                        "database.destroy_incomplete: {} or its logins are still there",
+                        self.name
+                    ));
+                }
+                Ok::<_, String>(())
             }
-            return Err(error);
-        }
-        let oids: Vec<String> = self.roles.iter().map(|(_, oid)| oid.to_string()).collect();
-        let left = admin(
-            ctx,
-            &format!(
-                "SELECT (SELECT count(*) FROM pg_catalog.pg_database WHERE oid = {}) \
-                 + (SELECT count(*) FROM pg_catalog.pg_authid WHERE oid = ANY (ARRAY[{}]::oid[]));\n",
-                self.database.map_or(0, |h| h.oid),
-                oids.join(",")
-            ),
-        )?;
-        if lines(&left) != ["0"] {
-            return Err(format!(
-                "database.destroy_incomplete: {} or its logins are still there",
-                self.name
-            ));
-        }
-        Ok(())
+            .await;
+            let _ = conn.close().await;
+            if let Err(error) = outcome {
+                if fenced
+                    && let Some((db, held)) = database
+                    && let Err(restore_err) = restore_database(ctx, admin, db, held).await
+                {
+                    return Err(format!(
+                        "{error}; restoring ALLOW_CONNECTIONS on {db} failed too: {restore_err}"
+                    ));
+                }
+                return Err(error);
+            }
+            Ok(())
+        })?
     }
 }
 
 /// Classifies, then refuses or drops (see the module docs). Answers what went and the foreign names that stayed.
 pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     let plan = Plan::from_params(params)?;
-    let removal = prepare(ctx, &plan)?;
-    removal.check(ctx)?;
-    removal.run(ctx)?;
+    let admin = session::Admin::from_params(params)?;
+    let removal = prepare(ctx, &admin, &plan)?;
+    removal.check(ctx, &admin)?;
+    removal.run(ctx, &admin)?;
     Ok(json!({
         "database": plan.database,
         "dropped": removal.database.is_some(),

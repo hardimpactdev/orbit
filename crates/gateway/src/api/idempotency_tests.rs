@@ -407,6 +407,7 @@ fn replay_and_conflict_survive_a_gateway_restart() {
             .await
             .unwrap()
             .unwrap();
+        ddb::root_password(server, "admin-secret").await.unwrap();
         ddb::set_server_active(server, "10.0.0.5", None, now)
             .await
             .unwrap();

@@ -318,12 +318,14 @@ fn database_user_create_resumes_with_the_password_its_operation_kept() {
         async |_, runs| {
             let sent = of(&runs, action::DATABASE_USER_CREATE);
             assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["address"], "10.0.0.7");
+            assert_eq!(sent[0]["root_password"], "admin-secret");
             assert_eq!(sent[0]["password"], "reader-secret");
             let d = ddb::get_database("shop").await.unwrap().unwrap();
             let users = ddb::list_users(d.id).await.unwrap();
             assert_eq!(users[0].username, "reader");
             assert_eq!(users[0].password.as_str(), "reader-secret");
-            assert_operations_hold_none_of(&["reader-secret"]).await;
+            assert_operations_hold_none_of(&["reader-secret", "admin-secret"]).await;
         },
     );
 }
@@ -364,12 +366,14 @@ fn database_create_resumes_with_the_stored_owner_password() {
             let d = ddb::get_database("blog").await.unwrap().unwrap();
             assert_eq!(d.status, "active");
             let sent = of(&runs, action::DATABASE_CREATE);
+            assert_eq!(sent[0]["address"], "10.0.0.7");
+            assert_eq!(sent[0]["root_password"], "admin-secret");
             assert_eq!(sent[0]["password"], d.password.as_str());
             // The create tags the owner with the record's attempt, the same one when it runs again.
             let attempt = d.create_attempt.expect("a create attempt");
             assert_eq!(attempt.len(), 32);
             assert_eq!(sent[0]["attempt"], attempt);
-            assert_operations_hold_none_of(&[d.password.as_str()]).await;
+            assert_operations_hold_none_of(&[d.password.as_str(), "admin-secret"]).await;
         },
     );
 }
@@ -388,11 +392,14 @@ fn database_destroy_resumes_and_removes_the_record() {
         async |_, runs| {
             assert!(ddb::get_database("shop").await.unwrap().is_none());
             let sent = &of(&runs, action::DATABASE_DESTROY)[0];
+            assert_eq!(sent["address"], "10.0.0.7");
+            assert_eq!(sent["root_password"], "admin-secret");
             assert_eq!(sent["owner"], "shop");
             assert_eq!(sent["users"], json!([]));
             assert_eq!(sent["attempt"].as_str().map(str::len), Some(32));
             // The create succeeded: a name Orbit cannot prove it made refuses the removal.
             assert_eq!(sent["strict"], true);
+            assert_operations_hold_none_of(&["admin-secret"]).await;
         },
     );
 }
@@ -3362,7 +3369,7 @@ fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
             .filter(|w| w.order.kind == action::DATABASE_CREATE)
             .collect();
         assert_eq!(wire.len(), 1);
-        assert_wire_order_is_sealed(&wire[0].order, &[d.password.as_str()]);
+        assert_wire_order_is_sealed(&wire[0].order, &[d.password.as_str(), "admin-secret"]);
         // Another key cannot open the wire order.
         let wrong = orbit_proto::seal::SealKey::generate();
         assert_eq!(
@@ -3372,6 +3379,8 @@ fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
         // The agent opened the order with its key and received the exact owner login to create.
         let runs = of(&agent.runs(), action::DATABASE_CREATE);
         assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["address"], "10.0.0.7");
+        assert_eq!(runs[0]["root_password"], "admin-secret");
         assert_eq!(runs[0]["database"], "blog");
         assert_eq!(runs[0]["username"], "blog");
         assert_eq!(runs[0]["password"], d.password.as_str());
@@ -3379,7 +3388,7 @@ fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
             runs[0]["attempt"],
             d.create_attempt.as_deref().expect("a create attempt")
         );
-        assert_operations_hold_none_of(&[d.password.as_str()]).await;
+        assert_operations_hold_none_of(&[d.password.as_str(), "admin-secret"]).await;
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
