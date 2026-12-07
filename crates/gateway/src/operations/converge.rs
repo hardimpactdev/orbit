@@ -12,8 +12,9 @@
 //! Gateway restart the job ([`resume`]) sends the stored work under the same ids: the agent answers an order it already
 //! ran from its journal. A resumed job that stored no plan yet waits for the nodes' next reports first.
 //!
-//! A websocket node that owes the current app registry revision ([`crate::db::websockets::owing`]) also takes it
-//! (`websocket.registry_apply`), whether or not its other items match, so a node that missed an app change serves it.
+//! A node with the `websocket` role that is not yet `active` (for example `failed`) or owes the current app registry
+//! revision ([`crate::db::websockets::node_confirms_current`]) also takes it (`websocket.registry_apply`), whether or
+//! not its other items match, and `websocket` is recorded `active` only after `websocket.registry_apply` succeeds.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -320,13 +321,27 @@ async fn apply(
         "unchanged": work.unchanged,
         "observed_at": observed_at,
     });
-    let websocket = target.roles.iter().any(|(role, _)| role == "websocket")
-        && crate::db::websockets::owing()
-            .await
-            .map_err(db_err)?
-            .contains(&target.node);
+    let websocket = match target
+        .roles
+        .iter()
+        .find(|(role, _)| role == "websocket")
+        .map(|(_, status)| status.as_str())
+    {
+        None => false,
+        Some(before) => {
+            before != "active"
+                || !crate::db::websockets::node_confirms_current(&target.node)
+                    .await
+                    .map_err(db_err)?
+        }
+    };
+    let ws_activation = if websocket {
+        WebsocketActivation::AfterRegistry
+    } else {
+        WebsocketActivation::Immediate
+    };
     if work.is_empty() {
-        record_roles(target, &work.unchanged, None).await?;
+        record_roles(target, &work.unchanged, None, ws_activation).await?;
         if !websocket {
             out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
             return Ok(out);
@@ -337,9 +352,10 @@ async fn apply(
         Some(false) => return Err("node is offline".into()),
         Some(true) => {}
     }
-    if !work.is_empty() {
+    if !work.is_empty() || websocket {
         out["status"] = json!("converged");
     }
+    let mut role_outcomes = None;
     if !work.roles.is_empty() {
         let mut params = json!({"roles": work.roles, "full": full});
         if let Some(node) = db::get_node(&target.node).await.map_err(db_err)?
@@ -360,11 +376,13 @@ async fn apply(
         {
             state.node_states.record(fresh, Utc::now());
         }
-        let failed = record_roles(target, &work.unchanged, Some(&res["roles"])).await?;
+        let failed =
+            record_roles(target, &work.unchanged, Some(&res["roles"]), ws_activation).await?;
         out["roles"] = res["roles"].clone();
         if let Some((role, error)) = failed {
             return Err(format!("role {role}: {error}"));
         }
+        role_outcomes = Some(res["roles"].clone());
     }
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().filter_map(|t| t["id"].as_i64()).collect();
@@ -379,6 +397,7 @@ async fn apply(
         )
         .await
         .map_err(|e| format!("websocket registry: {e}"))?;
+        record_websocket_active(target, &work.unchanged, role_outcomes.as_ref()).await?;
     }
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
@@ -422,15 +441,75 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
     }))
 }
 
+/// Whether `record_roles` activates `websocket` right away or leaves its activation until
+/// `websocket.registry_apply` succeeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WebsocketActivation {
+    Immediate,
+    AfterRegistry,
+}
+
+/// Persists a role status change, guarding singleton activations against concurrent holders.
+async fn set_role_status(node: &str, role: &str, before: &str, status: &str) -> Result<(), String> {
+    if status == before {
+        return Ok(());
+    }
+    let now = Utc::now();
+    if status == "active" && is_singleton_role(role) {
+        let conflict: Option<String> = laravel::db::transaction(async |_| {
+            if let Some(holder) = db::other_role_holder(role, node).await? {
+                return Ok(Some(holder));
+            }
+            db::set_role(node, role, status, now).await?;
+            Ok(None)
+        })
+        .await
+        .map_err(db_err)?;
+        if let Some(holder) = conflict {
+            return Err(format!(
+                "node.role_conflict: Role [{role}] is already assigned to node [{holder}]."
+            ));
+        }
+    } else {
+        db::set_role(node, role, status, now)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// Promotes `websocket` to `active` after `apply_on_order` confirms the registry, using the same
+/// singleton check as [`record_roles`].
+async fn record_websocket_active(
+    target: &Target,
+    unchanged: &[String],
+    outcomes: Option<&Value>,
+) -> Result<(), String> {
+    let Some((_, before)) = target.roles.iter().find(|(role, _)| role == "websocket") else {
+        return Ok(());
+    };
+    let ready = unchanged.iter().any(|item| item == "role:websocket")
+        || matches!(
+            outcomes.and_then(|o| o["websocket"]["status"].as_str()),
+            Some("converged" | "unchanged")
+        );
+    if ready {
+        set_role_status(&target.node, "websocket", before, "active").await?;
+    }
+    Ok(())
+}
+
 /// Records each role's status after a converge: a role that is in sync or converged is active;
 /// a role that failed stays active when it was, else it is failed. A role the agent did not reach
-/// keeps its status. Returns the failed role and its error.
+/// keeps its status. Under [`WebsocketActivation::AfterRegistry`], promoting `websocket` to
+/// `active` is deferred until `websocket.registry_apply` succeeds (failures are still recorded).
+/// Returns the failed role and its error.
 async fn record_roles(
     target: &Target,
     unchanged: &[String],
     outcomes: Option<&Value>,
+    ws_activation: WebsocketActivation,
 ) -> Result<Option<(String, String)>, String> {
-    let now = Utc::now();
     let mut failed = None;
     for (role, before) in &target.roles {
         let status = match outcomes.map(|o| &o[role]) {
@@ -449,28 +528,13 @@ async fn record_roles(
             }
             _ => continue,
         };
-        if status != before {
-            if status == "active" && is_singleton_role(role) {
-                let conflict: Option<String> = laravel::db::transaction(async |_| {
-                    if let Some(holder) = db::other_role_holder(role, &target.node).await? {
-                        return Ok(Some(holder));
-                    }
-                    db::set_role(&target.node, role, status, now).await?;
-                    Ok(None)
-                })
-                .await
-                .map_err(db_err)?;
-                if let Some(holder) = conflict {
-                    return Err(format!(
-                        "node.role_conflict: Role [{role}] is already assigned to node [{holder}]."
-                    ));
-                }
-            } else {
-                db::set_role(&target.node, role, status, now)
-                    .await
-                    .map_err(db_err)?;
-            }
+        if role == "websocket"
+            && ws_activation == WebsocketActivation::AfterRegistry
+            && status == "active"
+        {
+            continue;
         }
+        set_role_status(&target.node, role, before, status).await?;
     }
     Ok(failed)
 }

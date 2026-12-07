@@ -344,6 +344,25 @@ pub async fn role_holders() -> Result<Vec<String>> {
         .collect()
 }
 
+/// Whether `node` holds a `websocket_nodes` record confirming the current registry epoch and
+/// revision, regardless of its `node_roles` status (used by `node.converge` to decide whether a
+/// `websocket` role — active or failed — needs `websocket.registry_apply`).
+pub async fn node_confirms_current(node: &str) -> Result<bool> {
+    let v = version().await?;
+    let row = sql(
+        "SELECT node, epoch, revision, address, bridge_address, certificate, applied_at
+         FROM websocket_nodes WHERE node = ?1",
+    )?
+    .bind(node)
+    .select_one()
+    .await?;
+    Ok(row
+        .as_ref()
+        .map(node_row)
+        .transpose()?
+        .is_some_and(|r| confirms(&r, &v.epoch, v.revision)))
+}
+
 /// The nodes with an active websocket role that still owe the current revision: no record, another epoch, or a lower
 /// revision. Each takes the registry when it is online ([`crate::api::websockets::catch_up`]).
 pub async fn owing() -> Result<Vec<String>> {

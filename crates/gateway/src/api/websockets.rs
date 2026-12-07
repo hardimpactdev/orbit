@@ -926,6 +926,216 @@ mod tests {
         assert_eq!(done["result"]["nodes"]["dev"]["registry"]["revision"], 3);
     }
 
+    /// Finding 3: a repair `node:converge` on a failed `websocket` role whose agent reports the
+    /// role in sync must still apply the registry before marking `websocket` active (both when the
+    /// node is offline and when it is online).
+    #[laravel::test(app = serving)]
+    async fn converge_of_failed_websocket_role_applies_registry_before_activating(
+        app: Application,
+    ) {
+        use orbit_proto::state::{NodeState, RoleState};
+        use std::collections::BTreeMap;
+
+        let s = state(&app).await;
+        wdb::create("chat", "chatid", "chatkey", "sec", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        db::insert_node("dev", "10.0.0.8", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("dev", "websocket", "failed", Utc::now())
+            .await
+            .unwrap();
+        let agent = s.bus.agent().unwrap();
+        db::record_seal_key("dev", &agent.seal_key("dev"))
+            .await
+            .unwrap();
+        // Agent reports role:websocket in sync (e.g. role.add finished, apply_on failed), so work.is_empty() is true.
+        s.node_states.record(
+            NodeState {
+                node: "dev".into(),
+                observed_at: Utc::now(),
+                roles: BTreeMap::from([(
+                    "websocket".into(),
+                    RoleState {
+                        planned: "p".into(),
+                        applied: Some("p".into()),
+                        drift: vec![],
+                    },
+                )]),
+                tools: BTreeMap::new(),
+                settings: "s".into(),
+                role_settings: None,
+                reserved: BTreeMap::new(),
+            },
+            Utc::now(),
+        );
+
+        // Offline: converge cannot apply the registry, so it must fail and leave websocket failed.
+        let done = run(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/dev/converge",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error"], "dev: node is offline");
+        assert_eq!(
+            db::get_role("dev", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed",
+            "offline converge must not promote failed websocket role to active"
+        );
+        assert!(wdb::node_records().await.unwrap().is_empty());
+
+        // Online: converge applies the registry first, records websocket_nodes, then activates the role.
+        db::test_heartbeat("dev", Utc::now()).await.unwrap();
+        let done = run(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/dev/converge",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["nodes"]["dev"]["status"], "converged");
+        assert_eq!(done["result"]["nodes"]["dev"]["registry"]["revision"], 2);
+        assert_eq!(applied(&s, "dev"), [(2, vec!["chatid".to_owned()], false)]);
+        assert_eq!(
+            db::get_role("dev", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert_eq!(wdb::confirmed(2).await.unwrap()[0].node, "dev");
+    }
+
+    fn failing_registry_apply() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+                action::NODE_CONVERGE => Ok(json!({
+                    "roles": {"websocket": {"status": "converged", "changed": 0, "steps": 1}},
+                    "state": null,
+                })),
+                action::WEBSOCKET_REGISTRY_APPLY => {
+                    Err("Reverb did not report revision 2 within 25s".into())
+                }
+                _ => registry_answer(kind, params),
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// Finding 3: when `apply_on_order` fails during `node:converge` (both when the role was
+    /// already in sync and when `node.converge` ran the role), a failed `websocket` role stays
+    /// `failed` and is never promoted to `active`.
+    #[laravel::test(app = failing_registry_apply)]
+    async fn converge_keeps_failed_websocket_role_failed_when_registry_apply_fails(
+        app: Application,
+    ) {
+        use orbit_proto::state::{NodeState, RoleState};
+        use std::collections::BTreeMap;
+
+        let s = state(&app).await;
+        wdb::create("chat", "chatid", "chatkey", "sec", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        db::insert_node("dev", "10.0.0.8", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("dev", "websocket", "failed", Utc::now())
+            .await
+            .unwrap();
+        let agent = s.bus.agent().unwrap();
+        db::record_seal_key("dev", &agent.seal_key("dev"))
+            .await
+            .unwrap();
+        db::test_heartbeat("dev", Utc::now()).await.unwrap();
+
+        // Case 1: no fresh report -> node.converge runs role:websocket (succeeds), then registry apply fails.
+        let done = run(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/dev/converge",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap()
+                .contains("websocket registry:"),
+            "{done}"
+        );
+        assert_eq!(
+            db::get_role("dev", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed",
+            "failed registry apply after role converge must not activate websocket"
+        );
+        assert!(wdb::node_records().await.unwrap().is_empty());
+
+        // Case 2: fresh in-sync report -> work.is_empty() is true, then registry apply fails.
+        s.node_states.record(
+            NodeState {
+                node: "dev".into(),
+                observed_at: Utc::now(),
+                roles: BTreeMap::from([(
+                    "websocket".into(),
+                    RoleState {
+                        planned: "p".into(),
+                        applied: Some("p".into()),
+                        drift: vec![],
+                    },
+                )]),
+                tools: BTreeMap::new(),
+                settings: "s".into(),
+                role_settings: None,
+                reserved: BTreeMap::new(),
+            },
+            Utc::now(),
+        );
+        let done = run(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/dev/converge",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap()
+                .contains("websocket registry:"),
+            "{done}"
+        );
+        assert_eq!(
+            db::get_role("dev", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed",
+            "failed registry apply on unchanged role must not activate websocket"
+        );
+        assert!(wdb::node_records().await.unwrap().is_empty());
+    }
+
     /// A destroy while a websocket node is offline fails `websocket.registry_pending` and names it; once the node is
     /// back, the catch-up sends it the registry without the app.
     #[laravel::test(app = serving)]
