@@ -1,0 +1,243 @@
+# Production Instance: create, deploy, roll back
+
+A production Instance runs in release containers on an app-prod node, in the Incus project `orbit-releases`:
+
+| Container | Name | Role |
+| --- | --- | --- |
+| Preparation | `prepare-instance-<id>` | Off traffic. Builds each release, then sleeps (frozen to swap) or stops |
+| Candidate (`hot`) | `instance-<id>-<sha12>` | Clone of the sealed build, checked privately |
+| `live` | `instance-<id>-<sha12>` | Serves; `boot.autostart=true`; runs the Processes and timers |
+| `old` | `instance-<id>-<sha12>` | Previous live, stopped, kept for rollback |
+
+Persistent data lives on the custom volume `instance-<id>-shared` at `/srv/shared`. On the node,
+`/var/lib/orbit/production/<id>/` holds `live` (link to the serving container), `upstream.caddy` (bridge address, port 8080,
+imported by the Instance's Caddy site), `.release/inventory.json` (`live`, `old`) and `.release/operation.json` (the open
+release's journal).
+
+Orbit's three charts are copied below. Orbit's `deploy-production.mmd` and `rollback-production.mmd` are short (one arrow per
+release phase), so the copied charts expand each phase from the Swamp workflow and its phase script, in the same order. The
+rollback follows the gateway-rust design chart, which already split Orbit's rollback into signed orders. Changes are marked
+`deviation:`.
+
+Orbit sources read:
+
+- `docs/cli/instance/container/create-production.mmd`, `deploy-production.mmd`, `rollback-production.mmd` (copied)
+- `docs/reference/production-containers.md` (states, deploy, rollback, capacity, codes)
+- `swamp/workflows/workflow-production-release.yaml`, `workflow-production-release-activate.yaml` (step order, guards)
+- `swamp/ansible/files/instance-release-phase.py` (phases `build`, `clone`, `park-preparation`, `ready`, `switch`,
+  `public-ready`, `switch-back`, `after`, `quiesce`, `retire`, `release-unused`, `readback`)
+- `swamp/scripts/release-container.py` (`candidate`, `wake`, `sleep`, `rest`, `stop`, `address`, `forget`)
+- branch `feat/gateway-rust-migration`: `apps/gateway-rust/instance-release-power/deploy.mmd`, `rollback.mmd`,
+  `rollback-review.md`, `src/families/instance/rollback.rs` (the retained-container rollback as a receipt plan)
+- `apps/agent` primitives on main
+
+## Create
+
+```mermaid
+sequenceDiagram
+  %% Copied from Orbit docs/cli/instance/container/create-production.mmd.
+  %% kind: instance.create (app-prod)
+  autonumber
+  participant C as Caller<br/>HTTP API · MCP
+  participant G as Gateway
+  participant B as NATS
+  participant A as app-prod agent
+  C->>G: instance:create PROJECT NODE NAME
+  %%> deviation: instance:create on an app-prod node, not instance:clone CANDIDATE: slice 2 lists only instance:create, and nckrtl and the fixture are created fresh
+  Note over G: Validate, reserve Instance<br/>render .env · Route
+  %%> Requirements: an active app-prod Node with the release pool; no production Instance of the Project on it; the domain is free
+  %%> Records: the Instance, its environment, its Process and Schedule copies, its Route, the rendered .env kept for the first deploy
+  %%> deviation: no candidate source check (no candidate); no SQLite copy (slice 2 uses PostgreSQL)
+  G-->>C: 202 Accepted
+  G->>B: Create storage volume
+  B->>A: incus.volume.ensure (new: empty fs volume) · file.ensure(at volume) folders · file.ensure upstream.caddy (503)
+  %%> creates instance-<id>-shared with each shared path as a folder; writes the upstream file with a 503 answer, so the site can import it before the first release
+  G->>B: Publish the Route
+  B->>A: route.caddy_converge
+  %%> deviation: Omega renders the Node's whole site set; the Instance's site imports upstream.caddy. Orbit's CSR and signed certificate step is left out: the *.omega site's TLS comes from Omega's Caddy as the Route family decides
+  alt all orders pass
+    Note over G: Instance active · no release
+  else an order fails
+    Note over G: Keep Instance reserved<br/>retry repeats only what is missing
+  end
+```
+
+## Deploy
+
+```mermaid
+sequenceDiagram
+  %% Copied from Orbit docs/cli/instance/container/deploy-production.mmd, each arrow expanded from workflow-production-release(.activate).yaml and instance-release-phase.py.
+  %% kind: instance.deploy (app-prod)
+  autonumber
+  participant C as Caller<br/>HTTP API · MCP
+  participant G as Gateway
+  participant B as NATS
+  participant A as app-prod agent
+  participant K as Release containers
+  C->>G: instance:deploy INSTANCE [commit]
+  G->>G: Hold the Instance<br/>record its admitted commit
+  %%> plan: routes, health path (/up or /), PHP version, shared paths, storage links, .env, units, before/after steps, expected live; its digest is fixed for retries
+  %%> refuses a commit already live or old (deployment.selection_invalid); host paths are rewritten or refused (deployment.host_path_unsupported)
+  %%> deviation: no "first host migration" note: Omega has no host-checkout production Instances
+  G->>B: Verify target and source<br/>check room for the release
+  B->>A: release.capacity.read (new) · git.fetch
+  %%> the Gateway checks RAM, swap and pool against Orbit's formulas; refuses deployment.node_capacity
+  %%> deviation: the agent only reads the figures; the Gateway does the arithmetic (Orbit's phase script did both on the Node)
+  G->>B: Build in preparation<br/>apply deploy steps and seal
+  B->>A: journal (file.ensure) · incus.instance.ensure prepare (from image or wake) · incus.device.ensure /srv/shared + runtime
+  B->>A: git.bundle.ensure · git.fetch(at) · git.checkout(at) · dotenv.ensure(at) · file.ensure(at) links, FrankenPHP config, units disabled
+  loop each before_activation step
+    B->>A: instance.run_step (new) as orbit
+  end
+  B->>A: release.digest.read (new) · incus.config.ensure seal keys · incus.snapshot.ensure built-<op>
+  G->>B: Clone the sealed build
+  B->>A: incus.instance.ensure (source built-<op>, autostart false, role candidate) · incus.snapshot.ensure absent · release.digest.read
+  %%> the candidate's digest must equal the artifact (deployment.selection_invalid)
+  par
+    G->>B: Sleep preparation<br/>reclaim memory to swap
+    B->>A: sleep (power family), or incus.instance.ensure stopped without swap
+  and
+    G->>B: Check candidate readiness
+    B->>A: incus.instance.read · git.worktree.read(at) · file.read(at) public/storage · systemd.unit.ensure(at) FrankenPHP · php.extensions.read(at) · http.probe ×3
+    %%> three consecutive exact 200 on /up through the bridge address with each Route's Host, 5 s each, 60 s total; no PCOV or PHP Data Bridge
+  end
+  G->>B: Switch Instance Routes<br/>hand over Processes and Schedules
+  B->>A: config.apply (routing lock: upstream.caddy + guarded live link, caddy validate, reload; restore on failure)
+  B->>A: incus.config.ensure B autostart false · systemd.unit.ensure(at) stop B timers, then B Processes · enable and start A units · A autostart true
+  %%> deviation: the switch is several orders under one Gateway fence, as gateway-rust's rollback plan does, not one phase-script call; a failure after publication runs restore orders
+  G->>B: Verify the public release
+  B->>A: http.probe each Route over HTTPS · systemd.unit.read(at) · config.apply inventory (live = commit, old = B)
+  alt public check fails
+    G->>B: Switch back
+    B->>A: restore orders: B units and autostart, upstream and link back, reload, verify
+  else passes
+    loop each after_activation step
+      B->>A: instance.run_step (new) in live
+    end
+    G->>B: Drain and stop old live<br/>retain it stopped for rollback
+    B->>A: systemd.unit.ensure(at) stop B web · tcp.send_queue.read (new) until drained or 600 s · incus.instance.ensure B stopped · delete the earlier old
+  end
+  G->>B: Release unused candidate (always)
+  %%> not verified: drain and delete this operation's candidate and built-<op>, park preparation
+  G->>B: Read live and old commits (always)
+  B->>A: file.read inventory, live link, upstream · incus.instance.read live
+  A-->>G: Verified release receipt<br/>Node, Instance, commit and digest
+  G-->>C: Record the result<br/>verified live and rollback commits
+```
+
+## Roll back
+
+```mermaid
+sequenceDiagram
+  %% Copied from Orbit docs/cli/instance/container/rollback-production.mmd, expanded as gateway-rust's rollback.mmd and rollback.rs do.
+  %% kind: instance.rollback
+  autonumber
+  participant C as Caller<br/>HTTP API · MCP
+  participant G as Gateway
+  participant B as NATS
+  participant A as app-prod agent
+  C->>G: instance:rollback INSTANCE
+  G->>G: Hold the Instance<br/>confirm its rollback commit
+  G->>B: Confirm current live<br/>check retained commit
+  B->>A: file.read live link · file.read inventory · file.read upstream · incus.instance.read live and old
+  %%> refuses rollback.release_not_retained when old is absent; deployment.selection_invalid when the link, inventory and upstream disagree
+  G->>B: Start the stopped old<br/>apply current environment
+  B->>A: incus.instance.ensure running · dotenv.ensure(at) · laravel.config.cache (new) · file.ensure(at) units · systemd.manager.ensure(at)
+  G->>B: Check candidate readiness
+  B->>A: git.worktree.read(at) · systemd.unit.ensure(at) web · php.extensions.read(at) · http.probe ×3
+  %%> skips the public/storage check: the retained release already served with its own link
+  G->>B: Switch Instance Routes<br/>hand over Processes and Schedules
+  B->>A: as for deploy
+  G->>B: Drain and stop old live<br/>retain it stopped for rollback
+  B->>A: as for deploy; the rolled-away live becomes the new old
+  G->>B: Read live and old commits
+  A-->>G: Verified release receipt
+  G-->>C: Record the result<br/>pause automatic deploys · block the rolled-away commit
+```
+
+No capacity check, fetch, build, deploy steps or database restore. A failure before the switch drains the old container
+again and stops it, so it stays the rollback target.
+
+## Orders
+
+Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollback plan. **(new)** marks one Omega must add.
+
+| Phase | Orders | Check | Reports | Repeat |
+| --- | --- | --- | --- | --- |
+| Volume (create) | `incus.volume.ensure` **(new: empty fs volume)**; `file.ensure` folders; `file.ensure` `upstream.caddy` | Volume and folders exist | Volume name | Yes |
+| Capacity | `release.capacity.read` **(new)**: MemAvailable, swap, pool free, cgroup memory of preparation and live | Figures readable | Figures; the Gateway decides | Yes (read) |
+| Journal | `file.ensure` `.release/operation.json` with the operation, commit and plan digest | Another operation's journal refuses `deployment.selection_invalid` | — | Yes |
+| Prepare | `incus.instance.ensure` (create from image **(new source)** or wake: `wake`); `incus.device.ensure` volume and runtime; git bundle and checkout (at); `dotenv.ensure` (at); `file.ensure` (at) links, FrankenPHP config, units | `HEAD` equals the commit; units present, disabled | Units | Yes |
+| Before steps | `instance.run_step` **(new)** as `orbit` | Exit 0 when required | Exit code | Yes per step |
+| Seal | `release.digest.read` **(new)**; `incus.config.ensure` seal keys; `incus.snapshot.ensure` `built-<op>` | Digest `sha256:…` | Artifact, size | Yes |
+| Candidate | `incus.instance.ensure` from `built-<op>` (`--stateless`, autostart false); `incus.snapshot.ensure` absent; `release.digest.read` | Digest equals artifact | Name | Yes |
+| Park | `sleep` (power), or `incus.instance.ensure` stopped on a swapless node | Frozen with swap, or stopped | Outcome | Yes |
+| Ready | `incus.instance.read`; `git.worktree.read` (at); `file.read` (at); `systemd.unit.ensure` (at); `php.extensions.read` **(new)**; `incus.instance.read` address; `http.probe` (Host header, exact 200) ×3 | As in the chart | Address | Yes |
+| Switch | `config.apply` (routing lock, guarded link, Caddy validator and reload, rollback on failure); `incus.config.ensure`; `systemd.unit.ensure` (at) per unit | Reload passed; units in their states | Switched | Yes |
+| Public | `http.probe` per Route; `systemd.unit.read` (at); `config.apply` inventory | 200 per Route | Verified | Yes |
+| After steps | `instance.run_step` in live | Exit 0 when required | Exit code | Yes per step |
+| Drain and retire | `systemd.unit.ensure` (at) web stop; `tcp.send_queue.read` **(new)**, resent while queued, 600 s bound; `incus.instance.ensure` stopped; `incus.instance.ensure` absent for the earlier old | Previous stopped | Retired | Yes |
+| Release unused | `incus.instance.ensure` absent candidate; `incus.snapshot.ensure` absent; park | — | Cleaned | Yes |
+| Readback | `file.read` inventory, link, upstream; `incus.instance.read` | Consistent selection | `live`, `old`, address, artifact | Yes (read) |
+
+## What the Gateway records between orders
+
+- The plan digest at admission, every order's receipt in the step rows.
+- After the seal: artifact and build size (used by the next capacity check).
+- After readiness: the candidate address.
+- After the public check: the release is verified; a later failure leaves the new live serving.
+- From the readback only: `production_release` (serving and rollback commits, artifact). Missing gives
+  `deployment.selection_unconfirmed`; a new deploy adopts the release.
+- Schedules get their triggers once a live release exists.
+
+## On failure (Orbit's rules)
+
+- Before or during the switch: the previous live keeps serving; the candidate and `built-<op>` go; preparation parks.
+- Public check fails: switch back restores the previous live.
+- During after steps, quiesce, drain or retire: the new live keeps serving.
+- Codes: `deployment.node_capacity`, `deployment.not_ready`, `deployment.selection_invalid`, `deployment.step_failed`,
+  `deployment.switch_failed`, `deployment.selection_unconfirmed`, `rollback.release_not_retained`.
+
+## Deviations
+
+- `instance:create` on app-prod instead of `instance:clone` from a dev candidate; no candidate check, no SQLite copy.
+- HTTP/MCP caller; no node-access check by WireGuard identity.
+- Orders over NATS instead of Swamp ssh calls to `orbit-production-release-phase`; each phase became primitives, as
+  gateway-rust's rollback plan does.
+- The capacity arithmetic moves to the Gateway; the agent only reads figures.
+- No host-checkout migration (`migrate-production.mmd`) and no first-host-migration branch: Omega has no host checkouts.
+- Release pool: btrfs on the nested app-prod in slice 2 (Orbit's nested proof nodes also use btrfs); Omega's own names.
+
+## Review notes on Orbit's charts
+
+1. `deploy-production.mmd` and `rollback-production.mmd` draw one arrow per phase and say nothing about failure. The real
+   rules (previous live keeps serving before the switch; switch back after a failed public check; new live keeps serving
+   after) live only in the reference page and the phase script. The charts should draw those branches.
+2. The Swamp workflow's `Switch back` is guarded by `kind == "gateway.release"`, so it is skipped for Gateway releases and runs
+   for Instances; the chart never says that Instances switch back and the Gateway does not.
+3. `Run after activation steps` is guarded by `kind != "instance.deploy"`, so it runs only for `instance.deploy`: a rollback
+   correctly runs none, but the chart's "Hand over" arrow hides that after steps exist at all.
+4. From gateway-rust's `rollback-review.md`: Orbit's `ProductionContainerRelease::apply` accepts an unchanged previous live on
+   a failed run and records `selected_release` without a switch; Orbit's probe accepted any 2xx, not exact 200; the rollback
+   lacked a guest dotenv write, a guest manager reload and a PHP-extension read; "Hand over" is neither one call nor one order.
+5. The deploy refuses a commit that is already `old` but the chart does not show it; a caller learns about `instance:rollback`
+   only from the error.
+
+## Open questions
+
+1. **How a production Instance is made.** Recommendation: `instance:create` on an app-prod node with the branch head; add
+   `instance:clone` when Projects move from the old Orbit.
+2. **Upstream file against Omega's whole-site render.** Recommendation: keep the per-Instance `upstream.caddy` as the
+   switch's own file; the Route render only adds the `import` line for a production target. The Gateway never renders the
+   upstream address into the site.
+3. **TLS for the production site.** Orbit signs a leaf per Route with the Orbit CA. Omega's `*.omega` traffic arrives through
+   the old Orbit's Caddy. Recommendation: follow whatever the Route family decided for dev sites; production adds nothing.
+
+## Built code compared
+
+- **Matches:** the app-prod role prepares the release pool and Incus project (`<p>-releases`), the bridge, the stock image and
+  the production runtime folder without the dev tools (`roles/instances.rs`, Production flavour; uncommitted).
+- **Differs:** nothing past host preparation is built: no volume, journal, preparation container, seal, candidate,
+  readiness, switch, handover, drain, retire, rollback or readback, and no `instance.deploy` or `instance.rollback` kind. The
+  planned `docs/flows/instance/deploy.mmd` shows one "build, run steps, start and switch" action; this page replaces it.
+  The agent's `instance.create` refuses non-dev flavours, so create on app-prod needs the volume order instead.

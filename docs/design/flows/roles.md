@@ -1,0 +1,183 @@
+# Role convergence (role add, converge, remove)
+
+`node:role:add NODE ROLE`, `node:role:add NODE ROLE --converge` and `node:role:remove NODE ROLE` for Omega's roles: `gateway`,
+`app-dev`, `app-prod`, `database`, `websocket`. The add and the converge apply the same phases; the converge repairs drift on
+a role the node already has. Beast joins in slice 2 as a real app-dev node.
+
+The charts are Orbit's `docs/cli/node/role-add.mmd`, `role-converge.mmd` and `role-remove.mmd`, copied, with each Ansible phase
+replaced by agent orders. Branches for roles Omega does not have (ingress, router, analytics, swamp, metrics, ci-runner,
+proof places) are left out. Changes are marked `deviation:`.
+
+Orbit sources read:
+
+- main: `docs/cli/node/role-add.mmd`, `role-converge.mmd`, `role-remove.mmd`, `docs/reference/node-provisioning.md`
+- `swamp/ansible/tasks/instance-host.yml`, `instance-pool-create.yml`, `instance-image.yml` (the app-dev Instance host:
+  pool, image, ARC cap, shared folders, common ACL), `tasks/production-release-host.yml` (app-prod), `tasks/websocket.yml`
+- branch `feat/gateway-rust-migration`: `apps/gateway-rust/cluster-tool-node-design/node-role-{add,converge,remove}.mmd` and
+  their `-review.md`; `src/families/node_tool/roles.rs`, `role_remove.rs`; the branch's `docs/cli/node/role-remove.mmd`
+  (rewritten as engine steps)
+- `apps/agent` primitives on main (`package.ensure`, `file.ensure`, `config.apply`, `systemd.unit.ensure`, `incus.*`,
+  `ufw.ensure_rule`, `account.ensure`, `docker.*`)
+- `/Users/nckrtl/apps/orbit-omega-panel-old/charts/target/node/role-add.mmd` (target: orders per role phase)
+
+## Role add and converge
+
+```mermaid
+sequenceDiagram
+  %% Copied from Orbit docs/cli/node/role-add.mmd and role-converge.mmd. Ansible phases replaced by agent orders.
+  %% kind: node.role_add · node.role_converge
+  autonumber
+  participant C as Caller<br/>HTTP API · MCP
+  participant G as Gateway
+  participant B as NATS
+  participant A as Target agent<br/>gets the role
+  participant M as Fleet agents<br/>role participants
+  C->>G: node:role:add NODE ROLE [--converge]
+  Note over G: Check recorded state
+  %%> use recorded Node eligibility, role compatibility and singleton ownership; admission contacts no Node
+  %%> one add, converge or remove per Node (operation.target_busy)
+  %%> converge: the role is active, failed at a converge step, or provisioning for more than 11 minutes with no Operation on it
+  %%> deviation: no node-access check by WireGuard identity; the Node must be online (heartbeat) instead of "recorded SSH management"
+  Note over G: Claim the role and Node
+  %%> an add records the role provisioning; a converge keeps an active role active
+  G-->>C: 202 Accepted
+  G->>B: Apply prerequisites
+  B->>A: os.release.read (new) · package.ensure per pinned package
+  %%> an unsupported Ubuntu release refuses before any change
+  %%> deviation: no Swamp Ansible bootstrap and no Tool Manager phase: the agent installs packages itself
+  G->>B: Apply the role
+  B->>A: account.ensure · file.ensure · config.apply · systemd.unit.ensure · role resources (below)
+  %%> the role's files, units, ports and storage owner and mode; protected paths are refused before any host work
+  %%> app-dev / app-prod: Incus at its pin, pool, bridge, project, profile, common ACL, stock image, runtime folder, egress proxy, ZFS ARC cap
+  %%> deviation: on Beast, Omega's own Incus project omega-instances and its own pool on a new dataset of the fast pool; it never touches the old Orbit's pools, projects or Caddy
+  opt role needs certificates
+    Note over G: Sign role certificates<br/>Gateway step
+    %%> deviation: not in slice 2 (no Omega CA yet); Caddy serves *.omega behind the old Orbit's Caddy
+  end
+  G->>B: Publish role sites
+  B->>M: route.caddy_converge
+  %%> invalid Caddy configuration refuses the reload
+  G->>B: Open the firewall
+  B->>A: ufw.ensure_rule per rule
+  %%> specific allows before isolation denies and broader peer trust; unrelated rules stay
+  %%> deviation: no private DNS phase: *.omega resolves through the old Orbit's VPN DNS (slice 2 decision)
+  G->>B: Check the role
+  B->>A: systemd.unit.read · tcp.listen.read · http.probe
+  %%> the one end check: services, ports, sites and rules are in place
+  alt every phase passes
+    Note over G: Role active · phase digests recorded
+    %%> a repeated converge skips phases whose input did not change
+  else a phase fails
+    Note over G: Add: role failed at converge:STEP<br/>Converge: an active role stays active
+    %%> finished host changes remain, no rollback; recover with --converge
+  end
+```
+
+### Orders per role ("Apply the role")
+
+| Role | Orders | Check |
+| --- | --- | --- |
+| all | `package.ensure` per pinned package; `account.ensure` `orbit-*` accounts; `file.ensure` runtime folder link | Packages at their pins |
+| `gateway` | `file.ensure` NATS config and units; `systemd.unit.ensure` `nats-server`, `orbit-gateway` | Units active; NATS answers |
+| `app-dev` | Incus: `package.ensure` (pinned Incus); `incus.pool.read`, then pool create **(new: `incus.pool.ensure`)**: btrfs dir on a nested node, a new dataset of the chosen zpool on a real node; `incus.network.ensure` bridge; `incus.project.ensure` `orbit-instances` (`omega-instances` on Beast); `incus.profile.ensure` default profile (root disk, port isolation, runtime folder read-only); `incus.acl.ensure` common NIC ACL; stock image build **(new: `incus.image.ensure`, the image-prepare script runs in a build container)**; `file.ensure` + `systemd.unit.ensure` egress proxy; `file.ensure` ZFS ARC cap (real node). Caddy: `file.ensure` binary, Caddyfile; `config.apply` with the Caddy validator; `systemd.unit.ensure` | Pool, project, profile, image alias present; Caddy validates and runs |
+| `app-prod` | As app-dev with the release pool and project `orbit-releases`, the production runtime folder without dev tools, the power helper for preparation sleep | Same |
+| `database` | `package.ensure` Docker; `systemd.unit.ensure` docker | Docker answers |
+| `websocket` | `git.fetch` orbit-reverb at its pin into a release folder; `file.ensure` current link, env, unit; `systemd.unit.ensure`; `http.probe` local listener (30 s) | Listener opens after loading a fresh snapshot |
+
+Every order is desired state: it reads, changes only what differs, and answers a change count. A converge sends the same
+orders; unchanged phases may be skipped by digest, but the check always runs.
+
+## Role remove
+
+```mermaid
+sequenceDiagram
+  %% Copied from Orbit docs/cli/node/role-remove.mmd (main, and the branch's engine version).
+  %% kind: node.role_remove
+  autonumber
+  participant C as Caller<br/>HTTP API · MCP
+  participant G as Gateway
+  participant B as NATS
+  participant A as Target agent
+  participant M as Fleet agents
+  C->>G: node:role:remove NODE ROLE [--purge-data]
+  Note over G: Validate
+  %%> the role is active or failed; provisioning or removing is refused until stale (node_role.claim_busy)
+  %%> app-dev and app-prod have no Route targets and no Instances (instance.host_busy)
+  %%> deviation: no --offline (refused in Orbit too until built); no WireGuard node-access check
+  alt the role never touched the Node
+    Note over G: Delete the role<br/>no orders
+    G-->>C: 202 Accepted, already succeeded
+  else the role may have changed the Node
+    Note over G: Mark removing
+    G-->>C: 202 Accepted
+    G->>B: Withdraw from the fleet
+    B->>M: route.caddy_converge without the role's sites
+    G->>B: Remove the role
+    B->>A: systemd.unit.ensure absent · file.ensure absent · ufw.ensure_rule absent · incus.* absent (images, profile, project, bridge when unused)
+    %%> role data, release data and container volumes stay unless --purge-data
+    opt --purge-data
+      B->>A: docker.volume.ensure absent · file.ensure absent (data folders)
+    end
+    G->>B: Check the removal
+    B->>A: systemd.unit.read · file.read · incus.project.read
+    %%> the one end check: the removed files, units and containers are gone
+    alt every order passes
+      Note over G: Delete the role
+    else an order fails
+      Note over G: Role failed at remove:STEP
+      %%> finished steps stay; each removal order is safe to repeat
+    end
+  end
+```
+
+## Deviations
+
+- HTTP/MCP caller; the Node must be online by heartbeat instead of reachable over SSH; no WireGuard node-access check.
+- No Ansible or Tool Manager bootstrap; the agent installs pinned packages with `package.ensure`.
+- No role certificates and no private DNS phase in slice 2: `*.omega` passes through the old Orbit's DNS and Caddy.
+- On Beast: Incus project `omega-instances` and Omega's own pool on a new dataset of the fast pool; the old Orbit's pools,
+  projects and Caddy are never touched. Omega's Caddy listens on a local port.
+- Only Omega's five roles; Orbit's other role branches are left out.
+
+## Review notes on Orbit's charts
+
+From gateway-rust's `node-role-*-review.md` and this reading:
+
+1. `role-remove.mmd` (branch engine version) dropped the "Require drained CI" step and the separate "Check the removal"
+   phase, although the review requires both. The removal check must stay as its own step.
+2. "The role never touched the Node" relies on a durable record (`neverTouchedNode`) that cannot be inferred from a failed
+   assignment; the chart should say the record is written by the first run, not derived.
+3. `role-add.mmd` says the add "contacts no Node" at admission but needs the Node's OS release; it is read in the first
+   phase, so an unsupported Node gets a role record `failed` instead of a refusal. Acceptable, but the chart should say so.
+4. Node add and Node converge embed role work under their own Operation; the role charts do not show that a role phase can
+   run under another kind, which matters for the Node lock.
+5. The app-dev "Apply the role" note on `main` mixes CI-only and proof-place branches into one phase; each is its own set of
+   resources and should be its own phase.
+
+## Open questions
+
+1. **One action per role or orders per phase.** Omega's `role.add` is one action that runs idempotent steps and answers a
+   change count per step. Recommendation: keep one order per phase (prerequisites, role, sites, firewall, check), each made
+   of Orbit's primitives, so a failure names the phase and the converge can skip unchanged phases by digest.
+2. **Pool on Beast.** Orbit's real-node path creates the pool on a new dataset of the one zpool and refuses when there is
+   more than one. Beast has several. Recommendation: the Gateway names the parent dataset (`fast/omega-instances`) in the
+   order; the agent creates the dataset and the Incus pool when absent and refuses any other existing pool of that name.
+3. **Caddy port on Beast.** Recommendation: a role setting `caddy_http_port` for app-dev; the old Orbit's Caddy forwards
+   `*.omega` to it.
+
+## Built code compared
+
+Omega (`crates/agent/src/executor/roles/` from 5c025d2, plus the uncommitted `instances.rs` and registry parts):
+
+- **Matches:** role add and remove install and remove what each role needs, idempotently, with every name prefixed; each
+  step reports whether it changed. Shared parts stay while another role uses them. Removal keeps data unless `purge`. The
+  app-dev and app-prod host part matches Orbit's: pinned Incus 7.0.2, pool, bridge, a restricted project, default profile with
+  port isolation and the read-only runtime folder, a stock image built in a build container and published under an alias.
+  Removal refuses `instance.host_busy` while containers exist.
+- **Differs:**
+  - One `role.add` action per role, no phases; no digest skip; no separate end check (`WaitHttp` steps check inside).
+  - No `node.role_converge` kind; a repeat `role.add` converges.
+  - A real node must already have the pool; Orbit (and slice 2's Beast plan) creates it on a new dataset (open question 2).
+  - No common NIC ACL, no egress proxy, no ZFS ARC cap, no OS release check.
+  - The database role starts PostgreSQL itself (see [database](database.md), open question 1).
+  - The Gateway marks a running role Operation failed on restart; there is no retry.

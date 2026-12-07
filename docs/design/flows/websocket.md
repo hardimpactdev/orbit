@@ -1,0 +1,132 @@
+# Websocket app setup (Reverb)
+
+The `websocket` role runs one Reverb server, `orbit-reverb`, that serves many Reverb apps from a registry. The Gateway owns
+the registry: each app's ID, key and secret, and a revision that grows with every change. Flows: create and destroy an app,
+and attach one to an Instance (`instance:websocket:add`).
+
+The chart is Orbit's `docs/cli/websocket/app-create.mmd`, copied. Orbit starts no node work for an app: each Reverb process
+pulls the registry from the Gateway every 30 seconds and reports the revision it applied. Slice 2 decided that the agent hands
+the snapshot to Reverb instead and checks it, with no runtime reports yet. That is the one large deviation.
+
+Orbit sources read:
+
+- main: `docs/cli/websocket/app-create.mmd`, `app-destroy.mmd`, `sync.mmd`, `docs/reference/websocket-apps.md`,
+  `docs/cli/instance/websocket-add.mdx`
+- branch `feat/gateway-rust-migration`: `apps/gateway-rust/websocket-create-r2/app-create.mmd`,
+  `websocket-sync-r2/sync.mmd`, `src/families/core_ops/websocket_admission.rs`
+- `/Users/nckrtl/apps/orbit-omega-panel-old/charts/target/websocket/` (`app-create`, `registry-snapshot`, `runtime-report`)
+
+## Chart
+
+```mermaid
+sequenceDiagram
+  %% Copied from Orbit docs/cli/websocket/app-create.mmd.
+  %% kind: websocket.app_create
+  autonumber
+  participant C as Caller<br/>HTTP API · MCP
+  participant G as Gateway
+  participant B as NATS
+  participant A as websocket agent
+  participant R as Reverb<br/>on websocket Node
+  C->>G: websocket:app:create<br/>NAME
+  Note over G: Save the app, revision N<br/>record Operation
+  %%> requirements: a Node has the websocket role; the name is free and not `gateway` (validation.failed); at most 10,000 apps (websocket.app_limit)
+  %%> generates the app ID, key and secret; the secret is stored encrypted and never returned
+  %%> saves the app and registry revision N in one transaction; the Operation waits for revision N
+  G-->>C: 202 Accepted<br/>Operation · app ID, key
+  %%> deviation (Orbit R1: no node run; Reverb pulls the registry itself every 30 s): slice 2 decided the agent applies it; no runtime reports yet
+  par each websocket Node
+    G->>B: Apply the registry<br/>snapshot N
+    B->>A: websocket.registry_apply
+    A->>R: write the snapshot Reverb reads · notify registry changed
+    A->>R: Pusher-signed GET /apps/ID/channels until 200
+    %%> Reverb adds the app without a restart; existing connections stay open (Orbit's behaviour, kept)
+    A-->>G: applied revision N
+  end
+  alt every Node applied N
+    Note over G: Close the Operation<br/>succeeded · app served
+  else a later revision replaced it
+    Note over G: Close the Operation, failed<br/>websocket.registry_superseded
+  else a Node did not apply in time
+    Note over G: Close the Operation, failed<br/>websocket.registry_pending
+    %%> the saved app stays; websocket:sync sends the current revision again
+    %%> deviation: the bound is the order's budget (25 s check), not Orbit's 5 minutes of missing reports
+  end
+```
+
+Destroy is the same chart with the app absent from the snapshot and the check expecting no 200; Reverb closes that app's
+sockets with code `4001`. An app attached to an Instance cannot be destroyed.
+
+## Orders
+
+| # | Order | Input | On the node | Check | Reports | Repeat |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `websocket.registry_apply` (per websocket node) | Full snapshot (`schema_version`, `epoch`, `revision`, apps), the app to check, present or absent | Write the snapshot atomically to the file Reverb's local registry endpoint serves (0640); notify Reverb; signed `GET /apps/<id>/channels` | 200 when present; not 200 when absent; within 25 s | Applied revision | Yes. A revision lower than the file's is refused, so a late resend never rolls the registry back |
+
+## Attach to an Instance (`instance:websocket:add`)
+
+```mermaid
+sequenceDiagram
+  %% Copied from Orbit's instance:websocket:add (docs/cli/instance/websocket-add.mdx; target chart in orbit-omega-panel-old).
+  %% kind: instance.websocket_add
+  autonumber
+  participant C as Caller<br/>HTTP API · MCP
+  participant G as Gateway
+  participant B as NATS
+  participant A as app-dev agent
+  C->>G: instance:websocket:add APP --instance
+  Note over G: Check access and app<br/>one app per Instance
+  %%> `gateway` cannot be added (websocket.app_reserved); the same app again is skipped (websocket.attachment_unchanged)
+  G->>G: Write the stored keys<br/>BROADCAST_CONNECTION · REVERB_*
+  %%> REVERB_HOST=reverb.orbit, REVERB_PORT=8443, REVERB_SCHEME=https; a second app replaces the first one's values
+  G->>B: Write .env and open the path
+  %%> deviation: writes .env now (slice 2), instead of waiting for env:sync
+  B->>A: incus.acl.ensure (reverb host:8443 only) · file.ensure(at) hosts line · dotenv.ensure(at) keys
+  G-->>C: Attachment (key names only)
+  %%> deviation: no --public (production public Route publication) in slice 2
+```
+
+## Deviations
+
+- The agent applies the registry (`websocket.registry_apply`) and checks the app; Orbit's Reverb pulls from the Gateway and
+  reports its applied revision with its boot identity. Slice 2 decided "no registry or runtime reports yet".
+- The pending bound is the order's 25 s check, not 5 minutes of missing reports.
+- `instance:websocket:add` writes `.env` in a short Operation; no `--public`.
+- HTTP/MCP caller; no node-access check by WireGuard identity.
+
+## Review notes on Orbit's charts
+
+1. `app-create.mmd` has no branch for "no Reverb process exists at all": the Operation waits 5 minutes and fails
+   `websocket.registry_pending`. Gateway-rust added an admission refusal `websocket.runtime_unavailable` (no websocket role or
+   no runtime report within 15 s), which the chart should show; its own `sync.mmd` says runtime coverage is not an admission
+   requirement, so the two disagree.
+2. Gateway-rust's chart has PHP prepare the credentials, while its code generates them in Rust (`websocket_admission.rs`).
+   The chart should match the code.
+3. Orbit's `instance:websocket:add` page says a container on the websocket node itself cannot use the private path
+   (the listener refuses the local bridge). No chart draws that refusal; in Omega's nested fleet app-dev also holds the
+   websocket role, so it is the normal case there. See open question 2.
+
+## Open questions
+
+1. **Reports.** Orbit waits for every Reverb process's report so a restarted process cannot confirm with stale state.
+   Recommendation: accept the agent's signed check for slice 2 (one Reverb process per node); add reports when a node runs
+   more than one.
+2. **Reverb on the same node as the Instances.** In the nested fleet, app-dev holds `app-dev`, `database` and `websocket`.
+   Orbit's 8443 listener refuses the node's own bridge. Recommendation: let the listener accept the Instance bridge on the
+   websocket node, guarded by the container ACL to port 8443 only.
+3. **Parallel apply.** Recommendation: send to all websocket nodes at once and record each node's revision.
+
+## Built code compared
+
+Omega (`roles/websocket.rs` committed base, registry parts uncommitted; `executor/websocket.rs`, `api/websockets.rs`
+uncommitted):
+
+- **Matches:** the role installs `orbit-reverb` at a pinned commit and runs `orbit:reverb:start` against a registry URL, so
+  Reverb still pulls a snapshot as in Orbit, from a local bearer-checked HTTPS endpoint that serves the file the agent writes.
+  `websocket.registry_apply` writes atomically, notifies Reverb and checks with a signed request within 25 s. Create
+  generates ID, key and secret and bumps the revision; `gateway` is reserved; an attached app cannot be destroyed.
+- **Differs:**
+  - Nodes are applied one after another; the first failure stops the rest.
+  - No refusal of a lower revision on the node.
+  - No `websocket.registry_superseded`.
+  - `instance:websocket:add` does not exist; no `REVERB_*` in any `.env`, no container path to Reverb.
