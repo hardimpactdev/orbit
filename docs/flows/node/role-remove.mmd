@@ -18,8 +18,8 @@ sequenceDiagram
   C->>GW: node:role:remove<br/>DELETE /api/v1/nodes/{node}/roles/{role}
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
-  %%> - optional body `{"force": true, "purge_data": true}`: `purge_data` also deletes kept role data (such as the database volume and root password) and needs `force: true`
-  %% deviation: bearer token check (401 unauthorized) and per-node role/converge Operation lock (409 operation.target_busy) replace WireGuard node-access grants — bearer auth only
+  %%> - required body `{"force": true}` (missing `force` -> `422 validation.failed`, `destructive_consent_required`); optional `purge_data: true` also deletes kept role data (such as the database volume and root password)
+  %% deviation: bearer token check (401 unauthorized) and per-node claim shared by node lifecycle, role and converge Operations (409 operation.target_busy) replace WireGuard node-access grants — bearer auth only
   Note over GW: Validate and hold node<br/>token · body · node · role · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
@@ -27,7 +27,7 @@ sequenceDiagram
   %%> - removing any role needs `force: true` (`422 validation.failed`, `Use --force to remove this node role.`, `details.reason: destructive_consent_required`)
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
   %%> - validates `role` (`422 validation.failed` if unknown) and refuses protected role `vpn` (`422 validation.failed`, `details.role`: `Role [vpn] is protected from generic mutation.`)
-  %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 node_role.claim_busy`), and claims the node lock while verifying no running role or converge Operation holds the node (`409 operation.target_busy`)
+  %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 node_role.claim_busy`), and claims the node lock while verifying no running node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`) holds the node (`409 operation.target_busy`)
   %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)
   %%> - refuses while the role serves records, checked again inside the transaction and before the order: app-dev with development Instances and app-prod with production Instances (`409 instance.host_busy`), database with its server recorded (`409 node.has_database_servers`), the node's last Caddy role (app-dev, app-prod, websocket, ingress) while it serves Routes (`409 node.has_routes`)
   alt refused

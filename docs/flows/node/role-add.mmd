@@ -19,15 +19,15 @@ sequenceDiagram
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`)
-  %% deviation: bearer token check (401 unauthorized) and per-node role/converge Operation lock (409 operation.target_busy) replace WireGuard authority checks (node_access.required) — bearer auth only
+  %% deviation: bearer token check (401 unauthorized) and per-node claim shared by node lifecycle, role and converge Operations (409 operation.target_busy) replace WireGuard authority checks (node_access.required) — bearer auth only
   Note over GW: Check recorded state<br/>token · role · node · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - validates `role` and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
   %%> - refuses protected role `vpn` (`422 validation.failed`, `details.role`: `Role [vpn] is protected from generic mutation.`); `vpn` can still be given at `node:add`
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
-  %%> - checks singleton ownership (`gateway`, `vpn`, `websocket` already assigned to another node in any status -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
-  %%> - claims the node lock and verifies no running role or converge Operation holds the node (`409 operation.target_busy`)
+  %%> - checks singleton ownership (`gateway`, `vpn`, `websocket` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
+  %%> - claims the node lock and verifies no running node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`) holds the node (`409 operation.target_busy`)
   %%> - returns `500` (`internal`) on a database error
   alt caller refused
     %% path: access-refused
@@ -51,7 +51,7 @@ sequenceDiagram
     %% path: target-busy
     GW--xC: 409 claim_busy · target_busy · idempotency
     %%> On failure:
-    %%> - the role is currently `pending` or `removing` (`node_role.claim_busy`), another role or converge Operation holds the node (`operation.target_busy`), or the `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`); no Operation or assignment change is committed
+    %%> - the role is currently `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), or the `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`); no Operation or assignment change is committed
   else addition admitted
     %% path: add
     Note over GW: Claim the role<br/>role: pending · node.role_add

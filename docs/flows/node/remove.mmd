@@ -44,7 +44,7 @@ sequenceDiagram
     %%> - a refused guard fails the Operation with its code; nothing changes
     %%> - while claimed, the node takes no new Instance, Database server, Route, firewall rule or Process, so the delete cannot fail
     opt not offline (the node answers)
-      loop each active role in canonical order
+      loop each role except gateway and vpn, failed ones included
         Note over GW: Check node liveness & step record<br/>wait if unknown · skip done steps on resume
         %%> What it does:
         %%> - skips any role whose `role.remove.<role>` step already finished before a Gateway restart
@@ -97,14 +97,15 @@ sequenceDiagram
       %%> Result:
       %%> - deletes the node with its roles, Tools, apt repositories and websocket state (an offline removal also its own Processes), and sets `node` to `null` on any generic Project referencing it
       %%> - the database refuses to delete a node that still owns any record above, so no removal takes them along
-      %%> - marks `node.remove` as `succeeded` with `contacted` (`true` or `false`), `roles_removed` (ordered list of active roles removed on the node), and `agent` output (or `null`)
+      %%> - marks `node.remove` as `succeeded` with `contacted` (`true` or `false`), `roles_removed` (ordered list of roles removed on the node), and `agent` output (or `null`)
     else online agent fails or times out
       B--xGW: Receipt error or timeout
       %%> When:
       %%> - the online agent returns an error receipt or does not answer within 30 seconds
       Note over GW: Keep the node, mark failed<br/>status: failed
       %%> Result:
-      %%> - marks `node.remove` as `failed`, frees the claim and leaves the node and its records
+      %%> - roles already removed stay deleted; every role not yet removed is marked `failed`
+      %%> - marks `node.remove` as `failed`, frees the claim and keeps the node record
     end
     loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

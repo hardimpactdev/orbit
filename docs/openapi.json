@@ -342,7 +342,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.remove` Operation. Checks guards at admission and again inside the Operation while claiming the node. When `offline` is `false`, removes each active role on the online node in canonical role order via `role.remove` (`purge: false`), then sends `node.remove`; the agent answers first, then a short-lived unit stops it, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder (keeping `/opt/orbit-agent`, login user, sudoers rule, and SSH hardening) before the Gateway deletes the node record. When `offline` is `true`, only Gateway records are deleted and host software stays intact.",
+        "description": "Starts a `node.remove` Operation. Checks guards at admission and again inside the Operation while claiming the node. When `offline` is `false`, removes each role except gateway and vpn on the online node in canonical role order via `role.remove` (`purge: false`), then sends `node.remove`; the agent answers first, then a short-lived unit stops it, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder (keeping `/opt/orbit-agent`, login user, sudoers rule, and SSH hardening) before the Gateway deletes the node record. When `offline` is `true`, only Gateway records are deleted and host software stays intact.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
