@@ -14,6 +14,7 @@ mod role;
 pub mod roles;
 mod route;
 pub mod schedules;
+pub mod tools;
 mod websocket;
 
 use chrono::{DateTime, Utc};
@@ -88,6 +89,14 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::FIREWALL_DENY => firewall::deny(ctx, &req.params),
         action::FIREWALL_REMOVE => firewall::remove(ctx, &req.params),
         action::FIREWALL_LIST => firewall::list(ctx, &req.params),
+        action::TOOL_INSTALL => tools::install_action(ctx, &req.params),
+        action::TOOL_UPDATE => tools::update_action(ctx, &req.params),
+        action::TOOL_REMOVE => tools::remove_action(ctx, &req.params),
+        action::TOOL_CONVERGE => tools::converge_action(ctx, &req.params),
+        action::TOOL_APT_REPOSITORY_ADD => tools::apt_repository_add_action(ctx, &req.params),
+        action::TOOL_APT_REPOSITORY_REMOVE => tools::apt_repository_remove_action(ctx, &req.params),
+        action::TOOL_SCAN => crate::observer::tool_scan(ctx, &req.params),
+        action::TOOL_MANAGER_LIST => crate::observer::tool_manager_list(ctx, &req.params),
         other => Err(format!("unknown action kind: {other}")),
     };
     match result {

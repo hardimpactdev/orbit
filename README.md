@@ -6,6 +6,7 @@ A fresh start for Orbit: a Rust Gateway and a Rust node agent that talk over NAT
 crates/gateway   HTTP API, MCP, SQLite (WAL), auth; runs on the gateway node's host
 crates/agent     orbit-agent: observer/ and executor/ in one binary
 crates/proto     NATS subjects (<prefix>.agent.<node>.*) and shared message types
+crates/host      host primitives the agent's actions call (package.ensure)
 swamp/           node bootstrap over SSH; proofs later
 node/            files the agent installs on a node
 docs/            Mintlify docs site
@@ -72,6 +73,8 @@ curl -X DELETE -H "$A" $B/processes/1
 ```
 
 Roles are gateway, app-dev, app-prod, database and websocket. In slice 1, the agent only acknowledges `role.add` and `role.remove`. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables its unit (`ORBIT_AGENT_UNIT`), and outside systemd it keeps running.
+
+Tools are optional host packages (`apt`) and binary releases such as the Conn Server (`release`); the agent actions are `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `tool.scan` and `tool.manager_list` (see `docs/concepts/tools.mdx`). Host primitives the actions call live in `crates/host`.
 
 To add an agent action, write one function in `crates/agent/src/executor/` and add one arm to `executor::dispatch`. Role installs go in `crates/agent/src/executor/role.rs`.
 

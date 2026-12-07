@@ -2772,6 +2772,7 @@ dependencies = [
  "hmac 0.12.1",
  "libc",
  "orbit-firewall",
+ "orbit-host",
  "orbit-proto",
  "pbkdf2",
  "regex",
@@ -2815,6 +2816,15 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "orbit-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

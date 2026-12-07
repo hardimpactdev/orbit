@@ -129,6 +129,26 @@ pub mod action {
     /// No params. The node's rules in order and the table read back. Answers
     /// `{"table", "present", "in_sync", "rules", "live"}`.
     pub const FIREWALL_LIST: &str = "firewall.list";
+    /// Params `{"manager", "package", "desired_version", "package_owned", "repository", "repository_packages"}`.
+    /// Installs a Tool's package; refuses a present package Orbit does not own.
+    pub const TOOL_INSTALL: &str = "tool.install";
+    /// Params as `tool.install`. Moves an owned Tool to its pin or the manager's candidate.
+    pub const TOOL_UPDATE: &str = "tool.update";
+    /// Params as `tool.install`, with `repository_packages` the owned members that stay. Removes an owned Tool's package
+    /// when the removal plan is that package alone.
+    pub const TOOL_REMOVE: &str = "tool.remove";
+    /// Params `{"repositories": [{"repository", "packages"}], "tools": [...], "removed_repositories": [...]}`.
+    /// Publishes repositories, then makes each registered Tool match; one result per part.
+    pub const TOOL_CONVERGE: &str = "tool.converge";
+    /// Params `{"repository": {"name", "uris", "suites", "components", "architectures", "signing_key", "auth"},
+    /// "packages"}`. Publishes a signed apt repository after verifying its key.
+    pub const TOOL_APT_REPOSITORY_ADD: &str = "tool.apt_repository_add";
+    /// Params `{"name"}`. Removes an apt repository's source, keyring, preference and login.
+    pub const TOOL_APT_REPOSITORY_REMOVE: &str = "tool.apt_repository_remove";
+    /// No params. Each Tool Manager's installed packages, read from its state files.
+    pub const TOOL_SCAN: &str = "tool.scan";
+    /// No params. Each Tool Manager's state on the node and whether the agent writes its packages.
+    pub const TOOL_MANAGER_LIST: &str = "tool.manager_list";
 }
 
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.

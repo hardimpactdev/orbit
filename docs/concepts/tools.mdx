@@ -1,0 +1,97 @@
+---
+title: "Tools"
+description: "Optional host packages Orbit manages on a Node, the signed apt repositories they come from, and the agent actions that install, update, remove and converge them."
+---
+
+A **Tool** is an optional package that the Gateway manages on one Node, named by `(node, manager, package)`. Orbit registers only packages you install or adopt. A scan reports installed packages without taking them over.
+
+The Gateway owns intent: which Tools exist, who owns each package, which packages are protected and which versions are pinned. The desired version of each Tool, the Conn Server included, is stored in the Gateway database. The agent on the Node carries out each step and reports what it found, so the Gateway can record it and compare it with the observer's state.
+
+<Note>
+The Gateway endpoints (`tool:*`) come with the Gateway's move onto laravel-rust. This page describes the agent side that they call.
+</Note>
+
+## Tool Managers
+
+| Manager | What it writes | Package | Where |
+| --- | --- | --- | --- |
+| `apt` | Debian packages | Ubuntu package name | the Node's package database |
+| `release` | a binary from a checksummed tarball, such as the Conn Server | a name such as `conn-server` | `/opt/<prefix>/tools/<package>`, linked as `/opt/<prefix>/tools/bin/<binary>` |
+| `composer`, `vp`, `brew` | read only | | `/opt/<prefix>/composer`, `/opt/<prefix>/vite-plus`, `/home/linuxbrew/.linuxbrew` |
+
+`tool.scan` reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) and never runs a manager.
+
+## Ownership
+
+A Tool owns its package only when Orbit installed it or you adopted it. The Gateway sends this as `package_owned`.
+
+- An install or converge never takes over a present package Orbit does not own (`tool.package_already_installed`). Adopt it first.
+- An update needs ownership (`tool.state_invalid`).
+- A removal of a package Orbit does not own changes only its repository preference (`outcome: record_only`).
+
+## apt Tools
+
+An install or update reads the package with `dpkg-query`, refreshes the package index, and reads the candidate: the exact `desired_version` when `apt-cache madison` lists it, or the version `apt-cache policy` names. It then installs `package=version` with `--no-install-recommends --no-remove`. New dependencies may come with it. A simulated transaction that would upgrade or remove another package is refused before apt changes the Node (`tool.transaction_unsafe`).
+
+- A held package (`apt-mark hold`) at its desired version is `unchanged`. Any other version fails with `tool.package_held`.
+- A removal simulates `apt-get remove` first and refuses a plan that removes any other package (`tool.removal_plan_unsafe`). It then runs `dpkg --remove`, without purging or autoremoving.
+- The agent runs one apt change at a time.
+
+## apt repositories
+
+A signed apt repository is a record of its own on one Node. Its definition has `name`, `uris`, `suites`, `components`, optional `architectures`, `signing_key.url`, the 40 or 64 hex primary `signing_key.fingerprint`, and an optional `auth` login for a private repository.
+
+Publishing reads the signing key into a private folder and requires exactly the recorded primary key (`tool.repository_key_mismatch`) before it writes anything. It then:
+
+1. writes the preference `/etc/apt/preferences.d/<prefix>-<name>.pref`: priority `990` for the packages Orbit owns, `1` for every other package from the repository's origins;
+2. writes the keyring `/etc/apt/keyrings/<prefix>-<name>.gpg` (an armored key is dearmored);
+3. writes `/etc/apt/sources.list.d/<prefix>-<name>.sources`, and the login, if any, to a root-only `/etc/apt/auth.conf.d/<prefix>-<name>.conf`;
+4. reads the repository's package index (`tool.repository_unavailable` when it cannot).
+
+A Tool from a repository is preferred only once its write is verified. A removal repins the repository's remaining owned packages. Removing a repository deletes its source, keyring, preference and login. The Node needs `gpg` (the `gnupg` package).
+
+The key URL and the login reach `curl` and apt only through standard input and the root-only file. They never appear in command arguments, logs or errors.
+
+## Release Tools
+
+A release Tool, such as the Conn Server, installs one pinned version:
+
+1. Download the tarball and check its SHA-256 before anything is unpacked (`tool.release_checksum_mismatch`).
+2. Unpack it into a new version folder `/opt/<prefix>/tools/<package>/<version>-<run>` and check the binary (`tool.release_layout_mismatch`).
+3. Move a new link onto `/opt/<prefix>/tools/bin/<binary>` with one rename.
+4. Restart the Tool's `unit`, when it has one, and check that it is active. A unit that does not come back gets the old link and a restart (`tool.release_restart_failed`).
+
+A link that already points at the pinned version and tarball digest is `unchanged`. A link Orbit did not make is refused (`tool.release_destination_unmanaged`). The new and the previous version folders are kept. A removal drops the link and Orbit's version folders, and leaves the unit as it is.
+
+## Agent actions
+
+Each result reports the installed version, its source and digests, so a repeat with the same intent is `unchanged` and the Gateway can compare it with the observer.
+
+| Kind | Params | Result |
+| --- | --- | --- |
+| `tool.install` | A Tool (below). | `{package, manager, status: "installed", outcome: "applied" \| "unchanged", installed_version, acquired, ...}` |
+| `tool.update` | A Tool. | as `tool.install` |
+| `tool.remove` | A Tool; `repository_packages` lists the owned members that stay. | `{package, manager, status: "removed", outcome: "applied" \| "unchanged" \| "record_only", package_removed}` |
+| `tool.converge` | `{repositories: [{repository, packages}], tools: [Tool + id], removed_repositories: [name]}` | `{repositories: [{name, status: "ready" \| "failed" \| "removed", error_code?}], tools: [{id, ...result or status: "failed", error_code}], changed}` |
+| `tool.apt_repository_add` | `{repository, packages}` | `{name, status: "ready", key_changed, sources, packages}` |
+| `tool.apt_repository_remove` | `{name}` | `{name, status: "removed", removed: [file names]}` |
+| `tool.scan` | none | `{managers: [{manager, scan_state: "complete" \| "not_observed", scope, packages, ...}]}` |
+| `tool.manager_list` | none | `{managers: [{manager, state: "active" \| "uninstalled", scope, writes}]}` |
+
+A Tool in params:
+
+```json
+{
+  "id": 7,
+  "manager": "apt",
+  "package": "ripgrep",
+  "desired_version": null,
+  "package_owned": false,
+  "repository": null,
+  "repository_packages": []
+}
+```
+
+For `release`, add `"release": {"url", "sha256", "source", "unit"}` and an exact `desired_version`. An apt result adds `manager_version`, `held` and `source` (the repository name or `archive`). A release result adds `source_sha256`, `binary_sha256`, `path`, `unit` and `restarted`.
+
+A failed action answers `"<code>: <detail>"`, for example `tool.package_held: jq is held at 1.7`.

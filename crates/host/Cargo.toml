@@ -1,0 +1,13 @@
+[package]
+name = "orbit-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host primitives the agent's whole actions call: one resource on this machine reaches one state."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

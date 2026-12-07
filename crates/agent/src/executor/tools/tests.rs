@@ -1,0 +1,886 @@
+//! Tool actions against a fake apt, dpkg, gpg and curl that keep a package database and record every command.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use orbit_host::Exit;
+use serde_json::json;
+
+use super::*;
+
+#[derive(Default)]
+struct Fake {
+    /// package → (version, held)
+    packages: RefCell<BTreeMap<String, (String, bool)>>,
+    /// package → offered versions; the first is the candidate.
+    offered: RefCell<BTreeMap<String, Vec<String>>>,
+    /// Extra packages a simulated removal would also remove.
+    removes_too: RefCell<Vec<String>>,
+    /// The bytes the key URL serves, and the primary fingerprint gpg reads from them.
+    key: RefCell<Option<(Vec<u8>, String)>>,
+    update_fails: RefCell<bool>,
+    gpg_missing: RefCell<bool>,
+    /// The bytes a release URL serves.
+    tarball: RefCell<Option<Vec<u8>>>,
+    /// The unit stays inactive after a restart.
+    unit_fails: RefCell<bool>,
+    calls: RefCell<Vec<Vec<String>>>,
+    stdins: RefCell<Vec<String>>,
+}
+
+impl Fake {
+    fn has(&self, package: &str, version: &str) {
+        self.packages
+            .borrow_mut()
+            .insert(package.into(), (version.into(), false));
+    }
+    fn hold(&self, package: &str, version: &str) {
+        self.packages
+            .borrow_mut()
+            .insert(package.into(), (version.into(), true));
+    }
+    fn offer(&self, package: &str, versions: &[&str]) {
+        self.offered.borrow_mut().insert(
+            package.into(),
+            versions.iter().map(|v| (*v).to_owned()).collect(),
+        );
+    }
+    fn version(&self, package: &str) -> Option<String> {
+        self.packages.borrow().get(package).map(|(v, _)| v.clone())
+    }
+    fn ran(&self, needle: &str) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == needle))
+            .count()
+    }
+    fn installs(&self) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|argv| {
+                argv.iter().any(|a| a == "install") && !argv.iter().any(|a| a == "--simulate")
+            })
+            .count()
+    }
+}
+
+fn last(argv: &[String]) -> &str {
+    argv.last().map(String::as_str).unwrap_or_default()
+}
+
+impl System for Fake {
+    fn run_clean(&self, _: Duration, argv: &[String]) -> Result<String, String> {
+        self.calls.borrow_mut().push(argv.to_vec());
+        let has = |a: &str| argv.iter().any(|x| x == a);
+        if has("/usr/bin/dpkg-query") {
+            let package = last(argv);
+            return match self.packages.borrow().get(package) {
+                Some((version, held)) => {
+                    let status = if *held {
+                        "hold ok installed"
+                    } else {
+                        "install ok installed"
+                    };
+                    Ok(format!("{package}\t{status}\t{version}\n"))
+                }
+                None => Err(format!("dpkg-query: no packages found matching {package}")),
+            };
+        }
+        if has("--version") {
+            return Ok("apt 3.1.6 (amd64)\nmore\n".into());
+        }
+        if has("policy") {
+            let package = last(argv);
+            let candidate = self
+                .offered
+                .borrow()
+                .get(package)
+                .and_then(|v| v.first().cloned())
+                .unwrap_or_else(|| "(none)".into());
+            return Ok(format!(
+                "{package}:\n  Installed: (none)\n  Candidate: {candidate}\n"
+            ));
+        }
+        if has("madison") {
+            let package = last(argv);
+            return Ok(self
+                .offered
+                .borrow()
+                .get(package)
+                .map(|versions| {
+                    versions
+                        .iter()
+                        .map(|v| format!(" {package} | {v} | http://archive.example resolute/main amd64 Packages\n"))
+                        .collect()
+                })
+                .unwrap_or_default());
+        }
+        if has("--simulate") && has("remove") {
+            let package = last(argv);
+            let mut text = format!("Remv {package} [1]\n");
+            for other in self.removes_too.borrow().iter() {
+                text.push_str(&format!("Remv {other}:amd64 [1]\n"));
+            }
+            return Ok(text);
+        }
+        if has("--simulate") && has("install") {
+            let (package, version) = last(argv).split_once('=').unwrap();
+            return Ok(format!("Inst {package} ({version} archive [all])\n"));
+        }
+        Err(format!("unexpected read {argv:?}"))
+    }
+
+    fn change(&self, _: u32, argv: &[String]) -> Result<String, String> {
+        self.calls.borrow_mut().push(argv.to_vec());
+        let has = |a: &str| argv.iter().any(|x| x == a);
+        if has("update") {
+            return if *self.update_fails.borrow() {
+                Err("E: Failed to fetch".into())
+            } else {
+                Ok(String::new())
+            };
+        }
+        if has("install") {
+            let (package, version) = last(argv).split_once('=').unwrap();
+            self.has(package, version);
+            return Ok(String::new());
+        }
+        if argv[0] == "/usr/bin/tar" {
+            let out = std::process::Command::new("/usr/bin/tar")
+                .args(&argv[1..])
+                .output()
+                .map_err(|e| e.to_string())?;
+            return if out.status.success() {
+                Ok(String::new())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).into_owned())
+            };
+        }
+        if argv[0] == "/usr/bin/systemctl" {
+            return Ok(String::new());
+        }
+        if has("/usr/bin/dpkg") && has("--remove") {
+            self.packages.borrow_mut().remove(last(argv));
+            return Ok(String::new());
+        }
+        Err(format!("unexpected change {argv:?}"))
+    }
+
+    fn exec(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        self.calls.borrow_mut().push(argv.to_vec());
+        let stdin = stdin
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .unwrap_or_default();
+        self.stdins.borrow_mut().push(stdin.clone());
+        let ok = |stdout: String| {
+            Ok(Exit {
+                code: Some(0),
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
+            })
+        };
+        if argv[0] == "/usr/bin/curl" {
+            let output = stdin
+                .lines()
+                .find_map(|l| l.strip_prefix("output = \""))
+                .and_then(|l| l.strip_suffix('"'))
+                .unwrap();
+            if output.ends_with("release.tar.gz") {
+                let Some(bytes) = self.tarball.borrow().clone() else {
+                    return Ok(Exit {
+                        code: Some(22),
+                        stdout: Vec::new(),
+                        stderr: b"404".to_vec(),
+                    });
+                };
+                std::fs::write(output, bytes).unwrap();
+                return ok(String::new());
+            }
+            let Some((bytes, _)) = self.key.borrow().clone() else {
+                return Ok(Exit {
+                    code: Some(22),
+                    stdout: Vec::new(),
+                    stderr: b"404".to_vec(),
+                });
+            };
+            std::fs::write(output, bytes).unwrap();
+            return ok(String::new());
+        }
+        if argv[0] == "/usr/bin/systemctl" {
+            let code = if *self.unit_fails.borrow() { 3 } else { 0 };
+            return Ok(Exit {
+                code: Some(code),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
+        if argv[0] == "/usr/bin/gpg" && *self.gpg_missing.borrow() {
+            return Ok(Exit {
+                code: Some(127),
+                stdout: Vec::new(),
+                stderr: b"timeout: failed to run command".to_vec(),
+            });
+        }
+        if argv[0] == "/usr/bin/gpg" && argv.iter().any(|a| a == "--show-keys") {
+            let bytes = std::fs::read(last(argv)).map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&bytes);
+            let fp = text
+                .trim()
+                .trim_start_matches("-----BEGIN PGP ")
+                .trim_start_matches("KEY:");
+            return ok(format!(
+                "pub:-:255:22:X:1:::-:::scESC:::\nfpr:::::::::{fp}:\n"
+            ));
+        }
+        if argv[0] == "/usr/bin/gpg" && argv.iter().any(|a| a == "--dearmor") {
+            let at = argv.iter().position(|a| a == "--output").unwrap();
+            let armored = std::fs::read_to_string(last(argv)).unwrap();
+            std::fs::write(&argv[at + 1], armored.replace("-----BEGIN PGP ", "KEY:")).unwrap();
+            return ok(String::new());
+        }
+        Err(format!("unexpected exec {argv:?}"))
+    }
+}
+
+struct Root(PathBuf);
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn root() -> Root {
+    let path = std::env::temp_dir().join(format!("orbit-tools-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&path).unwrap();
+    Root(path)
+}
+
+fn apt<'a>(fake: &'a Fake, root: &Root) -> Apt<'a, Fake> {
+    Apt {
+        system: fake,
+        root: root.0.clone(),
+        prefix: "orbit".into(),
+    }
+}
+
+fn tool(params: Value) -> ToolInput {
+    let mut base = json!({"manager": "apt", "package": "ripgrep"});
+    for (k, v) in params.as_object().unwrap() {
+        base[k] = v.clone();
+    }
+    serde_json::from_value(base).unwrap()
+}
+
+const FP: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+
+fn repository_value() -> Value {
+    json!({
+        "name": "rex",
+        "uris": ["https://apt.example.com/rex"],
+        "suites": ["stable"],
+        "components": ["main"],
+        "signing_key": {"url": "https://user:tok3n@apt.example.com/rex.asc", "fingerprint": FP},
+    })
+}
+
+#[test]
+fn install_writes_the_candidate_and_a_repeat_changes_nothing() {
+    let (fake, root) = (Fake::default(), root());
+    fake.offer("ripgrep", &["14.1.1-1"]);
+    let apt = apt(&fake, &root);
+    let out = write(&apt, Kind::Install, &tool(json!({})), true).unwrap();
+    assert_eq!(out["outcome"], "applied");
+    assert_eq!(out["installed_version"], "14.1.1-1");
+    assert_eq!(out["manager_version"], "apt 3.1.6 (amd64)");
+    assert_eq!(out["acquired"], true);
+    assert_eq!(fake.version("ripgrep").as_deref(), Some("14.1.1-1"));
+    assert_eq!(fake.ran("update"), 1);
+
+    let out = write(
+        &apt,
+        Kind::Install,
+        &tool(json!({"package_owned": true})),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "unchanged");
+    assert_eq!(fake.installs(), 1, "a repeat writes nothing");
+}
+
+#[test]
+fn install_never_takes_over_a_package_orbit_does_not_own() {
+    let (fake, root) = (Fake::default(), root());
+    fake.has("ripgrep", "14.0");
+    let error = write(&apt(&fake, &root), Kind::Install, &tool(json!({})), true).unwrap_err();
+    assert_eq!(error.code, "tool.package_already_installed");
+    assert_eq!(fake.installs(), 0);
+    assert_eq!(
+        fake.ran("update"),
+        0,
+        "the refusal comes before any apt change"
+    );
+}
+
+#[test]
+fn a_pin_installs_exactly_that_version_or_refuses() {
+    let (fake, root) = (Fake::default(), root());
+    fake.offer("ripgrep", &["14.1.1-1", "13.0.0-4"]);
+    let apt = apt(&fake, &root);
+    let out = write(
+        &apt,
+        Kind::Install,
+        &tool(json!({"desired_version": "13.0.0-4"})),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["installed_version"], "13.0.0-4");
+    let error = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({"desired_version": "9.9", "package_owned": true})),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.desired_version_unavailable");
+    assert_eq!(fake.version("ripgrep").as_deref(), Some("13.0.0-4"));
+}
+
+#[test]
+fn update_moves_an_owned_package_to_the_candidate() {
+    let (fake, root) = (Fake::default(), root());
+    fake.has("ripgrep", "13.0.0-4");
+    fake.offer("ripgrep", &["14.1.1-1"]);
+    let apt = apt(&fake, &root);
+    let error = write(&apt, Kind::Update, &tool(json!({})), true).unwrap_err();
+    assert_eq!(
+        error.code, "tool.state_invalid",
+        "an update needs ownership"
+    );
+    let out = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({"package_owned": true})),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        (out["outcome"].as_str(), out["installed_version"].as_str()),
+        (Some("applied"), Some("14.1.1-1"))
+    );
+    let out = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({"package_owned": true})),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "unchanged");
+    fake.packages.borrow_mut().clear();
+    let error = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({"package_owned": true})),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.version_probe_failed");
+}
+
+#[test]
+fn a_held_package_changes_only_when_it_is_already_right() {
+    let (fake, root) = (Fake::default(), root());
+    fake.hold("ripgrep", "13.0");
+    fake.offer("ripgrep", &["14.0"]);
+    let apt = apt(&fake, &root);
+    let out = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({"package_owned": true})),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        (out["outcome"].as_str(), out["held"].as_bool()),
+        (Some("unchanged"), Some(true))
+    );
+    let error = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({"package_owned": true, "desired_version": "14.0"})),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.package_held");
+    assert_eq!(fake.installs(), 0);
+}
+
+#[test]
+fn a_failed_index_refresh_writes_nothing() {
+    let (fake, root) = (Fake::default(), root());
+    fake.offer("ripgrep", &["14.0"]);
+    *fake.update_fails.borrow_mut() = true;
+    let error = write(&apt(&fake, &root), Kind::Install, &tool(json!({})), true).unwrap_err();
+    assert_eq!(error.code, "tool.apt_update_failed");
+    assert_eq!(fake.installs(), 0);
+}
+
+#[test]
+fn only_apt_writes_and_input_is_checked_first() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let error = write(&apt, Kind::Install, &tool(json!({"manager": "brew"})), true).unwrap_err();
+    assert_eq!(error.code, "tool.manager_unsupported");
+    let error = write(
+        &apt,
+        Kind::Install,
+        &tool(json!({"package": "rm -rf"})),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.package_invalid");
+    assert!(fake.calls.borrow().is_empty());
+}
+
+#[test]
+fn removal_removes_only_the_package_and_refuses_a_wider_plan() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    fake.has("ripgrep", "14.0");
+    fake.removes_too.borrow_mut().push("libpcre2".into());
+    let error = remove(&apt, &tool(json!({"package_owned": true}))).unwrap_err();
+    assert_eq!(error.code, "tool.removal_plan_unsafe");
+    assert!(fake.version("ripgrep").is_some());
+    fake.removes_too.borrow_mut().clear();
+    let out = remove(&apt, &tool(json!({"package_owned": true}))).unwrap();
+    assert_eq!(
+        (out["outcome"].as_str(), out["package_removed"].as_bool()),
+        (Some("applied"), Some(true))
+    );
+    assert!(fake.version("ripgrep").is_none());
+    let out = remove(&apt, &tool(json!({"package_owned": true}))).unwrap();
+    assert_eq!(out["outcome"], "unchanged");
+}
+
+#[test]
+fn removal_never_touches_a_package_orbit_does_not_own_or_one_that_is_held() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    fake.has("ripgrep", "14.0");
+    let out = remove(&apt, &tool(json!({}))).unwrap();
+    assert_eq!(out["outcome"], "record_only");
+    assert!(fake.version("ripgrep").is_some());
+    assert!(fake.calls.borrow().is_empty(), "no package read or plan");
+    fake.hold("ripgrep", "14.0");
+    let error = remove(&apt, &tool(json!({"package_owned": true}))).unwrap_err();
+    assert_eq!(error.code, "tool.package_held");
+    assert_eq!(fake.ran("--remove"), 0);
+}
+
+fn read(path: PathBuf) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+#[test]
+fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let repo: Repository = serde_json::from_value(repository_value()).unwrap();
+    *fake.key.borrow_mut() = Some((format!("-----BEGIN PGP {FP}").into_bytes(), FP.into()));
+    let out = apt.publish(&repo, &["rex".into()]).unwrap();
+    assert_eq!(out["status"], "ready");
+    assert_eq!(out["key_changed"], true);
+    assert_eq!(
+        read(apt.keyring("rex")),
+        format!("KEY:{FP}"),
+        "an armored key is dearmored"
+    );
+    assert_eq!(
+        read(apt.sources("rex")),
+        "Types: deb\nURIs: https://apt.example.com/rex\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/orbit-rex.gpg\n"
+    );
+    assert!(
+        read(apt.preferences_file("rex"))
+            .starts_with("Package: rex\nPin: origin \"apt.example.com\"\nPin-Priority: 990\n")
+    );
+    for argv in fake.calls.borrow().iter() {
+        assert!(
+            !argv.iter().any(|a| a.contains("tok3n")),
+            "a secret in argv: {argv:?}"
+        );
+    }
+    assert!(
+        fake.stdins
+            .borrow()
+            .iter()
+            .any(|s| s.contains("url = \"https://user:tok3n@"))
+    );
+    let update = fake
+        .calls
+        .borrow()
+        .iter()
+        .find(|a| a.iter().any(|x| x == "update"))
+        .cloned()
+        .unwrap();
+    assert!(
+        update
+            .iter()
+            .any(|a| a.ends_with("/etc/apt/sources.list.d/orbit-rex.sources")),
+        "{update:?}"
+    );
+
+    // A repeat with the same key fetches nothing.
+    fake.calls.borrow_mut().clear();
+    let out = apt.publish(&repo, &["rex".into()]).unwrap();
+    assert_eq!(out["key_changed"], false);
+    assert_eq!(fake.ran("/usr/bin/curl"), 0);
+}
+
+#[test]
+fn a_key_with_another_fingerprint_writes_nothing() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let repo: Repository = serde_json::from_value(repository_value()).unwrap();
+    *fake.key.borrow_mut() = Some((
+        format!("KEY:{}", "F".repeat(40)).into_bytes(),
+        String::new(),
+    ));
+    let error = apt.publish(&repo, &[]).unwrap_err();
+    assert_eq!(error.code, "tool.repository_key_mismatch");
+    for path in [
+        apt.keyring("rex"),
+        apt.sources("rex"),
+        apt.preferences_file("rex"),
+    ] {
+        assert!(!path.exists(), "{path:?}");
+    }
+    *fake.key.borrow_mut() = None;
+    assert_eq!(
+        apt.publish(&repo, &[]).unwrap_err().code,
+        "tool.repository_unavailable"
+    );
+}
+
+#[test]
+fn a_private_repository_login_goes_to_a_root_only_file() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let mut value = repository_value();
+    value["auth"] = json!({"login": "robot", "password": "pa55word"});
+    let repo: Repository = serde_json::from_value(value).unwrap();
+    *fake.key.borrow_mut() = Some((format!("KEY:{FP}").into_bytes(), FP.into()));
+    apt.publish(&repo, &[]).unwrap();
+    let auth = apt.auth("rex");
+    assert_eq!(
+        read(auth.clone()),
+        "machine apt.example.com/rex login robot password pa55word\n"
+    );
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(
+        fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for argv in fake.calls.borrow().iter() {
+        assert!(!argv.iter().any(|a| a.contains("pa55word")), "{argv:?}");
+    }
+    let out = apt.unpublish("rex").unwrap();
+    assert_eq!(out["removed"].as_array().unwrap().len(), 4);
+    assert!(!auth.exists() && !apt.sources("rex").exists());
+}
+
+#[test]
+fn a_tool_from_a_repository_is_preferred_only_once_verified() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    fake.offer("rex", &["0.9.0"]);
+    let input = tool(
+        json!({"package": "rex", "repository": repository_value(), "repository_packages": ["rex"]}),
+    );
+    write(&apt, Kind::Install, &input, true).unwrap();
+    assert!(read(apt.preferences_file("rex")).starts_with("Package: rex\n"));
+    let policy = fake
+        .calls
+        .borrow()
+        .iter()
+        .find(|a| a.iter().any(|x| x == "policy"))
+        .cloned()
+        .unwrap();
+    assert!(
+        policy.iter().any(|a| a == "Dir::State::status=/dev/null"),
+        "the candidate comes from the repository alone"
+    );
+
+    // A refused write leaves the package out of the preference.
+    let fresh = Fake::default();
+    fresh.offer("rex", &["0.9.0"]);
+    *fresh.update_fails.borrow_mut() = true;
+    let apt = Apt {
+        system: &fresh,
+        root: apt.root.clone(),
+        prefix: "orbit".into(),
+    };
+    write(&apt, Kind::Install, &input, true).unwrap_err();
+    assert_eq!(
+        read(apt.preferences_file("rex")),
+        "Package: *\nPin: origin \"apt.example.com\"\nPin-Priority: 1\n"
+    );
+
+    // Removal repins the members that stay.
+    fresh.has("rex", "0.9.0");
+    remove(&apt, &tool(json!({"package": "rex", "package_owned": true, "repository": repository_value(), "repository_packages": ["rex"]})))
+        .unwrap();
+    assert_eq!(
+        read(apt.preferences_file("rex")),
+        "Package: *\nPin: origin \"apt.example.com\"\nPin-Priority: 1\n"
+    );
+}
+
+#[test]
+fn converge_publishes_first_judges_each_tool_and_refreshes_once() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    fake.offer("ripgrep", &["14.0"]);
+    fake.offer("jq", &["1.7"]);
+    fake.has("fd-find", "9.0");
+    let input: ConvergeInput = serde_json::from_value(json!({
+        "repositories": [{"repository": repository_value(), "packages": []}],
+        "tools": [
+            {"id": 1, "manager": "apt", "package": "ripgrep", "package_owned": true},
+            {"id": 2, "manager": "apt", "package": "jq", "desired_version": "1.7", "package_owned": true},
+            {"id": 3, "manager": "apt", "package": "fd-find"},
+            {"id": 4, "manager": "apt", "package": "rex", "repository": repository_value(), "repository_packages": ["rex"]},
+        ],
+        "removed_repositories": ["old"],
+    }))
+    .unwrap();
+    let out = converge(&apt, &input).unwrap();
+    assert_eq!(out["repositories"][0]["status"], "failed", "no key served");
+    assert_eq!(
+        out["repositories"][1],
+        json!({"name": "old", "status": "removed"})
+    );
+    let tools = out["tools"].as_array().unwrap();
+    assert_eq!(
+        (tools[0]["id"].as_u64(), tools[0]["outcome"].as_str()),
+        (Some(1), Some("applied"))
+    );
+    assert_eq!(tools[1]["installed_version"], "1.7");
+    assert_eq!(tools[2]["error_code"], "tool.package_already_installed");
+    assert_eq!(tools[3]["error_code"], "tool.repository_failed");
+    assert_eq!(out["changed"], 2);
+    assert_eq!(fake.ran("update"), 1, "one index refresh for every Tool");
+    let out = converge(&apt, &input).unwrap();
+    assert_eq!(out["changed"], 0, "a repeat changes nothing");
+}
+
+#[test]
+fn a_node_without_gpg_is_told_so_and_nothing_is_written() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let repo: Repository = serde_json::from_value(repository_value()).unwrap();
+    *fake.key.borrow_mut() = Some((format!("KEY:{FP}").into_bytes(), FP.into()));
+    *fake.gpg_missing.borrow_mut() = true;
+    let error = apt.publish(&repo, &[]).unwrap_err();
+    assert_eq!(error.code, "tool.repository_failed");
+    assert!(error.detail.contains("gnupg"), "{}", error.detail);
+    assert!(!apt.sources("rex").exists() && !apt.preferences_file("rex").exists());
+}
+
+/// A `.tar.gz` holding `conn-server/conn-server`, a script that prints `version`.
+fn tarball(version: &str) -> (Vec<u8>, String) {
+    tarball_with(version, 0o755)
+}
+
+fn tarball_with(version: &str, mode: u32) -> (Vec<u8>, String) {
+    let dir = std::env::temp_dir().join(format!("orbit-release-src-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("conn-server")).unwrap();
+    let binary = dir.join("conn-server/conn-server");
+    fs::write(&binary, format!("#!/bin/sh\necho {version}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(mode)).unwrap();
+    let out = dir.join("out.tar.gz");
+    let made = std::process::Command::new("/usr/bin/tar")
+        .args(["-czf"])
+        .arg(&out)
+        .arg("-C")
+        .arg(&dir)
+        .arg("conn-server")
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let bytes = fs::read(&out).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    use sha2::Digest as _;
+    let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+    (bytes, sha)
+}
+
+fn release_tool(version: &str, sha: &str, owned: bool) -> ToolInput {
+    serde_json::from_value(json!({
+        "manager": "release", "package": "conn-server", "desired_version": version, "package_owned": owned,
+        "release": {"url": "https://github.com/nckrtl/conn/releases/download/x.tar.gz", "sha256": sha,
+                    "source": "conn-server/conn-server", "unit": "conn-server.service"},
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_release_tool_installs_checks_its_digest_switches_and_restarts() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let (bytes, sha) = tarball("0.7.1");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let out = write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.1", &sha, false),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["outcome"], "applied");
+    assert_eq!(out["installed_version"], "0.7.1");
+    assert_eq!(out["source_sha256"], json!(sha));
+    assert!(out["binary_sha256"].as_str().is_some_and(|d| d.len() == 64));
+    assert_eq!(out["restarted"], true);
+    let link = root.0.join("opt/orbit/tools/bin/conn-server");
+    let target = fs::read_link(&link).unwrap();
+    assert!(
+        target.starts_with(root.0.join("opt/orbit/tools/conn-server")),
+        "{target:?}"
+    );
+    assert_eq!(fake.ran("restart"), 1);
+    assert_eq!(fake.ran("update"), 0, "a release Tool needs no apt");
+
+    // Idempotent: the same pin changes nothing and restarts nothing.
+    let out = write(
+        &apt,
+        Kind::Converge,
+        &release_tool("0.7.1", &sha, true),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        (out["outcome"].as_str(), out["restarted"].as_bool()),
+        (Some("unchanged"), Some(false))
+    );
+    assert_eq!(fake.ran("restart"), 1);
+}
+
+#[test]
+fn a_release_with_another_digest_or_layout_keeps_the_old_link() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let (old, old_sha) = tarball("0.7.0");
+    *fake.tarball.borrow_mut() = Some(old);
+    write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.0", &old_sha, false),
+        true,
+    )
+    .unwrap();
+    let link = root.0.join("opt/orbit/tools/bin/conn-server");
+    let before = fs::read_link(&link).unwrap();
+
+    let (new, _) = tarball("0.7.1");
+    *fake.tarball.borrow_mut() = Some(new.clone());
+    let error = write(
+        &apt,
+        Kind::Update,
+        &release_tool("0.7.1", &"0".repeat(64), true),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.release_checksum_mismatch");
+    assert_eq!(fs::read_link(&link).unwrap(), before);
+
+    let (plain, plain_sha) = tarball_with("0.7.1", 0o644);
+    *fake.tarball.borrow_mut() = Some(plain);
+    let error = write(
+        &apt,
+        Kind::Update,
+        &release_tool("0.7.1", &plain_sha, true),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.code, "tool.release_layout_mismatch",
+        "the binary must be executable"
+    );
+    assert_eq!(fs::read_link(&link).unwrap(), before);
+
+    let folders = fs::read_dir(root.0.join("opt/orbit/tools/conn-server"))
+        .unwrap()
+        .count();
+    assert_eq!(folders, 1, "failed runs leave no folders behind");
+}
+
+#[test]
+fn a_unit_that_does_not_come_back_gets_the_old_binary() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let (old, old_sha) = tarball("0.7.0");
+    *fake.tarball.borrow_mut() = Some(old);
+    write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.0", &old_sha, false),
+        true,
+    )
+    .unwrap();
+    let link = root.0.join("opt/orbit/tools/bin/conn-server");
+    let before = fs::read_link(&link).unwrap();
+    let (new, new_sha) = tarball("0.7.1");
+    *fake.tarball.borrow_mut() = Some(new);
+    *fake.unit_fails.borrow_mut() = true;
+    let error = write(
+        &apt,
+        Kind::Update,
+        &release_tool("0.7.1", &new_sha, true),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.release_restart_failed");
+    assert_eq!(fs::read_link(&link).unwrap(), before);
+    assert_eq!(
+        fs::read_dir(root.0.join("opt/orbit/tools/conn-server"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_release_link_orbit_did_not_make_is_refused_and_removal_drops_only_orbits_folders() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let bin = root.0.join("opt/orbit/tools/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("conn-server"), "hand-made").unwrap();
+    let (bytes, sha) = tarball("0.7.1");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let error = write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.1", &sha, false),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.release_destination_unmanaged");
+    fs::remove_file(bin.join("conn-server")).unwrap();
+
+    write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.1", &sha, false),
+        true,
+    )
+    .unwrap();
+    let out = remove(&apt, &release_tool("0.7.1", &sha, true)).unwrap();
+    assert_eq!(out["outcome"], "applied");
+    assert!(!bin.join("conn-server").exists());
+    assert!(!root.0.join("opt/orbit/tools/conn-server").exists());
+    assert_eq!(fake.ran("stop"), 0, "removal leaves the unit as it is");
+}
