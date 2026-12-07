@@ -48,9 +48,12 @@ fn profile(s: &Settings) -> String {
     )
 }
 
-/// A GitHub token: letters, digits and `_` only, so it is safe in a credential line and a file.
+/// A GitHub token: letters, digits, `_`, `-` and `.` only, so it is safe in a credential line, a file and a quoted shell
+/// word. An installation token is `ghs_` and a signed body of about 400 characters with `-` and `.` in it.
 pub(super) fn valid_token(t: &str) -> bool {
-    (1..=255).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    (1..=1024).contains(&t.len())
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// Writes the token, the credential helper and the shell profile into the running container `name`.
@@ -138,7 +141,27 @@ mod tests {
     #[test]
     fn only_github_token_characters_pass() {
         assert!(valid_token("ghs_16C7e42F292c6912E7710c838347Ae178B4a"));
-        for bad in ["", "a b", "x\ny", "t'oken", "$(id)", &"a".repeat(256)] {
+        // The shape GitHub mints installation tokens in: 390 characters with `-` and `.`.
+        let current = format!(
+            "ghs_{}.{}-{}",
+            "a1B2".repeat(48),
+            "c3D4".repeat(40),
+            "e5_F".repeat(8)
+        );
+        assert_eq!(current.len(), 390);
+        assert!(valid_token(&current));
+        for bad in [
+            "",
+            "a b",
+            "x\ny",
+            "t'oken",
+            "$(id)",
+            "a:b",
+            "a@b",
+            "a/b",
+            "a%b",
+            &"a".repeat(1025),
+        ] {
             assert!(!valid_token(bad), "{bad:?}");
         }
     }
