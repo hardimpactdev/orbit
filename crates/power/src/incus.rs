@@ -145,42 +145,52 @@ pub(crate) fn address(addresses: &Value) -> Option<IpAddr> {
     })
 }
 
+impl Incus {
+    /// Reads container `name` in `project`, or `None` when that project has no such container.
+    pub(crate) fn at(&self, project: &str, name: &str) -> io::Result<Option<Instance>> {
+        let (status, data) = self.request(
+            "GET",
+            &format!("/1.0/instances/{name}?project={project}&recursion=1"),
+            None,
+            6,
+        )?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(io::Error::other("Incus target read failed"));
+        }
+        let meta = &data["metadata"];
+        let incarnation = meta["config"]["volatile.uuid"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing Incus incarnation"))?;
+        let state = meta["status"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing Incus status"))?;
+        let pid =
+            u32::try_from(meta["state"]["pid"].as_u64().unwrap_or(0)).map_err(io::Error::other)?;
+        Ok(Some(Instance {
+            project: project.to_owned(),
+            name: name.to_owned(),
+            status: state.to_ascii_lowercase(),
+            incarnation: incarnation.to_owned(),
+            pid,
+            address: address(&meta["state"]["network"]["eth0"]["addresses"]),
+        }))
+    }
+}
+
 impl Api for Incus {
     fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
+        let name = format!("instance-{id}");
         for project in &self.projects {
-            let name = format!("instance-{id}");
-            let (status, data) = self.request(
-                "GET",
-                &format!("/1.0/instances/{name}?project={project}&recursion=1"),
-                None,
-                6,
-            )?;
-            if status == 404 {
-                continue;
+            if let Some(instance) = self.at(project, &name)? {
+                return Ok(Some(instance));
             }
-            if status != 200 {
-                return Err(io::Error::other("Incus target read failed"));
-            }
-            let meta = &data["metadata"];
-            let incarnation = meta["config"]["volatile.uuid"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("missing Incus incarnation"))?;
-            let state = meta["status"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("missing Incus status"))?;
-            let pid = u32::try_from(meta["state"]["pid"].as_u64().unwrap_or(0))
-                .map_err(io::Error::other)?;
-            return Ok(Some(Instance {
-                project: project.clone(),
-                name,
-                status: state.to_ascii_lowercase(),
-                incarnation: incarnation.to_owned(),
-                pid,
-                address: address(&meta["state"]["network"]["eth0"]["addresses"]),
-            }));
         }
         Ok(None)
     }
+
     fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
         let bounds = bounds(action);
         let (status, result) = self.request(
@@ -201,7 +211,7 @@ impl Api for Incus {
             .ok_or_else(|| io::Error::other("missing Incus operation"))?;
         let (status, result) = self.request(
             "GET",
-            &format!("{operation}/wait?timeout={}", bounds.wait),
+            &wait_path(operation, &instance.project, bounds.wait),
             None,
             bounds.read,
         )?;
@@ -209,5 +219,16 @@ impl Api for Incus {
             return Err(io::Error::other("Incus state change failed"));
         }
         Ok(())
+    }
+}
+
+/// The wait of `operation`, scoped to the project its path names or else to `project`: Incus finds an operation of a
+/// project other than `default` only when the wait names that project.
+pub(crate) fn wait_path(operation: &str, project: &str, timeout: u64) -> String {
+    let (path, query) = operation.split_once('?').unwrap_or((operation, ""));
+    if query.is_empty() {
+        format!("{path}/wait?project={project}&timeout={timeout}")
+    } else {
+        format!("{path}/wait?{query}&timeout={timeout}")
     }
 }

@@ -1,5 +1,11 @@
 use super::*;
+use std::io::{BufRead as _, BufReader};
+use std::os::unix::net::UnixListener;
 use std::sync::Mutex;
+
+/// An Instance project other than the fixture's, so a request that drops the project is seen.
+const OTHER_PROJECT: &str = "orbit-instances-dev";
+const OTHER_UUID: &str = "1c351747-ca8e-4e78-b477-fdea3771dfbf";
 
 struct Fake {
     instance: Mutex<Instance>,
@@ -281,6 +287,87 @@ fn a_capture_failure_after_freeze_reports_incomplete_sleep() {
     assert!(power.state.join("2/limits.json").exists());
 }
 
+/// Incus answers each change. A freeze reaches the kernel only when `freezes`; a stop leaves the container with the
+/// status and incarnation in `stopped`.
+struct Unfinished<'a> {
+    api: &'a Fake,
+    freezes: bool,
+    stopped: (&'a str, &'a str),
+}
+impl Api for Unfinished<'_> {
+    fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
+        self.api.instance(id)
+    }
+    fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
+        if action != "freeze" || self.freezes {
+            self.api.change(instance, action)?;
+        } else {
+            self.api
+                .actions
+                .lock()
+                .expect("actions")
+                .push(action.to_owned());
+        }
+        if action == "stop" {
+            let mut live = self.api.instance.lock().expect("instance");
+            live.status = self.stopped.0.to_owned();
+            live.incarnation = self.stopped.1.to_owned();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_freeze_that_never_reaches_the_kernel_is_not_an_incomplete_sleep() {
+    let (_dir, power, api) = fixture();
+    // A wake that failed earlier kept the marker.
+    power.mark_asleep("2").expect("marker");
+    let unfinished = Unfinished {
+        api: &api,
+        freezes: false,
+        stopped: ("stopped", "uuid-1"),
+    };
+    let error = power
+        .sleep_with(&unfinished, "2", "op1")
+        .expect_err("freeze failed");
+    assert_eq!(error.to_string(), "instance.container_freeze_failed");
+    assert_eq!(*api.actions.lock().expect("actions"), vec!["freeze"]);
+    assert_eq!(
+        read(&api.root.join("cgroup.freeze")).expect("freeze flag"),
+        "0"
+    );
+}
+
+#[test]
+fn a_swap_full_stop_that_leaves_the_guest_live_keeps_its_state() {
+    for (status, incarnation) in [("running", "uuid-1"), ("stopped", "uuid-2")] {
+        let (_dir, power, api) = fixture();
+        fs::write(
+            api.root.join("memory.stat"),
+            format!("anon {}\nfile 0\n", RESIDUAL_ANON + 1),
+        )
+        .expect("anon");
+        let unfinished = Unfinished {
+            api: &api,
+            freezes: true,
+            stopped: (status, incarnation),
+        };
+        let error = power
+            .sleep_with(&unfinished, "2", "op1")
+            .expect_err("the stop did not stop this guest");
+        assert_eq!(
+            error.to_string(),
+            "instance.container_freeze_failed",
+            "{status} {incarnation}"
+        );
+        assert_eq!(
+            *api.actions.lock().expect("actions"),
+            vec!["freeze", "unfreeze", "stop"]
+        );
+        assert!(!power.state.join("2/receipt.json").exists());
+    }
+}
+
 #[test]
 fn a_refused_incus_freeze_restores_all_original_swap_limits() {
     struct RefuseFreeze<'a>(&'a Fake);
@@ -308,9 +395,6 @@ fn a_refused_incus_freeze_restores_all_original_swap_limits() {
 
 #[test]
 fn caddy_admin_is_read_over_its_socket() {
-    use std::io::{BufRead as _, BufReader};
-    use std::os::unix::net::UnixListener;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("admin.sock");
     let listener = UnixListener::bind(&socket).expect("bind socket");
@@ -519,46 +603,53 @@ fn the_asleep_marker_is_visible_before_incus_freezes_the_container() {
     );
 }
 
-/// Answers each request on a stand-in Incus socket and returns the request lines and bodies it saw.
+/// Answer one request on a stand-in Incus socket and return its request line and body.
+fn incus_exchange(listener: &UnixListener, status: u16, answer: &str) -> (String, String) {
+    let (stream, _) = listener.accept().expect("accept");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("request line");
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        assert_ne!(reader.read_line(&mut header).expect("header"), 0);
+        if header == "\r\n" {
+            break;
+        }
+        if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().expect("length");
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("body");
+    write!(
+        reader.get_mut(),
+        "HTTP/1.1 {status} Incus\r\nContent-Length: {}\r\n\r\n{answer}",
+        answer.len()
+    )
+    .expect("answer");
+    (
+        line.trim_end().to_owned(),
+        String::from_utf8(body).expect("body UTF-8"),
+    )
+}
+
+/// Runs one state change against a stand-in Incus socket and returns the request lines and bodies it saw.
 fn incus_requests(action: &str) -> Vec<String> {
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("incus.socket");
     let listener = UnixListener::bind(&socket).expect("bind the stand-in socket");
     let server = std::thread::spawn(move || {
         let mut seen = Vec::new();
-        for answer in [
-            r#"{"operation":"/1.0/operations/1"}"#,
-            r#"{"metadata":{"status_code":200}}"#,
+        for (status, answer) in [
+            (202, r#"{"operation":"/1.0/operations/1"}"#),
+            (200, r#"{"metadata":{"status_code":200}}"#),
         ] {
-            let (stream, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("request line");
-            seen.push(line.trim_end().to_owned());
-            let mut length = 0;
-            loop {
-                let mut header = String::new();
-                reader.read_line(&mut header).expect("header");
-                if header == "\r\n" {
-                    break;
-                }
-                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().expect("length");
-                }
+            let (line, body) = incus_exchange(&listener, status, answer);
+            seen.push(line);
+            if !body.is_empty() {
+                seen.push(body);
             }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).expect("body");
-            if length > 0 {
-                seen.push(String::from_utf8(body).expect("utf-8 body"));
-            }
-            write!(
-                reader.get_mut(),
-                "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\n\r\n{answer}",
-                answer.len()
-            )
-            .expect("answer");
         }
         seen
     });
@@ -570,12 +661,95 @@ fn incus_requests(action: &str) -> Vec<String> {
         pid: 1,
         address: None,
     };
-    let _ = incus::Incus {
+    incus::Incus {
         socket,
         projects: vec!["orbit-instances".to_owned()],
     }
-    .change(&instance, action);
+    .change(&instance, action)
+    .expect("Incus action");
     server.join().expect("stand-in socket")
+}
+
+/// The fixture's Instance in [`OTHER_PROJECT`], which the power family reads over its Incus socket.
+fn other_project_fixture() -> (tempfile::TempDir, Power, Fake) {
+    let (dir, mut power, mut api) = fixture();
+    let cgroup = power
+        .cgroups
+        .join(format!("lxc.payload.{OTHER_PROJECT}_instance-2"));
+    fs::rename(&api.root, &cgroup).expect("cgroup of the other project");
+    api.root = cgroup;
+    let instance = api.instance.get_mut().expect("instance");
+    instance.project = OTHER_PROJECT.to_owned();
+    instance.incarnation = OTHER_UUID.to_owned();
+    power.incus.projects = vec![OTHER_PROJECT.to_owned()];
+    (dir, power, api)
+}
+
+#[test]
+fn a_sleep_over_the_incus_socket_freezes_its_guest_and_waits_in_the_guest_project() {
+    let (_dir, power, api) = other_project_fixture();
+    let listener = UnixListener::bind(&power.incus.socket).expect("Incus socket");
+    let instance = api.instance("2").expect("read").expect("instance");
+    let identity = power.identity(&instance).expect("identity before sleep");
+    let server = std::thread::spawn(move || {
+        let answer = serde_json::json!({"metadata": {"status": "Running", "state": {"pid": 1},
+            "config": {"volatile.uuid": OTHER_UUID}}});
+        let (line, body) = incus_exchange(&listener, 200, &answer.to_string());
+        assert_eq!(
+            line,
+            "GET /1.0/instances/instance-2?project=orbit-instances-dev&recursion=1 HTTP/1.1"
+        );
+        assert_eq!(body, "");
+        let (line, body) = incus_exchange(&listener, 202, r#"{"operation":"/1.0/operations/1"}"#);
+        assert_eq!(
+            line,
+            "PUT /1.0/instances/instance-2/state?project=orbit-instances-dev HTTP/1.1"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).expect("action"),
+            serde_json::json!({"action": "freeze", "timeout": 5})
+        );
+        api.change(&instance, "freeze")
+            .expect("simulate the frozen kernel state");
+        let (line, _) = incus_exchange(&listener, 200, r#"{"metadata":{"status_code":200}}"#);
+        assert_eq!(
+            line,
+            "GET /1.0/operations/1/wait?project=orbit-instances-dev&timeout=5 HTTP/1.1"
+        );
+        (api, instance.pid)
+    });
+    let receipt = power.sleep("2", "42:sleep").expect("sleep");
+    assert_eq!(
+        (
+            receipt.sleep.as_str(),
+            receipt.plan.as_str(),
+            receipt.swap_subtree
+        ),
+        ("frozen", "ready", 1)
+    );
+    let (api, pid) = server.join().expect("Incus exchanges");
+    let plan: Plan = load(&power.state.join("2/plan.json")).expect("plan");
+    assert_eq!(plan.identity, identity);
+    assert_eq!(plan.operation, "42:sleep");
+    assert_eq!((plan.init_pid, plan.init_start_ticks), (pid, 99));
+    assert_eq!(*api.actions.lock().expect("actions"), vec!["freeze"]);
+    assert_eq!(
+        read(&api.root.join("cgroup.freeze")).expect("freeze flag"),
+        "1"
+    );
+    assert!(power.marker("2").is_file());
+}
+
+#[test]
+fn an_operation_wait_keeps_the_project_its_path_names() {
+    assert_eq!(
+        incus::wait_path("/1.0/operations/1", "orbit-instances", 5),
+        "/1.0/operations/1/wait?project=orbit-instances&timeout=5"
+    );
+    assert_eq!(
+        incus::wait_path("/1.0/operations/1?project=other", "orbit-instances", 35),
+        "/1.0/operations/1/wait?project=other&timeout=35"
+    );
 }
 
 #[test]
@@ -590,7 +764,10 @@ fn a_stop_keeps_the_thirty_second_clean_stop_allowance() {
     );
     let seen = incus_requests("stop");
     assert!(seen[1].contains(r#""timeout":30"#), "{seen:?}");
-    assert_eq!(seen[2], "GET /1.0/operations/1/wait?timeout=35 HTTP/1.1");
+    assert_eq!(
+        seen[2],
+        "GET /1.0/operations/1/wait?project=orbit-instances&timeout=35 HTTP/1.1"
+    );
 }
 
 #[test]
@@ -606,7 +783,10 @@ fn freeze_and_unfreeze_stay_short() {
         );
         let seen = incus_requests(action);
         assert!(seen[1].contains(r#""timeout":5"#), "{seen:?}");
-        assert_eq!(seen[2], "GET /1.0/operations/1/wait?timeout=5 HTTP/1.1");
+        assert_eq!(
+            seen[2],
+            "GET /1.0/operations/1/wait?project=orbit-instances&timeout=5 HTTP/1.1"
+        );
     }
 }
 

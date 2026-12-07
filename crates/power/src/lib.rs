@@ -271,10 +271,23 @@ impl Power {
         if result.is_err() && !had_marker {
             self.clear_failed_sleep_marker(api, id, &marker);
         }
-        if result.is_err() && marker.exists() && self.state.join(id).join("limits.json").exists() {
+        if result.is_err() && marker.exists() && self.has_frozen_limits(api, id) {
             return Err(invalid(SLEEP_INCOMPLETE));
         }
         result
+    }
+
+    /// Whether a failed sleep left the container frozen with this sleep's limits open: only then must wake finish it.
+    fn has_frozen_limits(&self, api: &dyn Api, id: &str) -> bool {
+        let Ok(Some(instance)) = api.instance(id) else {
+            return false;
+        };
+        let Ok(identity) = self.identity(&instance) else {
+            return false;
+        };
+        Self::kernel_frozen(&self.cgroups.join(&identity.cgroup)).unwrap_or(false)
+            && load::<Limits>(&self.state.join(id).join("limits.json"))
+                .is_ok_and(|limits| limits.identity == identity)
     }
 
     fn clear_failed_sleep_marker(&self, api: &dyn Api, id: &str, marker: &Path) {
@@ -653,6 +666,12 @@ impl Power {
         }
         self.close_limits(base, identity)?;
         api.change(instance, "stop")?;
+        // Incus can answer a stop that did not stop this container; never discard the state of a live guest.
+        if !api.instance(id)?.is_some_and(|live| {
+            live.status == "stopped" && live.incarnation == instance.incarnation
+        }) {
+            return Err(invalid("instance.container_freeze_failed"));
+        }
         self.discard(id)
     }
 
