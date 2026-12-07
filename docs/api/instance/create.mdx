@@ -29,6 +29,8 @@ description: "Create and start a development Instance in an Incus container on a
 - **Production Instances**: This endpoint creates development Instances on `app-dev` nodes only. To create a production Instance on an `app-prod` node, call [`instance:clone`](/api/instance/clone) on an active development candidate (which sends `instance.create` with `flavor: "production"` to make the shared volume and `upstream.caddy`, then publishes the Route). See [Production instances](/concepts/production-instances).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`. Its `progress` lists each phase reported by the node (`container`, `access`, `checkout`, `environment`, `steps`, `processes`, `start`, and `seed` for `default`), and the result holds each phase's seconds, `schedules` among them, and the installed Schedule ids.
 
+- **Private GitHub repositories**: For a Project with `github_app` source access on github.com, the Gateway mints a short-lived GitHub App token each time the Operation's job runs and sends it only inside the sealed order. It never appears in an argument, a remote URL, a journal or a log. Without an installed App, or for a repository the App cannot read, the fetch goes without a token only when GitHub confirms the repository is public. A private repository the App cannot read fails the Operation with `source.github_app_denied`, naming the App and the repository. See [Source fetches](/concepts/github-app#source-fetches).
+
 ## Flow
 
 ### Development Instance
