@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: none (no prior chart in hardimpactdev/orbit or panel-old; drawn from built POST /mcp handler)
   %% command: mcp:tools
   %% kind: mcp.tools
   autonumber
@@ -7,6 +8,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane H icon=server pill=handlers tone=amber
   participant C as HTTP / MCP<br/>MCP client
+  %% deviation: serves POST /mcp only (no /mcp/search endpoint) — single stateless JSON-RPC 2.0 endpoint
   participant G as Gateway<br/>orbit-gateway /mcp
   participant D as Database<br/>extension_switches
   participant H as Tool handlers<br/>core · extensions
@@ -14,6 +16,7 @@ sequenceDiagram
   %%> Request:
   %%> - `initialize`, `tools/list`, `tools/call`, or a notification (no `id` -> `202 Accepted`)
   %%> - requires `Authorization: Bearer <token>` (`401 unauthorized`)
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and Node access checks (403) — bearer auth only
   Note over G: Check bearer token & JSON<br/>401 · 400 -32700 · 202
   %%> Checks:
   %%> - invalid bearer token -> `401 unauthorized`
@@ -26,6 +29,8 @@ sequenceDiagram
   else method is tools/list
     G->>D: Read enabled extensions<br/>extension_switches
     D-->>G: Enabled slugs
+    %% deviation: filters registered Rust tools by extension_switches instead of generating the catalog from docs/openapi.json — extensions control tool visibility live
+    %% not built yet: core /api/v1 family tools beyond extension switches in POST /mcp catalog
     Note over G: Filter catalog<br/>omit disabled extensions
     %%> What it does:
     %%> - keeps core tools (`extension-list`, `extension-enable`, `extension-disable`) and tools of enabled extensions
