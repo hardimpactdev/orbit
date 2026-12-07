@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/websocket/app-show.mmd
   %% command: websocket:app:show
   %% kind: websocket.app_show
   autonumber
@@ -6,11 +7,13 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label and explicit Database lane — plain Orbit naming and SQLite store
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: websocket:app:show<br/>GET /api/v1/websocket-apps/{app}
   %%> Request:
   %%> - `GET /api/v1/websocket-apps/{app}` with a bearer token in `Authorization`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and Gateway access checks (403) — bearer auth only
   Note over G: Check bearer token
   %%> Authentication:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -19,6 +22,7 @@ sequenceDiagram
     %%> Result:
     %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
   else token valid
+    %% deviation: adds explicit 404 not_found branch and includes credential_generation and created_at fields — matches built websocket show handler
     G->>D: Look up app by name<br/>websocket_apps
     %%> What it does:
     %%> - queries `websocket_apps` by unique `name`; makes no node contact and starts no Operation

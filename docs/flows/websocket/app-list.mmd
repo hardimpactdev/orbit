@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/websocket/app-list.mmd
   %% command: websocket:app:list
   %% kind: websocket.app_list
   autonumber
@@ -6,12 +7,14 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label and explicit Database lane — plain Orbit naming and SQLite store
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: websocket:app:list<br/>GET /api/v1/websocket-apps
   %%> Request:
   %%> - `GET /api/v1/websocket-apps` with a bearer token in `Authorization`
   %%> - optional query parameters: `limit` (1 to 200, default 50) and opaque `cursor`
+  %% deviation: bearer token check (401 unauthorized) and query validation (limit, cursor, 422 validation_failed) replace WireGuard peer and Gateway access checks (403) — bearer auth and cursor pagination
   Note over G: Authenticate and validate query<br/>limit · cursor
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -21,6 +24,7 @@ sequenceDiagram
     %%> Failure:
     %%> - returns `401` (`unauthorized`) or `422` (`validation_failed`)
   else valid
+    %% deviation: adds cursor pagination (limit + 1, meta.next_cursor) and credential_generation / created_at fields — matches built websocket list handler
     G->>D: Read apps by name<br/>websocket_apps
     %%> What it does:
     %%> - reads up to `limit + 1` apps ordered by `name` after `cursor` to compute `meta.next_cursor`

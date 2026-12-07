@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/websocket/app-rotate.mmd
   %% command: websocket:app:rotate
   %% kind: websocket.app_rotate
   autonumber
@@ -6,13 +7,16 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=green
   %% lane R icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no interactive --force prompt or --operation-key flag) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and orbit-agent labels instead of Laravel API — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
   participant R as Reverb<br/>websocket role
   C->>G: websocket:app:rotate<br/>POST /api/v1/websocket-apps/{app}/rotate
   %%> Request:
   %%> - `POST /api/v1/websocket-apps/{app}/rotate` with a bearer token in `Authorization`
+  %% deviation: bearer token check (401 unauthorized), online websocket node check, and private IPv4 host check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 404, 409, 422) — bearer auth and agent heartbeat liveness
   Note over G: Authenticate and check guards<br/>reserved · online websocket nodes
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -23,6 +27,7 @@ sequenceDiagram
     %%> Failure:
     %%> - keeps the current secret and attached Instance environments; starts no Operation
   else admitted
+    %% deviation: Operation input records instance_ids instead of app.instance_rollout — matches built Operation schema
     Note over G: Issue new secret and advance revision<br/>one transaction · Instance keys · Operation secret
     %%> What it does:
     %%> - generates a new 40-character secret and increments `credential_generation` (keeping `app_id` and `key`)
@@ -33,13 +38,14 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    %% deviation: parallel NATS JetStream websocket.app_rotate orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) with immediate hint and 25 s dual-secret Pusher API check replace Reverb's 30 s self-pull and 5 min runtime report loop (websocket.registry_pending) — recorded websocket design decision (parallel apply and receipt)
     par every online websocket node
       G->>A: Order websocket.app_rotate<br/>orbit.agent.{node}.orders
       %%> What it does:
       %%> - reads the current registry snapshot and publishes a JetStream order with `snapshot` and `check` (`app_id`, `key`, new `secret`, `previous_secret`) on `orbit.agent.{node}.orders` (30 s timeout)
       A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
       %%> What it does:
-      %%> - refuses a lower revision of the same epoch (`websocket.registry_superseded`), atomically writes the snapshot served to Reverb, and sends `{epoch, revision}`
+      %%> - holds the registry lock, refuses a lower revision of the same epoch (`websocket.registry_superseded`), atomically writes the snapshot served to Reverb, and sends `{epoch, revision}`
       %%> - Reverb applies the new secret while other apps keep their connections open
       A->>R: Verify new and previous secrets<br/>GET /apps/{app_id}/channels
       %%> What it does:
