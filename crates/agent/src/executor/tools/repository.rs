@@ -296,12 +296,14 @@ impl<S: System> Apt<'_, S> {
         Ok(out)
     }
 
-    /// Downloads the signing key into the scratch folder. The URL goes to `curl` on standard input.
+    /// Downloads the signing key into the scratch folder through the node's egress proxy. The URL goes to `curl` on
+    /// standard input.
     fn fetch_key(&self, scratch: &Scratch, url: &str) -> Result<PathBuf, ToolError> {
         let candidate = scratch.0.join("candidate");
         let config = format!(
-            "url = \"{url}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 30\nmax-filesize = {MAX_KEY_BYTES}\nproto = \"=https,http\"\n",
-            candidate.display()
+            "url = \"{url}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 30\nmax-filesize = {MAX_KEY_BYTES}\nproto = \"=https,http\"\n{}",
+            candidate.display(),
+            orbit_host::curl_proxy(self.system.egress_proxy().as_deref())
         );
         let exit = self
             .system

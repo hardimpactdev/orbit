@@ -69,6 +69,15 @@ pub fn pool_owner(s: &Settings) -> String {
     format!("user.{}.instance-host", s.prefix)
 }
 
+/// The Incus drop-in that runs Incus without AppArmor on a nested node (Orbit's `50-orbit-nested.conf`, named with the
+/// prefix as every name the role makes).
+pub fn nested_conf(s: &Settings) -> String {
+    format!(
+        "/etc/systemd/system/incus.service.d/{}-nested.conf",
+        s.prefix
+    )
+}
+
 /// The alias creates start from; it points at the newest build of the image definition.
 pub fn image(s: &Settings) -> String {
     format!("{}-instance", s.prefix)
@@ -123,7 +132,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         fetch(&pins::INCUS_BASE_DEB, base.clone()),
         fetch(&pins::INCUS_CLIENT_DEB, client.clone()),
-        script("incus-install", INSTALL, vec![base, client]),
+        script("incus-install", INSTALL, vec![base, client, nested_conf(s)]),
         // The Incus btrfs driver needs the btrfs tools; a ZFS node has its own. Git keeps each Instance's mirror on the node.
         // Incus runs `zstd` to pack and unpack an Instance transfer's export.
         Step::Packages(vec!["btrfs-progs".into(), "git".into(), "zstd".into()]),
@@ -916,6 +925,83 @@ exit 0
         .unwrap_err();
         assert!(real.starts_with("instance.host_unavailable:"), "{real}");
         assert!(!dir.join("real").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runs the Incus install script with stub `systemd-detect-virt` (nested when `<dir>/nested` exists), `dpkg-query`
+    /// (Incus installed when `<dir>/installed` exists), `apt-get` and `systemctl`; answers its output and the calls.
+    fn install_incus(dir: &std::path::Path, conf: &str) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, body) in [
+            ("systemd-detect-virt", r#"[ -e "$d/nested" ]"#),
+            (
+                "dpkg-query",
+                r#"[ -e "$d/installed" ] && printf installed; exit 0"#,
+            ),
+            (
+                "apt-get",
+                r#"echo "apt-get $*" >> "$d/log"; touch "$d/installed""#,
+            ),
+            ("systemctl", r#"echo "systemctl $*" >> "$d/log""#),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nd={}\n{body}\n", dir.display())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = std::process::Command::new("sh")
+            .args(["-c", INSTALL, "sh", "base.deb", "client.deb", conf])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        std::fs::remove_file(dir.join("log")).ok();
+        (String::from_utf8_lossy(&out.stdout).trim().to_owned(), log)
+    }
+
+    #[test]
+    fn a_nested_node_runs_incus_without_apparmor() {
+        let dir = std::env::temp_dir().join(format!("orbit-incus-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("incus.service.d/orbit-omega-nested.conf");
+        let conf_path = conf.display().to_string();
+        assert_eq!(
+            nested_conf(&settings("orbit-omega")),
+            "/etc/systemd/system/incus.service.d/orbit-omega-nested.conf"
+        );
+        // A fresh nested node: the drop-in comes first, so Incus starts without AppArmor.
+        std::fs::write(dir.join("nested"), "").unwrap();
+        let (out, log) = install_incus(&dir, &conf_path);
+        assert_eq!(out, "changed");
+        assert_eq!(
+            std::fs::read_to_string(&conf).unwrap(),
+            "[Service]\nEnvironment=INCUS_SECURITY_APPARMOR=false\n"
+        );
+        let reload = log.find("systemctl daemon-reload").expect(&log);
+        assert!(reload < log.find(" install --yes").expect(&log), "{log}");
+        // A second run changes nothing.
+        assert_eq!(
+            install_incus(&dir, &conf_path),
+            ("unchanged".into(), String::new())
+        );
+        // An Incus installed before the drop-in restarts to take it.
+        std::fs::remove_file(&conf).unwrap();
+        let (out, log) = install_incus(&dir, &conf_path);
+        assert_eq!(out, "changed");
+        assert!(log.contains("systemctl try-restart incus.service"), "{log}");
+        assert!(!log.contains("apt-get"), "{log}");
+        // A node that is not nested keeps AppArmor.
+        std::fs::remove_file(dir.join("nested")).unwrap();
+        std::fs::remove_file(&conf).unwrap();
+        assert_eq!(
+            install_incus(&dir, &conf_path),
+            ("unchanged".into(), String::new())
+        );
+        assert!(!conf.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

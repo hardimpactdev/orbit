@@ -255,17 +255,18 @@ fn restart<S: System>(system: &S, unit: &str) -> Result<(), String> {
 }
 
 /// Installs, updates or converges one release Tool to its pinned version.
-/// Downloads `release`'s tarball to `tarball` and checks its SHA-256 before anything is unpacked. The URL goes to curl
-/// on standard input, never in its arguments.
+/// Downloads `release`'s tarball to `tarball` through the node's egress proxy and checks its SHA-256 before anything is
+/// unpacked. The URL goes to curl on standard input, never in its arguments.
 pub(crate) fn download<S: System>(
     system: &S,
     release: &ReleaseInput,
     tarball: &Path,
 ) -> Result<(), ToolError> {
     let config = format!(
-        "url = \"{}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 600\nmax-filesize = {MAX_TARBALL_BYTES}\nproto = \"=https\"\n",
+        "url = \"{}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 600\nmax-filesize = {MAX_TARBALL_BYTES}\nproto = \"=https\"\n{}",
         release.url,
-        tarball.display()
+        tarball.display(),
+        orbit_host::curl_proxy(system.egress_proxy().as_deref())
     );
     let exit = system
         .exec(

@@ -27,6 +27,8 @@ struct Fake {
     unit_fails: RefCell<bool>,
     calls: RefCell<Vec<Vec<String>>>,
     stdins: RefCell<Vec<String>>,
+    /// The node's egress proxy.
+    proxy: Option<String>,
 }
 
 impl Fake {
@@ -72,6 +74,10 @@ fn last(argv: &[String]) -> &str {
 }
 
 impl System for Fake {
+    fn egress_proxy(&self) -> Option<String> {
+        self.proxy.clone()
+    }
+
     fn run_clean(&self, _: Duration, argv: &[String]) -> Result<String, String> {
         self.calls.borrow_mut().push(argv.to_vec());
         let has = |a: &str| argv.iter().any(|x| x == a);
@@ -924,6 +930,54 @@ fn a_release_tool_installs_checks_its_digest_switches_and_restarts() {
         (Some("unchanged"), Some(false))
     );
     assert_eq!(fake.ran("restart"), 1);
+}
+
+#[test]
+fn a_release_download_goes_through_the_nodes_egress_proxy() {
+    let fake = Fake {
+        proxy: Some("http://10.232.2.1:3128".into()),
+        ..Fake::default()
+    };
+    let root = root();
+    let apt = apt(&fake, &root);
+    let (bytes, sha) = tarball("0.7.1");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.1", &sha, false),
+        true,
+    )
+    .unwrap();
+    let downloads: Vec<String> = fake
+        .stdins
+        .borrow()
+        .iter()
+        .filter(|s| s.contains("release.tar.gz"))
+        .cloned()
+        .collect();
+    assert_eq!(downloads.len(), 1, "{downloads:?}");
+    assert!(
+        downloads[0].contains("proxy = \"http://10.232.2.1:3128\"\n"),
+        "{}",
+        downloads[0]
+    );
+}
+
+#[test]
+fn a_release_download_without_an_egress_proxy_names_none() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let (bytes, sha) = tarball("0.7.1");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.1", &sha, false),
+        true,
+    )
+    .unwrap();
+    assert!(!fake.stdins.borrow().iter().any(|s| s.contains("proxy")));
 }
 
 #[test]

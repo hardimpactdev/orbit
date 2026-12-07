@@ -24,6 +24,7 @@
 mod account;
 mod at;
 mod dotenv;
+mod egress;
 mod file;
 mod fs;
 mod guest;
@@ -71,6 +72,7 @@ pub use dotenv::{
     dotenv_check, dotenv_edit, dotenv_ensure, Pair as DotenvPair, Report as DotenvReport,
     Written as DotenvWritten,
 };
+pub use egress::{curl_proxy, egress_proxy, plain_proxy};
 pub use file::file_ensure;
 pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
@@ -261,6 +263,11 @@ pub trait System {
             stdout: output.stdout,
             stderr: output.stderr,
         })
+    }
+
+    /// The node's egress proxy every download from the node goes through ([`egress_proxy`]).
+    fn egress_proxy(&self) -> Option<String> {
+        egress_proxy()
     }
 
     /// The owner a Conn Server binary and every folder above it must have: root on a Node.

@@ -32,7 +32,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 
 As Orbit's app-dev convergence prepares a Node:
 
-- **Incus** from Orbit's pinned 7.0.2 packages. A node that already runs Incus keeps it.
+- **Incus** from Orbit's pinned 7.0.2 packages. A node that already runs Incus keeps it. On a node inside a container (`systemd-detect-virt --container`), Incus runs without AppArmor, which cannot load a profile there: the drop-in `/etc/systemd/system/incus.service.d/<prefix>-nested.conf` sets `INCUS_SECURITY_APPARMOR=false` before Incus first starts, and a running Incus restarts to take it.
 - **Git** from the distribution: the node keeps each Instance's mirror. **zstd** too: Incus packs and unpacks an Instance transfer's export with it.
 - **Pool** `<prefix>-instances` (`<prefix>-releases` for app-prod), ZFS or btrfs, so a copy is a clone. A real node needs its ZFS pool before the role is added. A node inside a container gets a btrfs pool in `/var/lib/<prefix>/instance-pool` (`release-pool`): the role makes that folder (mode 0711) and the pool, which carries `user.<prefix>.instance-host=true`. The folder must lie on btrfs, a btrfs root or mount; otherwise `role.add` fails with `instance.host_unavailable` and the role is not recorded.
 - **Bridge** with NAT on the first free `/24` of `10.253.0.0/16`. When ufw is active on the node, the containers get DHCP and DNS from the bridge and their traffic is forwarded, through ufw rules commented `<bridge>-dhcp`, `-dns-udp`, `-dns-tcp` and `-forward`, as Orbit does for its container bridges. Removing the bridge removes these rules.
@@ -69,6 +69,7 @@ Packages, users, the Instance image build, the container host's removal, the dow
 | `ORBIT_POSTGRES_PORT` | `5432` |
 | `ORBIT_MAILPIT_SMTP_PORT`, `ORBIT_MAILPIT_UI_PORT` | `1025`, `8025`: Mailpit's SMTP on the Instance bridge's address and its web UI on the node's loopback |
 | `ORBIT_INSTANCE_PROXY` | none: the HTTP proxy Instance containers and the image build container reach the internet through, such as `http://10.253.0.1:3128`. node:add writes it from its `instance_proxy` input. |
+| `HTTPS_PROXY` | none: the node's egress proxy, a plain `http://<host>:<port>` relay. Every download of the agent goes through it: Git fetches and release Tool and APT signing key downloads (Mailpit among them) get it explicitly, as they run with a cleared environment; role scripts such as `fetch.sh` inherit it. |
 
 ## Production release actions
 

@@ -650,7 +650,7 @@ fn transport_failure(source: &Checked<'_>, what: &str, ran: &crate::Ran) -> Fail
     }
 }
 
-/// The service's plain HTTP relay, confined to Node HTTPS fetches. Its URL can carry no credentials.
+/// The node's egress proxy ([`orbit_host::egress_proxy`]), confined to Node HTTPS fetches.
 fn proxy_env(
     system: &NodeSystem,
     source: &Checked<'_>,
@@ -658,32 +658,11 @@ fn proxy_env(
 ) -> Vec<(String, String)> {
     let mut env = env.to_vec();
     if !system.in_guest() && matches!(source, Checked::Url(_, _)) {
-        if let Some(proxy) = std::env::var("HTTPS_PROXY")
-            .ok()
-            .filter(|proxy| plain_proxy(proxy))
-        {
+        if let Some(proxy) = orbit_host::egress_proxy() {
             env.push(("https_proxy".into(), proxy));
         }
     }
     env
-}
-
-fn plain_proxy(value: &str) -> bool {
-    let Some((host, port)) = value
-        .strip_prefix("http://")
-        .map(|authority| authority.strip_suffix('/').unwrap_or(authority))
-        .and_then(|authority| authority.rsplit_once(':'))
-    else {
-        return false;
-    };
-    !host.is_empty()
-        && host.len() <= 253
-        && host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-        && !port.is_empty()
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 /// The object the source's ref names, or `None` when the source lacks it.
@@ -881,23 +860,6 @@ mod unit {
 
     /// Git's own credential prompt, through the fixed askpass and the environment the fetch would set: the answers arrive
     /// only because Git asked, and no header or configuration carries them.
-    #[test]
-    fn executor_proxy_is_a_plain_relay_without_credentials_or_url_overrides() {
-        assert!(plain_proxy("http://10.253.4.1:3128"));
-        assert!(plain_proxy("http://relay.internal:3128/"));
-        for url in [
-            "https://relay.internal:3128",
-            "http://secret@relay:3128",
-            "http://user:secret@relay:3128",
-            "http://relay:0",
-            "http://relay:65536",
-            "http://relay/path:3128",
-            "http://relay:3128?query",
-        ] {
-            assert!(!plain_proxy(url));
-        }
-    }
-
     #[test]
     fn git_asks_the_fixed_askpass_and_reads_the_answers_only_when_it_prompts() {
         let credential = askpass(
