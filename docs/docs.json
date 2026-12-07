@@ -101,9 +101,47 @@
               "api/node/add",
               "api/node/show",
               "api/node/remove",
+              "api/node/converge",
               "api/node/role-list",
               "api/node/role-add",
               "api/node/role-remove"
+            ]
+          },
+          {
+            "group": "Projects",
+            "pages": [
+              "api/project/list",
+              "api/project/create",
+              "api/project/show",
+              "api/project/update",
+              "api/project/destroy"
+            ]
+          },
+          {
+            "group": "Project processes",
+            "pages": [
+              "api/project-process/list",
+              "api/project-process/create",
+              "api/project-process/update",
+              "api/project-process/destroy"
+            ]
+          },
+          {
+            "group": "Instances",
+            "pages": [
+              "api/instance/list",
+              "api/instance/create",
+              "api/instance/show",
+              "api/instance/destroy",
+              "api/instance/deploy",
+              "api/instance/setup-step-list",
+              "api/instance/setup-step-create",
+              "api/instance/setup-step-update",
+              "api/instance/setup-step-destroy",
+              "api/instance/database-add",
+              "api/instance/database-remove",
+              "api/instance/websocket-add",
+              "api/instance/websocket-remove"
             ]
           },
           {

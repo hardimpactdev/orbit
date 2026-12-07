@@ -1,0 +1,31 @@
+---
+title: "instance:websocket:add"
+sidebarTitle: "instance:websocket:add"
+openapi: "/openapi.json PUT /api/v1/instances/{instance}/websocket-apps/{websocket_app}"
+description: "Attach a WebSocket app to an Instance and write its Reverb credentials."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional):
+  - `public`: when `true`, publishes the app's Pusher paths on the Instance's existing public app Route and sets `REVERB_HOST` to that Route's domain (`REVERB_PORT=443`). When `false`, uses the private `reverb.orbit` endpoint (`REVERB_PORT=8443`). Omitting `public` preserves a same-app public selection.
+- **Execution**:
+  - Attaches the WebSocket app to the Instance (replacing any previously attached app) and writes `BROADCAST_CONNECTION`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` into the Instance's stored environment and `.env`.
+  - When `public` is `true`, verifies there are no conflicting `/app` or `/apps` routes and updates the serving node's Caddy configuration.
+  - Returns HTTP `200 OK` with the key names written and change status. Secret values are never returned.
+  - The reserved `gateway` app cannot be attached (`409` `websocket.app_reserved`).
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The Instance or WebSocket app does not exist. |
+| `409` | `websocket.app_reserved` | The reserved `gateway` WebSocket app cannot be attached to an Instance. |
+| `422` | `validation_failed` | `public` is not a boolean or the JSON body is invalid. |
+| `500` | `internal` | Internal database error. |

@@ -1,0 +1,28 @@
+---
+title: "instance:database:remove"
+sidebarTitle: "instance:database:remove"
+openapi: "/openapi.json DELETE /api/v1/instances/{instance}/database-connections/{database_connection}"
+description: "Detach a database connection from an Instance and clear its environment keys."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional):
+  - `prefix`: uppercase environment key prefix matching `^[A-Z][A-Z0-9_]{0,31}$`. Defaults to `DB`.
+- **Execution**:
+  - Detaches the database connection from the Instance, removes the `<PREFIX>_*` keys from its stored environment and `.env`, and leaves all other environment keys intact.
+  - Returns HTTP `200 OK` with the cleared key names and change status.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The Instance or database connection attachment does not exist. |
+| `422` | `validation_failed` | `prefix` is invalid. |
+| `500` | `internal` | Internal database error. |

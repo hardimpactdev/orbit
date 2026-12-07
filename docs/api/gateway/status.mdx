@@ -5,15 +5,11 @@ openapi: "/openapi.json GET /api/v1/gateway/status"
 description: "Show Gateway version, uptime, NATS state, database health, and node counts."
 ---
 
-<Note>
-  **Target contract**: This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads Gateway state directly from memory and SQLite. Makes no node contact and starts no Operation.
-- **Response**: Returns the Gateway version, start timestamp, uptime in seconds, NATS connection state, database health, and total and online node counts.
+- **Response**: Returns `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes` (`total` and `online`, where `online` counts nodes with a heartbeat within the 15-second liveness window). If the SQLite query fails, `database_ok` is `false` and `nodes` is `null`.
 
 ## Error codes
 

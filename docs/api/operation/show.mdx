@@ -5,19 +5,17 @@ openapi: "/openapi.json GET /api/v1/operations/{id}"
 description: "Show one Operation by UUID with its input, status, result, and error."
 ---
 
-<Note>
-  **Target contract**: This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the Operation record from the Gateway database by UUID. Makes no node contact and starts no Operation.
-- **Polling**: While `status` is `running`, `poll_after_seconds` tells callers how many seconds to wait before reading again. Once `status` is `succeeded` or `failed`, `poll_after_seconds` is `null`.
+- **Execution**: Reads one Operation record from SQLite by UUID. A malformed UUID returns `404` (`not_found`). Makes no node contact and starts no Operation.
+- **Polling**: While `status` is `running`, `poll_after_seconds` is `2` and `finished_at` is `null`. Once `status` is `succeeded` or `failed`, `finished_at` is set and `poll_after_seconds` is `null`.
+- **Interruption**: If `orbit-gateway` stops while an Operation is `running`, `node.add` resumes waiting against its original deadline when the Gateway starts again; other running Operations are marked `failed`.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Operation has this UUID. |
+| `404` | `not_found` | No Operation has this UUID, or `id` is not a valid UUID. |
+| `500` | `internal` | Internal database error. |

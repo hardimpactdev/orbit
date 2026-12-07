@@ -1,0 +1,19 @@
+---
+title: "project:show"
+sidebarTitle: "project:show"
+openapi: "/openapi.json GET /api/v1/projects/{project}"
+description: "Show one Project by slug."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Project record from SQLite by `slug`. Makes no node contact and starts no Operation.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `500` | `internal` | Internal database error. |

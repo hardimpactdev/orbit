@@ -5,14 +5,11 @@ openapi: "/openapi.json GET /api/v1/nodes/{node}/roles"
 description: "List role assignments and statuses for one node."
 ---
 
-<Note>
-  **Target contract**: This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the node's role assignments from the Gateway database, ordered by role name. Makes no node contact and starts no Operation.
+- **Execution**: Reads the node's role assignments from SQLite, ordered by `role`. Makes no node contact and starts no Operation. Returns all assigned roles in `data` without pagination.
+- **Statuses**: Each role has `status` set to `pending`, `active`, `removing`, or `failed`.
 
 ## Error codes
 
@@ -20,3 +17,4 @@ description: "List role assignments and statuses for one node."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name. |
+| `500` | `internal` | Internal database error. |

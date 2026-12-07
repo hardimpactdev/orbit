@@ -5,14 +5,11 @@ openapi: "/openapi.json GET /api/v1/nodes"
 description: "List registered nodes ordered by name with cursor pagination."
 ---
 
-<Note>
-  **Target contract**: This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads nodes and their roles from the Gateway database in name order. Makes no node contact and starts no Operation.
+- **Execution**: Reads registered nodes and their role assignments from SQLite, ordered by `name`. Makes no node contact and starts no Operation.
+- **Liveness**: Each node reports `online: true` when `last_seen` is within 15 seconds. Before the first heartbeat, `last_seen` and `version` are `null`.
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
 ## Error codes
@@ -20,4 +17,5 @@ description: "List registered nodes ordered by name with cursor pagination."
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | `limit` is out of range or `cursor` is invalid. |
+| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
+| `500` | `internal` | Internal database error. |

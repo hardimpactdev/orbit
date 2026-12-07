@@ -1,0 +1,31 @@
+---
+title: "instance:destroy"
+sidebarTitle: "instance:destroy"
+openapi: "/openapi.json DELETE /api/v1/instances/{instance}"
+description: "Remove an Instance and its container, Route, Processes, and attachments."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional):
+  - `force`: when `true`, removes source even if it has uncommitted or unpushed changes. Defaults to `false`.
+- **Execution**:
+  1. Checks that the Instance exists and is not busy with another Operation.
+  2. Starts an `instance.destroy` Operation and returns HTTP `202 Accepted`.
+  3. Withdraws the Instance's Routes, stops and removes its Processes, removes the container and attachments via `orbit-agent`, and deletes the Instance record.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `operation.target_busy` | Another Operation already holds this Instance. |
+| `422` | `validation_failed` | `force` is not a boolean or the JSON body is invalid. |
+| `500` | `internal` | Internal database error. |

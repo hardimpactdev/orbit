@@ -4,11 +4,7 @@ sidebarTitle: "Overview"
 description: "HTTP API conventions for Orbit: bearer authentication, response envelopes, pagination, Operations, and errors."
 ---
 
-<Note>
-  **Target contract**: The Orbit API is being built. Endpoints and fields may change.
-</Note>
-
-Orbit exposes a versioned HTTP API under `/api/v1` and an MCP server backed by the same handlers. There is no CLI.
+Orbit exposes a versioned HTTP API under `/api/v1` and an MCP server backed by the same handlers. There is no CLI. Endpoints that are still under development are marked on their individual pages.
 
 ## Authentication
 
@@ -40,7 +36,7 @@ Single-resource endpoints return a `data` object:
 }
 ```
 
-Paginated list endpoints ([`node:list`](/api/node/list) and [`operation:list`](/api/operation/list)) include `meta.next_cursor`:
+Paginated list endpoints ([`node:list`](/api/node/list), [`project:list`](/api/project/list), [`project:process:list`](/api/project-process/list), [`instance:list`](/api/instance/list), and [`operation:list`](/api/operation/list)) include `meta.next_cursor`:
 
 ```json
 {
@@ -55,7 +51,7 @@ Pass `limit` (1 to 200, default 50) and `cursor` to read the next page. `meta.ne
 
 ## Asynchronous Operations
 
-Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](/api/node/remove), [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove)) return HTTP `202 Accepted` with the new Operation:
+Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](/api/node/remove), [`node:converge`](/api/node/converge), [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), [`instance:create`](/api/instance/create), [`instance:destroy`](/api/instance/destroy), and [`instance:deploy`](/api/instance/deploy)) return HTTP `202 Accepted` with the new Operation:
 
 ```json
 {
@@ -98,22 +94,72 @@ Common HTTP statuses and error codes:
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | Requested node, role, or Operation does not exist. |
-| `409` | `node.exists`, `node.busy`, `role.exists`, `role.busy` | Conflict with current node or role state. |
+| `404` | `not_found` | Requested resource does not exist. |
+| `409` | `<resource>.<reason>` | Conflict with current resource state. |
 | `422` | `validation_failed` | Request body or query parameter is invalid. |
 | `500` | `internal` | Internal Gateway error. |
 
 ## Endpoints
 
+### Gateway
+
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
 | [`gateway:status`](/api/gateway/status) | `GET /api/v1/gateway/status` | Show Gateway health, uptime, NATS state, database health, and node counts. |
+
+### Nodes
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
 | [`node:list`](/api/node/list) | `GET /api/v1/nodes` | List registered nodes with cursor pagination. |
 | [`node:add`](/api/node/add) | `POST /api/v1/nodes` | Register a node, wait for its agent heartbeat, and apply initial roles. |
 | [`node:show`](/api/node/show) | `GET /api/v1/nodes/{node}` | Show one node with its roles and online status. |
 | [`node:remove`](/api/node/remove) | `DELETE /api/v1/nodes/{node}` | Stop an online node's agent and delete the node record. |
+| [`node:converge`](/api/node/converge) | `POST /api/v1/nodes/{node}/converge` | Re-apply a node's base state and assigned roles. |
 | [`node:role:list`](/api/node/role-list) | `GET /api/v1/nodes/{node}/roles` | List role assignments and statuses for one node. |
 | [`node:role:add`](/api/node/role-add) | `POST /api/v1/nodes/{node}/roles` | Add a role to a node. |
 | [`node:role:remove`](/api/node/role-remove) | `DELETE /api/v1/nodes/{node}/roles/{role}` | Remove a role from a node. |
+
+### Projects
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`project:list`](/api/project/list) | `GET /api/v1/projects` | List Projects ordered by name with cursor pagination. |
+| [`project:create`](/api/project/create) | `POST /api/v1/projects` | Create a Project record. |
+| [`project:show`](/api/project/show) | `GET /api/v1/projects/{project}` | Show one Project by slug. |
+| [`project:update`](/api/project/update) | `PATCH /api/v1/projects/{project}` | Update a Project's fields. |
+| [`project:destroy`](/api/project/destroy) | `DELETE /api/v1/projects/{project}` | Delete a Project that has no Instances. |
+
+### Project processes
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`project:process:list`](/api/project-process/list) | `GET /api/v1/projects/{project}/processes` | List Project processes with cursor pagination. |
+| [`project:process:create`](/api/project-process/create) | `POST /api/v1/projects/{project}/processes` | Create a Project process template. |
+| [`project:process:update`](/api/project-process/update) | `PUT /api/v1/projects/{project}/processes/{process}` | Update a Project process template. |
+| [`project:process:destroy`](/api/project-process/destroy) | `DELETE /api/v1/projects/{project}/processes/{process}` | Delete a Project process template. |
+
+### Instances
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`instance:list`](/api/instance/list) | `GET /api/v1/instances` | List Instances with cursor pagination. |
+| [`instance:create`](/api/instance/create) | `POST /api/v1/instances` | Create and start an Instance on a node. |
+| [`instance:show`](/api/instance/show) | `GET /api/v1/instances/{instance}` | Show one Instance. |
+| [`instance:destroy`](/api/instance/destroy) | `DELETE /api/v1/instances/{instance}` | Remove an Instance and its container, Route, and Processes. |
+| [`instance:deploy`](/api/instance/deploy) | `POST /api/v1/instances/{instance}/deploy` | Deploy a commit to an Instance. |
+| [`instance:setup-step:list`](/api/instance/setup-step-list) | `GET /api/v1/projects/{project}/setup-steps` | List a Project's setup steps in run order. |
+| [`instance:setup-step:create`](/api/instance/setup-step-create) | `POST /api/v1/projects/{project}/setup-steps` | Add a named setup step to a Project. |
+| [`instance:setup-step:update`](/api/instance/setup-step-update) | `PATCH /api/v1/projects/{project}/setup-steps/{step}` | Update a Project's setup step. |
+| [`instance:setup-step:destroy`](/api/instance/setup-step-destroy) | `DELETE /api/v1/projects/{project}/setup-steps/{step}` | Remove a setup step from a Project. |
+| [`instance:database:add`](/api/instance/database-add) | `PUT /api/v1/instances/{instance}/database-connections/{database_connection}` | Attach a database connection to an Instance. |
+| [`instance:database:remove`](/api/instance/database-remove) | `DELETE /api/v1/instances/{instance}/database-connections/{database_connection}` | Detach a database connection from an Instance. |
+| [`instance:websocket:add`](/api/instance/websocket-add) | `PUT /api/v1/instances/{instance}/websocket-apps/{websocket_app}` | Attach a WebSocket app to an Instance. |
+| [`instance:websocket:remove`](/api/instance/websocket-remove) | `DELETE /api/v1/instances/{instance}/websocket-apps/{websocket_app}` | Detach a WebSocket app from an Instance. |
+
+### Operations
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
 | [`operation:list`](/api/operation/list) | `GET /api/v1/operations` | List Operations newest first with filters and cursor pagination. |
 | [`operation:show`](/api/operation/show) | `GET /api/v1/operations/{id}` | Show one Operation by UUID. |

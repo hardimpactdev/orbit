@@ -5,19 +5,20 @@ openapi: "/openapi.json POST /api/v1/nodes"
 description: "Register a node, wait for its agent heartbeat, and apply its initial roles."
 ---
 
-<Note>
-  **Target contract**: This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Validation**:
+  - `name`: 1 to 63 ASCII letters, digits, `-`, or `_`.
+  - `host`: trimmed hostname or address, 1 to 255 characters, with no whitespace.
+  - `roles`: optional list of role names (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`). Roles are sorted and deduplicated before saving.
 - **Execution**:
-  1. Validates `name` (1 to 63 letters, digits, `-`, or `_`), `host`, and any requested `roles`.
-  2. Records the node in the Gateway database with each requested role set to `pending`.
-  3. Starts a `node.add` Operation and returns HTTP `202 Accepted`.
-  4. Waits for the node agent's first heartbeat over NATS, then sends a role action to the agent executor for each pending role.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
+  1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`.
+  2. Starts a `node.add` Operation with `input` containing `name`, trimmed `host`, and sorted deduplicated `roles`, and returns HTTP `202 Accepted`.
+  3. Polls every second for the node's first heartbeat on `orbit.agent.<node>.heartbeat` until the configured wait timeout (default 600 seconds). If the node is removed while waiting or no heartbeat arrives in time, the Operation fails.
+  4. Once the first heartbeat arrives, sends `role.add` over NATS (`orbit.agent.<node>.action`, 30-second timeout per role) for each non-active role. Each applied role becomes `active`; a failure marks the role `failed` and fails the Operation.
+  5. On success, the Operation `result` contains `version` and `roles_added`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Error codes
 
@@ -25,4 +26,5 @@ description: "Register a node, wait for its agent heartbeat, and apply its initi
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `409` | `node.exists` | A node with this name already exists. |
-| `422` | `validation_failed` | `name`, `host`, or a role name is invalid. |
+| `422` | `validation_failed` | `name`, `host`, a role name, or the JSON body is invalid. |
+| `500` | `internal` | Internal database error. |

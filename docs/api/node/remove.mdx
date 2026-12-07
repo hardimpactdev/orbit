@@ -5,19 +5,16 @@ openapi: "/openapi.json DELETE /api/v1/nodes/{node}"
 description: "Stop an online node's agent and delete the node record."
 ---
 
-<Note>
-  **Target contract**: This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**:
-  1. Checks that the node exists and is not already being removed.
-  2. Starts a `node.remove` Operation and returns HTTP `202 Accepted`.
-  3. If the node is online, sends a removal action to the agent executor over NATS so the agent stops and disables its systemd unit.
-  4. Deletes the node and its role assignments from the Gateway database. If the node is offline, its records are deleted without contacting it.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
+  1. Checks that the node exists and has no `node.remove` Operation currently `running`.
+  2. Starts a `node.remove` Operation with `input: {}` and returns HTTP `202 Accepted`.
+  3. If the node is online (`last_seen` within 15 seconds), sends `node.remove` over NATS (`orbit.agent.<node>.action`, 30-second timeout) so `orbit-agent` stops and disables its systemd unit.
+  4. Deletes the node and its role assignments from SQLite, and sets `node` to `null` on any generic Project referencing it. If the node is offline, its records are deleted without contacting it.
+  5. On success, the Operation `result` contains `contacted` (`true` or `false`) and `agent` (agent output or `null`).
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Error codes
 
@@ -26,3 +23,4 @@ description: "Stop an online node's agent and delete the node record."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `node.busy` | A `node.remove` Operation is already running for this node. |
+| `500` | `internal` | Internal database error. |

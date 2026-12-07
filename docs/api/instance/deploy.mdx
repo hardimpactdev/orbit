@@ -1,0 +1,31 @@
+---
+title: "instance:deploy"
+sidebarTitle: "instance:deploy"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/deploy"
+description: "Deploy a commit to an Instance."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional):
+  - `commit`: full 40-character lowercase hex Git SHA to deploy. When omitted, deploys the head of the Instance's branch.
+- **Execution**:
+  1. Validates `commit` if provided and checks that the Instance exists and is not busy with another Operation.
+  2. Starts an `instance.deploy` Operation and returns HTTP `202 Accepted`.
+  3. On the target node, `orbit-agent` builds the release in a release container, runs the configured steps (`instance.run_steps`), starts the Instance's processes (`instance.start`), and switches the Route to the new release.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `operation.target_busy` | Another Operation already holds this Instance. |
+| `422` | `validation_failed` | `commit` is not a 40-character lowercase hex SHA or the JSON body is invalid. |
+| `500` | `internal` | Internal database error. |

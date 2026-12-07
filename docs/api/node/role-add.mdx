@@ -5,18 +5,15 @@ openapi: "/openapi.json POST /api/v1/nodes/{node}/roles"
 description: "Assign a role to a node."
 ---
 
-<Note>
-  **Target contract**: This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**:
-  1. Validates the role name (`gateway`, `app-dev`, `app-prod`, `database`, or `websocket`) and checks that the node exists.
-  2. Marks the role as `pending`, starts a `node.role_add` Operation, and returns HTTP `202 Accepted`.
-  3. Sends a role action to the node agent's executor over NATS. On success the role becomes `active`. On failure (including when the node is offline) it becomes `failed`.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
+  1. Validates `role` (`gateway`, `app-dev`, `app-prod`, `database`, or `websocket`) and checks that the node exists.
+  2. Checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`). A `failed` role can be retried.
+  3. Sets the role to `pending`, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and returns HTTP `202 Accepted`.
+  4. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.add` over NATS (`orbit.agent.<node>.action`, 30-second timeout). On success the role becomes `active`. On failure (including when the node is offline) it becomes `failed`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Error codes
 
@@ -26,4 +23,5 @@ description: "Assign a role to a node."
 | `404` | `not_found` | No node has this name. |
 | `409` | `role.exists` | The node already holds this role in `active` status. |
 | `409` | `role.busy` | The role is currently `pending` or `removing`. |
-| `422` | `validation_failed` | The role name is unknown or the request body is invalid. |
+| `422` | `validation_failed` | The role name is unknown or the JSON body is invalid. |
+| `500` | `internal` | Internal database error. |

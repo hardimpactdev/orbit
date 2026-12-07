@@ -1,0 +1,24 @@
+---
+title: "instance:setup-step:list"
+sidebarTitle: "instance:setup-step:list"
+openapi: "/openapi.json GET /api/v1/projects/{project}/setup-steps"
+description: "List a Project's setup steps in run order."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Project's ordered list of setup steps from SQLite. Makes no node contact and starts no Operation.
+- **Lifecycle**: Setup steps execute in order during [`instance:create`](/api/instance/create) via the `instance.run_steps` Operation.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `500` | `internal` | Internal database error. |

@@ -1,0 +1,21 @@
+---
+title: "project:list"
+sidebarTitle: "project:list"
+openapi: "/openapi.json GET /api/v1/projects"
+description: "List Projects ordered by name with optional node filter and cursor pagination."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads Projects from SQLite ordered by `name`, then `id`. Makes no node contact and starts no Operation.
+- **Filtering**: Pass `node` to return only the generic Project associated with that node name.
+- **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
+| `500` | `internal` | Internal database error. |

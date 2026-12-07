@@ -1,0 +1,32 @@
+---
+title: "instance:database:add"
+sidebarTitle: "instance:database:add"
+openapi: "/openapi.json PUT /api/v1/instances/{instance}/database-connections/{database_connection}"
+description: "Attach a database connection to an Instance and write its environment keys."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional):
+  - `replace`: when `true`, allows replacing existing stored connection keys for the prefix. Defaults to `false`.
+  - `shared`: when `true`, marks the attachment shared so cloned containers keep it (never used for an Instance's own database). Defaults to `false`.
+  - `network`: `wireguard` (default) or `lan`.
+  - `prefix`: uppercase environment key prefix matching `^[A-Z][A-Z0-9_]{0,31}$`. Defaults to `DB`.
+- **Execution**:
+  - Attaches the database connection to the Instance and writes `<PREFIX>_*` keys (such as `DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, and `DB_PASSWORD`) into the Instance's stored environment and `.env`.
+  - Returns HTTP `200 OK` with the key names written, host, port, and change status. Secret values are never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The Instance or database connection does not exist. |
+| `409` | `database.attachment_conflict` | Keys for this prefix already exist and `replace` is `false`. |
+| `422` | `validation_failed` | One or more body fields are invalid. |
+| `500` | `internal` | Internal database error. |

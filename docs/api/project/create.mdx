@@ -1,0 +1,39 @@
+---
+title: "project:create"
+sidebarTitle: "project:create"
+openapi: "/openapi.json POST /api/v1/projects"
+description: "Create a Project record in the Gateway."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Stores a Project record in SQLite and returns HTTP `201 Created`. Makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`.
+- **Fields and validation**:
+  - `slug`: required, 1 to 63 ASCII letters, digits, `-`, or `_`.
+  - `type`: required, one of `monorepo`, `laravel-app`, `symfony-app`, `laravel-package`, `node-package`, or `generic`.
+  - `name`: optional, 1 to 255 characters. Defaults to `slug`.
+  - `code`: optional, exactly three uppercase ASCII letters. When omitted, Orbit derives a unique code from `slug` (first three ASCII letters padded with `X`, falling back to the first free code from `AAA` to `ZZZ`).
+  - **Repository types** (all types except `generic`):
+    - `repository_url`: required HTTPS or SSH Git origin (`https://host/path` without credentials, `ssh://[user@]host/path` without a password, or `git@host:path`), at most 2048 characters, with no whitespace, control characters, `?`, or `#`.
+    - `root`: required normalized relative path, at most 255 characters, with no `.` or `..` segments. `.` is allowed only for `laravel-package` and `node-package`.
+    - `source_access`: optional, `github_app` (default) or `gh_cli`. `gh_cli` requires a `github.com` repository URL.
+    - `default_branch`: optional valid Git branch name, at most 255 bytes. Defaults to `null`.
+    - `node` is not allowed.
+  - **`generic` Projects**:
+    - `node`: optional name of an existing registered node (at most one generic Project per node).
+    - `repository_url`, `source_access`, `default_branch`, and `root` are not allowed.
+- **Idempotent retries**: Repeating `POST /api/v1/projects` with the same `slug` and matching creation fields returns HTTP `200 OK` with the existing Project. An omitted `code` matches the stored code, and an omitted `default_branch` matches whatever is stored. Sending different fields for an existing `slug` returns `409` (`project.identity_conflict`).
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `409` | `project.identity_conflict` | A Project with this slug already exists with different fields. |
+| `409` | `project.node_conflict` | Another generic Project is already associated with this node. |
+| `409` | `project.repository_identity_conflict` | Another Project already owns this repository (matched regardless of HTTPS/SSH or `.git` spelling). |
+| `409` | `project.code_conflict` | Another Project already uses this three-letter code. |
+| `409` | `project.codes_exhausted` | All three-letter Project codes are in use. |
+| `422` | `validation_failed` | A field is missing, invalid, unknown, or `node` does not exist. |
+| `500` | `internal` | Internal database error. |

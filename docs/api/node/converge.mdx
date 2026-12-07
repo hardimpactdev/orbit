@@ -1,0 +1,33 @@
+---
+title: "node:converge"
+sidebarTitle: "node:converge"
+openapi: "/openapi.json POST /api/v1/nodes/{node}/converge"
+description: "Re-apply a node's base state and assigned roles."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional):
+  - `base`: when `true`, converges only Orbit-owned files, systemd units, and `orbit-agent` without roles. Cannot be combined with `roles`.
+  - `roles`: list of assigned roles to converge along with the base. Cannot be combined with `base`.
+  - `full`: when `true`, runs every phase even if its input did not change. Defaults to `false`.
+- **Execution**:
+  1. Checks that the node exists and is not busy with another Operation.
+  2. Starts a `node.converge` Operation and returns HTTP `202 Accepted`.
+  3. Sends role convergence actions (`node.role_converge`) over NATS to `orbit-agent` so the node installs and reconciles what each role needs (such as Incus and Caddy for `app-dev` and `app-prod`, Docker for `database`, and Reverb for `websocket`). Unchanged phases are skipped unless `full` is `true`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `node.busy` | Another Operation already holds this node. |
+| `422` | `validation_failed` | A field is invalid, a role is not assigned to the node, or `base` and `roles` are combined. |
+| `500` | `internal` | Internal database error. |

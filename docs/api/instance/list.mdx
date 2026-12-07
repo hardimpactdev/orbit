@@ -1,0 +1,25 @@
+---
+title: "instance:list"
+sidebarTitle: "instance:list"
+openapi: "/openapi.json GET /api/v1/instances"
+description: "List Instances with optional filters and cursor pagination."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads Instance records from SQLite. Makes no node contact and starts no Operation.
+- **Filtering**: Pass `project` (Project slug) or `node` (node name) to narrow the results.
+- **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
+| `500` | `internal` | Internal database error. |

@@ -1,0 +1,23 @@
+---
+title: "instance:show"
+sidebarTitle: "instance:show"
+openapi: "/openapi.json GET /api/v1/instances/{instance}"
+description: "Show one Instance with its Project, node, branch, Route, and status."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads one Instance record from SQLite by ID or name. Makes no node contact and starts no Operation.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `500` | `internal` | Internal database error. |

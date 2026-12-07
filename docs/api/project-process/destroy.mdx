@@ -1,0 +1,23 @@
+---
+title: "project:process:destroy"
+sidebarTitle: "project:process:destroy"
+openapi: "/openapi.json DELETE /api/v1/projects/{project}/processes/{process}"
+description: "Delete a Project process template."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Deletes the Project process template from SQLite and returns HTTP `200 OK` with the deleted record (with `spec.environment` values redacted as `[REDACTED]`). Changes Project configuration only; makes no node contact and starts no Operation.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug, or no Project process has this name. |
+| `500` | `internal` | Internal database error. |

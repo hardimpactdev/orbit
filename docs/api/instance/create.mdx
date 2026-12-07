@@ -1,0 +1,39 @@
+---
+title: "instance:create"
+sidebarTitle: "instance:create"
+openapi: "/openapi.json POST /api/v1/instances"
+description: "Create and start an Instance on a node."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**:
+  - `project`: required Project slug (must be a repository Project, not `generic`).
+  - `node`: required target node name (`app-dev` for development Instances, `app-prod` for production Instances).
+  - `name`: required Instance name (1 to 63 lowercase letters, digits, or inner hyphens).
+  - `branch`: optional Git branch name; defaults to the Project's `default_branch`.
+  - `root`: optional relative web-root override; defaults to the Project's `root`.
+  - `domain`: optional Route domain (such as `app-dev.orbit`).
+  - `database_server`: optional database server name used to provision a database for the Instance before setup steps run.
+- **Execution**:
+  1. Validates the request and checks that the Project, target node, and Instance name are eligible.
+  2. Starts an `instance.create` Operation and returns HTTP `202 Accepted`.
+  3. On the target node, `orbit-agent` creates the Instance container (from the stock image for the Project's first seed Instance, or cloned from the seed container for further development Instances), checks out the branch, provisions any requested database and Route, runs the Project's setup steps (`instance.run_steps`), installs matching Project processes, and starts the Instance (`instance.start`).
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The Project or target node does not exist. |
+| `409` | `project.repository_required` | A `generic` Project cannot have Instances. |
+| `409` | `instance.exists` | An Instance with this name already exists on the Project. |
+| `409` | `operation.target_busy` | Another Operation already holds the target. |
+| `422` | `validation_failed` | One or more body fields are invalid. |
+| `500` | `internal` | Internal database error. |

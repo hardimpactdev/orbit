@@ -1,0 +1,30 @@
+---
+title: "instance:setup-step:update"
+sidebarTitle: "instance:setup-step:update"
+openapi: "/openapi.json PATCH /api/v1/projects/{project}/setup-steps/{step}"
+description: "Update a named setup step on a Project."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Updates the named setup step on the Project in SQLite and returns HTTP `200 OK` with the updated step. Changes Project configuration only; makes no node contact and starts no Operation.
+- **Request body**:
+  - `command`: replacement shell command (at most 4096 characters, no NUL bytes).
+  - `timeout_seconds`: integer from 1 to 540.
+  - `before` / `after`: move the step before or after another named step (mutually exclusive).
+  - `rebalance`: list of `NAME=SECONDS` entries to adjust other steps' timeouts atomically so the list total stays within 540 seconds.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug, or the named step does not exist. |
+| `409` | `setup_step.conflict` | The requested placement or rebalance conflicts with the current step list. |
+| `422` | `validation_failed` | A field is invalid, `before` and `after` are combined, or the 540-second budget is exceeded. |
+| `500` | `internal` | Internal database error. |

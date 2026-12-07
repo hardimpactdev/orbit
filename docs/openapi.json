@@ -3,7 +3,7 @@
   "info": {
     "title": "Orbit Gateway API",
     "version": "0.1.0",
-    "description": "HTTP API for the Orbit Gateway. This contract is being built."
+    "description": "HTTP API for the Orbit Gateway."
   },
   "servers": [
     {
@@ -130,7 +130,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 255,
-                    "description": "Hostname or IP address for the node.",
+                    "description": "Hostname or IP address for the node (1 to 255 characters, no whitespace).",
                     "example": "10.0.0.2"
                   },
                   "roles": {
@@ -138,7 +138,7 @@
                     "items": {
                       "$ref": "#/components/schemas/RoleName"
                     },
-                    "description": "Initial roles to apply once the node agent connects. Optional.",
+                    "description": "Initial roles to apply once the node agent connects. Sorted and deduplicated. Optional.",
                     "example": [
                       "app-dev"
                     ]
@@ -256,6 +256,82 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/converge": {
+      "post": {
+        "operationId": "node-converge",
+        "summary": "Converge a node",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Starts a `node.converge` Operation that re-applies the node's base state and assigned roles.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "base": {
+                    "type": "boolean",
+                    "description": "Apply only Orbit-owned files, systemd units, and `orbit-agent`, without roles. Cannot be combined with `roles`."
+                  },
+                  "roles": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "$ref": "#/components/schemas/RoleName"
+                    },
+                    "description": "Apply the base and these assigned roles. Cannot be combined with `base`."
+                  },
+                  "full": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Run every phase even when its input has not changed."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `node.converge` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Operation holds this node (`node.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -408,6 +484,1575 @@
           },
           "409": {
             "description": "The role is already changing (`role.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects": {
+      "get": {
+        "operationId": "project-list",
+        "summary": "List Projects",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Lists Projects ordered by name, then id, with optional node filtering and cursor pagination.",
+        "parameters": [
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "description": "Filter by node name to find the generic Project about that node.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of Projects.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Project"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "project-create",
+        "summary": "Create a Project",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Creates a Project record in SQLite. Returns 201 for a new Project or 200 on an exact retry.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "slug",
+                  "type"
+                ],
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[A-Za-z0-9_-]+$",
+                    "description": "Unique Project slug.",
+                    "example": "acme"
+                  },
+                  "type": {
+                    "$ref": "#/components/schemas/ProjectType"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Display name. Defaults to `slug`.",
+                    "example": "Acme"
+                  },
+                  "code": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 3,
+                    "pattern": "^[A-Z]{3}$",
+                    "description": "Unique three-letter uppercase code. Derived from `slug` when omitted.",
+                    "example": "ACM"
+                  },
+                  "repository_url": {
+                    "type": "string",
+                    "maxLength": 2048,
+                    "description": "HTTPS or SSH Git repository origin. Required for repository types; disallowed for `generic`.",
+                    "example": "https://github.com/acme/site.git"
+                  },
+                  "source_access": {
+                    "$ref": "#/components/schemas/SourceAccess",
+                    "description": "Defaults to `github_app`. Disallowed for `generic`."
+                  },
+                  "default_branch": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "description": "Optional default Git branch name. Disallowed for `generic`.",
+                    "example": "main"
+                  },
+                  "root": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "description": "Repository-relative web root (`.` allowed for package types). Required for repository types; disallowed for `generic`.",
+                    "example": "public"
+                  },
+                  "node": {
+                    "type": "string",
+                    "description": "Optional registered node name for a `generic` Project. Disallowed for repository types.",
+                    "example": "app-dev"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Exact retry returned the existing Project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Project"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created Project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Project"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Conflict (`project.identity_conflict`, `project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, or `project.codes_exhausted`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}": {
+      "get": {
+        "operationId": "project-show",
+        "summary": "Show a Project",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Returns one Project record by slug.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Project record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Project"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "project-update",
+        "summary": "Update a Project",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Updates one or more fields on a Project.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  },
+                  "code": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 3,
+                    "pattern": "^[A-Z]{3}$"
+                  },
+                  "type": {
+                    "$ref": "#/components/schemas/ProjectType"
+                  },
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[A-Za-z0-9_-]+$"
+                  },
+                  "repository_url": {
+                    "type": "string",
+                    "maxLength": 2048
+                  },
+                  "source_access": {
+                    "$ref": "#/components/schemas/SourceAccess"
+                  },
+                  "default_branch": {
+                    "type": "string",
+                    "maxLength": 255
+                  },
+                  "root": {
+                    "type": "string",
+                    "maxLength": 255
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated Project record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Project"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, or `project.repository_identity_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation_failed`, `project.update_required`, or `project.code_update_separate`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "project-destroy",
+        "summary": "Delete a Project",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Deletes a Project and its Project processes if the Project has no Instances.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deleted Project record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Project"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Project still has Instances (`project.has_instances`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/processes": {
+      "get": {
+        "operationId": "project-process-list",
+        "summary": "List Project processes",
+        "tags": [
+          "Project processes"
+        ],
+        "description": "Lists a Project's process templates ordered by name with cursor pagination. Omits `spec.command` and redacts environment values.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of Project processes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProjectProcess"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "project-process-create",
+        "summary": "Create a Project process",
+        "tags": [
+          "Project processes"
+        ],
+        "description": "Creates a Project process template for new Instances.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "environments",
+                  "spec"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "example": "queue"
+                  },
+                  "environments": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "production",
+                        "development"
+                      ]
+                    },
+                    "example": [
+                      "production",
+                      "development"
+                    ]
+                  },
+                  "spec": {
+                    "$ref": "#/components/schemas/ProjectProcessSpec"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created Project process.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectProcess"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Project process already uses this name (`project_process.name_taken`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/processes/{process}": {
+      "put": {
+        "operationId": "project-process-update",
+        "summary": "Update a Project process",
+        "tags": [
+          "Project processes"
+        ],
+        "description": "Updates a Project process template, merging sent `spec` fields onto the stored spec.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectProcessName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "environments",
+                  "spec"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+                  },
+                  "environments": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "production",
+                        "development"
+                      ]
+                    }
+                  },
+                  "spec": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Partial spec update merged onto the stored spec. Send `[REDACTED]` for an existing environment key to keep its stored value."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated Project process.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectProcess"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Project process already uses the new name (`project_process.name_taken`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "project-process-destroy",
+        "summary": "Delete a Project process",
+        "tags": [
+          "Project processes"
+        ],
+        "description": "Deletes a Project process template.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectProcessName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deleted Project process.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectProcess"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances": {
+      "get": {
+        "operationId": "instance-list",
+        "summary": "List Instances",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Lists Instances with optional filters and cursor pagination.",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "required": false,
+            "description": "Filter by Project slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "description": "Filter by node name.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of Instances.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Instance"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "instance-create",
+        "summary": "Create an Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.create` Operation that provisions the container, Route, setup steps (`instance.run_steps`), and processes (`instance.start`).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "project",
+                  "node",
+                  "name"
+                ],
+                "properties": {
+                  "project": {
+                    "type": "string",
+                    "description": "Project slug.",
+                    "example": "acme"
+                  },
+                  "node": {
+                    "type": "string",
+                    "description": "Target node name.",
+                    "example": "app-dev"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "description": "Instance name.",
+                    "example": "acme-dev"
+                  },
+                  "branch": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "description": "Optional source branch override."
+                  },
+                  "root": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "description": "Optional relative web-root override."
+                  },
+                  "domain": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "description": "Optional explicit Route domain.",
+                    "example": "acme-dev.orbit"
+                  },
+                  "database_server": {
+                    "type": "string",
+                    "description": "Optional database server name to provision a database before setup."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.create` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`project.repository_required`, `instance.exists`, or `operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}": {
+      "get": {
+        "operationId": "instance-show",
+        "summary": "Show an Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Returns one Instance record.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Instance record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Instance"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "instance-destroy",
+        "summary": "Remove an Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.destroy` Operation that withdraws Routes and removes the container, Processes, attachments, and Instance record.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Delete source even when it has uncommitted or unpushed changes."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.destroy` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Operation holds this Instance (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/deploy": {
+      "post": {
+        "operationId": "instance-deploy",
+        "summary": "Deploy an Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.deploy` Operation that builds a release, runs deploy steps (`instance.run_steps`), starts processes (`instance.start`), and switches the Route.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "commit": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "Full 40-character lowercase hex Git SHA to deploy. Omitted deploys the branch head."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.deploy` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Operation holds this Instance (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/setup-steps": {
+      "get": {
+        "operationId": "instance-setup-step-list",
+        "summary": "List setup steps",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Lists a Project's setup steps in run order.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered setup steps.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SetupStep"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "instance-setup-step-create",
+        "summary": "Create a setup step",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Adds a named setup step to a Project.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "command"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "example": "install-php"
+                  },
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "example": "composer install --no-interaction"
+                  },
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 540,
+                    "default": 240
+                  },
+                  "before": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "description": "Insert before this step name."
+                  },
+                  "after": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "description": "Insert after this step name."
+                  },
+                  "rebalance": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Adjust other step timeouts in the same write as `NAME=SECONDS`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created setup step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SetupStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "A setup step with this name already exists (`setup_step.name_taken`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/setup-steps/{step}": {
+      "patch": {
+        "operationId": "instance-setup-step-update",
+        "summary": "Update a setup step",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Updates a named setup step on a Project.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/SetupStepName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  },
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 540
+                  },
+                  "before": {
+                    "type": "string",
+                    "maxLength": 63
+                  },
+                  "after": {
+                    "type": "string",
+                    "maxLength": 63
+                  },
+                  "rebalance": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated setup step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SetupStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict with current setup step list (`setup_step.conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "instance-setup-step-destroy",
+        "summary": "Delete a setup step",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Removes one named setup step from a Project.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/SetupStepName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deleted setup step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SetupStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/database-connections/{database_connection}": {
+      "put": {
+        "operationId": "instance-database-add",
+        "summary": "Attach a database connection",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Attaches a database connection to an Instance and writes its `<PREFIX>_*` environment keys.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "replace": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Allow replacing existing keys for the prefix."
+                  },
+                  "shared": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Keep this attachment when cloning containers."
+                  },
+                  "network": {
+                    "type": "string",
+                    "enum": [
+                      "wireguard",
+                      "lan"
+                    ],
+                    "default": "wireguard"
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "pattern": "^[A-Z][A-Z0-9_]{0,31}$",
+                    "default": "DB"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Database attachment result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseConnectionAttachment"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Existing keys conflict with this prefix (`database.attachment_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "instance-database-remove",
+        "summary": "Detach a database connection",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Detaches a database connection from an Instance and clears its `<PREFIX>_*` environment keys.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "prefix": {
+                    "type": "string",
+                    "pattern": "^[A-Z][A-Z0-9_]{0,31}$",
+                    "default": "DB"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Database detachment result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseConnectionAttachment"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/websocket-apps/{websocket_app}": {
+      "put": {
+        "operationId": "instance-websocket-add",
+        "summary": "Attach a WebSocket app",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Attaches a WebSocket app to an Instance and writes its Reverb environment keys.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/WebSocketAppName"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "public": {
+                    "type": "boolean",
+                    "description": "Publish Pusher paths on the Instance's existing public app Route."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "WebSocket attachment result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/WebSocketAppAttachment"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The reserved `gateway` app cannot be attached (`websocket.app_reserved`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "instance-websocket-remove",
+        "summary": "Detach a WebSocket app",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Detaches a WebSocket app from an Instance and clears its Reverb environment keys.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/WebSocketAppName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "WebSocket detachment result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/WebSocketAppAttachment"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Resource not found (`not_found`) or app not attached (`websocket.attachment_missing`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -581,6 +2226,81 @@
         "schema": {
           "type": "string"
         }
+      },
+      "ProjectSlug": {
+        "name": "project",
+        "in": "path",
+        "required": true,
+        "description": "Unique Project slug.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "example": "acme"
+      },
+      "ProjectProcessName": {
+        "name": "process",
+        "in": "path",
+        "required": true,
+        "description": "Project process name, unique within the Project.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+        },
+        "example": "queue"
+      },
+      "InstanceRef": {
+        "name": "instance",
+        "in": "path",
+        "required": true,
+        "description": "Instance ID or name.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63
+        },
+        "example": "acme-dev"
+      },
+      "SetupStepName": {
+        "name": "step",
+        "in": "path",
+        "required": true,
+        "description": "Setup step name, unique within the Project.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+        },
+        "example": "install-php"
+      },
+      "DatabaseConnectionSlug": {
+        "name": "database_connection",
+        "in": "path",
+        "required": true,
+        "description": "Database connection slug.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63
+        },
+        "example": "acme-dev"
+      },
+      "WebSocketAppName": {
+        "name": "websocket_app",
+        "in": "path",
+        "required": true,
+        "description": "WebSocket app name.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63
+        },
+        "example": "acme"
       }
     },
     "responses": {
@@ -806,7 +2526,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.role_add`, or `node.role_remove`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.run_steps`, or `instance.start`."
           },
           "input": {
             "type": "object",
@@ -905,6 +2625,503 @@
                 "description": "Human-readable error description."
               }
             }
+          }
+        }
+      },
+      "ProjectType": {
+        "type": "string",
+        "enum": [
+          "monorepo",
+          "laravel-app",
+          "symfony-app",
+          "laravel-package",
+          "node-package",
+          "generic"
+        ],
+        "description": "Project type."
+      },
+      "SourceAccess": {
+        "type": "string",
+        "enum": [
+          "github_app",
+          "gh_cli"
+        ],
+        "description": "How Orbit authenticates to private GitHub repositories."
+      },
+      "Project": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "slug",
+          "code",
+          "type",
+          "repository_url",
+          "source_access",
+          "default_branch",
+          "root",
+          "node",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Unique numeric Project ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name (1 to 255 characters)."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Unique slug (1 to 63 letters, digits, `-`, or `_`)."
+          },
+          "code": {
+            "type": "string",
+            "description": "Unique three-letter uppercase Project code.",
+            "example": "ORB"
+          },
+          "type": {
+            "$ref": "#/components/schemas/ProjectType"
+          },
+          "repository_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTPS or SSH Git repository URL, or null for a generic Project."
+          },
+          "source_access": {
+            "$ref": "#/components/schemas/SourceAccess"
+          },
+          "default_branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Default Git branch name, or null when unset or generic."
+          },
+          "root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Repository-relative web root (`.` allowed for package types), or null for a generic Project."
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Node name associated with a generic Project, or null."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Project was created."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Project was last updated."
+          }
+        }
+      },
+      "ProjectProcessVolume": {
+        "type": "object",
+        "required": [
+          "source",
+          "target"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "Host absolute path or Docker volume name."
+          },
+          "target": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "Container mount target absolute path."
+          },
+          "read_only": {
+            "type": "boolean",
+            "default": false,
+            "description": "Mount the volume read-only."
+          }
+        }
+      },
+      "ProjectProcessSpec": {
+        "type": "object",
+        "required": [
+          "runtime",
+          "command"
+        ],
+        "additionalProperties": true,
+        "description": "Runtime specification for a Project process template. Environment values are returned as `[REDACTED]`.",
+        "properties": {
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "systemd",
+              "docker"
+            ],
+            "description": "Execution runtime."
+          },
+          "command": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "description": "Command and arguments (omitted in list responses)."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 255,
+            "description": "Container image reference. Required for `docker`, disallowed for `systemd`."
+          },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096,
+            "description": "Absolute working directory path without `..` segments."
+          },
+          "environment": {
+            "type": "object",
+            "maxProperties": 100,
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "description": "Environment variables for `docker` or development-only `systemd` templates. Values are returned as `[REDACTED]`."
+          },
+          "ports": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string"
+            },
+            "description": "Port mappings (`[ip:]host:container[/tcp|udp]`) for `docker`."
+          },
+          "volumes": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/ProjectProcessVolume"
+            },
+            "description": "Volume mounts for `docker`."
+          },
+          "keep_alive": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether to keep the process running continuously."
+          },
+          "environment_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096,
+            "description": "Absolute path to an environment file (development-only `systemd`)."
+          },
+          "required_mount_paths": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "description": "Canonical absolute mount paths required by development-only `systemd` templates."
+          },
+          "preset": {
+            "type": "string",
+            "enum": [
+              "vite",
+              "vp-dev"
+            ],
+            "description": "Optional development preset (`vite` on create)."
+          },
+          "preset_version": {
+            "type": "integer",
+            "enum": [
+              1
+            ],
+            "description": "Preset schema version (`1`)."
+          }
+        }
+      },
+      "ProjectProcess": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "name",
+          "environments",
+          "spec"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project process UUID."
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "Owning Project ID."
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+            "description": "Process template name, unique within the Project."
+          },
+          "environments": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2,
+            "items": {
+              "type": "string",
+              "enum": [
+                "production",
+                "development"
+              ]
+            },
+            "description": "Target environments where this template applies."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/ProjectProcessSpec"
+          }
+        }
+      },
+      "Instance": {
+        "type": "object",
+        "required": [
+          "id",
+          "project",
+          "node",
+          "name",
+          "environment",
+          "branch",
+          "root",
+          "domain",
+          "url",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric Instance ID."
+          },
+          "project": {
+            "type": "string",
+            "description": "Owning Project slug."
+          },
+          "node": {
+            "type": "string",
+            "description": "Node name hosting the Instance."
+          },
+          "name": {
+            "type": "string",
+            "description": "Instance name."
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "development",
+              "production"
+            ],
+            "description": "Instance environment."
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Checked-out Git branch."
+          },
+          "root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Effective relative web root."
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Primary Route domain, or null."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Primary Route URL, or null."
+          },
+          "status": {
+            "type": "string",
+            "description": "Instance lifecycle status."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Instance was created."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Instance was last updated."
+          }
+        }
+      },
+      "SetupStep": {
+        "type": "object",
+        "required": [
+          "name",
+          "command",
+          "timeout_seconds"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Setup step name, unique within the Project."
+          },
+          "command": {
+            "type": "string",
+            "description": "Shell command run from the checkout root."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 540,
+            "description": "Maximum execution time in seconds."
+          }
+        }
+      },
+      "DatabaseConnectionAttachment": {
+        "type": "object",
+        "required": [
+          "instance_id",
+          "slug",
+          "prefix",
+          "keys",
+          "host",
+          "port",
+          "operation",
+          "changed",
+          "key_count"
+        ],
+        "properties": {
+          "instance_id": {
+            "type": "integer",
+            "description": "Instance ID."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Database connection slug."
+          },
+          "prefix": {
+            "type": "string",
+            "description": "Environment key prefix."
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Environment key names written or cleared."
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Database host written, or null."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Database port written, or null."
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "attached",
+              "replaced",
+              "detached"
+            ],
+            "description": "Attachment action performed."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "True when stored environment values changed."
+          },
+          "key_count": {
+            "type": "integer",
+            "description": "Number of environment keys affected."
+          }
+        }
+      },
+      "WebSocketAppAttachment": {
+        "type": "object",
+        "required": [
+          "instance_id",
+          "name",
+          "keys",
+          "operation",
+          "changed",
+          "key_count"
+        ],
+        "properties": {
+          "instance_id": {
+            "type": "integer",
+            "description": "Instance ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "WebSocket app name."
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Environment key names written or cleared."
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "attached",
+              "replaced",
+              "detached"
+            ],
+            "description": "Attachment action performed."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "True when stored environment values changed."
+          },
+          "key_count": {
+            "type": "integer",
+            "description": "Number of environment keys affected."
           }
         }
       }

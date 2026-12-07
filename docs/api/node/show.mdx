@@ -5,14 +5,11 @@ openapi: "/openapi.json GET /api/v1/nodes/{node}"
 description: "Show one node with its roles, agent version, and online status."
 ---
 
-<Note>
-  **Target contract**: This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the node record and its role assignments from the Gateway database. Makes no node contact and starts no Operation.
+- **Execution**: Reads the node record and its role assignments (ordered by `role`) from SQLite. Makes no node contact and starts no Operation.
+- **Liveness**: `online` is `true` when `last_seen` is within 15 seconds. Before the first heartbeat, `last_seen` and `version` are `null`.
 
 ## Error codes
 
@@ -20,3 +17,4 @@ description: "Show one node with its roles, agent version, and online status."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name. |
+| `500` | `internal` | Internal database error. |

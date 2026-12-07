@@ -1,0 +1,33 @@
+---
+title: "project:process:create"
+sidebarTitle: "project:process:create"
+openapi: "/openapi.json POST /api/v1/projects/{project}/processes"
+description: "Create a Project process template."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Stores a Project process template in SQLite and returns HTTP `201 Created`. Changing a Project process updates Project configuration only; it makes no node contact and starts no Operation. New Instances copy matching Project processes when created.
+- **Validation**:
+  - Rejects duplicate JSON object keys and unsupported keys anywhere in the body or `spec`.
+  - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens, unique within the Project.
+  - `environments`: required list of 1 or 2 unique values from `production` and `development`.
+  - `spec`: required object containing `runtime` (`systemd` or `docker`) and `command` (1 to 64 strings, at most 4096 characters each, no line breaks or NUL bytes).
+  - For `docker`: `image` is required; `ports`, `volumes`, and `environment` are allowed. Each volume's `read_only` defaults to `false`.
+  - For `systemd`: `command[0]` must be an absolute path (except development-only templates, which may name a binary on `PATH`). `image`, `ports`, and `volumes` are not allowed. Development-only `systemd` templates also accept `environment`, `environment_file`, `required_mount_paths`, and `preset` (`vite` with `preset_version: 1`).
+- **Redaction**: Environment values under `spec.environment` are stored as secrets and returned as `[REDACTED]`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `409` | `project_process.name_taken` | Another Project process on this Project already uses this name. |
+| `422` | `validation_failed` | Body is not a JSON object, has duplicate or unknown keys, or fails validation. |
+| `500` | `internal` | Internal database error. |

@@ -1,0 +1,24 @@
+---
+title: "project:destroy"
+sidebarTitle: "project:destroy"
+openapi: "/openapi.json DELETE /api/v1/projects/{project}"
+description: "Delete a Project that has no Instances."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**:
+  1. Looks up the Project by `slug` (`404` if missing).
+  2. Refuses with `409` (`project.has_instances`) if the Project still has Instances.
+  3. Deletes the Project and (by cascade) its Project processes from SQLite, and returns HTTP `200 OK` with the deleted Project record.
+- Makes no node contact and starts no Operation.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `409` | `project.has_instances` | The Project still has one or more Instances. |
+| `500` | `internal` | Internal database error. |

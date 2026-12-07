@@ -1,0 +1,26 @@
+---
+title: "instance:websocket:remove"
+sidebarTitle: "instance:websocket:remove"
+openapi: "/openapi.json DELETE /api/v1/instances/{instance}/websocket-apps/{websocket_app}"
+description: "Detach a WebSocket app from an Instance and clear its Reverb keys."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**:
+  - Detaches the WebSocket app from the Instance, removes `BROADCAST_CONNECTION`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` from its stored environment and `.env`, and keeps all other environment keys intact.
+  - Returns HTTP `200 OK` with the cleared key names and change status.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The Instance or WebSocket app does not exist. |
+| `404` | `websocket.attachment_missing` | This WebSocket app is not attached to the Instance. |
+| `500` | `internal` | Internal database error. |

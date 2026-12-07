@@ -1,0 +1,26 @@
+---
+title: "project:process:list"
+sidebarTitle: "project:process:list"
+openapi: "/openapi.json GET /api/v1/projects/{project}/processes"
+description: "List Project processes ordered by name with cursor pagination."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Project's process templates from SQLite ordered by `name`. Makes no node contact and starts no Operation.
+- **Redaction**: Environment values under `spec.environment` are always returned as `[REDACTED]`. List responses omit `spec.command`.
+- **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
+| `500` | `internal` | Internal database error. |
