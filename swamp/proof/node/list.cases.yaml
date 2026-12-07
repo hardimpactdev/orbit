@@ -1,0 +1,101 @@
+# Swamp proof cases for Slice 1 `node` family: `node:list`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/node/list.cases.yaml.
+# Adapted to Orbit Omega: node names (not numeric ids), NATS/seal keys, bearer token auth (drops PHP CLI & grant matrix quirks).
+command: node:list
+chart: node/list
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 2
+
+cases:
+  - id: recorded-nodes
+    batch: standing-fixture
+    read_only: true
+    covers: [main, succeeded]
+    summary: GET /api/v1/nodes lists enrolled nodes with name, host, roles, online, health, version, nats_key, and seal_key.
+    act:
+      - api:
+          method: GET
+          path: nodes
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [name, host, roles, online, health, last_seen, version, created_at, nats_key, seal_key, platform]}
+              - {path: data.0.name, type: string, min_len: 1}
+              - {path: data.0.roles, type: array}
+              - {path: meta, has_keys: [next_cursor]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: repeat-read
+    batch: standing-fixture
+    read_only: true
+    covers: [repeat, idempotent]
+    summary: Repeating GET /api/v1/nodes returns the same ordered first node and starts no Operation.
+    act:
+      - api:
+          method: GET
+          path: nodes
+          save:
+            data.0.name: first_node
+          expect:
+            status: 200
+            request: none
+      - api:
+          method: GET
+          path: nodes
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.0.name, equals: "${first_node}"}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pagination-and-invalid-limit
+    batch: standing-fixture
+    read_only: true
+    covers: [pagination, validation]
+    summary: GET /api/v1/nodes supports limit=1 cursor pagination and refuses limit=0 or limit=201 with 422.
+    act:
+      - api:
+          method: GET
+          path: nodes
+          query: {limit: 1}
+          save:
+            data.0.name: page1_node
+            meta.next_cursor: cursor
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+      - api:
+          method: GET
+          path: nodes
+          query: {limit: 0}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: GET
+          path: nodes
+          query: {limit: 201}
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unauthenticated-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: GET /api/v1/nodes without a bearer token returns 401 unauthorized and starts no Operation.
+    act:
+      - api:
+          method: GET
+          path: nodes
+          token: none
+          expect: {status: 401, code: unauthorized, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

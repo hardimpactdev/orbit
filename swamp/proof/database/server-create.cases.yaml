@@ -1,0 +1,157 @@
+# Swamp proof cases for Slice 2 `database` family: `database:server:create`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/server-create.cases.yaml.
+# Adapted to Orbit Omega: POST/GET /api/v1/database-servers (PostgreSQL 18 on Docker, node names not ids,
+# NATS -> agent); drops MySQL/Valkey drivers, PHP admission quirks, and signed-order plumbing.
+command: database:server:create
+chart: database/server-create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-and-show-servers
+    batch: standing-fixture
+    read_only: true
+    covers: [read, list, show]
+    summary: GET /api/v1/database-servers and GET /api/v1/database-servers/{slug} return active PostgreSQL server facts without secrets.
+    act:
+      - api:
+          method: GET
+          path: database-servers
+          save:
+            data.0.slug: srv_slug
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [id, slug, driver, node, tag, port, status, address, bridge_address, databases_count]}
+              - {path: data.0, lacks_keys: [password, admin_password]}
+              - {path: data.0.driver, equals: pgsql}
+      - api:
+          method: GET
+          path: "database-servers/${srv_slug}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: "${srv_slug}"}
+              - {path: data.status, equals: active}
+              - {path: data, lacks_keys: [password, admin_password]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-server-and-node-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: Unknown server show and creating a server on an unknown node return 404 not_found with no Operation.
+    act:
+      - api:
+          method: GET
+          path: database-servers/no-such-server
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-no-node, node: no-such-omega-node}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-slug-driver-port-and-unknown-field-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: Invalid slug, non-pgsql driver, port 0, or unknown field returns 422 validation_failed with no Operation.
+    act:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: "BAD_SLUG", node: app-dev}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-mysql, node: app-dev, driver: mysql}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-bad-port, node: app-dev, port: 0}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-extra, node: app-dev, unknown_field: 1}
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: missing-database-role-and-slug-conflict-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, conflict]
+    summary: Creating on a node without active database role returns 409 database.node_role_missing; duplicate slug returns 409 database.server_slug_conflict.
+    act:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-on-prod, node: app-prod}
+          expect: {status: 409, code: database.node_role_missing, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: app-dev-pg, node: app-dev}
+          expect: {status: 409, code: [database.server_slug_conflict, database.server_busy], request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pgsql-create-on-fresh-database-node
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 600
+    summary: POST /api/v1/database-servers creates a PostgreSQL 18 server on app-dev over NATS and marks it active.
+    act:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.create}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-servers/proof-pg
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-pg}
+              - {path: data.driver, equals: pgsql}
+              - {path: data.status, equals: active}
+              - {path: data.node, equals: app-dev}
+
+  - id: mysql-and-valkey-server-create
+    batch: service-fleet
+    pending: "MySQL and Valkey database server drivers are not built in Orbit Omega (PostgreSQL 18 only)"
+    covers: [mysql, valkey]
+    summary: Creating a MySQL or Valkey database server on a database node.
+    act:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-valkey, node: app-dev, driver: redis}
+          expect: {status: 202}
+    expect:
+      - api:
+          method: GET
+          path: database-servers/proof-valkey
+          expect: {status: 200}

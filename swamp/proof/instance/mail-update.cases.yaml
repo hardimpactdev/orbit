@@ -1,0 +1,27 @@
+# Swamp proof cases for `instance` family: `instance:mail:update`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/mail-update.cases.yaml.
+# Marked pending: Mailpit / instance:mail:update endpoint is not built in Orbit Omega yet (see dev/mailpit-contract.md).
+command: instance:mail:update
+chart: instance/mail-update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: mail-update-unbuilt
+    batch: service-fleet
+    pending: "instance:mail:update endpoint is not built in Orbit Omega yet (see dev/mailpit-contract.md)"
+    covers: [main, smtp]
+    summary: Updating an Instance's mail configuration switches between Mailpit and SMTP and updates .env.
+    act:
+      - api:
+          method: PUT
+          path: instances/1/mail
+          body: {mode: mailpit}
+          expect: {status: 202}
+    expect:
+      - api:
+          method: GET
+          path: instances/1
+          expect: {status: 200}

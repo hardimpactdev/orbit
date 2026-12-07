@@ -1,0 +1,164 @@
+# Swamp proof cases for Slice 2 `database` family: `database:create`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/create.cases.yaml.
+# Adapted to Orbit Omega: POST/GET /api/v1/database-connections on PostgreSQL 18 servers over NATS -> agent;
+# drops MySQL/Valkey/legacy-instance/Swamp-order cases.
+command: database:create
+chart: database/create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-and-show-connections
+    batch: standing-fixture
+    read_only: true
+    covers: [read, list, show]
+    summary: GET /api/v1/database-connections and show return active PostgreSQL connections with has_password=true and no plaintext password.
+    act:
+      - api:
+          method: GET
+          path: database-connections
+          save:
+            data.0.slug: db_slug
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [id, slug, driver, server, node, database, username, status, has_password, users_count]}
+              - {path: data.0, lacks_keys: [password]}
+              - {path: data.0.has_password, equals: true}
+      - api:
+          method: GET
+          path: "database-connections/${db_slug}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: "${db_slug}"}
+              - {path: data.status, equals: active}
+              - {path: data, lacks_keys: [password]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: missing-server-and-unknown-connection-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: Unknown connection show returns 404 not_found; create against an unknown server returns 404 database.server_missing.
+    act:
+      - api:
+          method: GET
+          path: database-connections/no-such-db
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-orphan, server: no-such-server}
+          expect: {status: 404, code: database.server_missing, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-slug-locale-system-and-reserved-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: Bad slug, bad locale, test_processes without instance_id, system database name (postgres), and reserved username (public) are refused with 422.
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: "BAD_SLUG", server: app-dev-pg}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-locale, server: app-dev-pg, locale: en_US.UTF-8}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-tp, server: app-dev-pg, test_processes: 2}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: postgres, server: app-dev-pg}
+          expect: {status: 422, code: database.system_database, request: none}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: public, server: app-dev-pg}
+          expect: {status: 422, code: database.user_reserved, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: slug-conflict-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, conflict]
+    summary: Creating a database with a slug already recorded on the server returns 409 database.slug_conflict.
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: fixture-dev, server: app-dev-pg}
+          expect: {status: 409, code: database.slug_conflict, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pgsql-create-and-locale
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, locale]
+    timeout: 600
+    summary: Creating a PostgreSQL database (and one with locale C.UTF-8) succeeds via database.create and records an active connection.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-app, server: proof-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.create}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-locale, server: proof-pg, locale: "C.UTF-8"}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-connections/proof-app
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}
+              - {path: data.database, equals: proof_app}
+      - api:
+          method: GET
+          path: database-connections/proof-locale
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.locale, equals: "C.UTF-8"}

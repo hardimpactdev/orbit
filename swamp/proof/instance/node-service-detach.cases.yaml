@@ -1,0 +1,116 @@
+# Swamp proof cases for Slice 2 `instance` family: `instance:node-service:detach`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/node-service-detach.cases.yaml
+# and orbit-omega-panel-old review/first-pass/instance/websocket-remove.pending.json.
+# Adapted to Orbit Omega: DELETE /api/v1/instances/{id}/database-connections/{db} and
+# DELETE /api/v1/instances/{id}/websocket-apps/{app}.
+command: instance:node-service:detach
+chart: instance/node-service-detach
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-instance-or-unattached-service-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: Detaching from an unknown Instance or detaching a database/websocket app not attached to the Instance returns 404 with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: instances/999999/database-connections/fixture-dev
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: instances/1/database-connections/fixture-prod
+          expect: {status: 404, code: database.attachment_missing, request: none}
+      - api:
+          method: DELETE
+          path: instances/999999/websocket-apps/fixture-dev
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: instances/1/websocket-apps/fixture-prod
+          expect: {status: 404, code: websocket.attachment_missing, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: detach-database-and-websocket-from-dev-instance
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, database, websocket]
+    timeout: 900
+    summary: Detaching an attached database and websocket app succeeds and clears the attachment so a repeat detach returns 404.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-detach-db, server: proof-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: proof-detach-ws}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/database-connections/proof-detach-db"
+          body: {}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/websocket-apps/proof-detach-ws"
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/database-connections/proof-detach-db"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.database_remove}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/websocket-apps/proof-detach-ws"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.websocket_remove}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/database-connections/proof-detach-db"
+          expect: {status: 404, code: database.attachment_missing, request: none}
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/websocket-apps/proof-detach-ws"
+          expect: {status: 404, code: websocket.attachment_missing, request: none}

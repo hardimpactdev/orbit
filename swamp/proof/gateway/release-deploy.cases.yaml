@@ -1,0 +1,25 @@
+# Swamp proof cases for `gateway` family: `gateway:release:deploy`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/gateway/release-deploy.cases.yaml.
+# Drops old Orbit PHP/Swamp release runner; Gateway self-upgrade is not built in Orbit Omega yet.
+command: gateway:release:deploy
+chart: gateway/release-deploy
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: invalid-commit
+    batch: fresh-fleet
+    pending: "gateway:release:deploy endpoint is not built in Orbit Omega yet (slice 5 upgrade workstream)"
+    read_only: true
+    covers: [refused, validation]
+    summary: Deploying an invalid commit SHA to the Gateway is refused with 422 and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: gateway/releases/deploy
+          body: {commit: not-a-commit}
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

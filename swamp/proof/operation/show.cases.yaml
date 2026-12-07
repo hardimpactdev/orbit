@@ -1,0 +1,73 @@
+# Swamp proof cases for Slice 1 `operation` family: `operation:show`.
+# Adapted from Orbit Omega slice-1 plan (data/slice-1.json) and crates/gateway/src/api/operations.rs.
+# Verifies full Operation shape (including input, result, progress, poll_after_seconds) and 404 refusals.
+command: operation:show
+chart: operation/show
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 2
+
+cases:
+  - id: show-recorded-operation-with-progress
+    batch: standing-fixture
+    read_only: true
+    covers: [main, progress]
+    summary: GET /api/v1/operations/{id} returns the full Operation record including input, result, and progress array.
+    act:
+      - api:
+          method: GET
+          path: operations
+          query: {limit: 1}
+          save:
+            data.0.id: op_id
+            data.0.kind: op_kind
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+      - api:
+          method: GET
+          path: "operations/${op_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${op_id}"}
+              - {path: data.kind, equals: "${op_kind}"}
+              - {path: data, has_keys: [id, node, kind, status, input, result, error, progress, created_at, finished_at, poll_after_seconds]}
+              - {path: data.progress, type: array}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-and-malformed-id-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: Unknown UUID or non-UUID id returns 404 not_found with no Operation started.
+    act:
+      - api:
+          method: GET
+          path: operations/00000000-0000-0000-0000-000000000000
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: operations/not-a-uuid
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unauthenticated-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: GET /api/v1/operations/{id} without a bearer token returns 401 unauthorized.
+    act:
+      - api:
+          method: GET
+          path: operations/00000000-0000-0000-0000-000000000000
+          token: none
+          expect: {status: 401, code: unauthorized, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

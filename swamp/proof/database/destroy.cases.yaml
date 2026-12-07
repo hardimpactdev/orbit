@@ -1,0 +1,77 @@
+# Swamp proof cases for Slice 2 `database` family: `database:destroy`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/destroy.cases.yaml.
+# Adapted to Orbit Omega: DELETE /api/v1/database-connections/{slug} over NATS -> agent;
+# drops MySQL/Valkey/legacy-Swamp-connection cases.
+command: database:destroy
+chart: database/destroy
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-slug-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: DELETE /api/v1/database-connections/{slug} for an unknown slug returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/no-such-db
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: attached-connection-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, conflict]
+    summary: Destroying a database attached to an Instance returns 409 database.connection_attached with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/fixture-dev
+          expect: {status: 409, code: database.connection_attached, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pgsql-destroy
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 600
+    summary: Creating and destroying an unattached PostgreSQL database drops it on the node and removes its Gateway record.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-drop, server: proof-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/proof-drop
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-connections/proof-drop
+          expect: {status: 404, code: not_found, request: none}

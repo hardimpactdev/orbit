@@ -1,0 +1,26 @@
+# Swamp proof cases for `instance` family: `instance:unregister`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/unregister.cases.yaml.
+# Marked pending: host-checkout unregistration is retired in Orbit Omega (Instances are removed via DELETE /api/v1/instances/{id}).
+command: instance:unregister
+chart: instance/unregister
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unregister-unbuilt
+    batch: service-fleet
+    pending: "instance:unregister (host-checkout removal) is not built in Orbit Omega; Omega destroys container Instances via DELETE /api/v1/instances/{id}"
+    covers: [main, refused]
+    summary: Unregistering a host-checkout Instance removes its Route, timers, and Gateway record.
+    act:
+      - api:
+          method: POST
+          path: instances/1/unregister
+          expect: {status: 202}
+    expect:
+      - api:
+          method: GET
+          path: instances/1
+          expect: {status: 404}

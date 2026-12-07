@@ -18,7 +18,7 @@ NODE_VALUE = re.compile(r'(%s)\.(ip|name)$' % '|'.join(NODES))
 NODE_KEYS = {'on', 'from', 'to', 'node', 'nodes', 'sources', 'consumer', 'serving', 'as'}
 NODE_PLACEHOLDER = re.compile(r'\$\{(%s)\.(ip|name)\}' % '|'.join(NODES))
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel', 'batches'}
-CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
+CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits', 'pending'}
 DEFAULT_PARALLEL = 2
 BATCH_START_SECONDS = 300
 DEFAULT_BATCH_BUDGET = BATCH_START_SECONDS + 1800
@@ -58,6 +58,7 @@ class Case:
     fails_on_base: bool = False
     read_only: bool = False
     waits: str | None = None
+    pending: str | None = None
 
 
 @dataclass
@@ -72,6 +73,7 @@ class Spec:
     spread: list = field(default_factory=list)
     parallel: int = DEFAULT_PARALLEL
     waiting: dict = field(default_factory=dict)
+    pending: dict = field(default_factory=dict)
 
     def case(self, case_id):
         for case in self.cases:
@@ -413,16 +415,23 @@ def load(cases_file, batches_file):
     waits = data.get('waits') or {}
     if not isinstance(waits, dict) or not all(isinstance(reason, str) and reason.strip() for reason in waits.values()):
         raise SpecError(f'{cases_file}: waits maps a name to its reason')
-    cases, seen, waiting = [], set(), {}
+    cases, seen, waiting, pending_map = [], set(), {}, {}
     for raw in data['cases']:
         wait = raw.get('waits') if isinstance(raw, dict) else None
         if wait is not None and wait not in waits:
             raise SpecError(f"case {raw.get('id')}: waits names no reason of the file's waits")
-        for case in build_cases({key: item for key, item in raw.items() if key != 'waits'} if wait is not None else raw, file_vars, fixtures, static, batches):
+        pending_reason = raw.get('pending') if isinstance(raw, dict) else None
+        if pending_reason is not None and (not isinstance(pending_reason, str) or not pending_reason.strip()):
+            raise SpecError(f"case {raw.get('id')}: pending must be a non-empty reason string")
+        cleaned = {key: item for key, item in raw.items() if key not in ('waits', 'pending')} if (wait is not None or pending_reason is not None) else raw
+        for case in build_cases(cleaned, file_vars, fixtures, static, batches):
             if case.id in seen:
                 raise SpecError(f'case {case.id} appears twice')
             seen.add(case.id)
-            if wait is not None:
+            if pending_reason is not None:
+                case.pending = pending_reason.strip()
+                pending_map[case.id] = case
+            elif wait is not None:
                 case.waits = waits[wait]
                 waiting[case.id] = case
             else:
@@ -434,7 +443,7 @@ def load(cases_file, batches_file):
     if type(parallel) is not int or not 1 <= parallel <= 16:
         raise SpecError(f'{cases_file}: parallel is a whole number from 1 to 16')
     place(cases, data['target'], spread)
-    return Spec(data['command'], data['chart'], data['target'], list(data['sources']), data.get('baseline') or [], cases, batches, spread, parallel, waiting)
+    return Spec(data['command'], data['chart'], data['target'], list(data['sources']), data.get('baseline') or [], cases, batches, spread, parallel, waiting, pending_map)
 
 
 def plan(spec):

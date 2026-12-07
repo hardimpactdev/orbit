@@ -1,0 +1,68 @@
+# Swamp proof cases for Slice 2 `database` family: `database:server:destroy`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/server-destroy.cases.yaml.
+# Adapted to Orbit Omega: DELETE /api/v1/database-servers/{slug} over NATS -> agent; drops signed-order/PHP lock quirks.
+command: database:server:destroy
+chart: database/server-destroy
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-server-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: DELETE /api/v1/database-servers/{slug} for an unknown server returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: database-servers/no-such-server
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: server-in-use-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, conflict]
+    summary: Destroying a database server that still holds databases returns 409 database.server_in_use with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: database-servers/app-dev-pg
+          expect: {status: 409, code: database.server_in_use, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: remove-owned-unused-server
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 600
+    summary: Creating and then deleting an unused PostgreSQL server removes the server container and Gateway record.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-del-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: DELETE
+          path: database-servers/proof-del-pg
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-servers/proof-del-pg
+          expect: {status: 404, code: not_found, request: none}

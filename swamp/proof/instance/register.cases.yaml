@@ -1,0 +1,25 @@
+# Swamp proof cases for `instance` family: `instance:register`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/register.cases.yaml.
+# Marked pending: host-checkout Instance registration is retired in Orbit Omega (all Instances are containers via POST /api/v1/instances).
+command: instance:register
+chart: instance/register
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: invalid-project
+    batch: fresh-fleet
+    pending: "instance:register (host-checkout adoption) is not built in Orbit Omega; Omega creates container Instances via POST /api/v1/instances"
+    read_only: true
+    covers: [refused]
+    summary: Registering a host-checkout Instance for an invalid Project is refused with no Operation.
+    act:
+      - api:
+          method: POST
+          path: instances/register
+          body: {project: no-such-project}
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

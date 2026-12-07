@@ -18,12 +18,24 @@ python3 swamp/proof/runner/runner.py plan --file swamp/proof/mcp/tools.cases.yam
 python3 -m unittest discover -s swamp/proof/runner/tests
 ```
 
-Run one command on a fan-out clone (from Beast, Shark or Sabre):
+Run one command or one family on a fan-out clone (from Beast, Shark or Sabre):
 
 ```sh
 dev/fanout/fanout-proof.sh --host beast <clone> proof-mcp -- \
   python3 swamp/proof/runner/runner.py job mcp:tools
+
+dev/fanout/fanout-proof.sh --host beast <clone> proof-node -- \
+  python3 swamp/proof/runner/runner.py family node
 ```
+
+Run read-only cases against the standing fixture clone (`omega-fixture`) on Beast without resetting or mutating it:
+
+```sh
+python3 swamp/proof/runner/runner.py family gateway --clone omega-fixture --read-only
+python3 swamp/proof/runner/runner.py slice --families gateway,operation,node,database,websocket,route,process,instance --clone omega-fixture --read-only
+```
+
+Cases whose feature is not built yet carry `pending: <reason>` and are reported in plans and verdict JSON without failing a run.
 
 Run all slice 4 families on a clone:
 

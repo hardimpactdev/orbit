@@ -1,0 +1,96 @@
+# Swamp proof cases for Slice 2 `process` family: `process:destroy`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/process/destroy.cases.yaml.
+# Adapted to Orbit Omega: DELETE /api/v1/processes/{process} over NATS -> agent;
+# drops PHP caller/analytics/signed-order quirks.
+command: process:destroy
+chart: process/destroy
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-and-invalid-process-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found, validation]
+    summary: DELETE /api/v1/processes/999999 returns 404 not_found; non-numeric id returns 422 validation_failed.
+    act:
+      - api:
+          method: DELETE
+          path: processes/999999
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: processes/not-a-number
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: destroy-systemd-running-and-stopped
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, systemd-running, systemd-stopped]
+    timeout: 300
+    summary: Destroying running and stopped systemd Processes removes their units on app-dev and deletes their Gateway rows.
+    setup:
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-del-run
+            runtime: systemd
+            command: [/bin/sleep, "3600"]
+            start: true
+          operation_seconds: 180
+          save:
+            data.input.process: run_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-del-stop
+            runtime: systemd
+            command: [/bin/sleep, "3600"]
+            start: false
+          operation_seconds: 180
+          save:
+            data.input.process: stop_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: DELETE
+          path: "processes/${run_id}"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: process.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: "processes/${stop_id}"
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "processes/${run_id}"
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: "processes/${stop_id}"
+          expect: {status: 404, code: not_found, request: none}

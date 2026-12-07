@@ -1,0 +1,84 @@
+# Swamp proof cases for `node` family: `node:agent-rekey`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/node/agent-rekey.cases.yaml.
+# Adapted to Orbit Omega: POST /api/v1/nodes/{node}/credentials issues a new NATS nkey and clears seal_key
+# so the agent's next heartbeat records its current X25519 key; drops old SSH/signed-order rekey plumbing.
+command: node:agent-rekey
+chart: node/agent-rekey
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-node-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: POST /api/v1/nodes/{node}/credentials for an unknown node returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes/no-such-omega-node/credentials
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unauthenticated-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: POST /api/v1/nodes/app-dev/credentials without a bearer token returns 401 unauthorized.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/credentials
+          token: none
+          expect: {status: 401, code: unauthorized, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: credentials-rotate-nats-key-and-clear-seal-key
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 180
+    summary: POST /api/v1/nodes/app-prod/credentials rotates nats_key, returns a fresh nats_seed once, and clears seal_key.
+    act:
+      - api:
+          method: GET
+          path: nodes/app-prod
+          save:
+            data.nats_key: old_key
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: nodes/app-prod/credentials
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: app-prod}
+              - {path: data.nats_key, not_equals: "${old_key}"}
+              - {path: data.seal_key, is_null: true}
+              - {path: credentials.nats_seed, type: string, min_len: 10}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: automated-in-band-rekey-push
+    batch: enrolled-nodes
+    pending: "automated in-band NATS rekey push (rotating agent seed without manual reinstall) is not built in Orbit Omega yet"
+    covers: [rekey, push]
+    summary: Automated in-band agent rekey over NATS rotates the agent's seed and verifies heartbeat recovery.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/agent-rekey
+          expect: {status: 202}
+    expect:
+      - api:
+          method: GET
+          path: nodes/app-dev
+          expect:
+            status: 200
+            json:
+              - {path: data.online, equals: true}

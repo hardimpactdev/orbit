@@ -1,0 +1,26 @@
+# Swamp proof cases for `instance` family: `instance:fleet`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/fleet.cases.yaml.
+# Marked pending: nested inner-fleet provisioning via instance:fleet is not built as a Gateway endpoint in Orbit Omega yet.
+command: instance:fleet
+chart: instance/fleet
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: fleet-ready
+    batch: service-fleet
+    pending: "instance:fleet nested-fleet endpoint is not built in Orbit Omega yet (inner fleets are provisioned via dev/fanout/)"
+    covers: [main, succeeded]
+    summary: Ensuring an Instance's nested inner fleet brings its inner guests online cleanly.
+    act:
+      - api:
+          method: POST
+          path: instances/1/fleet
+          expect: {status: 202}
+    expect:
+      - api:
+          method: GET
+          path: instances/1
+          expect: {status: 200}

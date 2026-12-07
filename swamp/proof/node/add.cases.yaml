@@ -1,0 +1,110 @@
+# Swamp proof cases for Slice 1 `node` family: `node:add`.
+# Adapted from Orbit Omega slice-1 plan (data/slice-1.json) and crates/gateway/src/api/nodes.rs.
+# Covers SSH bootstrap admission validation, duplicate node conflict, and enrollment of a fresh inner guest.
+command: node:add
+chart: node/add
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: invalid-fields-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: POST /api/v1/nodes refuses bad node names, bad SSH host fingerprints, root login_user, and invalid proxy URLs with 422.
+    act:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: "bad name!"
+            host: "10.232.2.99"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: test-bad-fp
+            host: "10.232.2.99"
+            ssh_host_fingerprint: not-a-fingerprint
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: test-root-login
+            host: "10.232.2.99"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            login_user: root
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: test-bad-proxy
+            host: "10.232.2.99"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            instance_proxy: "https://proxy.example/path"
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: existing-node-conflict
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, conflict]
+    summary: POST /api/v1/nodes with an already-enrolled node name returns 409 node.exists and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: app-dev
+            host: "10.232.2.12"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          expect: {status: 409, code: node.exists, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unauthenticated-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: POST /api/v1/nodes without a bearer token returns 401 unauthorized.
+    act:
+      - api:
+          method: POST
+          path: nodes
+          token: none
+          body:
+            name: unauth-node
+            host: "10.232.2.99"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          expect: {status: 401, code: unauthorized, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: enroll-fresh-node-and-heartbeat
+    batch: fresh-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 300
+    summary: Enrolling app-prod via POST /api/v1/nodes succeeds and the node reports online via NATS heartbeat.
+    setup:
+      - node_enroll: {nodes: [app-prod]}
+    act:
+      - api:
+          method: GET
+          path: nodes/app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: app-prod}
+              - {path: data.online, equals: true}
+              - {path: data.nats_key, not_null: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}

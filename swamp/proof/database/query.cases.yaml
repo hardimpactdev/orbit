@@ -1,0 +1,112 @@
+# Swamp proof cases for Slice 2 `database` family: `database:query`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/query.cases.yaml.
+# Adapted to Orbit Omega: GET /api/v1/database-connections/{database}/tables and
+# POST /api/v1/database-connections/{database}/query (read-only by default, SQL kept out of Operation input);
+# drops MySQL/SQLite/external-connection/signed-order cases.
+command: database:query
+chart: database/query
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-database-and-bad-params-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found, validation]
+    summary: Unknown database returns 404; bad tables include param, invalid write flag, or unknown field returns 422 with no Operation.
+    act:
+      - api:
+          method: GET
+          path: database-connections/no-such-db/tables
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: database-connections/no-such-db/query
+          body: {sql: "SELECT 1"}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: database-connections/fixture-dev/tables
+          query: {include: indexes}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: database-connections/fixture-dev/query
+          body: {sql: "SELECT 1", write: "yes"}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: database-connections/fixture-dev/query
+          body: {sql: "SELECT 1", extra: true}
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pgsql-query-and-catalog
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, catalog]
+    timeout: 600
+    summary: Read-only SELECT and /tables (with and without include=columns) run database.read and keep SQL out of Operation input.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-q, server: proof-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: database-connections/proof-q/query
+          body: {sql: "SELECT 1 AS ok"}
+          operation_seconds: 120
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.read}
+              - {path: data.input, lacks_keys: [sql, password]}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: GET
+          path: database-connections/proof-q/tables
+          query: {include: columns}
+          operation_seconds: 120
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.read}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: database-connections/proof-q/query
+          body: {sql: "CREATE TABLE denied(id int)"}
+          operation_seconds: 120
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: database.write_required}
+    expect:
+      - api:
+          method: GET
+          path: database-connections/proof-q
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}

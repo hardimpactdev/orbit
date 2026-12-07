@@ -1,0 +1,113 @@
+# Swamp proof cases for Slice 2 `process` family: `process:update`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/process/update.cases.yaml.
+# Adapted to Orbit Omega: PATCH /api/v1/processes/{process} over NATS -> agent;
+# drops Valkey-special-case, legacy env-file cleanup, and signed-order quirks.
+command: process:update
+chart: process/update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-process-and-validation-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found, validation]
+    summary: Unknown process returns 404; empty body, identity change (name/target_type), or start field returns 422 validation_failed.
+    act:
+      - api:
+          method: PATCH
+          path: processes/999999
+          body: {command: [/bin/sleep, "120"]}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: processes
+          query: {limit: 1}
+          save:
+            data.0.id: proc_id
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: "processes/${proc_id}"
+          body: {}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: PATCH
+          path: "processes/${proc_id}"
+          body: {name: renamed}
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: PATCH
+          path: "processes/${proc_id}"
+          body: {start: false}
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: runtime-switch-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, runtime-switch]
+    summary: Attempting to change a systemd Process's runtime to docker returns 422 process.target_unsupported.
+    act:
+      - api:
+          method: GET
+          path: processes
+          query: {limit: 1}
+          save:
+            data.0.id: proc_id
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: "processes/${proc_id}"
+          body: {runtime: docker, image: "alpine:3"}
+          expect: {status: 422, code: process.target_unsupported, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: update-systemd-running
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, systemd-running]
+    timeout: 300
+    summary: Updating a running systemd Process's command converges its unit and keeps desired_state running.
+    setup:
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-upd
+            runtime: systemd
+            command: [/bin/sleep, "3600"]
+            start: true
+          operation_seconds: 180
+          save:
+            data.input.process: proc_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: PATCH
+          path: "processes/${proc_id}"
+          body:
+            command: [/bin/sleep, "7200"]
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "processes/${proc_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.desired_state, equals: running}
+              - {path: data.runtime_config.command, equals: [/bin/sleep, "7200"]}

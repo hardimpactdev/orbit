@@ -180,7 +180,7 @@ def command_plan(args):
     if args.budgets:
         print('\n'.join(f"{batch['batch']} {batch['budget_seconds'] - spec_module.BATCH_START_SECONDS}" for batch in spec_module.plan(spec)))
         return 0
-    print(f'{spec.command}  {len(spec.cases)} cases')
+    print(f'{spec.command}  {len(spec.cases)} cases' + (f', {len(spec.pending)} pending' if spec.pending else ''))
     for batch in spec_module.plan(spec):
         print(f"batch {batch['batch']}: {batch['summary']}")
         for case_id in batch['cases']:
@@ -190,6 +190,8 @@ def command_plan(args):
             if args.steps:
                 for step in case.setup + [item for stage in case.stages for item in stage.act + stage.expect]:
                     print(f'    {step.where.split(" ", 2)[-1]} {step.name} {json.dumps(step.args, sort_keys=True)}')
+    for case in spec.pending.values():
+        print(f'  {case.id}  [PENDING: {case.pending}]  covers {case.covers}')
     return 0
 
 
@@ -354,7 +356,8 @@ def write_verdict(path, verdict):
 
 
 def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filter=None, snapshot='base', no_reset=False,
-            evidence=None, verdict_path=None, parallel=None, ready_seconds=fleet_module.READY_SECONDS, fleet=None):
+            read_only=False, evidence=None, verdict_path=None, parallel=None, ready_seconds=fleet_module.READY_SECONDS,
+            fleet=None, outer_clone=None):
     began = time.monotonic()
     started_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
     spec = spec_module.load(cases_file, batches_file)
@@ -362,6 +365,11 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
         raise spec_module.SpecError(f'{cases_file}: declares command {spec.command}, not {operation}')
     planned = spec_module.plan(spec)
     planned_cases = sum(len(b['cases']) for b in planned)
+    if read_only:
+        no_reset = True
+        ro_ids = {c.id for c in spec.cases if c.read_only}
+        planned = [{**b, 'cases': [cid for cid in b['cases'] if cid in ro_ids]} for b in planned]
+        planned = [b for b in planned if b['cases']]
     if batch_filter:
         unknown = sorted(set(batch_filter) - {b['batch'] for b in planned})
         if unknown:
@@ -381,33 +389,39 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
     root.mkdir(parents=True, exist_ok=True)
     verdict_file = Path(verdict_path) if verdict_path else root / 'verdict.json'
 
-    if fleet is None:
-        fleet = fleet_module.from_environment()
+    if fleet is None and planned:
+        fleet = fleet_module.from_environment(outer_clone=outer_clone)
 
     verdict = {
         'job': operation,
         'file': str(cases_file.relative_to(fleet_module.CHECKOUT) if cases_file.is_relative_to(fleet_module.CHECKOUT) else cases_file),
         'orbit': checkout_identity(),
         'snapshot': None if no_reset else snapshot,
+        'read_only': bool(read_only),
         'evidence': str(root),
         'started_at': started_at,
         'secs': {},
         'batches': [],
         'cases': [],
         'waiting': [{'id': c.id, 'reason': c.waits} for c in spec.waiting.values()],
+        'pending': [{'id': c.id, 'reason': c.pending} for c in spec.pending.values()],
         'scope': {
-            'partial': bool(batch_filter or case_filter),
+            'partial': bool(batch_filter or case_filter or read_only),
+            'read_only': bool(read_only),
             'batches': [b['batch'] for b in planned],
             'planned_cases': planned_cases,
             'selected_cases': sum(len(b['cases']) for b in planned),
+            'pending_cases': len(spec.pending),
         },
     }
     results = []
-    print(f'job {operation}: {sum(len(b["cases"]) for b in planned)} cases in {len(planned)} batches, evidence {root}', file=sys.stderr, flush=True)
+    print(f'job {operation}: {sum(len(b["cases"]) for b in planned)} cases in {len(planned)} batches'
+          + (f' ({len(spec.pending)} pending)' if spec.pending else '')
+          + f', evidence {root}', file=sys.stderr, flush=True)
 
     for batch in planned:
         name = batch['batch']
-        cases = batch_cases(spec, name, ' '.join(batch['cases']) if case_filter else None)
+        cases = batch_cases(spec, name, ' '.join(batch['cases']) if (case_filter or read_only) else None)
         entry = {'batch': name, 'cases': batch['cases'], 'secs': {}}
         verdict['batches'].append(entry)
 
@@ -429,17 +443,24 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
                 results += [{'id': c.id, 'batch': name, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': [f'gateway ready: {error}']} for c in cases]
                 continue
 
-        print(f'batch {name}: setup', file=sys.stderr, flush=True)
-        setup = setup_batch(spec, name, fleet, root)
-        entry['secs']['setup'] = setup['secs']
-        try:
-            entry['fingerprint'] = fleet.fingerprint()
-        except Exception as error:
-            entry['fingerprint'] = {'error': str(error)}
-        if setup['failed']:
-            entry['setup'] = {'failed': setup['failed']}
-            results += [{'id': c.id, 'batch': name, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': ['batch setup: ' + '; '.join(setup['failed'])]} for c in cases]
-            continue
+        if not read_only:
+            print(f'batch {name}: setup', file=sys.stderr, flush=True)
+            setup = setup_batch(spec, name, fleet, root)
+            entry['secs']['setup'] = setup['secs']
+            try:
+                entry['fingerprint'] = fleet.fingerprint()
+            except Exception as error:
+                entry['fingerprint'] = {'error': str(error)}
+            if setup['failed']:
+                entry['setup'] = {'failed': setup['failed']}
+                results += [{'id': c.id, 'batch': name, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': ['batch setup: ' + '; '.join(setup['failed'])]} for c in cases]
+                continue
+        else:
+            entry['secs']['setup'] = 0.0
+            try:
+                entry['fingerprint'] = fleet.fingerprint()
+            except Exception as error:
+                entry['fingerprint'] = {'error': str(error)}
 
         print(f'batch {name}: running {len(cases)} cases', file=sys.stderr, flush=True)
         at = time.monotonic()
@@ -448,8 +469,8 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
         results += [{**r, 'batch': name, 'evidence': str(root / r['id'])} for r in ran]
 
     verdict['cases'] = results
-    verdict['summary'] = summarize(results)
-    verdict['ok'] = bool(results) and all(r['verdict'] == 'passed' for r in results)
+    verdict['summary'] = {**summarize(results), 'pending': len(spec.pending)}
+    verdict['ok'] = (all(r['verdict'] == 'passed' for r in results) if results else bool(spec.pending or read_only))
     verdict['ended_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
     verdict['secs']['total'] = round(time.monotonic() - began, 1)
     write_verdict(verdict_file, verdict)
@@ -462,8 +483,10 @@ def command_job(args):
         args.operation, cases_file, args.batches,
         batch_filter=args.batch, case_filter=args.case,
         snapshot=args.snapshot, no_reset=args.no_reset,
+        read_only=args.read_only,
         evidence=args.evidence, verdict_path=args.verdict,
         parallel=args.parallel, ready_seconds=args.ready_seconds,
+        outer_clone=args.clone,
     )
     print(json.dumps({
         'job': args.operation,
@@ -476,8 +499,7 @@ def command_job(args):
     return 0 if verdict['ok'] else 1
 
 
-def command_slice(args):
-    families = [f.strip() for f in args.families.split(',') if f.strip()] if args.families else None
+def _run_families(families, args):
     files = []
     for path in sorted(PROOF_ROOT.glob('*/*.cases.yaml')):
         if families is None or path.parent.name in families:
@@ -485,7 +507,7 @@ def command_slice(args):
     if not files:
         print(f'no cases files found for families={families}', file=sys.stderr)
         return 3
-    fleet = fleet_module.from_environment()
+    fleet = fleet_module.from_environment(outer_clone=args.clone)
     jobs = []
     all_ok = True
     for path in files:
@@ -493,6 +515,7 @@ def command_slice(args):
         verdict, verdict_file = run_job(
             op, path, args.batches,
             snapshot=args.snapshot, no_reset=args.no_reset,
+            read_only=args.read_only,
             evidence=args.evidence, parallel=args.parallel,
             ready_seconds=args.ready_seconds, fleet=fleet,
         )
@@ -502,12 +525,14 @@ def command_slice(args):
             'ok': verdict['ok'],
             **verdict['summary'],
             'cases': [{'id': c['id'], 'verdict': c['verdict'], 'failed': c.get('failed', [])} for c in verdict['cases']],
+            'pending_cases': verdict['pending'],
             'verdict': str(verdict_file),
         })
         if not verdict['ok']:
             all_ok = False
     summary = {
         'ok': all_ok,
+        'read_only': bool(args.read_only),
         'commit': checkout_identity()['commit'],
         'jobs': jobs,
     }
@@ -515,6 +540,15 @@ def command_slice(args):
         write_verdict(Path(args.verdict), summary)
     print(json.dumps(summary, indent=2))
     return 0 if all_ok else 1
+
+
+def command_slice(args):
+    families = [f.strip() for f in args.families.split(',') if f.strip()] if args.families else None
+    return _run_families(families, args)
+
+
+def command_family(args):
+    return _run_families([args.name], args)
 
 
 def main(argv=None):
@@ -558,6 +592,8 @@ def main(argv=None):
     p_job.add_argument('--case', action='append')
     p_job.add_argument('--snapshot', default='base')
     p_job.add_argument('--no-reset', action='store_true')
+    p_job.add_argument('--read-only', action='store_true', help='run read_only cases only without reset or setup')
+    p_job.add_argument('--clone', help='fan-out clone name on the host (e.g. omega-fixture)')
     p_job.add_argument('--evidence')
     p_job.add_argument('--verdict')
     p_job.add_argument('--parallel', type=int)
@@ -568,10 +604,24 @@ def main(argv=None):
     p_slice.add_argument('--batches', default=str(BATCHES))
     p_slice.add_argument('--snapshot', default='base')
     p_slice.add_argument('--no-reset', action='store_true')
+    p_slice.add_argument('--read-only', action='store_true', help='run read_only cases only without reset or setup')
+    p_slice.add_argument('--clone', help='fan-out clone name on the host (e.g. omega-fixture)')
     p_slice.add_argument('--evidence')
     p_slice.add_argument('--verdict')
     p_slice.add_argument('--parallel', type=int)
     p_slice.add_argument('--ready-seconds', type=int, default=fleet_module.READY_SECONDS)
+
+    p_family = commands.add_parser('family', help='run every cases file for one family')
+    p_family.add_argument('name', metavar='FAMILY')
+    p_family.add_argument('--batches', default=str(BATCHES))
+    p_family.add_argument('--snapshot', default='base')
+    p_family.add_argument('--no-reset', action='store_true')
+    p_family.add_argument('--read-only', action='store_true', help='run read_only cases only without reset or setup')
+    p_family.add_argument('--clone', help='fan-out clone name on the host (e.g. omega-fixture)')
+    p_family.add_argument('--evidence')
+    p_family.add_argument('--verdict')
+    p_family.add_argument('--parallel', type=int)
+    p_family.add_argument('--ready-seconds', type=int, default=fleet_module.READY_SECONDS)
 
     args = parser.parse_args(argv)
     try:
@@ -582,6 +632,7 @@ def main(argv=None):
             'batch': command_batch,
             'job': command_job,
             'slice': command_slice,
+            'family': command_family,
         }
         return dispatch[args.command](args)
     except spec_module.SpecError as error:

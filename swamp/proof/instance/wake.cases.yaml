@@ -1,0 +1,75 @@
+# Swamp proof cases for `instance` family: `instance:wake`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/wake.cases.yaml.
+# Adapted to Orbit Omega: POST /api/v1/instances/{id}/wake over NATS -> agent and Caddy forward_auth activation;
+# drops signed-order relay quirks.
+command: instance:wake
+chart: instance/wake
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-instance-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: POST /api/v1/instances/999999/wake returns 404 not_found and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: instances/999999/wake
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unauthenticated-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: POST /api/v1/instances/1/wake without a bearer token returns 401 unauthorized.
+    act:
+      - api:
+          method: POST
+          path: instances/1/wake
+          token: none
+          expect: {status: 401, code: unauthorized, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: wake-sleeping-dev-instance
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 900
+    summary: Waking a sleeping dev Instance via POST /api/v1/instances/{id}/wake runs instance.wake to completion.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/sleep"
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: "instances/${inst.id}/wake"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.wake}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}

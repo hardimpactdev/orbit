@@ -1,0 +1,24 @@
+# Swamp proof cases for `instance` family: `instance:complete`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/complete.cases.yaml.
+# Marked pending: retired in Orbit Omega because instance:create runs as one whole resumable Operation over NATS.
+command: instance:complete
+chart: instance/complete
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: invalid-id
+    batch: fresh-fleet
+    pending: "instance:complete is retired in Orbit Omega; instance:create runs as one whole resumable Operation over NATS"
+    read_only: true
+    covers: [refused]
+    summary: Completing an Instance with an invalid id is refused with no Operation.
+    act:
+      - api:
+          method: POST
+          path: instances/999999/complete
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

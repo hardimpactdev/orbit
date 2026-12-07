@@ -1,0 +1,67 @@
+# Swamp proof cases for Slice 2 `instance` family: `instance:destroy`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/destroy.cases.yaml.
+# Adapted to Orbit Omega: DELETE /api/v1/instances/{id} over NATS -> agent;
+# drops Swamp-merge, signed-order, legacy-rule, and host-checkout work-read quirks.
+command: instance:destroy
+chart: instance/destroy
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-instance-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: DELETE /api/v1/instances/999999 returns 404 not_found and starts no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: instances/999999
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: destroy-feature-copy-and-default-guard
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, default-has-copies]
+    timeout: 900
+    summary: Destroying a default Instance while a feature copy exists returns 409 instance.default_has_copies; destroying the copy then the default succeeds.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: def, project: "${proj.slug}", name: default}
+      - instance_fixture: {as: copy, project: "${proj.slug}", name: feat-del}
+    act:
+      - api:
+          method: DELETE
+          path: "instances/${def.id}"
+          expect: {status: 409, code: instance.default_has_copies, request: none}
+      - api:
+          method: DELETE
+          path: "instances/${copy.id}"
+          operation_seconds: 300
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: "instances/${def.id}"
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${copy.id}"
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: "instances/${def.id}"
+          expect: {status: 404, code: not_found, request: none}

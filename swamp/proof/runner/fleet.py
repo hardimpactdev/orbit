@@ -127,17 +127,22 @@ class Background:
 class Fleet:
     """The inner fleet (`gateway`, `app-dev`, `app-prod`) inside an Omega fan-out clone."""
 
-    def __init__(self, nodes, gateway_url=None, token=None, incus_project=None):
+    def __init__(self, nodes, gateway_url=None, token=None, incus_project=None, outer_clone=None, outer_project=None):
         self.nodes = nodes
         self.gateway_url = (gateway_url or os.environ.get('ORBIT_PROOF_GATEWAY_URL') or DEFAULT_GATEWAY_URL).rstrip('/')
         self._token = token
         self.incus_project = incus_project or os.environ.get('ORBIT_PROOF_INCUS_PROJECT') or None
+        self.outer_clone = outer_clone if outer_clone is not None else (os.environ.get('ORBIT_PROOF_CLONE') or None)
+        self.outer_project = outer_project or os.environ.get('ORBIT_PROOF_CLONE_PROJECT') or 'orbit-instances-nested'
 
     def _incus_cmd(self, *args):
-        cmd = ['incus']
+        inner = ['incus']
         if self.incus_project:
-            cmd += ['--project', self.incus_project]
-        return cmd + list(args)
+            inner += ['--project', self.incus_project]
+        inner += list(args)
+        if self.outer_clone:
+            return ['incus', 'exec', '--project', self.outer_project, self.outer_clone, '--', *inner]
+        return inner
 
     def token(self):
         if self._token is None:
@@ -168,6 +173,8 @@ class Fleet:
         )
 
     def _raw_http(self, method, url, headers, body=None, raw_body=None, timeout=60, source_node=None):
+        if source_node is None and self.outer_clone:
+            source_node = 'gateway'
         if source_node is not None:
             payload = {
                 'method': method,
@@ -428,12 +435,16 @@ class Fleet:
         }
 
 
-def discover(incus_project=None):
+def discover(incus_project=None, outer_clone=None, outer_project=None):
     """Discover the inner guests (`gateway`, `app-dev`, `app-prod`) and their IPv4 addresses."""
+    clone = outer_clone if outer_clone is not None else (os.environ.get('ORBIT_PROOF_CLONE') or None)
+    clone_proj = outer_project or os.environ.get('ORBIT_PROOF_CLONE_PROJECT') or 'orbit-instances-nested'
     cmd = ['incus']
     if incus_project:
         cmd += ['--project', incus_project]
     cmd += ['list', '--format', 'json']
+    if clone:
+        cmd = ['incus', 'exec', '--project', clone_proj, clone, '--', *cmd]
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     if done.returncode != 0:
         raise FleetError(f'incus list failed: {done.stderr.strip()}')
@@ -452,8 +463,12 @@ def discover(incus_project=None):
             raise FleetError(f'inner container {role!r} has no IPv4 address')
         nodes[role] = {'instance': role, 'name': role, 'ip': ipv4}
     gateway_url = os.environ.get('ORBIT_PROOF_GATEWAY_URL') or f"http://{nodes['gateway']['ip']}:8080"
-    return Fleet(nodes, gateway_url=gateway_url, incus_project=incus_project)
+    return Fleet(nodes, gateway_url=gateway_url, incus_project=incus_project, outer_clone=clone, outer_project=clone_proj)
 
 
-def from_environment():
-    return discover(os.environ.get('ORBIT_PROOF_INCUS_PROJECT') or None)
+def from_environment(outer_clone=None, outer_project=None):
+    return discover(
+        os.environ.get('ORBIT_PROOF_INCUS_PROJECT') or None,
+        outer_clone=outer_clone,
+        outer_project=outer_project,
+    )

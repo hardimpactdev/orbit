@@ -34,7 +34,7 @@ def definitions(cases_text, batches_text):
         batches.write_text(batches_text)
         loaded = spec.load(cases, batches)
         raw = spec.read_yaml(cases)
-    if not loaded.cases:
+    if not loaded.cases and not loaded.pending and not loaded.waiting:
         raise spec.SpecError('Selected command has no cases')
     for fixture in (raw.get('fixtures') or {}).values():
         if not isinstance(fixture, dict) or set(fixture) - {'summary', 'params', 'steps'}:

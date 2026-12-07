@@ -1,0 +1,169 @@
+# Swamp proof cases for Slice 2 `process` family: `process:create`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/process/create.cases.yaml.
+# Adapted to Orbit Omega: GET/POST /api/v1/processes (target_type node|instance, node names not ids,
+# redacted environment values, NATS -> agent); drops signed-order/Swamp-run/legacy-PHP quirks.
+command: process:create
+chart: process/create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-and-show-processes
+    batch: standing-fixture
+    read_only: true
+    covers: [read, list, show]
+    summary: GET /api/v1/processes and show return active fixture Processes with runtime, status, and runtime_config.
+    act:
+      - api:
+          method: GET
+          path: processes
+          query: {limit: 10}
+          save:
+            data.0.id: proc_id
+            data.0.name: proc_name
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [id, node, name, runtime, desired_state, status, runtime_status, runtime_config]}
+              - {path: data.0.runtime, in: [systemd, docker]}
+      - api:
+          method: GET
+          path: "processes/${proc_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${proc_id}"}
+              - {path: data.name, equals: "${proc_name}"}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-process-and-node-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: Unknown process show and creating a process on an unknown node return 404 not_found with no Operation.
+    act:
+      - api:
+          method: GET
+          path: processes/999999
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: no-such-omega-node
+            name: proof-orphan
+            runtime: systemd
+            command: [/bin/sleep, "60"]
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-id-runtime-command-and-docker-fields-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: Non-numeric process id, unknown runtime, missing command, or docker-only image on systemd returns 422 validation_failed.
+    act:
+      - api:
+          method: GET
+          path: processes/not-a-number
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-bad-rt
+            runtime: podman
+            command: [/bin/sleep, "60"]
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-docker-field
+            runtime: systemd
+            command: [/bin/sleep, "60"]
+            image: "alpine:3"
+          expect: {status: 422, code: validation_failed, request: none}
+      - api:
+          method: GET
+          path: processes/1/logs
+          query: {lines: 0}
+          expect: {status: 422, code: validation_failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: create-systemd-started-and-stopped
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, started, stopped, redaction]
+    timeout: 300
+    summary: Creating systemd Processes (started and stopped) with secret env succeeds, redacts environment values in show, and refuses duplicate names.
+    act:
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-sleeper
+            runtime: systemd
+            command: [/bin/sleep, "3600"]
+            environment: {PROOF_SECRET: "top-secret-val"}
+            start: true
+          operation_seconds: 180
+          save:
+            data.input.process: proc_id
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: process.create}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-sleeper
+            runtime: systemd
+            command: [/bin/sleep, "3600"]
+          expect: {status: 409, code: process.name_taken, request: none}
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-stopped
+            runtime: systemd
+            command: [/bin/sleep, "3600"]
+            start: false
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "processes/${proc_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}
+              - {path: data.desired_state, equals: running}
+              - {path: data.runtime_config.environment.PROOF_SECRET, equals: "[REDACTED]"}

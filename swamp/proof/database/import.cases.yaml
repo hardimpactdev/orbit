@@ -1,0 +1,103 @@
+# Swamp proof cases for Slice 2 `database` family: `database:import`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/import.cases.yaml.
+# Adapted to Orbit Omega: POST /api/v1/database-connections/{database}/import streams SQL/gzip dumps through
+# JetStream object store to the agent's database.import action; drops MySQL/local-file-path/signed-order cases.
+command: database:import
+chart: database/import
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-database-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: POST /api/v1/database-connections/{database}/import for an unknown database returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: database-connections/no-such-db/import
+          raw_body: "SELECT 1;\n"
+          headers: {"Content-Type": "application/sql"}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pgsql-import-plain-and-not-empty-refused
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, not-empty, client-commands-refused]
+    timeout: 600
+    summary: Importing a plain SQL dump populates an empty PostgreSQL database; re-importing refuses database.not_empty; psql meta-commands fail database.import_file_refused.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-imp, server: proof-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-imp-bad, server: proof-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: database-connections/proof-imp/import
+          raw_body: "CREATE TABLE imported_rows (id INT PRIMARY KEY);\nINSERT INTO imported_rows VALUES (42);\n"
+          headers: {"Content-Type": "application/sql"}
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.exit_code, equals: 0}
+      - api:
+          method: POST
+          path: database-connections/proof-imp/import
+          raw_body: "CREATE TABLE second_table (id INT);\n"
+          headers: {"Content-Type": "application/sql"}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: database.not_empty}
+      - api:
+          method: POST
+          path: database-connections/proof-imp-bad/import
+          raw_body: "\\! id\nSELECT 1;\n"
+          headers: {"Content-Type": "application/sql"}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: database.import_file_refused}
+    expect:
+      - api:
+          method: GET
+          path: database-connections/proof-imp
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}

@@ -76,9 +76,10 @@ class CasesValidationTest(unittest.TestCase):
         commands = set()
         for path in cases_files:
             loaded = spec_module.load(path, PROOF_ROOT / 'batches.yaml')
-            self.assertTrue(loaded.cases, f'{path} has no cases')
+            self.assertTrue(loaded.cases or loaded.pending, f'{path} has no cases or pending entries')
             planned = spec_module.plan(loaded)
-            self.assertTrue(planned, f'{path} planned no batches')
+            if loaded.cases:
+                self.assertTrue(planned, f'{path} planned no batches')
             defs, _ = selection.definitions(path.read_text(), (PROOF_ROOT / 'batches.yaml').read_text())
             self.assertEqual(len(defs), len(loaded.cases))
             commands.add(loaded.command)
@@ -98,8 +99,65 @@ class CasesValidationTest(unittest.TestCase):
             'tool:apt-repository-add', 'tool:apt-repository-remove',
             'node:converge', 'node:update', 'node:role:relocate',
             'websocket:app:rotate',
+            'gateway:status', 'gateway:release:deploy',
+            'operation:list', 'operation:show',
+            'node:add', 'node:list', 'node:show', 'node:remove',
+            'node:role:add', 'node:role:list', 'node:role:remove', 'node:agent-rekey', 'node:base-inventory', 'node:metrics',
+            'database:server:create', 'database:server:destroy', 'database:server:update',
+            'database:create', 'database:destroy', 'database:user:create', 'database:query', 'database:write', 'database:import',
+            'websocket:app:create', 'websocket:app:destroy', 'websocket:sync',
+            'route:create', 'route:destroy', 'route:update',
+            'process:create', 'process:destroy', 'process:start', 'process:stop', 'process:restart', 'process:update',
+            'instance:create', 'instance:destroy', 'instance:clone', 'instance:deploy', 'instance:migrate',
+            'instance:node-service:attach', 'instance:node-service:detach', 'instance:sleep', 'instance:wake',
+            'instance:analytics:disable', 'instance:complete', 'instance:fleet', 'instance:mail:update',
+            'instance:register', 'instance:unregister',
         ):
             self.assertIn(expected, commands)
+
+    def test_pending_cases_load_and_skip_without_failing(self):
+        loaded = spec_module.load(PROOF_ROOT / 'node' / 'metrics.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        self.assertEqual(loaded.cases, [])
+        self.assertGreaterEqual(len(loaded.pending), 1)
+        fake = FakeFleet()
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict, _ = runner.run_job(
+                'node:metrics',
+                PROOF_ROOT / 'node' / 'metrics.cases.yaml',
+                PROOF_ROOT / 'batches.yaml',
+                read_only=True,
+                evidence=tmp,
+                fleet=fake,
+            )
+            self.assertTrue(verdict['ok'])
+            self.assertEqual(verdict['summary']['total'], 0)
+            self.assertEqual(verdict['summary']['pending'], len(loaded.pending))
+            self.assertEqual(fake.api_calls, [])
+
+    def test_read_only_mode_skips_mutating_cases_and_never_resets(self):
+        class GuardedFleet(FakeFleet):
+            def reset(self, *a, **kw):
+                raise AssertionError('read_only must never call fleet.reset')
+
+            def enroll_node(self, *a, **kw):
+                raise AssertionError('read_only must never run batch setup')
+
+        fake = GuardedFleet(responses=[
+            {'status': 200, 'headers': {}, 'request_id': None, 'body': {'status': 'ok'}, 'text': None, 'secs': 0.01, 'operation': None, 'operation_error': None},
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict, _ = runner.run_job(
+                'gateway:status',
+                PROOF_ROOT / 'gateway' / 'status.cases.yaml',
+                PROOF_ROOT / 'batches.yaml',
+                case_filter=['health-unauthenticated'],
+                read_only=True,
+                evidence=tmp,
+                fleet=fake,
+            )
+            self.assertTrue(verdict['ok'], verdict)
+            self.assertTrue(verdict['read_only'])
+            self.assertEqual(verdict['summary']['passed'], 1)
 
     def test_yaml_12_on_key_not_boolean(self):
         data = spec_module.read_yaml(PROOF_ROOT / 'env' / 'sync.cases.yaml')
