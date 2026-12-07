@@ -26,7 +26,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 - **Target prerequisites for `ingress`**: `{node}` must already hold any files (such as the Orbit root CA) and global Caddyfile options referenced by the source's adopted sites. Validation inside `caddy.adopted_publish` stops the move before the DNS watch starts if any file or option is missing.
 - **Steps for `gateway` and `websocket`**: The Operation `node.role_relocate` (`input: {"role", "from"}`) holds both nodes, then sends sealed NATS JetStream orders (`orbit.agent.<node>.orders`, step-keyed order IDs `<operation>.<kind>.<step>`) and waits for their journaled receipts (`orbit.agent.<node>.receipts`):
   1. Adds the role on `{node}` (`role.add`, order ID `<operation>.role.add.0`), which becomes `active`.
-  2. For `websocket`, applies the WebSocket app registry on `{node}` (`websocket.registry_apply`, order ID `<operation>.websocket.registry-apply.0`) and checks that Reverb serves the first app.
+  2. For `websocket`, applies the WebSocket app registry on `{node}` (`websocket.registry_apply`, order ID `<operation>.websocket.registry-apply.role-websocket`) and checks that Reverb serves the first app.
   3. Removes the role from the source (`role.remove`, order ID `<operation>.role.remove.0`, without purging data).
 - **Steps for `ingress`**:
   1. Adds the `ingress` role on `{node}` (`role.add`, order ID `<operation>.role.add.0`).
