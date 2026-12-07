@@ -182,14 +182,14 @@
                     "minimum": 1,
                     "maximum": 65535,
                     "default": 80,
-                    "description": "HTTP port served by the node's web proxy (`1` to `65535`; must differ from `https_port`)."
+                    "description": "HTTP port served by the node's web proxy (`1` to `65535`; must differ from `https_port` and match `settings.caddy_http_port` when both are provided). Any non-default value is stored in `settings.caddy_http_port`."
                   },
                   "https_port": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 65535,
                     "default": 443,
-                    "description": "HTTPS port served by the node's web proxy (`1` to `65535`; must differ from `http_port`)."
+                    "description": "HTTPS port served by the node's web proxy (`1` to `65535`; must differ from `http_port` and match `settings.caddy_https_port` when both are provided). Any non-default value is stored in `settings.caddy_https_port`."
                   },
                   "harden_ssh": {
                     "type": "boolean",
@@ -203,8 +203,11 @@
                     ],
                     "pattern": "^http://[A-Za-z0-9.-]{1,253}:[0-9]+$",
                     "default": null,
-                    "description": "Optional HTTP egress proxy (`http://<host>:<port>`, no user, path, or query; port `1` to `65535`) for Instance containers and the Instance image build container. Written as `ORBIT_INSTANCE_PROXY`.",
+                    "description": "Optional HTTP egress proxy (`http://<host>:<port>`, no user, path, or query; port `1` to `65535`). Written as `ORBIT_INSTANCE_PROXY`; when set to an IPv4 HTTP proxy, the node's Squid egress proxy forwards outbound container traffic to it as a parent proxy.",
                     "example": "http://10.253.0.1:3128"
+                  },
+                  "settings": {
+                    "$ref": "#/components/schemas/NodeRoleSettings"
                   },
                   "roles": {
                     "type": "array",
@@ -433,7 +436,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Changes a node's name, platform or WireGuard public key. Answers at once; no Operation runs.",
+        "description": "Changes a node's name, platform, operator-device WireGuard public key, or per-node role settings. Answers at once; no Operation runs.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -464,6 +467,10 @@
                   "wireguard_public_key": {
                     "type": "string",
                     "description": "Canonical base64 of 32 bytes. Only for an operator device (`macos` or `ipados`); unique across nodes."
+                  },
+                  "settings": {
+                    "$ref": "#/components/schemas/NodeRoleSettings",
+                    "description": "Patch of per-node role settings; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`."
                   }
                 }
               }
@@ -504,7 +511,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node's agent has connected or it holds a role, so it keeps its platform (`node.platform_managed`); its agent has connected, so its name stays (`node.rename_managed`); the node runs Linux (`node.wireguard_key_managed`); the key is the hub's or the node is the vpn node (`node.wireguard_key_hub`); another node has the key (`node.wireguard_key_taken`); or an Operation runs on the node (`node.busy`).",
+            "description": "The node's agent has connected or it holds a role, so it keeps its platform (`node.platform_managed`); its agent has connected, so its name stays (`node.rename_managed`); the node runs Linux (`node.wireguard_key_managed`); the key is the hub's or the node is the vpn node (`node.wireguard_key_hub`); another node has the key (`node.wireguard_key_taken`); an Operation runs on the node (`node.busy`); or `instance_project`, `instance_pool`, or `zfs_parent_dataset` changed while `app-dev` is `active`, `pending`, or `removing` (`node.role_active`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12747,7 +12754,8 @@
           "seal_key",
           "agent",
           "platform",
-          "wireguard_public_key"
+          "wireguard_public_key",
+          "settings"
         ],
         "properties": {
           "name": {
@@ -12916,6 +12924,10 @@
               }
             },
             "description": "Node agent liveness derived from heartbeats and heartbeat subscriber health."
+          },
+          "settings": {
+            "$ref": "#/components/schemas/NodeRoleSettings",
+            "description": "Stored per-node role settings overrides (`{}` when every field uses its default)."
           }
         }
       },
@@ -16970,6 +16982,91 @@
           "installations": {
             "type": "integer",
             "description": "Number of installations stored; present when `handled` is `synced`."
+          }
+        }
+      },
+      "NodeRoleSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Per-node role settings. Omitted fields keep the node's defaults; on patch endpoints (`PATCH /api/v1/nodes/{node}` and `POST /api/v1/nodes/{node}/roles`), pass `null` to clear a stored override back to its default.",
+        "properties": {
+          "caddy_http_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 80,
+            "description": "Caddy's HTTP port (default `80`); must differ from effective `caddy_https_port`. When not `80`, Caddy trusts loopback forwarding headers and serves private Routes (without a Cluster Router certificate) on an additional loopback-only HTTP site so another web proxy on the same node can forward to it."
+          },
+          "caddy_https_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 443,
+            "description": "Caddy's HTTPS port (default `443`); must differ from effective `caddy_http_port`."
+          },
+          "instance_project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "description": "Per-node Incus project for development Instances (default `orbit-instances`). Must not be `default`. Locked while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)."
+          },
+          "instance_pool": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "description": "Incus storage pool for development Instances (default `instance_project` when set, else `orbit-instances`). Locked while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)."
+          },
+          "zfs_parent_dataset": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 200,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*(/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$",
+            "description": "Parent ZFS dataset on which a real node creates `<zfs_parent_dataset>/<pool>` for the Incus ZFS pool (for example `fast` creates `fast/orbit-instances`). Locked while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)."
+          },
+          "zfs_arc_max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 67108864,
+            "description": "Explicit ZFS ARC maximum in bytes (minimum `67108864`, 64 MiB). When omitted on a ZFS pool, Orbit applies one eighth of host RAM, at least 1 GiB, and never above a non-zero running ARC cap already set on the host."
+          },
+          "mailpit_smtp_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 1025,
+            "description": "Mailpit's SMTP port on the Instance bridge (default `1025`); must differ from effective `mailpit_ui_port`."
+          },
+          "mailpit_ui_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 8025,
+            "description": "Mailpit's web UI port on loopback `127.0.0.1` (default `8025`); must differ from effective `mailpit_smtp_port`."
           }
         }
       }

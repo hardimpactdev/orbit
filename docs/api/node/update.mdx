@@ -2,24 +2,39 @@
 title: "node:update"
 sidebarTitle: "node:update"
 openapi: "/openapi.json PATCH /api/v1/nodes/{node}"
-description: "Change a node's name, platform, or an operator device's WireGuard public key."
+description: "Change a node's name, platform, an operator device's WireGuard public key, or per-node role settings."
 ---
 
-Change what the Gateway records about a node: its `name`, its `platform`, or, for an operator device such as a Mac or an iPad, its WireGuard public key. The change is saved at once and the reply is the node; no Operation runs.
+Change what the Gateway records about a node: its `name`, its `platform`, an operator device's WireGuard public key, or its per-node role `settings`. The change is saved at once and the reply is the node; no Operation runs.
 
 ```bash
 curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name":"nicks-mac","platform":"macos","wireguard_public_key":"<base64 key>"}' \
-  $GATEWAY/api/v1/nodes/mac1
+  -d '{"settings":{"zfs_parent_dataset":"fast","caddy_http_port":8480,"caddy_https_port":8444}}' \
+  $GATEWAY/api/v1/nodes/app-dev
 ```
 
 ## Behavior
 
-- **Fields.** The body holds at least one of `name`, `platform` and `wireguard_public_key`, and nothing else. A value equal to the stored one is no change. When nothing changes, nothing is written and the reply carries `meta.skipped: node.unchanged`.
+- **Fields.** The body holds at least one of `name`, `platform`, `wireguard_public_key`, and `settings`, and nothing else. Patches update only supplied fields; a value equal to the stored one is no change. When nothing changes, nothing is written and the reply carries `meta.skipped: node.unchanged`.
 - **`platform`** is `linux` for a node Orbit manages, or `macos` or `ipados` for an operator device. Every node starts as `linux`. Only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`).
 - **`name`** is 1 to 63 letters, digits, `-` or `_`, and unused. The name is also the identity the node's agent connects with, so only a node whose agent never connected is renamed (`409 node.rename_managed` otherwise). The rename moves every record of the node, its roles, Tools, firewall rules and Operations included, and refuses while an Operation runs on the node (`409 node.busy`).
 - **`wireguard_public_key`** is canonical base64 of exactly 32 bytes. Only an operator device takes one: a Linux node's agent makes and keeps its own key (`409 node.wireguard_key_managed`). The `vpn` node and the hub's key are refused (`409 node.wireguard_key_hub`), and a key another node has is refused (`409 node.wireguard_key_taken`). The `platform` in the same request counts.
+- **`settings`** is a closed JSON object patched onto the node's stored role settings (unknown keys are refused with `422 validation.failed`). Send a value to set it, `null` to clear it back to its default, or omit it to leave it unchanged. Node responses return stored overrides only (`{}` when none are set). When `settings` changes, the Gateway forgets the node's cached state report so [`node:converge`](/api/node/converge) detects the new settings digest and converges the node's roles.
+- **Guarded while `app-dev` is active.** Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while the node holds an `app-dev` role in `active`, `pending`, or `removing` status returns `409` (`node.role_active`), because changing the project, pool, or dataset underneath an active container host would orphan existing containers. Remove `app-dev` first to change those three fields. Live-tunable settings (`caddy_http_port`, `caddy_https_port`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`) can still be updated or cleared with `null` while `app-dev` is active, then applied with [`node:converge`](/api/node/converge).
 - **All or nothing.** Every check runs before anything is written.
+
+### Role settings
+
+| Field | Type | Default | Validation and behavior |
+| --- | --- | --- | --- |
+| `caddy_http_port` | integer or `null` | `80` | Port `1` to `65535`; must differ from effective `caddy_https_port`. When not `80`, Caddy trusts loopback forwarding headers (`127.0.0.1/32`, `::1/128`) and serves each private Route (without a Cluster Router certificate) on an additional loopback-only `http://<domain>` site so another web proxy on the same node can terminate TLS and forward to it over loopback. |
+| `caddy_https_port` | integer or `null` | `443` | Port `1` to `65535`; must differ from effective `caddy_http_port`. |
+| `instance_project` | string or `null` | `"orbit-instances"` | `1` to `63` lowercase ASCII letters, digits, or inner hyphens (`-`), starting and ending with a letter or digit; cannot be `"default"`. Locked while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`). |
+| `instance_pool` | string or `null` | `instance_project`, else `"orbit-instances"` | `1` to `63` lowercase ASCII letters, digits, or inner hyphens (`-`), starting and ending with a letter or digit. Locked while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`). |
+| `zfs_parent_dataset` | string or `null` | unset | Parent ZFS dataset on which a real node creates `<zfs_parent_dataset>/<pool>` (for example `fast` creates `fast/orbit-instances`). `1` to `200` bytes of `/`-separated segments (no empty segments, `.`, or `..`), each starting with an ASCII letter or digit and containing only ASCII letters, digits, `_`, `.`, `:`, or `-`. Locked while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`). |
+| `zfs_arc_max` | integer or `null` | unset | Explicit ZFS ARC maximum in bytes; minimum `67108864` (`64 MiB`). When unset on a ZFS pool, Orbit applies one eighth of host RAM, at least `1 GiB`, and never above a non-zero running ARC cap already on the host. |
+| `mailpit_smtp_port` | integer or `null` | `1025` | Port `1` to `65535` on the Instance bridge; must differ from effective `mailpit_ui_port`. |
+| `mailpit_ui_port` | integer or `null` | `8025` | Port `1` to `65535` on loopback (`127.0.0.1`); must differ from effective `mailpit_smtp_port`. |
 
 <Note>Sending a changed key to the WireGuard hub is being built. Until then, the key is recorded only and the hub keeps the peer it has.</Note>
 
@@ -28,7 +43,7 @@ curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
 <div className="flow-at" data-chart="node/update"></div>
 
 <Accordion title="Changes from Orbit">
-- `node:update` also takes the WireGuard key that `node:wireguard-key` set; `node:settings` folds in here.
+- `node:update` also takes the WireGuard key that `node:wireguard-key` set; `node:settings` folds in here with per-node role `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`) and the `409 node.role_active` guard for `app-dev` project/pool/dataset changes.
 - Dropped with their features: `lan_ip`, `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 - A node whose agent has connected keeps its name, since the agent connects to NATS under it.
 - Bearer token authentication replaces WireGuard peer identity and node access checks.
@@ -43,8 +58,9 @@ curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
 | `409` | `node.platform_managed` | The node's agent has connected or the node holds a role; it keeps its platform. |
 | `409` | `node.rename_managed` | The node's agent has connected; its name stays. |
 | `409` | `node.busy` | An Operation runs on the node, or another Operation holds it. |
+| `409` | `node.role_active` | `instance_project`, `instance_pool`, or `zfs_parent_dataset` changed while `app-dev` is `active`, `pending`, or `removing`. |
 | `409` | `node.wireguard_key_managed` | The node runs Linux; its agent keeps its own key. |
 | `409` | `node.wireguard_key_hub` | The node is the `vpn` node, or the key is the hub's. |
 | `409` | `node.wireguard_key_taken` | Another node has this key. |
-| `422` | `validation_failed` | An empty or unknown field, a value of the wrong type, a name that is invalid or taken, an unknown platform, or a key that is not canonical base64 of 32 bytes. |
+| `422` | `validation.failed` | An empty or unknown field, a value of the wrong type, a name that is invalid or taken, an unknown platform, a key that is not canonical base64 of 32 bytes, or an invalid `settings` key or value (including equal Caddy ports, equal Mailpit ports, `instance_project: "default"`, invalid ZFS dataset name, or `zfs_arc_max` below 64 MiB). |
 | `500` | `internal` | Internal database error. |

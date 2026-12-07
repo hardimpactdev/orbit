@@ -9,19 +9,20 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   %% path: main
-  %% deviation: folds in wireguard_public_key (from node:wireguard-key) and node:settings; only unmanaged nodes (agent never connected) can be renamed — NATS agent identity is tied to node name
+  %% deviation: folds in wireguard_public_key (from node:wireguard-key) and node:settings (per-node role settings with 409 node.role_active guard for active app-dev); only unmanaged nodes (agent never connected) can be renamed — NATS agent identity is tied to node name
   C->>GW: node:update<br/>PATCH /api/v1/nodes/{node}
   %%> Input:
-  %%> - the node, and at least one of `name`, `platform`, `wireguard_public_key`
+  %%> - the node, and at least one of `name`, `platform`, `wireguard_public_key`, `settings`
   %%> - every change is a record; no node is contacted
   %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check — bearer auth only
   Note over GW: Validate, lock the node
   %%> Requirements:
   %%> - the bearer token (`401 unauthorized`) and the node (`404 not_found`)
-  %%> - every value passes its check, and the body has no unknown field (`422 validation_failed`); a new name is not registered yet
+  %%> - every value passes its check, and the body and `settings` have no unknown field (`422 validation.failed`); a new name is not registered yet; `settings` checks port ranges and distinctness, Incus names (`instance_project != default`), ZFS dataset syntax, and `zfs_arc_max >= 64 MiB`
   %%> - only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`)
   %%> - only an operator device takes a WireGuard key (`409 node.wireguard_key_managed`); never the vpn node or the hub's key (`409 node.wireguard_key_hub`), never another node's (`409 node.wireguard_key_taken`)
   %%> - a node whose agent has connected keeps its name (`409 node.rename_managed`); a rename holds the node, and no Operation may run on it (`409 node.busy`)
+  %%> - changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`)
   alt settings refused
     %% path: settings-refused
     GW--xC: 404 · 409 · 422
@@ -31,7 +32,7 @@ sequenceDiagram
     %% path: records
     Note over GW: Save the records<br/>one transaction
     %%> What it does:
-    %%> - saves the platform, the key and the name; a rename moves every record of the node with it
+    %%> - saves the platform, key, `settings`, and name; a rename moves every record of the node with it; changed `settings` clears cached node state so `node:converge` applies them
     %%> Skipped:
     %%> - when every value equals the stored one, nothing is written and the reply says `meta.skipped: node.unchanged`
     GW-->>C: 200 OK<br/>the node
