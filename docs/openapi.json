@@ -798,7 +798,7 @@
                   "purge_data": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Also delete the data the role keeps (the `database` role's PostgreSQL volume and password; the `vpn` role's WireGuard private key). Requires `force: true`."
+                    "description": "Also delete the data the role keeps (for example, the `database` role's PostgreSQL volume and password). Requires `force: true`."
                   }
                 },
                 "example": {
@@ -827,7 +827,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "The body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`).",
+            "description": "Unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -837,7 +837,7 @@
             }
           },
           "409": {
-            "description": "The role is changing (`role.busy`), another Operation holds the node (`node.busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes`).",
+            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes`).",
             "content": {
               "application/json": {
                 "schema": {

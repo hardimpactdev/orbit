@@ -18,19 +18,20 @@ sequenceDiagram
   C->>GW: node:role:remove<br/>DELETE /api/v1/nodes/{node}/roles/{role}
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
-  %%> - optional body `{"force": true, "purge_data": true}`: `purge_data` also deletes kept role data (the database volume and root password; the `vpn` WireGuard private key) and needs `force: true`
-  %% deviation: bearer token check (401 unauthorized) and node lock (409 node.busy) replace WireGuard node-access grants — bearer auth only
+  %%> - optional body `{"force": true, "purge_data": true}`: `purge_data` also deletes kept role data (such as the database volume and root password) and needs `force: true`
+  %% deviation: bearer token check (401 unauthorized) and per-node role/converge Operation lock (409 operation.target_busy) replace WireGuard node-access grants — bearer auth only
   Note over GW: Validate and hold node<br/>token · body · node · role · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation.failed` with message `The request data is invalid.` and per-field `details`); `purge_data: true` without `force: true` is refused with `details.force`: `The force field must be true when purge data is requested.`
-  %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 role.busy`), and claims the node lock (`409 node.busy`)
+  %%> - validates `role` (`422 validation.failed` if unknown) and refuses protected role `vpn` (`422 validation.failed`, `details.role`: `Role [vpn] is protected from generic mutation.`)
+  %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 node_role.claim_busy`), and claims the node lock while verifying no running role or converge Operation holds the node (`409 operation.target_busy`)
   %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)
-  %%> - refuses while the role serves records, checked again before the order: app-dev with development Instances and app-prod with production Instances (`409 instance.host_busy`), database with its server recorded (`409 node.has_database_servers`), the node's last Caddy role (app-dev, app-prod, websocket, ingress) while it serves Routes (`409 node.has_routes`)
+  %%> - refuses while the role serves records, checked again inside the transaction and before the order: app-dev with development Instances and app-prod with production Instances (`409 instance.host_busy`), database with its server recorded (`409 node.has_database_servers`), the node's last Caddy role (app-dev, app-prod, websocket, ingress) while it serves Routes (`409 node.has_routes`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy`, `node.busy`, or `operation.idempotency_conflict`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`); no Operation starts
+    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`node_role.claim_busy`, `operation.target_busy`, `operation.idempotency_conflict`, `instance.host_busy`, `node.has_database_servers`, or `node.has_routes`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details` for unknown role, protected `vpn`, invalid body, `purge_data` without `force`, or invalid `Idempotency-Key`); no Operation starts
   else admitted
     %% deviation: records previous status in input so Operation can resume and restore active or failed on error — resumable Operations
     Note over GW: Mark removing<br/>save previous status · node.role_remove
@@ -60,14 +61,15 @@ sequenceDiagram
       end
       GW->>B: Publish role.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; deterministic order ID `<operation-id>.<step>`, 30-minute timeout)
+      %%> - publishes a sealed JetStream `Order` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; order ID `<operation>.role.remove.0`, 30-minute timeout)
       B->>N: Pull role.remove order
       Note over N: Remove the role<br/>keep shared parts · clear mark
       %%> What it does:
       %%> - runs under the node's role lock, checks which other roles remain on the node, and keeps shared software (Caddy, runtimes, container hosts) still used by another role
-      %%> - stops and removes the role's services and software in idempotent steps (for `vpn`, also stops the hub and private DNS), clears the role mark, and journals the result
+      %%> - stops and removes the role's services and software in idempotent steps, clears the role mark, and journals the result
+      %%> - for `app-dev`: deletes the Incus pool (`orbit-instances`) only when tagged as role-owned (`user.orbit.instance-host=true`), refusing if still in use; once the pool is gone (including on retries), removes `/var/lib/orbit/instance-pool/pool` and `/var/lib/orbit/instance-pool` unless it is a mount point; an operator pool stays
       %%> Retained:
-      %%> - database data and credentials, and the `vpn` private key, stay unless `purge_data`; system packages and the agent user stay on the node
+      %%> - database data and credentials stay unless `purge_data`; system packages and the agent user stay on the node
       alt every step passes
         N-->>B: Publish receipt<br/>removed: true · purged · kept_for
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
