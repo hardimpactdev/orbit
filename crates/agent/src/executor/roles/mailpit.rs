@@ -78,6 +78,8 @@ pub fn ufw_rule(bind: &Bind, gateway: &str) -> (&'static str, Vec<String>) {
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
+    let effective = s.effective();
+    let s = &effective;
     let user = user(s);
     let unit_path = format!("/etc/systemd/system/{}", unit(s));
     let file = environment_file(s);

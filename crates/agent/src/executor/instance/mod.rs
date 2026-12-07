@@ -679,6 +679,13 @@ struct MailpitSetupParams {
     mail: mail::Mail,
 }
 
+/// The ufw rule `instance.mailpit_setup` admits on the Instance bridge for Mailpit SMTP.
+fn mailpit_ufw_rule(s: &Settings, host: &str) -> (&'static str, Vec<String>) {
+    let s = s.effective();
+    let bridge = instances::bridge(&s);
+    instances::bridge_tcp_rule(&bridge, host, "mail", s.mailpit_smtp_port)
+}
+
 /// Sets up or repairs one Instance's use of the node's Mailpit, as Orbit's `instance:mail:update` did: the node's
 /// Mailpit runs, the container's mail proxies are in place and reach it, and with `mail: mailpit` the stock mailer line
 /// points at it. A changed `.env` clears Laravel's cached configuration and restarts the Instance's running units. A
@@ -688,7 +695,8 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
-    let s = &ctx.roles;
+    let effective = ctx.roles.effective();
+    let s = &effective;
     let project = project(s);
     let name = container_name(p.instance_id);
     let container =
@@ -712,16 +720,7 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
         > 0;
     let host = bridge_gateway(s)?;
     let bridge = instances::bridge(s);
-    instances::admit(
-        &bridge,
-        vec![instances::bridge_tcp_rule(
-            &bridge,
-            &host,
-            "mail",
-            s.mailpit_smtp_port,
-        )],
-        "ufw",
-    )?;
+    instances::admit(&bridge, vec![mailpit_ufw_rule(s, &host)], "ufw")?;
     let (mail, changed) = mail_path(s, &project, &name, p.instance_id, &p.application, p.mail)?;
     if mail["proxy"]["status"] != "skipped" {
         mail::check(&project, &name, 20)?;
@@ -938,6 +937,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("inside the workspace"), "{err}");
+    }
+
+    #[test]
+    fn mailpit_setup_ufw_rule_uses_effective_smtp_port() {
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.roles.mailpit_smtp_port = 1025;
+        ctx.roles
+            .save_role_settings(&orbit_proto::RoleSettings {
+                mailpit_smtp_port: Some(1125),
+                ..Default::default()
+            })
+            .unwrap();
+        let (tag, args) = mailpit_ufw_rule(&ctx.roles, "10.253.2.1");
+        assert_eq!(tag, "mail");
+        assert!(
+            args.contains(&"1125".to_string()),
+            "expected effective port 1125, got {args:?}"
+        );
+
+        // Clearing back to default must use 1025 even if startup settings held 1125.
+        ctx.roles.mailpit_smtp_port = 1125;
+        ctx.roles
+            .save_role_settings(&orbit_proto::RoleSettings::default())
+            .unwrap();
+        let (_, args) = mailpit_ufw_rule(&ctx.roles, "10.253.2.1");
+        assert!(
+            args.contains(&"1025".to_string()),
+            "expected default port 1025 after clear, got {args:?}"
+        );
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 
     #[test]

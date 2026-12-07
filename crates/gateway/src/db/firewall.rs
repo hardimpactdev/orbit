@@ -237,7 +237,8 @@ pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
 /// What the Gateway protects on `node`: the ports Orbit keeps open there.
 pub async fn protected(node: &crate::db::Node) -> Result<Vec<crate::firewall::Protected>> {
     let roles: Vec<String> = node.roles.iter().map(|r| r.role.clone()).collect();
-    let ports = crate::firewall::NodePorts::from_node_add(&node_add_input(&node.name).await?);
+    let ports =
+        crate::firewall::NodePorts::for_node(&node_add_input(&node.name).await?, &node.settings);
     Ok(crate::firewall::protected(
         &roles,
         ports,

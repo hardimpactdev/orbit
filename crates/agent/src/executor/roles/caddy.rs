@@ -461,6 +461,8 @@ fn deb(s: &Settings) -> String {
 /// not 80 (Omega behind a front Caddy on the same host), loopback is trusted for forwarded
 /// headers so upstreams see the front Caddy's `X-Forwarded-Proto: https`.
 pub fn caddyfile(s: &Settings) -> String {
+    let effective = s.effective();
+    let s = &effective;
     let extra_options = if s.http_port != 80 {
         "\n\tservers {\n\t\ttrusted_proxies static 127.0.0.1/32 ::1/128\n\t}"
     } else {
@@ -478,7 +480,8 @@ pub fn caddyfile(s: &Settings) -> String {
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
-    install_for(s, &server(s))
+    let effective = s.effective();
+    install_for(&effective, &server(&effective))
 }
 
 /// The install steps for the Caddy `server` that serves the node's sites.

@@ -115,8 +115,22 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
         assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
     }
     assert!(fdb::list(None).await.unwrap().is_empty());
-    // The SSH and HTTPS ports node add recorded for the node.
-    node("web", &["app-dev"]).await;
+    // The SSH port from node:add and the Caddy HTTP/HTTPS ports stored in nodes.settings.
+    let now = Utc::now();
+    db::insert_node_with_settings(
+        "web",
+        "10.0.0.10",
+        &["app-dev".into()],
+        &orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8443),
+            ..Default::default()
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::set_role("web", "app-dev", "active", now).await.unwrap();
     operations::record(
         "web",
         "node.add",
@@ -132,6 +146,72 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
     // NATS is the gateway node's port only.
     let (status, res) = create(&state, "n1", json!({"action": "deny", "port": "4222"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn protected_caddy_ports_follow_updated_and_cleared_node_settings(app: Application) {
+    let state = state(&app).await;
+    let initial = orbit_proto::RoleSettings {
+        caddy_http_port: Some(8480),
+        caddy_https_port: Some(8443),
+        ..Default::default()
+    };
+    let now = Utc::now();
+    db::insert_node_with_settings("web-fw", "10.0.0.50", &["app-dev".into()], &initial, now)
+        .await
+        .unwrap();
+    db::set_role("web-fw", "app-dev", "active", now)
+        .await
+        .unwrap();
+    operations::record(
+        "web-fw",
+        "node.add",
+        json!({"ssh_port": 2222, "http_port": 8480, "https_port": 8443}),
+    )
+    .await
+    .unwrap();
+
+    // Update Caddy ports via node:update; protected ports must immediately switch to 8888/8844.
+    let (status, res) = call(
+        &state,
+        Method::PATCH,
+        "/api/v1/nodes/web-fw",
+        Some(json!({"settings": {"caddy_http_port": 8888, "caddy_https_port": 8844}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    for port in ["2222", "8888", "8844"] {
+        let (status, res) = create(&state, "web-fw", json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{port}: {res}");
+        assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+    }
+    // The old node:add ports (8480, 8443) are no longer protected and may be denied.
+    for port in ["8480", "8443"] {
+        let (status, res) = create(&state, "web-fw", json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{port}: {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    }
+
+    // Clear Caddy ports back to defaults (80/443); protected ports must switch to 80/443 and NOT
+    // fall back to node:add's 8480/8443.
+    let (status, res) = call(
+        &state,
+        Method::PATCH,
+        "/api/v1/nodes/web-fw",
+        Some(json!({"settings": {"caddy_http_port": null, "caddy_https_port": null}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    for port in ["2222", "80", "443"] {
+        let (status, res) = create(&state, "web-fw", json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{port}: {res}");
+        assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+    }
+    for port in ["8888", "8844"] {
+        let (status, res) = create(&state, "web-fw", json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{port}: {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]

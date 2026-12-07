@@ -62,6 +62,8 @@ pub type Reserved = BTreeMap<String, &'static str>;
 
 /// Every reserved package with its code.
 pub fn reserved(s: &Settings) -> Reserved {
+    let effective = s.effective();
+    let s = &effective;
     let mut out: Reserved = HOST_PROTECTED
         .iter()
         .map(|p| ((*p).to_owned(), PROTECTED))

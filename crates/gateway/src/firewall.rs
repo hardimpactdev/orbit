@@ -126,7 +126,8 @@ pub const NATS_PORT: u16 = 4222;
 /// The WireGuard port: every node's tunnel and the vpn node's hub.
 pub const WIREGUARD_PORT: u16 = 51820;
 
-/// The ports node add recorded for a node: its SSH port and the ports Caddy serves HTTP and HTTPS on.
+/// The ports effective on a node: its SSH port (from `node.add`) and the ports Caddy serves HTTP
+/// and HTTPS on (from `nodes.settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodePorts {
     pub ssh: u16,
@@ -138,28 +139,27 @@ impl Default for NodePorts {
     fn default() -> Self {
         Self {
             ssh: 22,
-            http: 80,
-            https: 443,
+            http: orbit_proto::role_settings::DEFAULT_CADDY_HTTP_PORT,
+            https: orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT,
         }
     }
 }
 
 impl NodePorts {
-    /// The ports in a `node.add` Operation's input; each one it lacks keeps its default.
-    pub fn from_node_add(input: &Value) -> Self {
-        let port = |key: &str, settings_key: Option<&str>, default: u16| {
-            settings_key
-                .and_then(|sk| input["settings"][sk].as_u64())
-                .or_else(|| input[key].as_u64())
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|p| *p > 0)
-                .unwrap_or(default)
-        };
+    /// The ports effective on a node: `ssh_port` from the `node.add` Operation input (default 22)
+    /// and `caddy_http_port` / `caddy_https_port` from the node's stored [`orbit_proto::RoleSettings`]
+    /// (defaults 80 and 443, never falling back to `node.add` HTTP/HTTPS ports).
+    pub fn for_node(node_add_input: &Value, settings: &orbit_proto::RoleSettings) -> Self {
         let d = Self::default();
+        let ssh = node_add_input["ssh_port"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(d.ssh);
         Self {
-            ssh: port("ssh_port", None, d.ssh),
-            http: port("http_port", Some("caddy_http_port"), d.http),
-            https: port("https_port", Some("caddy_https_port"), d.https),
+            ssh,
+            http: settings.caddy_http_port.unwrap_or(d.http),
+            https: settings.caddy_https_port.unwrap_or(d.https),
         }
     }
 }
@@ -511,16 +511,39 @@ mod tests {
             guard(&protected(&[], NodePorts::default(), &[]), "4222"),
             None
         );
-        // The node's own SSH, HTTP and HTTPS ports, as node add recorded them.
-        let ports = NodePorts::from_node_add(
-            &json!({"ssh_port": 2222, "http_port": 8480, "https_port": 8443}),
+        // The node's SSH port from node:add and live Caddy ports from nodes.settings.
+        let settings = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8443),
+            ..Default::default()
+        };
+        let ports = NodePorts::for_node(
+            &json!({"ssh_port": 2222, "http_port": 9080, "https_port": 9443}),
+            &settings,
         );
         let p = protected(&["app-dev".into()], ports, &[]);
         assert_eq!(guard(&p, "2222").map(|e| e.name), Some("ssh"));
         assert_eq!(guard(&p, "8443").map(|e| e.name), Some("https"));
         assert_eq!(guard(&p, "8480").map(|e| e.name), Some("http"));
+        assert_eq!(guard(&p, "9080"), None);
         assert_eq!(guard(&p, "443"), None);
-        assert_eq!(NodePorts::from_node_add(&json!({})), NodePorts::default());
+        // Clearing RoleSettings reverts Caddy ports to 80/443 without falling back to node.add.
+        let cleared = NodePorts::for_node(
+            &json!({"ssh_port": 2222, "http_port": 8480, "https_port": 8443}),
+            &orbit_proto::RoleSettings::default(),
+        );
+        assert_eq!(
+            cleared,
+            NodePorts {
+                ssh: 2222,
+                http: 80,
+                https: 443,
+            }
+        );
+        assert_eq!(
+            NodePorts::for_node(&json!({}), &orbit_proto::RoleSettings::default()),
+            NodePorts::default()
+        );
         assert!(overlaps("ssh", "8443"));
     }
 

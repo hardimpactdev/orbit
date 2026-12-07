@@ -178,13 +178,17 @@ fn caddy_gid(s: &roles::Settings) -> Result<u32, String> {
     route::group_id(&roles::caddy::server(s).group)
 }
 
+fn prepare_steps(s: &roles::Settings) -> Vec<roles::Step> {
+    roles::caddy::install(&s.effective())
+}
+
 /// `cluster.router_prepare`: no params. Installs the node's Caddy as the roles do (an existing install is left as it
 /// is), so the candidate can take Router sites. Answers `{"changed", "steps"}`.
 pub fn prepare(ctx: &Context, params: &Value) -> Result<Value, String> {
     if !(params.is_null() || params.as_object().is_some_and(|o| o.is_empty())) {
         return Err("route.input_invalid: cluster.router_prepare takes no params".into());
     }
-    let steps = roles::run(&roles::caddy::install(&ctx.roles))?;
+    let steps = roles::run(&prepare_steps(&ctx.roles))?;
     let changed = steps.iter().filter(|s| s["changed"] == true).count();
     Ok(json!({"changed": changed, "steps": steps}))
 }
@@ -472,5 +476,46 @@ mod tests {
             e.starts_with("route.probe_failed: the Orbit root CA is not on this node"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn router_prepare_uses_effective_caddy_ports() {
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.roles.http_port = 80;
+        ctx.roles.https_port = 443;
+        ctx.roles
+            .save_role_settings(&orbit_proto::RoleSettings {
+                caddy_http_port: Some(8480),
+                caddy_https_port: Some(8444),
+                ..Default::default()
+            })
+            .unwrap();
+        let caddyfile = |steps: &[roles::Step]| {
+            steps
+                .iter()
+                .find_map(|st| match st {
+                    roles::Step::Caddy(roles::caddy::Publish::Caddyfile { content, .. }) => {
+                        Some(content.clone())
+                    }
+                    _ => None,
+                })
+                .expect("a Caddyfile step")
+        };
+        let content = caddyfile(&prepare_steps(&ctx.roles));
+        assert!(content.contains("http_port 8480"), "{content}");
+        assert!(content.contains("https_port 8444"), "{content}");
+        assert!(content.contains("trusted_proxies"), "{content}");
+
+        // Clearing back to default must rewrite Caddyfile with 80/443 even if startup held 8480/8444.
+        ctx.roles.http_port = 8480;
+        ctx.roles.https_port = 8444;
+        ctx.roles
+            .save_role_settings(&orbit_proto::RoleSettings::default())
+            .unwrap();
+        let content = caddyfile(&prepare_steps(&ctx.roles));
+        assert!(content.contains("http_port 80\n"), "{content}");
+        assert!(content.contains("https_port 443\n"), "{content}");
+        assert!(!content.contains("trusted_proxies"), "{content}");
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 }
