@@ -35,7 +35,7 @@ sequenceDiagram
   else admitted
     G->>O: Stream body as {import}.sql[.gz]<br/>sniff gzip · count bytes · SHA-256
     %%> What it does:
-    %%> - streams chunks straight into JetStream object store `<prefix>-database-dumps` without buffering whole in memory or writing to disk
+    %%> - streams chunks straight into JetStream object store `orbit-database-dumps` without buffering whole in memory or writing to disk
     alt upload or store fails
       G->>O: Delete partial object
       G--xC: Error reply<br/>400 · 413 · 503

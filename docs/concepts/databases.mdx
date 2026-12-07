@@ -6,7 +6,7 @@ description: "How Orbit runs managed database servers on database nodes, creates
 Orbit manages your application databases on your own hardware without putting admin credentials into scripts, chat logs, or repositories. It splits database management into four parts: the **`database` role**, **database servers**, **databases**, and **Instance attachments**.
 
 <Note>
-  **What is built vs. being built:** `database:server:create/list/show/update/destroy`, `database:create/list/show/update/destroy`, `database:user:create/list`, `database:tables`, `database:query`, `database:import`, and `instance:database:add/remove` (on development and production Instances) are built for PostgreSQL. MySQL, SQLite, and Valkey (`redis`) drivers, external database registration, Instance-owned and parallel test databases, and `shared` and `lan` attachment options are being built.
+  **What is built vs. being built:** `database:server:create/list/show/update/destroy`, `database:create/list/show/update/destroy`, `database:user:create/list`, `database:tables`, `database:query`, `database:import`, and `instance:database:add/remove` (on development and production Instances) are built for PostgreSQL (`pgsql`, the default), MySQL (`mysql`) and Valkey (`redis`), each from a pinned image. SQL reads, writes and imports work on PostgreSQL and MySQL; Valkey answers `database.driver_unsupported` for reads and writes and `database.import_unsupported` for imports. SQLite, external database registration, Instance-owned and parallel test databases, and `shared` and `lan` attachment options are being built.
 </Note>
 
 ## The database role
@@ -47,7 +47,7 @@ On PostgreSQL servers, local sockets use `peer` authentication and every TCP con
 | [`database:server:update`](/api/database/server-update) | — | Require a password on an open server's default user (refused for PostgreSQL servers, whose logins always require passwords). |
 | [`database:server:destroy`](/api/database/server-destroy) | `database_server.destroy` | Remove an unused database server container while keeping its data volume. |
 
-MySQL (`mysql`) and Valkey (`redis`) managed servers (including Valkey ACL files and `database:server:update --require-password`) are being built.
+PostgreSQL (`pgsql`, port 5432), MySQL (`mysql`, port 3306, TLS required) and Valkey (`redis`, port 6379) servers run in containers named `orbit-db-<slug>`, each with its data volume `orbit-<slug>-data`. One node can run several servers, one per port. On Valkey, users carry ACL rules, and [`database:server:update`](/api/database/server-update) closes the default user (`default_open` becomes `false`); repeating it changes nothing.
 
 ## Databases
 
