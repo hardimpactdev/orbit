@@ -175,6 +175,9 @@ async fn plan(
         "commit": commit,
         "expected_live": i.release_live,
         "repository_url": p.repository_url,
+        "source_token": crate::github::source_token(&state.github_api, p, crate::github::Access::Read)
+            .await?
+            .map(|t| t.token),
         "branch": i.deployment_branch(),
         "routes": routes,
         "health_path": if laravel { "/up" } else { "/" },

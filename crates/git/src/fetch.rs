@@ -823,6 +823,16 @@ pub(crate) fn askpass(line: &[u8], url: &str) -> Result<Credential, Failure> {
     })
 }
 
+/// The environment a Git process outside `fetch` (such as `git ls-remote`) needs to answer the server's prompts from a
+/// `store` credential line for `url`'s host, through the fixed askpass, as [`fetch`] does.
+///
+/// # Errors
+///
+/// `git.input_invalid` when the line is not a store line for the URL's host.
+pub fn askpass_env(line: &[u8], url: &str) -> Result<Vec<(String, String)>, Failure> {
+    askpass(line, url).map(|c| c.env.clone())
+}
+
 /// Percent-decoding of a credential line's user or password.
 fn decode(value: &str) -> Option<String> {
     let bytes = value.as_bytes();

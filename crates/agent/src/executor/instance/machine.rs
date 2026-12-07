@@ -29,6 +29,10 @@ struct CreateParams {
     instance_id: u64,
     instance_name: String,
     repository_url: String,
+    /// The GitHub App's write token for the repository: the node fetches with it, and the workspace's Git and `gh`
+    /// get it ([`super::github`]). None for a repository the App does not cover. A secret.
+    #[serde(default)]
+    github_token: Option<String>,
     /// The branch to check out; none means the repository's default branch.
     #[serde(default)]
     branch: Option<String>,
@@ -62,6 +66,9 @@ struct DeployParams {
     instance_id: u64,
     instance_name: String,
     repository_url: String,
+    /// The GitHub App's read token the node fetches with; none for a repository the App does not cover. A secret.
+    #[serde(default)]
+    source_token: Option<String>,
     branch: String,
     /// The commit to deploy; none deploys the branch head.
     #[serde(default)]
@@ -142,6 +149,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     check_steps(&p.steps)?;
     check_web(p.web.as_ref())?;
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
+    m.token = p.github_token;
     m.branch = p.branch;
     m.source = p.source;
     m.application = p.application;
@@ -175,6 +183,7 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
     check_steps(&p.steps)?;
     check_web(p.web.as_ref())?;
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
+    m.token = p.source_token;
     m.branch = Some(p.branch.clone());
     m.application = p.application;
     m.web = p.web;
@@ -229,6 +238,8 @@ struct Container<'a> {
     name: String,
     mirror: String,
     url: String,
+    /// The GitHub App token the node fetches with, and at create the one the workspace gets.
+    token: Option<String>,
     branch: Option<String>,
     source: Option<Source>,
     application: String,
@@ -250,6 +261,7 @@ impl<'a> Container<'a> {
             name: container_name(id),
             mirror: mirror(&ctx.roles, id),
             url,
+            token: None,
             branch: None,
             source: None,
             application: WORKSPACE.to_owned(),
@@ -354,10 +366,16 @@ impl Machine for Container<'_> {
     fn first_checkout(&mut self) -> Result<(String, String), String> {
         let branch = match &self.branch {
             Some(b) => b.clone(),
-            None => remote_head(&self.url)?,
+            None => remote_head(&self.url, self.token.as_deref())?,
         };
         let fresh = self.source.is_none();
-        let fetched = fetch(&self.mirror, &self.url, &branch, fresh)?;
+        let fetched = fetch(
+            &self.mirror,
+            &self.url,
+            &branch,
+            fresh,
+            self.token.as_deref(),
+        )?;
         let commit = checkout(
             &self.project,
             &self.name,
@@ -366,6 +384,16 @@ impl Machine for Container<'_> {
             fetched.as_deref(),
             fresh,
         )?;
+        // As Orbit's workspaces: `origin` is the repository, so the workspace pulls and pushes it.
+        self.git(&["config", "remote.origin.url", &self.url])?;
+        self.git(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ])?;
+        if let Some(token) = &self.token {
+            super::github::install(&self.ctx.roles, &self.project, &self.name, token)?;
+        }
         mark_checkout(&self.ctx.roles, &self.project, &self.name, self.id, &commit)?;
         self.branch = Some(branch.clone());
         Ok((branch, commit))
@@ -397,9 +425,15 @@ impl Machine for Container<'_> {
 
     fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
         let branch = self.branch()?.to_owned();
-        let head = fetch(&self.mirror, &self.url, &branch, true)
-            .map_err(|e| format!("instance.container_fetch_failed: {e}"))?
-            .ok_or_else(|| format!("the origin has no branch {branch}"))?;
+        let head = fetch(
+            &self.mirror,
+            &self.url,
+            &branch,
+            true,
+            self.token.as_deref(),
+        )
+        .map_err(|e| format!("instance.container_fetch_failed: {e}"))?
+        .ok_or_else(|| format!("the origin has no branch {branch}"))?;
         let Some(wanted) = wanted else {
             return Ok(head);
         };

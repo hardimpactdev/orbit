@@ -75,7 +75,11 @@ async fn the_list_shows_every_extension_and_a_new_install_starts_with_all_off(ap
         .cloned()
         .collect();
     assert!(
-        body["data"].as_array().unwrap().iter().all(|e| e["enabled"] == false),
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["enabled"] == false),
         "{body}"
     );
     assert_eq!(
@@ -132,7 +136,11 @@ async fn enabling_refuses_while_a_dependency_is_off(app: Application) {
         json!({"extension": "probe-dependent", "dependency": "probe"})
     );
     let (_, list) = call(&s, Method::GET, E, None).await;
-    assert_eq!(switch_of(&list, "probe-dependent"), false, "the switch stays off");
+    assert_eq!(
+        switch_of(&list, "probe-dependent"),
+        false,
+        "the switch stays off"
+    );
 
     switch(&s, "probe", "enable").await;
     assert_eq!(

@@ -534,9 +534,15 @@ impl<'a> Node<'a> {
     fn checkout(&self, sha: &str) -> Result<(), String> {
         let p = self.plan()?;
         let mirror = mirror(self.s(), self.id);
-        let head = fetch(&mirror, &p.repository_url, &p.branch, true)
-            .map_err(|e| format!("deployment.fetch_failed: {e}"))?
-            .ok_or("the origin has no such branch")?;
+        let head = fetch(
+            &mirror,
+            &p.repository_url,
+            &p.branch,
+            true,
+            p.source_token.as_deref(),
+        )
+        .map_err(|e| format!("deployment.fetch_failed: {e}"))?
+        .ok_or("the origin has no such branch")?;
         let refname = format!("refs/heads/{}", p.branch);
         let (code, chain) = mirror_git(&mirror, &["rev-list", "--first-parent", &refname])?;
         if code != 0 || !chain.lines().any(|c| c == sha) {

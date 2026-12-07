@@ -104,6 +104,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params),
         action::INSTANCE_ACTIVITY => instance::activity(ctx, &req.params),
+        action::INSTANCE_GITHUB_TOKEN => instance::github_token(ctx, &req.params),
         action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params),
         action::INSTANCE_TRANSFER_EXPORT => instance::transfer_export(ctx, &req.params),
         action::INSTANCE_TRANSFER_IMPORT => instance::transfer_import(ctx, &req.params),

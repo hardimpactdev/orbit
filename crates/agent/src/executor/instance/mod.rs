@@ -22,6 +22,7 @@
 mod attach;
 mod env;
 mod environment;
+mod github;
 pub(super) mod incus;
 mod machine;
 pub(super) mod mail;
@@ -47,6 +48,7 @@ pub use release::{capacity_read, release_environment, release_read, rollback};
 mod power;
 mod rootfs;
 mod transfer;
+pub use github::github_token;
 pub use power::{activity, power_discard, power_forget, sleep, wake};
 pub use rootfs::container_root;
 pub use transfer::{transfer_export, transfer_import, transfer_restore};
@@ -182,24 +184,45 @@ struct Source {
     snapshot: String,
 }
 
-/// The branch the origin's `HEAD` names (`git ls-remote --symref`; `orbit-git` reads only named refs).
-fn remote_head(url: &str) -> Result<String, String> {
+/// The `store` credential line of a GitHub App token for `url`'s host, as `orbit-git` takes it.
+fn credential_line(url: &str, token: &str) -> Result<String, String> {
+    if !github::valid_token(token) {
+        return Err("params: the GitHub token is not a GitHub token".into());
+    }
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|h| !h.is_empty())
+        .ok_or("params.repository_url must be an https URL")?;
+    Ok(format!("https://x-access-token:{token}@{host}"))
+}
+
+/// The branch the origin's `HEAD` names (`git ls-remote --symref`; `orbit-git` reads only named refs). With a token,
+/// Git gets it through `orbit-git`'s askpass answers, only when the server asks, never in an argument.
+fn remote_head(url: &str, token: Option<&str>) -> Result<String, String> {
     if !url.starts_with("https://") {
         return Err("params.repository_url must be an https URL".into());
     }
-    let out = std::process::Command::new("timeout")
-        .args(["60", "git", "ls-remote", "--symref", "--", url, "HEAD"])
+    let mut cmd = std::process::Command::new("timeout");
+    cmd.args(["60", "git", "ls-remote", "--symref", "--", url, "HEAD"])
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("git ls-remote: {e}"))?;
+        .stdin(std::process::Stdio::null());
+    if let Some(token) = token {
+        let line = credential_line(url, token)?;
+        for (k, v) in orbit_git::askpass_env(line.as_bytes(), url).map_err(git_error)? {
+            cmd.env(k, v);
+        }
+    }
+    let out = cmd.output().map_err(|e| format!("git ls-remote: {e}"))?;
     if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        let detail = token.map_or(detail.to_string(), |t| detail.replace(t, "***"));
         return Err(format!(
             "git ls-remote exited with {}: {}",
             out.status,
-            incus::tail(&String::from_utf8_lossy(&out.stderr), 3)
+            incus::tail(&detail, 3)
         ));
     }
     String::from_utf8_lossy(&out.stdout)
@@ -213,14 +236,26 @@ fn remote_head(url: &str) -> Result<String, String> {
 
 /// Fetches `branch` into the node's mirror, a bare repository made on the first fetch. Answers the commit, or `None` when
 /// the origin has no such branch, which only a copy accepts.
-fn fetch(mirror: &str, url: &str, branch: &str, required: bool) -> Result<Option<String>, String> {
+/// With `token`, the GitHub App's token for the repository, which a private repository needs.
+fn fetch(
+    mirror: &str,
+    url: &str,
+    branch: &str,
+    required: bool,
+    token: Option<&str>,
+) -> Result<Option<String>, String> {
     if let Some(parent) = Path::new(mirror).parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create mirror folder: {e}"))?;
     }
     let refname = format!("refs/heads/{branch}");
+    let mut system = orbit_git::NodeSystem::new();
+    let source = match token {
+        None => json!({"url": url}),
+        Some(t) => json!({"url": url, "credential": system.blob_of(credential_line(url, t)?)}),
+    };
     let fetched = orbit_git::fetch(
-        &orbit_git::NodeSystem::new(),
-        &json!({"repository": mirror, "source": {"url": {"url": url}}, "ref": refname, "into": refname,
+        &system,
+        &json!({"repository": mirror, "source": {"url": source}, "ref": refname, "into": refname,
             "create": true}),
     )
     .map_err(git_error)?;
@@ -870,6 +905,35 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("inside the workspace"), "{err}");
+    }
+
+    #[test]
+    fn a_github_token_becomes_a_store_line_for_the_url_host_only() {
+        assert_eq!(
+            credential_line("https://github.com/acme/shop.git", "ghs_abc").unwrap(),
+            "https://x-access-token:ghs_abc@github.com"
+        );
+        assert!(credential_line("https://github.com/acme/shop.git", "a b").is_err());
+        assert!(credential_line("ssh://github.com/acme/shop", "ghs_abc").is_err());
+        let env = orbit_git::askpass_env(
+            credential_line("https://github.com/acme/shop", "ghs_abc")
+                .unwrap()
+                .as_bytes(),
+            "https://github.com/acme/shop",
+        )
+        .unwrap();
+        assert!(env.contains(&(
+            "Password for 'https://x-access-token@github.com': ".into(),
+            "ghs_abc".into()
+        )));
+        // A token never goes to another host.
+        assert!(
+            orbit_git::askpass_env(
+                b"https://x-access-token:ghs_abc@github.com",
+                "https://evil.test/acme/shop"
+            )
+            .is_err()
+        );
     }
 
     #[test]

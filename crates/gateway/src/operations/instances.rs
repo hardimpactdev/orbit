@@ -319,10 +319,17 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
     // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
     let prepared = jobs::prepare_instance_processes(&process_target(&i, &p)).await?;
     let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
+    // The App's write token for the repository: the node fetches with it, and the workspace pushes and opens pull
+    // requests with it until the refresher ([`crate::github::refresh`]) replaces it.
+    let github_token =
+        crate::github::source_token(&state.github_api, &p, crate::github::Access::Write)
+            .await?
+            .map(|t| t.token);
     let params = json!({
         "instance_id": i.id,
         "instance_name": i.name,
         "repository_url": p.repository_url,
+        "github_token": github_token,
         "branch": i.branch,
         "source": source,
         "application": application(&i, &p),
@@ -460,10 +467,15 @@ async fn deploy_default(
     let steps = crate::db::steps::dev_deploy_steps(p.id)
         .await
         .map_err(db_err)?;
+    let source_token =
+        crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
+            .await?
+            .map(|t| t.token);
     let params = json!({
         "instance_id": i.id,
         "instance_name": i.name,
         "repository_url": p.repository_url,
+        "source_token": source_token,
         "branch": branch,
         "commit": commit,
         "application": application(&i, &p),

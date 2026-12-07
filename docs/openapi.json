@@ -6037,7 +6037,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Mints a short-lived GitHub App installation token for repository operations (`Cache-Control: no-store`).",
+        "description": "Mints a one-hour GitHub App installation token for one Project's github.com repository, with `contents: read` and `pull_requests: read` (`Cache-Control: no-store`). Conn lists the Project's branches and open pull requests with it.",
         "responses": {
           "200": {
             "description": "The minted GitHub App installation token (`Cache-Control: no-store`).",
@@ -6061,7 +6061,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
-            "description": "Rate limit exceeded (`github_token.rate_limited`).",
+            "description": "More than 12 tokens in an hour for the Project (`github_token.rate_limited`), with `Retry-After`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6079,8 +6079,42 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "The GitHub App is not installed on the repository (`source.github_app_denied`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "description": "The Project has no github.com repository read through the App (`github_token.repository_unavailable`), or the query is invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "required": true,
+            "description": "The Project's slug. The token covers only its repository.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/v1/nodes/{node}/tools/converge": {
@@ -13911,7 +13945,9 @@
         "type": "object",
         "required": [
           "token",
-          "expires_at"
+          "expires_at",
+          "repository",
+          "permissions"
         ],
         "properties": {
           "token": {
@@ -13923,6 +13959,17 @@
             "type": "string",
             "format": "date-time",
             "description": "UTC timestamp when the token expires."
+          },
+          "repository": {
+            "type": "string",
+            "description": "The repository as `owner/name`."
+          },
+          "permissions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The permissions granted besides `metadata: read`."
           }
         }
       },

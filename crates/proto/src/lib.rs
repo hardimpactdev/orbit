@@ -190,6 +190,9 @@ pub mod action {
     /// Params `{"instance_id", "web"?, "ready_seconds"?}`. Wakes a sleeping Instance: prefetches its swapped memory,
     /// unfreezes it (or boots a container that sleep stopped), waits for its web port, then removes the asleep marker.
     pub const INSTANCE_WAKE: &str = "instance.wake";
+    /// Params `{"instance_id", "github_token"}`. Puts a new token of the GitHub App in a running development Instance,
+    /// where its workspace's Git and `gh` read it, as Orbit's refresher timer does.
+    pub const INSTANCE_GITHUB_TOKEN: &str = "instance.github_token";
     /// Params `{"instance_ids"}`. The time of each Instance's last visit: its access log's modification time.
     pub const INSTANCE_ACTIVITY: &str = "instance.activity";
     /// Params `{"instance_id", "application", "lines"}`. The newest lines of the Instance's application log, redacted.

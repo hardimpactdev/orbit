@@ -217,6 +217,9 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
+            let github = (*state).clone();
+            // Keeps the App's token fresh in every running dev Instance; a lost loop loses only freshness.
+            laravel::task::spawn(crate::github::refresh(github));
             let progress = (*state).clone();
             laravel::task::spawn(async move {
                 // Phase reports only add detail; a lost listener loses no Operation.

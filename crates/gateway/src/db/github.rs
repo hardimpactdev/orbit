@@ -250,3 +250,30 @@ pub async fn take_registration(
     })
     .await
 }
+
+/// A running dev Instance of a `github_app` Project on github.com: the refresher keeps a token in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenHolder {
+    pub instance_id: i64,
+    pub node: String,
+    /// The Project's repository identity, `github.com/owner/name`.
+    pub repository: String,
+}
+
+/// Every active dev Instance with a container whose Project reads its github.com repository through the App.
+pub async fn token_holders() -> Result<Vec<TokenHolder>> {
+    sql("SELECT i.id, i.node, p.repository_identity FROM instances i JOIN projects p ON p.id = i.project_id
+        WHERE i.kind = 'development' AND i.status = 'active' AND i.container IS NOT NULL
+        AND p.source_access = 'github_app' AND p.repository_identity LIKE 'github.com/%' ORDER BY i.id")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(TokenHolder {
+            instance_id: r.try_get(0)?,
+            node: r.try_get(1)?,
+            repository: r.try_get(2)?,
+        })
+    })
+    .collect()
+}

@@ -9,6 +9,7 @@ pub(crate) mod extensions;
 mod firewall_rules;
 mod gateway;
 pub(crate) mod github;
+mod github_token;
 pub(crate) mod instances;
 mod node_settings;
 pub(crate) mod nodes;
@@ -59,6 +60,7 @@ pub fn routes(route: &mut Router) {
             realtime::routes(route);
             gateway::routes(route);
             github::routes(route);
+            github_token::routes(route);
             nodes::routes(route);
             caddy::routes(route);
             node_settings::routes(route);

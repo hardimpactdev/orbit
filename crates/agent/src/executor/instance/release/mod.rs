@@ -47,6 +47,9 @@ pub struct ReleaseParams {
     #[serde(default)]
     pub expected_live: Option<String>,
     pub repository_url: String,
+    /// The GitHub App's read token the node fetches with; none for a repository the App does not cover. A secret.
+    #[serde(default)]
+    pub source_token: Option<String>,
     pub branch: String,
     /// The Route domains the release answers for, with their publication.
     pub routes: Vec<RouteSpec>,

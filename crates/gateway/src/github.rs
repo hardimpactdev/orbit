@@ -12,7 +12,10 @@ pub mod checks;
 #[allow(dead_code, reason = "the auto-deploy merge check calls required_check")]
 pub mod repository;
 
+pub mod token;
+
 pub use repository::Repository;
+pub use token::{Access, refresh, source_token};
 
 #[cfg(test)]
 pub(crate) mod tests;
