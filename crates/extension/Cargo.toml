@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+orbit-proto = { path = "../proto" }
 futures.workspace = true
 laravel-rust.workspace = true
 serde_json.workspace = true

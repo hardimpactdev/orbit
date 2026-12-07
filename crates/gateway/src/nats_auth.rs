@@ -9,6 +9,11 @@
 //! WebSocket, and may only subscribe to record events (`<prefix>.events.>`, see [`crate::realtime`]); it publishes
 //! nothing.
 //!
+//! A profile's client (Conn) connects with a grant token from `realtime:auth` ([`Keys::grant`]): it names the profile,
+//! the client and when it ends, under an HMAC only the Gateway can make. The client may then read the events stream
+//! through two consumers of its own, one on the record events and one on its profile's events
+//! ([`profile_permissions`]), and nothing else: no other profile's subjects, no other consumer, no publish.
+//!
 //! Ported from Orbit's `NatsCredentials.php` (nkeys, JWTs in `nsc`'s format) and
 //! `NodeBusAccess.php` (the callout's answer and a node's permissions).
 
@@ -38,6 +43,8 @@ pub const LIFETIME_SECS: i64 = 3600;
 pub struct Keys {
     issuer: KeyPair,
     gateway: KeyPair,
+    /// The HMAC key of grant tokens. It never leaves the Gateway.
+    grant: [u8; 32],
 }
 
 impl std::fmt::Debug for Keys {
@@ -63,9 +70,12 @@ impl Keys {
             KeyPair::new_from_raw(kind, mac.finalize().into_bytes().into())
                 .map_err(|e| anyhow::anyhow!("derive a NATS key: {e}"))
         };
+        let mut mac = Hmac::<Sha256>::new_from_slice(&raw).expect("HMAC takes any key length");
+        mac.update(b"orbit-nats-grant");
         Ok(Self {
             issuer: derive("orbit-nats-account:issuer", KeyPairType::Account)?,
             gateway: derive("orbit-nats-user:gateway", KeyPairType::User)?,
+            grant: mac.finalize().into_bytes().into(),
         })
     }
 
@@ -83,6 +93,49 @@ impl Keys {
              accounts {{\n  {ACCOUNT} {{ jetstream: enabled, users: [ {{ nkey: {gateway}, allowed_connection_types: [ STANDARD ] }} ] }}\n}}\n\
              # Every other connection asks the Gateway, which admits only the nkey node add issued to a node.\n\
              authorization {{ auth_callout {{ issuer: {issuer}, account: {ACCOUNT}, auth_users: [ {gateway} ] }} }}\n"
+        )
+    }
+}
+
+/// The TLS WebSocket listener realtime clients (Conn) connect to, as Orbit's ADR 0275 sets it: `ORBIT_NATS_WS_LISTEN`
+/// (`host:port`, such as the Gateway's address and 4223), with `ORBIT_NATS_WS_CERT` and `ORBIT_NATS_WS_KEY`, a
+/// certificate for that address under the Orbit root CA and its key, readable by `nats-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSocket {
+    pub listen: String,
+    pub cert: String,
+    pub key: String,
+}
+
+impl WebSocket {
+    /// The listener from the environment, or None when `ORBIT_NATS_WS_LISTEN` is unset.
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        let Ok(listen) = std::env::var("ORBIT_NATS_WS_LISTEN") else {
+            return Ok(None);
+        };
+        let file = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("ORBIT_NATS_WS_LISTEN needs {name}"))
+        };
+        Ok(Some(Self {
+            listen,
+            cert: file("ORBIT_NATS_WS_CERT")?,
+            key: file("ORBIT_NATS_WS_KEY")?,
+        }))
+    }
+
+    /// The `websocket` block of `nats.conf`. Every connection on it goes through the auth callout, as on the plain
+    /// listener; a node is never admitted over it.
+    pub fn config(&self) -> String {
+        let quote = |v: &str| serde_json::Value::from(v).to_string();
+        format!(
+            "# Realtime clients over TLS WebSocket, under the Orbit root CA.\n\
+             websocket {{\n  listen: {}\n  tls {{ cert_file: {}, key_file: {} }}\n}}\n",
+            quote(&self.listen),
+            quote(&self.cert),
+            quote(&self.key)
         )
     }
 }
@@ -123,11 +176,51 @@ pub fn client_permissions(prefix: &str) -> (Vec<String>, Vec<String>) {
     (Vec::new(), vec![subject::events_all(prefix)])
 }
 
+/// How long a grant token lasts, as Orbit's profile event keys did. The client asks `realtime:auth` again before then.
+pub const GRANT_SECS: i64 = 900;
+
+/// The version tag that starts every grant token.
+const GRANT_TAG: &str = "live1";
+
+/// The inbox prefix of a profile's client: its JetStream replies and pulled events arrive under it.
+pub fn client_inbox(profile: i64, client: &str) -> String {
+    format!("_INBOX.p{profile}-{client}")
+}
+
+/// What client `client` of `profile` may do on the events stream: pull from, read and acknowledge on its own two
+/// consumers, and receive on its own inbox. The Gateway makes those consumers itself (`realtime:auth`), each a pull
+/// consumer with its one filter, so the client can neither widen a filter to another profile's subjects nor point a
+/// push consumer at another subject.
+pub fn profile_permissions(prefix: &str, profile: i64, client: &str) -> (Vec<String>, Vec<String>) {
+    use orbit_proto::live::Part;
+
+    let events = stream::events(prefix);
+    let mut publish = Vec::new();
+    for part in [Part::Fleet, Part::Profile] {
+        let consumer = stream::client_consumer(profile, client, part);
+        publish.extend([
+            format!("$JS.API.CONSUMER.INFO.{events}.{consumer}"),
+            format!("$JS.API.CONSUMER.MSG.NEXT.{events}.{consumer}"),
+            format!("$JS.ACK.{events}.{consumer}.>"),
+        ]);
+    }
+    (
+        publish,
+        vec![format!("{}.>", client_inbox(profile, client))],
+    )
+}
+
 /// Who a connection proved to be.
 #[derive(Debug, PartialEq)]
 enum Admitted {
     Node(String),
     Client,
+    /// A profile's client, with the time its grant ends.
+    Profile {
+        profile: i64,
+        client: String,
+        until: i64,
+    },
 }
 
 /// The parts of an authorization request the callout reads.
@@ -210,11 +303,71 @@ fn jwt(issuer: &KeyPair, mut claims: Value) -> String {
 }
 
 impl Keys {
+    fn grant_mac(&self, claims: &str) -> String {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.grant).expect("HMAC takes any key length");
+        mac.update(claims.as_bytes());
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+
+    /// A grant token for client `client` of `profile`, ending [`GRANT_SECS`] after `now`:
+    /// `live1.<profile>.<client>.<until>.<mac>`. Returns the token and its end.
+    pub fn grant(&self, profile: i64, client: &str, now: i64) -> (String, i64) {
+        let until = now + GRANT_SECS;
+        let claims = format!("{GRANT_TAG}.{profile}.{client}.{until}");
+        let mac = self.grant_mac(&claims);
+        (format!("{claims}.{mac}"), until)
+    }
+
+    /// The profile, client and end of a grant token this Gateway made that has not ended at `now`.
+    fn verify_grant(&self, token: &str, now: i64) -> Result<(i64, String, i64), &'static str> {
+        let invalid = "nats.grant_invalid";
+        let (claims, mac) = token.rsplit_once('.').ok_or(invalid)?;
+        if !crate::api::constant_time_eq(self.grant_mac(claims).as_bytes(), mac.as_bytes()) {
+            return Err(invalid);
+        }
+        let mut parts = claims.split('.');
+        let (Some(GRANT_TAG), Some(profile), Some(client), Some(until), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(invalid);
+        };
+        let profile = profile
+            .parse::<i64>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or(invalid)?;
+        let until = until.parse::<i64>().map_err(|_| invalid)?;
+        if !orbit_proto::live::is_client_name(client) {
+            return Err(invalid);
+        }
+        if until <= now {
+            return Err("nats.grant_expired");
+        }
+        Ok((profile, client.to_owned(), until))
+    }
+
     /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be.
     fn user_jwt(&self, user_nkey: &str, prefix: &str, who: &Admitted, now: i64) -> String {
+        let mut exp = now + LIFETIME_SECS;
         let (name, (publish, subscribe)) = match who {
             Admitted::Node(node) => (format!("node-{node}"), node_permissions(prefix, node)),
             Admitted::Client => ("api-client".to_owned(), client_permissions(prefix)),
+            Admitted::Profile {
+                profile,
+                client,
+                until,
+            } => {
+                exp = exp.min(*until);
+                (
+                    format!("profile-{profile}-{client}"),
+                    profile_permissions(prefix, *profile, client),
+                )
+            }
         };
         // An empty allow list allows everything, so a user that publishes nothing is denied every subject.
         let publish = if publish.is_empty() {
@@ -225,7 +378,7 @@ impl Keys {
         jwt(
             &self.issuer,
             json!({
-                "iat": now, "exp": now + LIFETIME_SECS, "name": name,
+                "iat": now, "exp": exp, "name": name,
                 "sub": user_nkey, "aud": ACCOUNT,
                 "nats": {
                     "type": "user", "version": 2,
@@ -258,7 +411,13 @@ impl Keys {
 
 /// Who a connection proves to be: an API client that sent the API's bearer token, or a node that claims a node's
 /// nkey and signed the server's nonce with it. `node_for` looks up the node the Gateway issued a public key to.
-async fn identify<F, Fut>(req: &Request, token: &str, node_for: F) -> Result<Admitted, &'static str>
+async fn identify<F, Fut>(
+    keys: &Keys,
+    req: &Request,
+    token: &str,
+    now: i64,
+    node_for: F,
+) -> Result<Admitted, &'static str>
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Option<String>>,
@@ -266,6 +425,15 @@ where
     if let Some(sent) = &req.token {
         if !(req.plain_client || req.websocket_client) {
             return Err("nats.connection_refused");
+        }
+        if sent.starts_with(GRANT_TAG) && sent.as_bytes().get(GRANT_TAG.len()) == Some(&b'.') {
+            return keys
+                .verify_grant(sent, now)
+                .map(|(profile, client, until)| Admitted::Profile {
+                    profile,
+                    client,
+                    until,
+                });
         }
         return if crate::api::constant_time_eq(sent.as_bytes(), token.as_bytes()) {
             Ok(Admitted::Client)
@@ -303,7 +471,7 @@ where
     Fut: Future<Output = Option<String>>,
 {
     let req = request(payload)?;
-    let answer = match identify(&req, token, node_for).await {
+    let answer = match identify(keys, &req, token, now, node_for).await {
         Ok(who) => {
             tracing::debug!(?who, "NATS connection admitted");
             Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now))
@@ -533,5 +701,102 @@ mod tests {
             assert_eq!(user["nats"]["pub"], json!({"deny": [">"]}));
             assert_eq!(user["nats"]["sub"]["allow"], json!(["omega.events.>"]));
         }
+    }
+
+    /// The user JWT the callout answers a client that connects with `token` over WebSocket at `now`, or its error.
+    async fn answer_token(token: &str, now: i64) -> Result<Value, String> {
+        let mut request = String::from_utf8(auth_request(
+            json!({"protocol": 1, "auth_token": token}),
+            "n0nce",
+        ))
+        .unwrap();
+        let part = request.split('.').nth(1).unwrap().to_owned();
+        let mut c = claims(request.as_bytes()).unwrap();
+        c["nats"]["client_info"]["type"] = json!("websocket");
+        request = request.replace(&part, &base64url_json(&c));
+        let response = authorize(
+            &keys(),
+            "omega",
+            "api-token",
+            request.as_bytes(),
+            now,
+            async |_: String| None::<String>,
+        )
+        .await
+        .unwrap();
+        let response = verified(&keys().issuer, &response);
+        match response["nats"]["jwt"].as_str() {
+            Some(jwt) => Ok(verified(&keys().issuer, jwt)),
+            None => Err(response["nats"]["error"].as_str().unwrap().to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grant_admits_only_its_profiles_consumers_until_it_ends() {
+        let (token, until) = keys().grant(7, "abc", 1000);
+        assert_eq!(until, 1000 + GRANT_SECS);
+        assert!(token.starts_with("live1.7.abc."), "{token}");
+        let user = answer_token(&token, 1000).await.unwrap();
+        assert_eq!(user["name"], "profile-7-abc");
+        // The connection ends when the grant does, not an hour later.
+        assert_eq!(user["exp"], until);
+        let publish = user["nats"]["pub"]["allow"].as_array().unwrap();
+        assert_eq!(
+            publish,
+            &vec![
+                json!("$JS.API.CONSUMER.INFO.OMEGA_EVENTS.p7-abc-fleet"),
+                json!("$JS.API.CONSUMER.MSG.NEXT.OMEGA_EVENTS.p7-abc-fleet"),
+                json!("$JS.ACK.OMEGA_EVENTS.p7-abc-fleet.>"),
+                json!("$JS.API.CONSUMER.INFO.OMEGA_EVENTS.p7-abc-profile"),
+                json!("$JS.API.CONSUMER.MSG.NEXT.OMEGA_EVENTS.p7-abc-profile"),
+                json!("$JS.ACK.OMEGA_EVENTS.p7-abc-profile.>"),
+            ]
+        );
+        assert_eq!(user["nats"]["sub"]["allow"], json!(["_INBOX.p7-abc.>"]));
+        // Nothing that makes or changes a consumer or a stream, and no subject of another profile.
+        for subject in publish {
+            let subject = subject.as_str().unwrap();
+            assert!(
+                !subject.contains("CREATE") && !subject.contains("DELETE"),
+                "{subject}"
+            );
+            assert!(!subject.contains("STREAM"), "{subject}");
+            assert!(!subject.contains("p8-"), "{subject}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forged_changed_or_ended_grant_is_refused() {
+        let (token, until) = keys().grant(7, "abc", 1000);
+        let other = Keys::from_seed("base64:HxweHRwbGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=")
+            .unwrap()
+            .grant(7, "abc", 1000)
+            .0;
+        let widened = token.replacen("live1.7.", "live1.8.", 1);
+        let renamed = token.replacen(".abc.", ".abd.", 1);
+        let extended = token.replacen(&until.to_string(), &(until + 9999).to_string(), 1);
+        for forged in [
+            other,
+            widened,
+            renamed,
+            extended,
+            "live1.7.abc".to_owned(),
+            "live1.".to_owned(),
+        ] {
+            assert_eq!(
+                answer_token(&forged, 1000).await.unwrap_err(),
+                "nats.grant_invalid",
+                "{forged}"
+            );
+        }
+        assert_eq!(
+            answer_token(&token, until).await.unwrap_err(),
+            "nats.grant_expired"
+        );
+        // The API token still admits an API client.
+        assert_eq!(
+            answer_token("api-token", 1000).await.unwrap()["name"],
+            "api-client"
+        );
     }
 }

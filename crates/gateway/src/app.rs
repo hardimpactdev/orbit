@@ -95,6 +95,25 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         })
 }
 
+/// Binds the live event publish hook (`dyn LiveEvents`) and the profile grants (`dyn LiveGrants`) on the Gateway's
+/// state, so core and extension code reach them through the container.
+fn bind_live(services: &mut laravel::container::Registrar) {
+    use orbit_extension::live::{LiveEvents, LiveGrants};
+
+    services.singleton_as(|app| async move {
+        let state = app.resolve::<AppState>().await?;
+        Ok(Arc::new(crate::realtime::Hook {
+            state: (*state).clone(),
+        }) as Arc<dyn LiveEvents>)
+    });
+    services.singleton_as(|app| async move {
+        let state = app.resolve::<AppState>().await?;
+        Ok(Arc::new(crate::realtime::Hook {
+            state: (*state).clone(),
+        }) as Arc<dyn LiveGrants>)
+    });
+}
+
 /// The Gateway needs `APP_KEY` to read and write every stored secret, so it does not start without
 /// a valid one.
 pub(crate) fn check_key() -> laravel::Result<()> {
@@ -140,6 +159,7 @@ pub fn serve(config: Config) -> ApplicationBuilder {
     let config = Arc::new(config);
     configure(&listen, env, database)
         .with_services(move |services| {
+            bind_live(services);
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
                 async move {
@@ -259,6 +279,7 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
     )
     .refresh_database()
     .with_services(move |services| {
+        bind_live(services);
         services.singleton(move |_| async move {
             let mut state = AppState::offline().await;
             change(&mut state);
@@ -286,6 +307,7 @@ pub fn testing_on(
         sqlite(path.to_str().expect("a UTF-8 path")),
     )
     .with_services(move |services| {
+        bind_live(services);
         services.singleton(move |_| {
             let agent = Arc::clone(&agent);
             async move {

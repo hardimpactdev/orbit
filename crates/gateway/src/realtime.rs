@@ -8,15 +8,30 @@
 //! it, read when the event is sent, so it never holds more than the API shows: no secret, no `.env` value. A
 //! `*.deleted` event carries a short identifying snapshot.
 //!
+//! Other Gateway code, core or extension, sends a live event through the publish hook ([`Hook`], bound as
+//! `dyn orbit_extension::live::LiveEvents`): it queues one row with its data in `snapshot` and, for an event only one
+//! profile may read, the profile. Such an event goes out on `<prefix>.profiles.<profile>.<type>`.
+//!
+//! Every event is stored on the events stream ([`orbit_proto::stream::events`]) for an hour; the publish waits for
+//! the stream's acknowledgement, so a row is deleted only once the stream holds its event. A client that reconnects
+//! reads on from the last stream sequence it saw.
+//!
 //! Ported from the old Rust Gateway's `broadcast_stage.rs` (the outbox triggers) and `record_broadcast.rs` (the
-//! drain and its `orbit.events.<type>` NATS publish). Left out: the Reverb publisher and its destinations, and the
-//! EVENTS JetStream replay; a client reads the lists again after it reconnects.
+//! drain and its `orbit.events.<type>` NATS publish), and the EVENTS stream of Orbit's ADR 0275. Left out: the Reverb
+//! publisher and its destinations.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::{Value, json};
+
+use futures::future::BoxFuture;
+use orbit_extension::live::{
+    Audience, Connection, Grant, GrantError, LiveEvent, LiveEvents, LiveGrants, PublishError,
+    Resume,
+};
+use orbit_proto::live::Part;
 
 use crate::{AppState, api, db, operations::is_online};
 
@@ -46,8 +61,9 @@ const BATCH: i64 = 100;
 const TICK: Duration = Duration::from_millis(250);
 const LIVENESS_EVERY: u32 = 4;
 
-/// A row nobody could send within this time is dropped: events are live notices, not a log.
-const STALE_SECS: i64 = 3600;
+/// A row nobody could send within this time is dropped: events are live notices, not a log. The events stream keeps
+/// what it holds as long.
+pub const STALE_SECS: i64 = 3600;
 
 struct Row {
     id: i64,
@@ -55,6 +71,7 @@ struct Row {
     record_id: String,
     snapshot: Option<String>,
     at: String,
+    profile: Option<i64>,
 }
 
 /// The envelope's `id`: a number for numbered records, else the text (a node name, an Operation UUID).
@@ -100,7 +117,7 @@ async fn claim() -> db::Result<Vec<Row>> {
         tracing::warn!(dropped, "dropped record events older than an hour");
     }
     let rows = db::sql(
-        "SELECT id, type, record_id, snapshot, created_at FROM record_events ORDER BY id LIMIT ?1",
+        "SELECT id, type, record_id, snapshot, created_at, profile FROM record_events ORDER BY id LIMIT ?1",
     )?
     .bind(BATCH)
     .select()
@@ -113,14 +130,16 @@ async fn claim() -> db::Result<Vec<Row>> {
                 record_id: r.try_get(2)?,
                 snapshot: r.try_get(3)?,
                 at: r.try_get(4)?,
+                profile: r.try_get(5)?,
             })
         })
         .collect()
 }
 
-/// One envelope, or None when there is nothing to send for the row.
+/// One envelope, or None when there is nothing to send for the row. A row with a snapshot (a deletion, or an event
+/// from the publish hook) sends it; any other row sends the record as it is now.
 async fn envelope(state: &AppState, row: &Row) -> db::Result<Option<Value>> {
-    let data = if row.kind.ends_with(".deleted") {
+    let data = if row.snapshot.is_some() {
         row.snapshot
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -145,8 +164,8 @@ fn redact_strings(value: &mut Value) {
 }
 
 /// Sends the committed rows in order through `publish` (subject, payload; false when it failed) and deletes what it
-/// sent. A change written several times since the last pass goes out once, with the record as it is now. Returns how
-/// many events went out.
+/// sent. A change written several times since the last pass goes out once, with the record as it is now; each row
+/// with a snapshot goes out as it is. Returns how many events went out.
 pub async fn drain<F, Fut>(state: &AppState, mut publish: F) -> db::Result<usize>
 where
     F: FnMut(String, Vec<u8>) -> Fut,
@@ -159,15 +178,18 @@ where
     let mut seen = HashSet::new();
     let mut sent = 0;
     for row in &rows {
-        if !row.kind.ends_with(".deleted")
-            && !seen.insert((row.kind.clone(), row.record_id.clone()))
-        {
+        if row.snapshot.is_none() && !seen.insert((row.kind.clone(), row.record_id.clone())) {
             continue;
         }
         let Some(event) = envelope(state, row).await? else {
             continue;
         };
-        let subject = orbit_proto::subject::events(&state.subject_prefix, &row.kind);
+        let subject = match row.profile {
+            Some(profile) => {
+                orbit_proto::subject::profile_events(&state.subject_prefix, profile, &row.kind)
+            }
+            None => orbit_proto::subject::events(&state.subject_prefix, &row.kind),
+        };
         if !publish(subject, event.to_string().into_bytes()).await {
             // Keep the rest; the next pass sends them again, in order.
             db::sql("DELETE FROM record_events WHERE id < ?1")?
@@ -220,27 +242,176 @@ pub async fn run(state: AppState) {
             tracing::error!(%err, "check node liveness for record events");
         }
         ticks = ticks.wrapping_add(1);
-        let nats = state.nats.clone();
-        let publish = |subject: String, payload: Vec<u8>| {
-            let nats = nats.clone();
-            async move { nats.publish(subject, payload.into()).await.is_ok() }
-        };
-        match drain(&state, publish).await {
-            Ok(0) => {}
-            Ok(_) => {
-                if let Err(err) = tokio::time::timeout(Duration::from_secs(2), state.nats.flush())
-                    .await
-                    .map_err(|_| "timed out".to_owned())
-                    .and_then(|r| r.map_err(|e| e.to_string()))
-                {
-                    tracing::warn!(%err, "flush record events");
-                }
-            }
-            Err(err) => tracing::error!(%err, "send record events"),
+        let js = async_nats::jetstream::new(state.nats.clone());
+        if let Err(err) = drain(&state, |subject, payload| stored(&js, subject, payload)).await {
+            tracing::error!(%err, "send record events");
         }
         tokio::time::sleep(TICK).await;
     }
 }
+
+/// Publishes one event on the events stream and waits for the stream to hold it.
+pub async fn stored(
+    js: &async_nats::jetstream::Context,
+    subject: String,
+    payload: Vec<u8>,
+) -> bool {
+    let sent = async {
+        js.publish(subject, payload.into())
+            .await
+            .map_err(|e| e.to_string())?
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(Duration::from_secs(5), sent).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "store a live event");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("store a live event: timed out");
+            false
+        }
+    }
+}
+
+/// The events stream: every record event and every profile's events, kept for [`STALE_SECS`]. A client reads it
+/// through consumers of its own and resumes by stream sequence after a disconnect.
+pub fn events_stream(prefix: &str) -> async_nats::jetstream::stream::Config {
+    async_nats::jetstream::stream::Config {
+        name: orbit_proto::stream::events(prefix),
+        subjects: vec![
+            orbit_proto::subject::events_all(prefix),
+            orbit_proto::subject::profiles_all(prefix),
+        ],
+        retention: async_nats::jetstream::stream::RetentionPolicy::Limits,
+        storage: async_nats::jetstream::stream::StorageType::File,
+        max_age: Duration::from_secs(STALE_SECS.unsigned_abs()),
+        ..Default::default()
+    }
+}
+
+/// The publish hook and the profile grants, bound in the service container as `dyn LiveEvents` and `dyn LiveGrants`.
+#[derive(Clone)]
+pub struct Hook {
+    pub state: AppState,
+}
+
+/// Queues one hook event: a row with its data in `snapshot`, sent in order with the record events.
+pub async fn queue(event: &LiveEvent) -> Result<(), PublishError> {
+    if !event.is_valid() {
+        return Err(PublishError::Invalid(event.kind.clone()));
+    }
+    let profile = match event.audience {
+        Audience::Fleet => None,
+        Audience::Profile(p) => Some(p),
+    };
+    db::sql(
+        "INSERT INTO record_events (type, record_id, snapshot, profile) VALUES (?1, ?2, ?3, ?4)",
+    )
+    .map(|q| {
+        q.bind(event.kind.clone())
+            .bind(event.id.to_string())
+            .bind(event.data.to_string())
+            .bind(profile)
+    })
+    .map_err(|e| PublishError::Queue(e.to_string()))?
+    .insert()
+    .await
+    .map(|_| ())
+    .map_err(|e| PublishError::Queue(e.to_string()))
+}
+
+impl LiveEvents for Hook {
+    fn publish(&self, event: LiveEvent) -> BoxFuture<'_, Result<(), PublishError>> {
+        Box::pin(async move { queue(&event).await })
+    }
+}
+
+impl LiveGrants for Hook {
+    fn connection(&self) -> Connection {
+        Connection {
+            url: self.state.realtime_url.as_deref().map(str::to_owned),
+            prefix: self.state.subject_prefix.to_string(),
+            stream: orbit_proto::stream::events(&self.state.subject_prefix),
+        }
+    }
+
+    fn grant(
+        &self,
+        profile: i64,
+        client: &str,
+        resume: Resume,
+    ) -> BoxFuture<'_, Result<Grant, GrantError>> {
+        let client = client.to_owned();
+        Box::pin(async move {
+            let js = async_nats::jetstream::new(self.state.nats.clone());
+            open_consumers(&js, &self.state.subject_prefix, profile, &client, resume)
+                .await
+                .map_err(GrantError)?;
+            let (token, expires_at) =
+                self.state
+                    .nats_keys
+                    .grant(profile, &client, Utc::now().timestamp());
+            Ok(Grant { token, expires_at })
+        })
+    }
+}
+
+/// How long a client's consumer lives without a pull. Within it, a client that reconnects reads on where it left off.
+pub const CONSUMER_IDLE: Duration = Duration::from_secs(300);
+
+/// How long the stream waits for a client's acknowledgement before it sends an event again.
+const CONSUMER_ACK_WAIT: Duration = Duration::from_secs(30);
+
+/// Makes client `client` of `profile` its two pull consumers on the events stream, each with its one filter, or
+/// keeps them while they live. A consumer made again starts after the sequence in `resume`, or with the next new
+/// event. The client cannot make, change or delete a consumer itself.
+pub async fn open_consumers(
+    js: &async_nats::jetstream::Context,
+    prefix: &str,
+    profile: i64,
+    client: &str,
+    resume: Resume,
+) -> Result<(), String> {
+    use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
+    use async_nats::jetstream::context::ConsumerInfoErrorKind;
+
+    let stream = js
+        .get_stream(orbit_proto::stream::events(prefix))
+        .await
+        .map_err(|e| format!("events stream: {e}"))?;
+    for (part, after) in [(Part::Fleet, resume.fleet), (Part::Profile, resume.profile)] {
+        let name = orbit_proto::stream::client_consumer(profile, client, part);
+        match stream.consumer_info(&name).await {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ConsumerInfoErrorKind::NotFound => {}
+            Err(e) => return Err(format!("consumer {name}: {e}")),
+        }
+        let deliver_policy =
+            after.map_or(DeliverPolicy::New, |seq| DeliverPolicy::ByStartSequence {
+                start_sequence: seq.saturating_add(1),
+            });
+        stream
+            .create_consumer(pull::Config {
+                name: Some(name.clone()),
+                filter_subject: part.filter(prefix, profile),
+                deliver_policy,
+                ack_policy: AckPolicy::Explicit,
+                ack_wait: CONSUMER_ACK_WAIT,
+                inactive_threshold: CONSUMER_IDLE,
+                max_ack_pending: 1000,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("consumer {name}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {
@@ -451,6 +622,68 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].1["type"], "node.updated");
         assert_eq!(events[0].1["data"]["online"], false);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn the_publish_hook_sends_each_event_to_its_audience_in_order(app: Application) {
+        let s = state(&app).await;
+        drain(&s, |_, _| std::future::ready(true)).await.unwrap();
+        // Through the container, as an extension reaches it.
+        let hook = app.resolve::<dyn LiveEvents>().await;
+        hook.publish(LiveEvent::profile(
+            7,
+            "conn.profile.updated",
+            7,
+            json!({"profile_id": 7, "version": 1}),
+        ))
+        .await
+        .unwrap();
+        hook.publish(LiveEvent::fleet(
+            "task.updated",
+            4,
+            json!({"id": 4, "status": "running"}),
+        ))
+        .await
+        .unwrap();
+        hook.publish(LiveEvent::profile(
+            7,
+            "conn.profile.updated",
+            7,
+            json!({"profile_id": 7, "version": 2}),
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            hook.publish(LiveEvent::fleet("task.>", 4, json!({}))).await,
+            Err(PublishError::Invalid(_))
+        ));
+
+        let sent = Mutex::new(Vec::new());
+        drain(&s, |subject, payload| {
+            sent.lock()
+                .unwrap()
+                .push((subject, serde_json::from_slice::<Value>(&payload).unwrap()));
+            std::future::ready(true)
+        })
+        .await
+        .unwrap();
+        let sent = sent.into_inner().unwrap();
+        let subjects: Vec<_> = sent.iter().map(|(s, _)| s.as_str()).collect();
+        // Each hook event goes out, even two of one record: it carries its own data.
+        assert_eq!(
+            subjects,
+            [
+                "orbit.profiles.7.conn.profile.updated",
+                "orbit.events.task.updated",
+                "orbit.profiles.7.conn.profile.updated",
+            ]
+        );
+        assert_eq!(sent[0].1["type"], "conn.profile.updated");
+        assert_eq!(sent[0].1["id"], 7);
+        assert_eq!(sent[0].1["data"], json!({"profile_id": 7, "version": 1}));
+        assert!(sent[0].1["at"].is_string());
+        assert_eq!(sent[2].1["data"]["version"], 2);
+        assert_eq!(sent[1].1["data"]["status"], "running");
     }
 
     /// End to end through a real `nats-server` with the Gateway's auth callout: a client that connects with the API

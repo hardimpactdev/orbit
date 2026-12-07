@@ -14,8 +14,8 @@ pub fn registry() -> &'static Registry {
 }
 
 fn compose() -> Registry {
-    #[cfg_attr(not(test), expect(unused_mut, reason = "no production extension yet"))]
     let mut registry = Registry::new();
+    orbit_ext_conn::register(&mut registry);
     // Test-only extensions that prove the switch.
     #[cfg(test)]
     orbit_ext_probe::register(&mut registry);

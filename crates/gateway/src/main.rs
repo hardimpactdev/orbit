@@ -217,11 +217,22 @@ impl AppState {
 }
 
 fn main() -> ExitCode {
-    // `orbit-gateway nats-config` prints the authorization part of `nats.conf` (public keys only).
+    // `orbit-gateway nats-config` prints the authorization part of `nats.conf` (public keys only) and, with
+    // `ORBIT_NATS_WS_LISTEN`, the TLS WebSocket listener clients connect to.
     if std::env::args().nth(1).as_deref() == Some("nats-config") {
-        return match nats_seed().and_then(|seed| nats_auth::Keys::from_seed(&seed)) {
-            Ok(keys) => {
-                print!("{}", keys.server_config());
+        let config = nats_seed()
+            .and_then(|seed| nats_auth::Keys::from_seed(&seed))
+            .and_then(|keys| {
+                let websocket = nats_auth::WebSocket::from_env()?;
+                Ok(format!(
+                    "{}{}",
+                    keys.server_config(),
+                    websocket.map(|w| w.config()).unwrap_or_default()
+                ))
+            });
+        return match config {
+            Ok(config) => {
+                print!("{config}");
                 ExitCode::SUCCESS
             }
             Err(err) => {

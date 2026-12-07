@@ -309,6 +309,22 @@ pub mod subject {
         format!("{prefix}.events.>")
     }
 
+    /// `<prefix>.profiles.<profile>.<type>`: one live event only the clients of this profile may read, such as
+    /// `omega.profiles.7.conn.profile.updated`. Only the Gateway publishes here.
+    pub fn profile_events(prefix: &str, profile: i64, event_type: &str) -> String {
+        format!("{prefix}.profiles.{profile}.{event_type}")
+    }
+
+    /// Wildcard that matches every live event of one profile.
+    pub fn profile_events_all(prefix: &str, profile: i64) -> String {
+        format!("{prefix}.profiles.{profile}.>")
+    }
+
+    /// Wildcard that matches every profile's live events.
+    pub fn profiles_all(prefix: &str) -> String {
+        format!("{prefix}.profiles.>")
+    }
+
     /// Wildcard that matches every node's heartbeat.
     pub fn heartbeat_all(prefix: &str) -> String {
         format!("{prefix}.agent.*.heartbeat")
@@ -437,6 +453,210 @@ pub mod stream {
 
     /// The durable consumer the Gateway reads every receipt from.
     pub const GATEWAY_RECEIPTS: &str = "gateway-receipts";
+
+    /// The live events stream: every record event (`<prefix>.events.>`) and every profile's live events
+    /// (`<prefix>.profiles.>`), kept for an hour so a client that reconnects reads what it missed.
+    pub fn events(prefix: &str) -> String {
+        name(prefix, "EVENTS")
+    }
+
+    /// The consumer a realtime client of `profile` reads one part of the events stream from. `client` names the
+    /// client; the profile in the name keeps each profile's consumers apart.
+    pub fn client_consumer(profile: i64, client: &str, part: super::live::Part) -> String {
+        format!("p{profile}-{client}-{}", part.as_str())
+    }
+}
+
+/// Live events: the record events every client may read and the events only one profile's clients may read. The
+/// Gateway sends both on the events stream ([`stream::events`]) in one envelope, `{type, id, at, data}`.
+pub mod live {
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    /// Who may read a live event.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Audience {
+        /// Every client: `<prefix>.events.<type>`.
+        Fleet,
+        /// Only the clients of this profile: `<prefix>.profiles.<profile>.<type>`.
+        Profile(i64),
+    }
+
+    /// The record an event is about: a number for numbered records, else text (a node name, an Operation UUID).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(untagged)]
+    pub enum RecordId {
+        Number(i64),
+        Text(String),
+    }
+
+    impl From<i64> for RecordId {
+        fn from(id: i64) -> Self {
+            Self::Number(id)
+        }
+    }
+
+    impl From<&str> for RecordId {
+        fn from(id: &str) -> Self {
+            Self::Text(id.to_owned())
+        }
+    }
+
+    impl From<String> for RecordId {
+        fn from(id: String) -> Self {
+            Self::Text(id)
+        }
+    }
+
+    impl std::fmt::Display for RecordId {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Number(n) => write!(f, "{n}"),
+                Self::Text(t) => f.write_str(t),
+            }
+        }
+    }
+
+    /// One live event to send. `kind` is `<family>.<verb>`, such as `conn.profile.updated` or `task.updated`, each
+    /// part lowercase letters, digits and `_`. `data` goes to the client as it is, so it never holds a secret.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct LiveEvent {
+        pub kind: String,
+        pub id: RecordId,
+        pub data: Value,
+        pub audience: Audience,
+    }
+
+    impl LiveEvent {
+        /// An event every client may read.
+        pub fn fleet(kind: impl Into<String>, id: impl Into<RecordId>, data: Value) -> Self {
+            Self {
+                kind: kind.into(),
+                id: id.into(),
+                data,
+                audience: Audience::Fleet,
+            }
+        }
+
+        /// An event only the clients of `profile` may read.
+        pub fn profile(
+            profile: i64,
+            kind: impl Into<String>,
+            id: impl Into<RecordId>,
+            data: Value,
+        ) -> Self {
+            Self {
+                kind: kind.into(),
+                id: id.into(),
+                data,
+                audience: Audience::Profile(profile),
+            }
+        }
+
+        /// Whether `kind` is `<family>.<verb>` or longer, each part lowercase letters, digits and `_`, and a profile
+        /// is positive.
+        pub fn is_valid(&self) -> bool {
+            let part = |p: &str| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            };
+            let parts: Vec<_> = self.kind.split('.').collect();
+            parts.len() >= 2
+                && parts.iter().all(|p| part(p))
+                && !matches!(self.audience, Audience::Profile(p) if p <= 0)
+        }
+
+        /// The subject the event goes out on.
+        pub fn subject(&self, prefix: &str) -> String {
+            match self.audience {
+                Audience::Fleet => super::subject::events(prefix, &self.kind),
+                Audience::Profile(p) => super::subject::profile_events(prefix, p, &self.kind),
+            }
+        }
+    }
+
+    /// The two parts of the events stream a profile's client reads, each from its own consumer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Part {
+        /// Record events: `<prefix>.events.>`.
+        Fleet,
+        /// The profile's own events: `<prefix>.profiles.<profile>.>`.
+        Profile,
+    }
+
+    impl Part {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Fleet => "fleet",
+                Self::Profile => "profile",
+            }
+        }
+
+        /// The consumer's filter subject.
+        pub fn filter(self, prefix: &str, profile: i64) -> String {
+            match self {
+                Self::Fleet => super::subject::events_all(prefix),
+                Self::Profile => super::subject::profile_events_all(prefix, profile),
+            }
+        }
+    }
+
+    /// Whether `client` can name a realtime client: 1 to 32 lowercase letters and digits.
+    pub fn is_client_name(client: &str) -> bool {
+        (1..=32).contains(&client.len())
+            && client
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn an_event_goes_to_its_audience_subject() {
+            let fleet = LiveEvent::fleet("task.updated", 4, json!({}));
+            assert_eq!(fleet.subject("omega"), "omega.events.task.updated");
+            let own = LiveEvent::profile(7, "conn.profile.updated", 7, json!({}));
+            assert_eq!(
+                own.subject("omega"),
+                "omega.profiles.7.conn.profile.updated"
+            );
+            assert!(fleet.is_valid() && own.is_valid());
+        }
+
+        #[test]
+        fn a_kind_that_could_widen_a_subject_is_invalid() {
+            for kind in [
+                "task",
+                "task.*",
+                "task.>",
+                "Task.updated",
+                "task..updated",
+                "a b.c",
+                "",
+            ] {
+                assert!(!LiveEvent::fleet(kind, 1, json!({})).is_valid(), "{kind}");
+            }
+            assert!(!LiveEvent::profile(0, "a.b", 1, json!({})).is_valid());
+        }
+
+        #[test]
+        fn consumers_and_filters_name_the_profile() {
+            assert_eq!(
+                crate::stream::client_consumer(7, "abc", Part::Fleet),
+                "p7-abc-fleet"
+            );
+            assert_eq!(Part::Profile.filter("omega", 7), "omega.profiles.7.>");
+            assert_eq!(Part::Fleet.filter("omega", 7), "omega.events.>");
+            assert_eq!(crate::stream::events("omega"), "OMEGA_EVENTS");
+            assert!(is_client_name("a1"));
+            assert!(!is_client_name("A") && !is_client_name("a-b") && !is_client_name(""));
+        }
+    }
 }
 
 /// One whole action for one node, as the Gateway publishes it on the orders stream. The id is the

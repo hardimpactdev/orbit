@@ -67,7 +67,7 @@ impl Bus {
         self.agent.as_ref()
     }
 
-    /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them.
+    /// Makes the orders, receipts and events streams and the Gateway's receipts consumer, or keeps them.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
         let work_queue = |name: String, subjects: String| js_stream::Config {
             name,
@@ -93,6 +93,10 @@ impl Bus {
             ))
             .await
             .map_err(|e| anyhow::anyhow!("receipts stream: {e}"))?;
+        self.js
+            .get_or_create_stream(crate::realtime::events_stream(&self.prefix))
+            .await
+            .map_err(|e| anyhow::anyhow!("events stream: {e}"))?;
         receipts
             .get_or_create_consumer(
                 stream::GATEWAY_RECEIPTS,

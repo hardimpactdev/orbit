@@ -9,6 +9,8 @@
 //! The switch only shows or hides a feature. Routes and MCP tools always register, so the schema does not depend on
 //! the switch, and turning an extension off keeps its data.
 
+pub mod live;
+
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
