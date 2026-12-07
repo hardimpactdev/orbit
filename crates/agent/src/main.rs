@@ -123,7 +123,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                 .context("read the running agent binary")?,
             prefix,
         };
-        executor::instance::clear_booted_markers(&settings);
+        executor::clear_booted_markers(&settings);
         return Ok(std::process::ExitCode::SUCCESS);
     }
     tokio::runtime::Runtime::new()?.block_on(serve())?;
@@ -216,7 +216,7 @@ async fn serve() -> anyhow::Result<()> {
         dns,
     };
     executor::firewall::restore(&ctx);
-    executor::instance::clear_booted_markers(&ctx.roles);
+    executor::clear_booted_markers(&ctx.roles);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
     let journal_dir = std::env::var("ORBIT_AGENT_JOURNAL")
         .unwrap_or_else(|_| format!("{}/journal", ctx.roles.state));

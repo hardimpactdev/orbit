@@ -207,7 +207,7 @@ pub struct Live {
 
 /// The live release container of production Instance `id`, or `None` when no release serves yet. Reads only until
 /// the Instance's release folder exists.
-pub(super) fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
+pub(crate) fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
     if !Paths::new(&ctx.roles, id).private.is_dir() {
         return Ok(None);
     }

@@ -280,16 +280,14 @@ pub async fn sweep_once(state: &AppState, now: DateTime<Utc>) -> SweepReport {
                 && !busy_op
                 && let Some(present) = &markers
                 && !present.contains(&i.id)
-            {
-                if idb::set_power_state(i.id, idb::power::AWAKE, now, WakeActivity::Preserve)
+                && idb::set_power_state(i.id, idb::power::AWAKE, now, WakeActivity::Preserve)
                     .await
                     .is_ok()
-                {
-                    i.power = idb::power::AWAKE.to_owned();
-                    i.slept_at = None;
-                    report.reconciled_awake.push(i.id);
-                    tracing::info!(instance = i.id, node = %node_name, "reconciled rebooted instance to awake");
-                }
+            {
+                i.power = idb::power::AWAKE.to_owned();
+                i.slept_at = None;
+                report.reconciled_awake.push(i.id);
+                tracing::info!(instance = i.id, node = %node_name, "reconciled rebooted instance to awake");
             }
 
             let services = idb::attached_node_services(i.id).await.unwrap_or_default();

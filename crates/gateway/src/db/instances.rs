@@ -525,10 +525,6 @@ pub async fn set_environment(
     .await
 }
 
-pub async fn set_power(id: i64, power: &str, now: DateTime<Utc>) -> Result<()> {
-    set_power_state(id, power, now, WakeActivity::Count).await
-}
-
 /// Updates an Instance's power state (`awake` or `asleep`) and its sleep/wake timestamps.
 pub async fn set_power_state(
     id: i64,

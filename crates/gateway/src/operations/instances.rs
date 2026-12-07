@@ -685,6 +685,9 @@ mod tests {
             shared_paths: None,
             auto_deploy: idb::AutoDeploy::default(),
             power: idb::power::AWAKE.into(),
+            never_sleep: None,
+            last_woken_at: None,
+            slept_at: None,
         }
     }
 

@@ -105,10 +105,11 @@ impl ContainerTarget {
         if !valid_state_key(&self.state_key) {
             return false;
         }
-        match &self.location {
+        let location_ok = match &self.location {
             None => valid_id(&self.state_key),
             Some((project, container)) => valid_state_key(project) && valid_state_key(container),
-        } && self.marker_id.as_deref().is_none_or(valid_id)
+        };
+        location_ok && self.marker_id.as_deref().is_none_or(valid_id)
     }
 }
 

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    api::tests::{TestState, call, state},
+    api::tests::{call, state},
     bus::{Bus, fake::Agent},
     db::{
         self,
@@ -101,9 +101,13 @@ async fn prod_instance(node: &str, slug: &str, live: Option<&str>, old: Option<&
     i.id
 }
 
-async fn state_with_agent(app: &Application, agent: Arc<Agent>, wakes: WakeTracker) -> TestState {
-    let mut s = state(app).await;
-    let base = (*s.state).clone();
+async fn app_state_with_agent(
+    app: &Application,
+    agent: Arc<Agent>,
+    wakes: WakeTracker,
+) -> AppState {
+    let s = state(app).await;
+    let base = (*s).clone();
     let mut custom = AppState {
         bus: Arc::new(Bus::new(base.nats.clone(), &base.subject_prefix).with_agent(agent)),
         wakes,
@@ -118,8 +122,7 @@ async fn state_with_agent(app: &Application, agent: Arc<Agent>, wakes: WakeTrack
     custom.agents = crate::heartbeats::Agents::listening_since(
         Utc::now() - TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS),
     );
-    s.state = Arc::new(custom);
-    s
+    custom
 }
 
 fn sleep_wake_answer(kind: &str, _params: &Value) -> Result<Value, String> {
@@ -146,7 +149,7 @@ async fn production_sleep_and_wake_require_live_and_send_production_flavor(app: 
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(res["error"]["code"], "instance.no_live_release");
 
-    let ts = state_with_agent(&app, Arc::clone(&agent), WakeTracker::default()).await;
+    let ts = app_state_with_agent(&app, Arc::clone(&agent), WakeTracker::default()).await;
     let live_id = prod_instance(
         "prod1",
         "shop",
@@ -155,7 +158,7 @@ async fn production_sleep_and_wake_require_live_and_send_production_flavor(app: 
     )
     .await;
 
-    let out = crate::operations::power::sleep((*ts.state).clone(), live_id)
+    let out = crate::operations::power::sleep(ts.clone(), live_id)
         .await
         .unwrap();
     assert_eq!(out["power"], ipower::ASLEEP);
@@ -164,7 +167,7 @@ async fn production_sleep_and_wake_require_live_and_send_production_flavor(app: 
         ipower::ASLEEP
     );
 
-    let out = crate::operations::power::wake((*ts.state).clone(), live_id)
+    let out = crate::operations::power::wake(ts.clone(), live_id)
         .await
         .unwrap();
     assert_eq!(out["power"], ipower::AWAKE);
@@ -202,7 +205,7 @@ async fn production_activation_holds_up_to_limit_then_503_retry_after_30_while_w
     app: Application,
 ) {
     let s = state(&app).await;
-    let agent = s.state.bus.agent().unwrap().clone();
+    let agent = s.bus.agent().unwrap().clone();
     prod_node("prod1", "10.9.0.11", Some(&agent)).await;
     let id = prod_instance(
         "prod1",
@@ -233,7 +236,7 @@ async fn production_activation_holds_up_to_limit_then_503_retry_after_30_while_w
 
     // Release the held receipt so the background wake finishes cleanly.
     agent.hold(false);
-    s.state.bus.release("prod1", &runs[0].order);
+    s.bus.release("prod1", &runs[0].order);
     for _ in 0..50 {
         if idb::get(id).await.unwrap().unwrap().power == ipower::AWAKE {
             break;
@@ -278,7 +281,7 @@ async fn failed_production_wake_answers_503_retry_after_30_and_retries_only_afte
     app: Application,
 ) {
     let s = state(&app).await;
-    let agent = s.state.bus.agent().unwrap().clone();
+    let agent = s.bus.agent().unwrap().clone();
     prod_node("prod1", "10.9.0.12", Some(&agent)).await;
     let id = prod_instance(
         "prod1",
@@ -375,10 +378,10 @@ async fn never_sleep_and_idle_sweep_and_reconciliation_and_schedule_wake(app: Ap
         .await
         .unwrap();
 
-    let ts = state_with_agent(&app, Arc::clone(&agent), WakeTracker::default()).await;
+    let ts = app_state_with_agent(&app, Arc::clone(&agent), WakeTracker::default()).await;
 
     // Sweep 1: never_sleep=true skips sleeping.
-    let r = sweep_once(&ts.state, Utc::now()).await;
+    let r = sweep_once(&ts, Utc::now()).await;
     assert!(r.slept.is_empty());
     assert!(r.skipped.contains(&(id, SkipReason::NeverSleep)));
 
@@ -393,7 +396,7 @@ async fn never_sleep_and_idle_sweep_and_reconciliation_and_schedule_wake(app: Ap
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["never_sleep"], false);
 
-    let r = sweep_once(&ts.state, Utc::now()).await;
+    let r = sweep_once(&ts, Utc::now()).await;
     assert_eq!(r.slept, vec![id]);
     for _ in 0..50 {
         if idb::get(id).await.unwrap().unwrap().power == ipower::ASLEEP {
@@ -431,7 +434,7 @@ async fn never_sleep_and_idle_sweep_and_reconciliation_and_schedule_wake(app: Ap
     sdb::save(&sched).await.unwrap();
 
     // Due Schedule wakes live WITHOUT resetting `last_woken_at`.
-    let woken = schedule_wake_once(&ts.state, Utc::now()).await;
+    let woken = schedule_wake_once(&ts, Utc::now()).await;
     assert_eq!(woken, vec![id]);
     let after = idb::get(id).await.unwrap().unwrap();
     assert_eq!(after.power, ipower::AWAKE);
@@ -439,7 +442,7 @@ async fn never_sleep_and_idle_sweep_and_reconciliation_and_schedule_wake(app: Ap
 
     // While the Schedule service is running, sweep skips with Busy!
     SWEEP_ACTIVE_SCHEDULES.lock().unwrap().push(id);
-    let r = sweep_once(&ts.state, Utc::now()).await;
+    let r = sweep_once(&ts, Utc::now()).await;
     assert!(r.skipped.contains(&(id, SkipReason::Busy)));
     SWEEP_ACTIVE_SCHEDULES.lock().unwrap().clear();
 
@@ -448,7 +451,7 @@ async fn never_sleep_and_idle_sweep_and_reconciliation_and_schedule_wake(app: Ap
         .await
         .unwrap();
     SWEEP_MARKERS.lock().unwrap().clear();
-    let r = sweep_once(&ts.state, Utc::now()).await;
+    let r = sweep_once(&ts, Utc::now()).await;
     assert_eq!(r.reconciled_awake, vec![id]);
 }
 
@@ -516,9 +519,9 @@ async fn rollback_on_sleeping_production_instance_leaves_live_awake_with_schedul
     };
     sdb::save(&sched).await.unwrap();
 
-    let ts = state_with_agent(&app, Arc::clone(&agent), WakeTracker::default()).await;
+    let ts = app_state_with_agent(&app, Arc::clone(&agent), WakeTracker::default()).await;
     let op = crate::operations::start(
-        &ts.state,
+        &ts,
         "prod1",
         crate::operations::production::ROLLBACK,
         json!({"instance_id": id}),

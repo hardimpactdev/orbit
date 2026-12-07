@@ -111,7 +111,9 @@ async fn dev_instance_with_route(agent: &Agent) -> (i64, i64) {
     db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
     let i =
         crate::api::instances::tests::instance_on("prod", "shop", "laravel-app", "active").await;
-    idb::set_power(i, idb::power::AWAKE, now).await.unwrap();
+    idb::set_power_state(i, idb::power::AWAKE, now, idb::WakeActivity::Count)
+        .await
+        .unwrap();
     idb::rename(i, None, Some("shop.orbit"), now).await.unwrap();
     idb::put_environment(i, "APP_URL", &json!("https://shop.orbit"))
         .await

@@ -205,7 +205,7 @@ async fn move_to_takes_the_processes_and_routes_along(app: Application) {
     idb::set_seed(id, "seed-abc", "abc", Utc::now())
         .await
         .unwrap();
-    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+    idb::set_power_state(id, idb::power::ASLEEP, Utc::now(), idb::WakeActivity::Preserve)
         .await
         .unwrap();
     let route = rdb::insert(

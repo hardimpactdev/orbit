@@ -31,6 +31,7 @@ mod websocket;
 use chrono::{DateTime, Utc};
 use orbit_proto::{ActionRequest, ActionResult, action};
 
+pub use instance::clear_booted_markers;
 pub(crate) use websocket::group_id;
 
 /// The agent's NATS connection and the runtime it runs on, for actions that read JetStream (a database import's

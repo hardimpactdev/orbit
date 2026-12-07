@@ -153,9 +153,7 @@ impl Calendar {
         let mut second = start.second();
 
         while year <= max_year {
-            let Some(next_year) = self.years.next_at_or_after(year) else {
-                return None;
-            };
+            let next_year = self.years.next_at_or_after(year)?;
             if next_year > max_year {
                 return None;
             }

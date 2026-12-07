@@ -704,7 +704,13 @@ fn the_stop_hook_records_how_the_run_ended() {
             .unwrap();
         assert!(out.status.success());
         let record = fs::read_to_string(runs.join(ID)).unwrap();
-        let ended = runs::parse(1, &format!("{ID} {} enabled active", record.trim_end())).unwrap();
+        let ended = runs::parse(
+            "orbit-instances",
+            "instance-1",
+            1,
+            &format!("{ID} {} enabled active", record.trim_end()),
+        )
+        .unwrap();
         assert_eq!(ended.run.result, result);
         assert_eq!(ended.run.exit_code, exit);
         assert!(!runs.join(format!(".{ID}")).exists());
