@@ -47,15 +47,15 @@ sequenceDiagram
       %%> What it does:
       %%> - holds the registry lock, refuses a lower revision of the same epoch (`websocket.registry_superseded`), atomically writes the snapshot file served to Reverb, and sends `{epoch, revision}` with the notification token
       %%> - Reverb closes only the removed app's connections while other apps keep running
-      A->>R: Verify app dropped<br/>GET /apps/{app_id}/channels
+      A->>R: Verify revision and app dropped<br/>runtime report + GET /apps/{app_id}/channels
       %%> What it does:
-      %%> - polls Reverb every 500 ms (up to 25 s) with a signed Pusher API request until Reverb stops answering HTTP `200`
-      R-->>A: Non-200 · app dropped
+      %%> - polls every 500 ms (up to 25 s) until Reverb's fresh runtime report (at most 15 s old) confirms serving the snapshot's epoch at that revision or later and a signed Pusher API request answers HTTP `404`
+      R-->>A: Confirmed revision + 404 · app dropped
       %%> Returns:
-      %%> - confirms Reverb no longer serves the removed app
+      %%> - confirms Reverb applied the revision and no longer serves the removed app; any other status or stale revision does not confirm
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · revision · served: false
       %%> Returns:
-      %%> - returns `revision`, `app_id`, `served: false`, and the HTTP status, or an error receipt if Reverb still served the app after 25 s
+      %%> - returns `revision`, `app_id`, `served: false`, and HTTP status `404`, or an error receipt if Reverb did not confirm the revision and drop the app within 25 s
     end
     alt every websocket node applied revision
       Note over G: Finish Operation<br/>status: succeeded

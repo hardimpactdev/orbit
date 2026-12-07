@@ -73,14 +73,14 @@ that revision or later. The same apply runs after `role.add` of `websocket` (als
 `node:role:relocate`), for each websocket Node `node:converge` converges, and every 30 s for online Nodes that owe the
 current revision.
 
-Destroy is the same chart with the app absent from the snapshot and the check expecting no 200; Reverb closes that app's
+Destroy is the same chart with the app absent from the snapshot and the check requiring both Reverb's fresh serving runtime report (epoch at that revision or later, at most 15 s old) and HTTP `404` on the signed request; Reverb closes that app's
 sockets with code `4001`. An app attached to an Instance cannot be destroyed.
 
 ## Orders
 
 | # | Order | Input | On the node | Check | Reports | Repeat |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `websocket.registry_apply` (per websocket node) | Full snapshot (`schema_version`, `epoch`, `revision`, apps), the app to check, present or absent, or no check (sync, role add, converge, catch-up) | Write the snapshot atomically to the file Reverb's local registry endpoint serves (0640); notify Reverb; signed `GET /apps/<id>/channels`, or read Reverb's runtime report | 200 when present; not 200 when absent; with no check, a serving report of the epoch at the revision or later, at most 15 s old; within 25 s | Applied revision | Yes. A revision lower than the file's is refused, so a late resend never rolls the registry back |
+| 1 | `websocket.registry_apply` (per websocket node) | Full snapshot (`schema_version`, `epoch`, `revision`, apps), the app to check, present or absent, or no check (sync, role add, converge, catch-up) | Write the snapshot atomically to the file Reverb's local registry endpoint serves (0640); notify Reverb; signed `GET /apps/<id>/channels` and Reverb's runtime report | 200 when present; fresh serving runtime report (epoch at revision or later, at most 15 s old) and 404 when absent; with no check, the same serving runtime report; within 25 s | Applied revision | Yes. A revision lower than the file's is refused, so a late resend never rolls the registry back |
 
 ## Attach to an Instance (`instance:websocket:add`)
 
