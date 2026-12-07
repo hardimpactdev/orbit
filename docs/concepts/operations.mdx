@@ -96,7 +96,8 @@ For every resumable kind whose recorded `input` holds the fields its job needs, 
 
 1. **Parameters come from the database.** Each job assembles its action parameters from the Operation's `input` and the Gateway's current database records—the exact same path as its first run.
 2. **Sealed and resent with the same order IDs.** The Gateway seals the parameters again to the target node's seal key and publishes orders with the same deterministic IDs (`<operation>.<n>`). Any step the agent already finished answers immediately from the agent's results journal without running twice; any order still running on the node is waited for until its receipt arrives.
-3. **Kind-specific resume rules.**
+3. **Liveness from fresh heartbeats.** The Gateway starts taking heartbeats before it resumes any job. A job that checks whether its node is online does not trust a `last_seen` from before the downtime: a node with no heartbeat in the 15-second window counts as offline only after the Gateway has taken heartbeats for 15 seconds. Until then the job waits for the node's next heartbeat. A live node is found online within one heartbeat interval; a node that stays silent is offline after at most 15 seconds.
+4. **Kind-specific resume rules.**
    - `node.add` keeps its original enrollment deadline (`created_at` plus the wait timeout) and issues a new NATS key for its idempotent SSH bootstrap step.
    - Multi-node websocket Operations (`websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`) take their order IDs in the recorded `nodes` order before dispatching in parallel, so every node receives its original order ID.
    - Attachment Operations (`instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove`) compute their `.env` and access changes again from current records without repeating admission guards, because the Operation was already admitted and its link record may already exist.

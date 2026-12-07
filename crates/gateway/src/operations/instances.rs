@@ -247,7 +247,7 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
     if routes.is_empty() {
         return Ok(());
     }
-    require_online(&node).await?;
+    require_online(state, &node).await?;
     {
         for r in &routes {
             rdb::set_status(r.id, "removing", Utc::now())
@@ -289,7 +289,7 @@ fn web(i: &Instance, p: &Project) -> Value {
 async fn create_phases(state: &AppState, id: i64) -> JobResult {
     let started = Instant::now();
     let (i, p) = load(id).await?;
-    require_online(&i.node).await?;
+    require_online(state, &i.node).await?;
     let mut seed_source = None;
     let source = match i.source_instance_id {
         None => Value::Null,
@@ -388,7 +388,7 @@ pub async fn deploy(state: AppState, id: i64, commit: Option<String>) -> JobResu
     if i.is_production() {
         return super::production::deploy(&state, &i, &p, commit).await;
     }
-    require_online(&i.node).await?;
+    require_online(&state, &i.node).await?;
     let branch = i
         .branch
         .clone()
@@ -454,7 +454,7 @@ pub async fn deploy(state: AppState, id: i64, commit: Option<String>) -> JobResu
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let res = async {
         let (i, p) = load(id).await?;
-        require_online(&i.node).await?;
+        require_online(&state, &i.node).await?;
         // The Routes go first, so Caddy never proxies to a container that is gone and nothing writes to the application
         // while the teardown steps run (Orbit's order). The attachments go with the record: the container and its `.env`
         // go too.

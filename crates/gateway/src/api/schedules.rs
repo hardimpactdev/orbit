@@ -405,13 +405,15 @@ async fn logs(
     let i = idb::get(s.instance_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
-    operations::require_online(&i.node).await.map_err(|m| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "schedule.node_unreachable",
-            m,
-        )
-    })?;
+    operations::require_online(&state, &i.node)
+        .await
+        .map_err(|m| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "schedule.node_unreachable",
+                m,
+            )
+        })?;
     let params = json!({"instance_id": i.id, "schedule_id": s.id, "lines": lines});
     let out = operations::send_action(&state, &i.node, action::SCHEDULE_LOGS, params)
         .await

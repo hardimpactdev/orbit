@@ -2,11 +2,11 @@
 //! the newest heartbeat in memory ([`Agents`]) for what the agent Tool's swap reports.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
-use orbit_proto::{Heartbeat, seal, subject};
+use orbit_proto::{Heartbeat, ONLINE_WINDOW_SECS, seal, subject};
 
 use crate::{
     AppState,
@@ -14,20 +14,45 @@ use crate::{
 };
 
 /// The newest heartbeat each known node sent: its runtime version, binary digest and last agent
-/// swap. After a Gateway restart it fills again within one heartbeat interval.
+/// swap. After a Gateway restart it fills again within one heartbeat interval. It also holds when
+/// this Gateway began to take heartbeats, which decides when a silent node counts as offline.
 #[derive(Clone, Default)]
-pub struct Agents(Arc<RwLock<HashMap<String, Heartbeat>>>);
+pub struct Agents {
+    newest: Arc<RwLock<HashMap<String, Heartbeat>>>,
+    intake: Arc<OnceLock<DateTime<Utc>>>,
+}
 
 impl Agents {
+    /// Agents whose heartbeat intake began at `at`.
+    pub fn listening_since(at: DateTime<Utc>) -> Self {
+        let agents = Self::default();
+        agents.listening(at);
+        agents
+    }
+
     pub fn record(&self, heartbeat: Heartbeat) {
-        self.0
+        self.newest
             .write()
             .unwrap()
             .insert(heartbeat.node.clone(), heartbeat);
     }
 
     pub fn newest(&self, node: &str) -> Option<Heartbeat> {
-        self.0.read().unwrap().get(node).cloned()
+        self.newest.read().unwrap().get(node).cloned()
+    }
+
+    /// Notes that heartbeat intake began at `at`; a later call changes nothing.
+    pub fn listening(&self, at: DateTime<Utc>) {
+        let _ = self.intake.set(at);
+    }
+
+    /// Whether a node without a heartbeat in the online window is offline at `now`. Only after
+    /// intake has run for the whole window: before that, a node's `last_seen` may be from before
+    /// a Gateway restart and its next heartbeat may still come.
+    pub fn settled(&self, now: DateTime<Utc>) -> bool {
+        self.intake
+            .get()
+            .is_some_and(|at| now - *at >= TimeDelta::seconds(ONLINE_WINDOW_SECS))
     }
 }
 
@@ -36,6 +61,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         .nats
         .subscribe(subject::heartbeat_all(&state.subject_prefix))
         .await?;
+    state.agents.listening(Utc::now());
     while let Some(msg) = sub.next().await {
         let hb: Heartbeat = match serde_json::from_slice(&msg.payload) {
             Ok(hb) => hb,

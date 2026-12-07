@@ -206,7 +206,10 @@ impl AppState {
                 nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
                     .expect("a valid test seed"),
             ),
-            agents: heartbeats::Agents::default(),
+            // A Gateway that has taken heartbeats for a while; a restart test sets a fresh intake.
+            agents: heartbeats::Agents::listening_since(
+                chrono::Utc::now() - chrono::TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS),
+            ),
             realtime_url: None,
         }
     }

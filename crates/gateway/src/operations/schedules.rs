@@ -102,7 +102,7 @@ pub fn job(state: AppState, kind: &str, id: String) -> Option<Job> {
 pub async fn create(state: AppState, id: String) -> JobResult {
     let res = async {
         let (s, i, p) = load(&id).await?;
-        require_online(&i.node).await?;
+        require_online(&state, &i.node).await?;
         let mut params = definition(&s, &working_directory(&i, &p));
         params["instance_id"] = json!(i.id);
         send_action(&state, &i.node, action::SCHEDULE_CREATE, params).await
@@ -155,7 +155,7 @@ pub async fn run(state: AppState, id: String) -> JobResult {
 
 async fn control(state: &AppState, id: &str, kind: &str) -> JobResult {
     let (s, i, _) = load(id).await?;
-    require_online(&i.node).await?;
+    require_online(state, &i.node).await?;
     send_action(
         state,
         &i.node,
@@ -170,7 +170,7 @@ async fn control(state: &AppState, id: &str, kind: &str) -> JobResult {
 pub async fn destroy(state: AppState, id: String) -> JobResult {
     let res = async {
         let (s, i, _) = load(&id).await?;
-        require_online(&i.node).await?;
+        require_online(&state, &i.node).await?;
         let params = json!({"instance_id": i.id, "schedule_id": s.id, "cascade": false});
         send_action(&state, &i.node, action::SCHEDULE_DESTROY, params).await
     }

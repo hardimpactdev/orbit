@@ -594,7 +594,7 @@ async fn logs(
     let p = find(id).await?;
     let unavailable =
         |m: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", m);
-    operations::require_online(&p.node)
+    operations::require_online(&state, &p.node)
         .await
         .map_err(unavailable)?;
     let out = operations::send_action(&state, &p.node, action::PROCESS_LOGS, {

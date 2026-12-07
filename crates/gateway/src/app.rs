@@ -190,7 +190,8 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
-            operations::resume(&state).await?;
+            // Heartbeats first: a resumed job judges a node's liveness by the heartbeats this
+            // Gateway takes, never by a last_seen from before the restart.
             let heartbeats = (*state).clone();
             laravel::task::spawn(async move {
                 // The Gateway cannot work without heartbeats; systemd restarts it.
@@ -199,6 +200,7 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
+            operations::resume(&state).await?;
             let runs = (*state).clone();
             laravel::task::spawn(async move {
                 // Without it no Schedule run is recorded; systemd restarts the Gateway.

@@ -42,7 +42,7 @@ async fn load(node: &str, id: i64) -> Result<fdb::Rule, String> {
 
 /// Runs one action on the node; a refusal marks the rule `failed` and answers the mapped error.
 async fn send(state: &AppState, rule: &fdb::Rule, kind: &str, params: Value) -> JobResult {
-    let out = match require_online(&rule.node).await {
+    let out = match require_online(state, &rule.node).await {
         Ok(()) => send_action(state, &rule.node, kind, params).await,
         Err(e) => Err(format!("node.offline: {e}")),
     };
@@ -124,7 +124,7 @@ pub async fn read_and_record(
     state: &AppState,
     node: &str,
 ) -> Result<(std::collections::HashMap<i64, &'static str>, Read), String> {
-    let read = match require_online(node).await {
+    let read = match require_online(state, node).await {
         Ok(()) => match send_action(state, node, action::FIREWALL_LIST, json!({})).await {
             Ok(out) => Listed::parse(&out).map_or_else(
                 || Read::Unverifiable("firewall_rule.list_invalid".into()),

@@ -99,7 +99,7 @@ pub fn action_timeout(kind: &str) -> Duration {
     }
 }
 
-/// How often node.add checks for the first heartbeat.
+/// How often node.add checks for the first heartbeat, and a liveness check for the next one.
 const HEARTBEAT_POLL: Duration = Duration::from_secs(1);
 
 /// Operation kinds.
@@ -452,7 +452,7 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
 }
 
 async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
-    let res = match require_online(node).await {
+    let res = match require_online(state, node).await {
         Ok(()) => send_action(state, node, action::ROLE_ADD, json!({"role": role})).await,
         Err(e) => Err(e),
     };
@@ -477,7 +477,7 @@ pub async fn role_remove(
     purge: bool,
     previous: String,
 ) -> JobResult {
-    let res = match require_online(&node).await {
+    let res = match require_online(&state, &node).await {
         Ok(()) => {
             let params = role_remove_params(&role, purge);
             send_action(&state, &node, action::ROLE_REMOVE, params).await
@@ -496,10 +496,10 @@ pub async fn role_remove(
 /// node.remove: an online node gets `node.remove` (its agent stops itself); then the
 /// node and its roles are deleted. An offline node is deleted without contact.
 pub async fn node_remove(state: AppState, node: String) -> JobResult {
-    let Some(n) = load_node(&node).await? else {
+    let Some(live) = online(&state, &node).await? else {
         return Err(format!("node {node} not found"));
     };
-    let agent = if is_online(n.last_seen, Utc::now()) {
+    let agent = if live {
         Some(send_action(&state, &node, action::NODE_REMOVE, json!({})).await?)
     } else {
         None
@@ -513,11 +513,31 @@ pub async fn node_action(state: AppState, node: String, kind: String, params: Va
     send_action(&state, &node, &kind, params).await
 }
 
-pub(crate) async fn require_online(node: &str) -> Result<(), String> {
-    match load_node(node).await? {
+/// Whether the node is online, by the heartbeats this Gateway takes; None when it is not known.
+/// A node with no heartbeat in the online window counts as offline only once heartbeat intake
+/// has run for that window. Before that (right after a Gateway restart) its `last_seen` may be
+/// from before the gap, so the check waits for the node's next heartbeat, at most the window.
+pub(crate) async fn online(state: &AppState, node: &str) -> Result<Option<bool>, String> {
+    loop {
+        let Some(n) = load_node(node).await? else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        if is_online(n.last_seen, now) {
+            return Ok(Some(true));
+        }
+        if state.agents.settled(now) {
+            return Ok(Some(false));
+        }
+        tokio::time::sleep(HEARTBEAT_POLL).await;
+    }
+}
+
+pub(crate) async fn require_online(state: &AppState, node: &str) -> Result<(), String> {
+    match online(state, node).await? {
         None => Err(format!("node {node} not found")),
-        Some(n) if !is_online(n.last_seen, Utc::now()) => Err(format!("node {node} is offline")),
-        Some(_) => Ok(()),
+        Some(false) => Err(format!("node {node} is offline")),
+        Some(true) => Ok(()),
     }
 }
 

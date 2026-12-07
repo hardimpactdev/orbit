@@ -301,7 +301,7 @@ pub async fn run<R>(
 where
     R: Future<Output = crate::db::Result<()>> + Send,
 {
-    require_online(&change.node).await?;
+    require_online(&state, &change.node).await?;
     let current = idb::get(change.instance_id)
         .await
         .map_err(db_err)?

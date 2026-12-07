@@ -5,14 +5,17 @@
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
+use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
-use orbit_proto::action;
+use orbit_proto::{ONLINE_WINDOW_SECS, action};
 use serde_json::{Map, Value, json};
 
 use crate::api::tests::{assert_operations_hold_none_of, call, finished, state};
 use crate::bus::fake::{Agent, Run};
 use crate::db::{self, databases as ddb, instances as idb, routes as rdb, websockets as wdb};
+use crate::heartbeats::Agents;
+use crate::operations;
 
 /// The agent's answer to each action, as far as the Gateway reads it.
 fn answer(kind: &str, params: &Value) -> Result<Value, String> {
@@ -36,6 +39,24 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
 /// order; then starts the Gateway again on the same file, resumes, and hands `check` the finished Operation and every
 /// order the agent carried out.
 fn restart_during(
+    setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
+    check: impl AsyncFnOnce(Value, Vec<Run>),
+) {
+    restart(false, setup, check);
+}
+
+/// [`restart_during`] with a Gateway that stays down longer than the online window: every node's `last_seen` is from
+/// before the gap, the second Gateway's heartbeat intake has just begun, and each node's next heartbeat comes a moment
+/// after the jobs resume.
+fn restart_after_gap_during(
+    setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
+    check: impl AsyncFnOnce(Value, Vec<Run>),
+) {
+    restart(true, setup, check);
+}
+
+fn restart(
+    gap: bool,
     setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
     check: impl AsyncFnOnce(Value, Vec<Run>),
 ) {
@@ -77,7 +98,29 @@ fn restart_during(
     let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(second.scope(async || {
         let state = state(&second).await;
-        crate::operations::resume(&state).await.unwrap();
+        let mut live = (*state).clone();
+        if gap {
+            let nodes: Vec<_> = db::list_nodes(None, 200)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|n| n.name)
+                .collect();
+            let before = Utc::now() - TimeDelta::seconds(4 * ONLINE_WINDOW_SECS);
+            for node in &nodes {
+                db::record_heartbeat(node, "0.1.0", before).await.unwrap();
+            }
+            live.agents = Agents::listening_since(Utc::now());
+            laravel::task::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                for node in &nodes {
+                    db::record_heartbeat(node, "0.1.0", Utc::now())
+                        .await
+                        .unwrap();
+                }
+            });
+        }
+        crate::operations::resume(&live).await.unwrap();
         let done = finished(&state, &id).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         let runs = agent.runs();
@@ -610,4 +653,106 @@ fn role_remove_resumes_and_deletes_the_role() {
             assert!(db::get_role("n", "vpn").await.unwrap().is_none());
         },
     );
+}
+
+/// Node `lone` (10.0.0.9) with role vpn, online with the agent's seal key; no Instance or server on it.
+async fn lone(agent: &Agent) {
+    let now = Utc::now();
+    db::insert_node("lone", "10.0.0.9", &[], now).await.unwrap();
+    db::set_role("lone", "vpn", "active", now).await.unwrap();
+    db::record_seal_key("lone", &agent.seal_key("lone"))
+        .await
+        .unwrap();
+    db::record_heartbeat("lone", "0.1.0", now).await.unwrap();
+}
+
+#[test]
+fn role_add_resumed_after_a_long_gap_waits_for_the_next_heartbeat() {
+    restart_after_gap_during(
+        async |agent| {
+            lone(agent).await;
+            (
+                Method::POST,
+                "/api/v1/nodes/lone/roles".into(),
+                Some(json!({"role": "app-prod"})),
+            )
+        },
+        async |_, runs| {
+            assert_eq!(of(&runs, action::ROLE_ADD)[0]["role"], "app-prod");
+            let role = db::get_role("lone", "app-prod").await.unwrap().unwrap();
+            assert_eq!(role.status, "active");
+        },
+    );
+}
+
+#[test]
+fn role_remove_resumed_after_a_long_gap_waits_for_the_next_heartbeat() {
+    restart_after_gap_during(
+        async |agent| {
+            lone(agent).await;
+            (Method::DELETE, "/api/v1/nodes/lone/roles/vpn".into(), None)
+        },
+        async |_, runs| {
+            assert_eq!(of(&runs, action::ROLE_REMOVE)[0]["role"], "vpn");
+            assert!(db::get_role("lone", "vpn").await.unwrap().is_none());
+        },
+    );
+}
+
+#[test]
+fn node_remove_resumed_after_a_long_gap_contacts_the_live_agent() {
+    restart_after_gap_during(
+        async |agent| {
+            lone(agent).await;
+            (Method::DELETE, "/api/v1/nodes/lone".into(), None)
+        },
+        async |done, runs| {
+            assert_eq!(done["result"]["contacted"], true, "{done}");
+            assert_eq!(of(&runs, action::NODE_REMOVE).len(), 1);
+            assert!(db::get_node("lone").await.unwrap().is_none());
+        },
+    );
+}
+
+/// A node that stays silent is offline once heartbeat intake has run the online window, and not before.
+#[laravel::test(app = crate::app::testing)]
+async fn a_silent_node_is_offline_once_heartbeat_intake_has_run_its_window(app: Application) {
+    let state = state(&app).await;
+    let mut live = (*state).clone();
+    live.agents = Agents::listening_since(Utc::now() - TimeDelta::seconds(ONLINE_WINDOW_SECS - 2));
+    let before = Utc::now() - TimeDelta::seconds(4 * ONLINE_WINDOW_SECS);
+    db::insert_node("lone", "10.0.0.9", &[], before)
+        .await
+        .unwrap();
+    db::set_role("lone", "vpn", "active", before).await.unwrap();
+    db::record_heartbeat("lone", "0.1.0", before).await.unwrap();
+
+    let started = std::time::Instant::now();
+    let err = operations::role_add(live.clone(), "lone".into(), "app-prod".into())
+        .await
+        .unwrap_err();
+    assert!(err.contains("node lone is offline"), "{err}");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "judged offline before heartbeat intake ran its window"
+    );
+    let role = db::get_role("lone", "app-prod").await.unwrap().unwrap();
+    assert_eq!(role.status, "failed");
+
+    let err = operations::role_remove(
+        live.clone(),
+        "lone".into(),
+        "vpn".into(),
+        false,
+        "active".into(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("node lone is offline"), "{err}");
+    let role = db::get_role("lone", "vpn").await.unwrap().unwrap();
+    assert_eq!(role.status, "active");
+
+    let out = operations::node_remove(live, "lone".into()).await.unwrap();
+    assert_eq!(out["contacted"], false);
+    assert!(db::get_node("lone").await.unwrap().is_none());
 }

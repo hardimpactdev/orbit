@@ -809,7 +809,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
 /// Asks the node's agent `kind` and answers what it reports.
 async fn ask(state: &AppState, node: &str, kind: &str, failed: &'static str) -> ApiResult {
     require_node(node).await?;
-    operations::require_online(node)
+    operations::require_online(state, node)
         .await
         .map_err(|m| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", m))?;
     let out = operations::send_action(state, node, kind, json!({}))

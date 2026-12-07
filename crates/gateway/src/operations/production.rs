@@ -70,8 +70,8 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
         .await
         .map_err(db_err)?
         .ok_or("instance.candidate_unavailable: the candidate Instance was removed")?;
-    require_online(&candidate.node).await?;
-    require_online(&i.node).await?;
+    require_online(state, &candidate.node).await?;
+    require_online(state, &i.node).await?;
     let mut phases = serde_json::Map::new();
     // Orbit's "Check candidate source": the tree can change after admission, and the release builds from it.
     let t = Instant::now();
@@ -201,7 +201,7 @@ pub async fn deploy(
     commit: Option<String>,
 ) -> JobResult {
     let started = Instant::now();
-    require_online(&i.node).await?;
+    require_online(state, &i.node).await?;
     // The first release builds the commit the clone took; later ones name theirs.
     let commit = match (commit, &i.release_live) {
         (Some(c), _) => c,
@@ -241,7 +241,7 @@ pub async fn deploy(
 pub async fn rollback(state: AppState, id: i64) -> JobResult {
     let started = Instant::now();
     let (i, p) = load(id).await?;
-    require_online(&i.node).await?;
+    require_online(&state, &i.node).await?;
     let old = i
         .release_old
         .clone()

@@ -84,7 +84,7 @@ pub async fn create(state: AppState, id: i64, start: bool) -> JobResult {
 }
 
 async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
-    let res = match require_online(&p.node).await {
+    let res = match require_online(state, &p.node).await {
         Ok(()) => {
             send_action(
                 state,
@@ -108,7 +108,7 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
 /// state follows on success.
 pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult {
     let p = load(id).await?;
-    require_online(&p.node).await?;
+    require_online(&state, &p.node).await?;
     let out = send_action(&state, &p.node, kind, target(&p)).await?;
     let desired = if kind == action::PROCESS_STOP {
         STOPPED
@@ -122,7 +122,7 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
 /// process.destroy: the agent removes the unit; then the record goes.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let p = load(id).await?;
-    require_online(&p.node).await?;
+    require_online(&state, &p.node).await?;
     let out = send_action(&state, &p.node, action::PROCESS_DESTROY, target(&p)).await?;
     pdb::delete_process(id).await.map_err(db_err)?;
     Ok(out)

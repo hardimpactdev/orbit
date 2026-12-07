@@ -14,7 +14,7 @@ use futures::future::join_all;
 use orbit_proto::{action, state::NodeState};
 use serde_json::{Map, Value, json};
 
-use super::{JobResult, db_err, is_online, send_action, tools};
+use super::{JobResult, db_err, online, send_action, tools};
 use crate::{
     AppState,
     converge::{Claim, Desired, Plan, desired_tool, plan},
@@ -153,12 +153,10 @@ async fn apply(
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
         return Ok(out);
     }
-    let node = db::get_node(&target.node)
-        .await
-        .map_err(db_err)?
-        .ok_or("node was removed")?;
-    if !is_online(node.last_seen, Utc::now()) {
-        return Err("node is offline".into());
+    match online(state, &target.node).await? {
+        None => return Err("node was removed".into()),
+        Some(false) => return Err("node is offline".into()),
+        Some(true) => {}
     }
     out["status"] = json!("converged");
     if !work.roles.is_empty() {

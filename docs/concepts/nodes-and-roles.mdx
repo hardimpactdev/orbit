@@ -41,7 +41,7 @@ Enrolling a new machine registers it, runs one pinned SSH bootstrap session from
 
 If `node.add` fails at any step—SSH bootstrap error, no heartbeat within the enrollment timeout (600 seconds by default), `node.setup` error, or a role that fails to apply—roles already installed stay `active` and **every role it did not apply becomes `failed`**, never left stuck in `pending`. Retry any failed role with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
-A node counts as `online` while its last heartbeat is less than 15 seconds old. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online.
+A node counts as `online` while its last heartbeat is less than 15 seconds old. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online. In the first 15 seconds after the Gateway starts, an Operation does not judge a node offline from an older `last_seen`: it waits for the node's next heartbeat, at most until the Gateway has taken heartbeats for 15 seconds.
 
 ### Inspecting and removing nodes
 

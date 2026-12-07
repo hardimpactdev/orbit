@@ -37,8 +37,8 @@ pub const SWAP_WAIT: Duration = Duration::from_secs(80);
 const SWAP_POLL: Duration = Duration::from_secs(1);
 
 /// Fails with `tool.node_offline` unless the node is known and online.
-async fn require_online(node: &str) -> Result<(), String> {
-    super::require_online(node)
+async fn require_online(state: &AppState, node: &str) -> Result<(), String> {
+    super::require_online(state, node)
         .await
         .map_err(|e| format!("tool.node_offline: {e}"))
 }
@@ -113,7 +113,7 @@ pub async fn write(
     } else {
         action::TOOL_UPDATE
     };
-    let res = match require_online(&tool.node).await {
+    let res = match require_online(&state, &tool.node).await {
         Ok(()) => send_action(&state, &tool.node, kind, input(&tool, false).await?).await,
         Err(e) => Err(e),
     };
@@ -219,7 +219,7 @@ async fn record(tool: &Tool, verb: &str, res: &JobResult) -> Result<(), String> 
 /// preference); then the record goes. On failure the Tool stays, `failed` with `remove`.
 pub async fn remove(state: AppState, id: i64, claim: Claim) -> JobResult {
     let tool = load(id).await?;
-    let res = match require_online(&tool.node).await {
+    let res = match require_online(&state, &tool.node).await {
         Ok(()) => {
             send_action(
                 &state,
@@ -348,7 +348,7 @@ pub async fn converge(state: AppState, node: String, ids: Vec<i64>, claim: Claim
     for id in ids {
         tools.push(load(id).await?);
     }
-    let res = match require_online(&node).await {
+    let res = match require_online(&state, &node).await {
         Ok(()) if tools.is_empty() => Ok(json!({"repositories": [], "tools": [], "changed": 0})),
         Ok(()) => converge_tools(&state, &node, &tools).await,
         Err(e) => Err(e),
@@ -367,7 +367,7 @@ pub async fn apt_repository_add(state: AppState, id: i64, claim: Claim) -> JobRe
         "repository": repo.agent_input(),
         "packages": tdb::repository_packages(id, None).await.map_err(db_err)?,
     });
-    let res = match require_online(&repo.node).await {
+    let res = match require_online(&state, &repo.node).await {
         Ok(()) => send_action(&state, &repo.node, action::TOOL_APT_REPOSITORY_ADD, params).await,
         Err(e) => Err(e),
     };
@@ -388,7 +388,7 @@ pub async fn apt_repository_remove(state: AppState, id: i64, claim: Claim) -> Jo
         .await
         .map_err(db_err)?
         .ok_or("the apt repository was removed")?;
-    let res = match require_online(&repo.node).await {
+    let res = match require_online(&state, &repo.node).await {
         Ok(()) => {
             send_action(
                 &state,
