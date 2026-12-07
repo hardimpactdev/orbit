@@ -251,6 +251,116 @@ async fn node_add_fails_when_the_ssh_step_fails(app: Application) {
     );
 }
 
+/// Each secret shape a failed step's output can carry, with the secret it holds.
+pub(crate) const SECRET_SHAPES: [(&str, &str); 6] = [
+    ("+ TOKEN=s3cr3t-step-value", "s3cr3t-step-value"),
+    (
+        "> Authorization: token s3cr3t-header-value",
+        "s3cr3t-header-value",
+    ),
+    ("curl: Bearer s3cr3tbearervalue01", "s3cr3tbearervalue01"),
+    (
+        "remote: ghp_0123456789abcdefghijABCDEFGHIJ",
+        "ghp_0123456789abcdefghijABCDEFGHIJ",
+    ),
+    (
+        "remote: ghs_0123456789abcdefghijABCDEFGHIJ",
+        "ghs_0123456789abcdefghijABCDEFGHIJ",
+    ),
+    (
+        "fatal: unable to access 'https://x-access-token:s3cr3t-url-value@github.com/o/r.git/'",
+        "s3cr3t-url-value",
+    ),
+];
+
+fn secret_shapes() -> String {
+    SECRET_SHAPES.map(|(line, _)| line).join("\n")
+}
+
+/// A bootstrap whose SSH step fails with every secret shape in its output.
+fn leaking_bootstrap() -> Application {
+    crate::app::testing_with(|s| {
+        s.bootstrap = std::sync::Arc::new(FakeBootstrap {
+            outcome: Some(secret_shapes()),
+            ..FakeBootstrap::default()
+        });
+    })
+}
+
+/// A failed step's output is redacted in operation:show, operation:list and the store, wherever the failure comes
+/// from: here an SSH step the Gateway runs itself.
+#[laravel::test(app = leaking_bootstrap)]
+async fn a_failed_operations_error_holds_no_secret(app: Application) {
+    let state = state(&app).await;
+    let (_, body) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+    )
+    .await;
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed");
+    let (_, list) = call(&state, Method::GET, "/api/v1/operations", None).await;
+    for error in [&done["error"], &list["data"][0]["error"]] {
+        let error = error.as_str().unwrap();
+        assert!(error.starts_with("bootstrap over SSH: "), "{error}");
+        assert_eq!(
+            error.matches(orbit_redact::REDACTED).count(),
+            SECRET_SHAPES.len(),
+            "{error}"
+        );
+        for (_, secret) in SECRET_SHAPES {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+    assert_operations_hold_none_of(&SECRET_SHAPES.map(|(_, secret)| secret)).await;
+}
+
+/// An agent that fails `database` with every secret shape in its step output.
+fn leaking_database() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            if kind == orbit_proto::action::ROLE_ADD && params["role"] == "database" {
+                Err(secret_shapes())
+            } else {
+                Ok(json!({}))
+            }
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// An action's failure text is redacted even when the agent sent it unredacted.
+#[laravel::test(app = leaking_database)]
+async fn a_failed_actions_error_holds_no_secret(app: Application) {
+    let state = state(&app).await;
+    let body = json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database"]});
+    let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+    while db::get_node("n").await.unwrap().unwrap().nats_key.is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let agent = state.bus.agent().unwrap();
+    db::record_seal_key("n", &agent.seal_key("n"))
+        .await
+        .unwrap();
+    db::record_heartbeat("n", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let error = done["error"].as_str().unwrap();
+    assert!(error.starts_with("role database: "), "{error}");
+    assert_eq!(
+        error.matches(orbit_redact::REDACTED).count(),
+        SECRET_SHAPES.len(),
+        "{error}"
+    );
+    assert_operations_hold_none_of(&SECRET_SHAPES.map(|(_, secret)| secret)).await;
+}
+
 #[laravel::test(app = zero_timeout)]
 async fn node_add_fails_after_timeout(app: Application) {
     let state = state(&app).await;

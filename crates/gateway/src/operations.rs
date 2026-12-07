@@ -253,23 +253,28 @@ fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'stati
     // laravel's task carries the application context, so the job's queries reach the database.
     // A stop does not wait for the job: the next start resumes it from the orders it sent.
     laravel::task::spawn(STEPS.scope(steps, async move {
-        let outcome = job.await;
-        match outcome {
-            Ok(result) => {
-                op.status = Status::Succeeded;
-                op.result = (!result.is_null()).then_some(result);
-            }
-            Err(error) => {
-                op.status = Status::Failed;
-                op.error = Some(error);
-            }
-        }
-        op.finished_at = Some(Utc::now());
-        tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, status = op.status.as_str(), error = ?op.error, "operation finished");
+        conclude(&mut op, job.await);
         if let Err(err) = db::finish_operation(&op).await {
             tracing::error!(%err, id = %op.id, "store operation outcome");
         }
     }));
+}
+
+/// Ends `op` with its job's outcome and logs it. A failure's text is redacted first, so a secret in a failed step's
+/// output (an agent's stderr, an SSH bootstrap error) reaches neither the log, the store, nor operation:show.
+fn conclude(op: &mut Operation, outcome: JobResult) {
+    match outcome {
+        Ok(result) => {
+            op.status = Status::Succeeded;
+            op.result = (!result.is_null()).then_some(result);
+        }
+        Err(error) => {
+            op.status = Status::Failed;
+            op.error = Some(orbit_redact::redact_text(&error));
+        }
+    }
+    op.finished_at = Some(Utc::now());
+    tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, status = op.status.as_str(), error = ?op.error, "operation finished");
 }
 
 /// The job of a running Operation, rebuilt from what the Operation stored. None for a kind whose
@@ -660,6 +665,55 @@ pub(crate) async fn send_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A writer the log test reads back.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_operation_is_logged_and_kept_redacted() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let mut op = Operation {
+            id: Uuid::new_v4(),
+            kind: kind::ACTION.into(),
+            node: "n".into(),
+            input: json!({}),
+            status: Status::Running,
+            result: None,
+            error: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        let stderr = crate::api::tests::SECRET_SHAPES
+            .map(|(line, _)| line)
+            .join("\n");
+        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr)));
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let error = op.error.unwrap();
+        assert!(log.contains("operation finished"), "{log}");
+        assert_eq!(op.status, Status::Failed);
+        for (_, secret) in crate::api::tests::SECRET_SHAPES {
+            assert!(!log.contains(secret), "{log}");
+            assert!(!error.contains(secret), "{error}");
+        }
+        assert!(log.contains(orbit_redact::REDACTED), "{log}");
+    }
 
     #[test]
     fn node_setup_names_the_login_user_and_the_gateways_key() {

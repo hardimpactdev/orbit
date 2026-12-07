@@ -153,7 +153,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     };
     match result {
         Ok(output) => ActionResult::success(req.id, output),
-        Err(error) => ActionResult::failure(req.id, error),
+        // One place for every action: a failed step's output can carry a secret, and the error reaches the Gateway.
+        Err(error) => ActionResult::failure(req.id, orbit_redact::redact_text(&error)),
     }
 }
 
@@ -458,5 +459,40 @@ pub(crate) mod tests {
         assert!(!res.ok);
         assert_eq!(res.id, r.id);
         assert_eq!(res.error.as_deref(), Some("unknown action kind: nope"));
+    }
+
+    /// Each secret shape a failed step's stderr can carry, with the secret it holds.
+    pub(crate) const SECRET_SHAPES: [(&str, &str); 6] = [
+        ("+ TOKEN=s3cr3t-step-value", "s3cr3t-step-value"),
+        (
+            "> Authorization: token s3cr3t-header-value",
+            "s3cr3t-header-value",
+        ),
+        ("curl: Bearer s3cr3tbearervalue01", "s3cr3tbearervalue01"),
+        (
+            "remote: ghp_0123456789abcdefghijABCDEFGHIJ",
+            "ghp_0123456789abcdefghijABCDEFGHIJ",
+        ),
+        (
+            "remote: ghs_0123456789abcdefghijABCDEFGHIJ",
+            "ghs_0123456789abcdefghijABCDEFGHIJ",
+        ),
+        (
+            "fatal: unable to access 'https://x-access-token:s3cr3t-url-value@github.com/o/r.git/'",
+            "s3cr3t-url-value",
+        ),
+    ];
+
+    #[test]
+    fn a_failed_actions_error_is_redacted() {
+        let ctx = ctx();
+        for (stderr, secret) in SECRET_SHAPES {
+            // The kind comes back in the error, as a step's stderr does.
+            let res = dispatch(&ctx, &req(stderr));
+            let error = res.error.unwrap();
+            assert!(!res.ok);
+            assert!(!error.contains(secret), "{error}");
+            assert!(error.contains(orbit_redact::REDACTED), "{error}");
+        }
     }
 }
