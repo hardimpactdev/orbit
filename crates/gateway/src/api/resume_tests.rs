@@ -1480,3 +1480,208 @@ fn node_add_resumes_a_role_install_in_flight_and_sends_the_next_role_under_its_o
     // The install in flight was waited for under its own id; database got its own order.
     assert_eq!(add.resent, [format!("{}.role.add.app-dev", add.id)]);
 }
+
+/// Finding 5: when `node.add` stops after `role.add` for `websocket` succeeds but before
+/// `websocket.registry_apply` finishes, the role is still `pending` (not `active`), so a resumed
+/// `node.add` does not skip it and completes `apply_on` before marking `websocket` active.
+#[test]
+fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
+    let dir =
+        std::env::temp_dir().join(format!("orbit-gateway-resume-ws-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let app =
+        || crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Arc::clone(&bootstrap));
+
+    let first = app();
+    let id = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        agent.hold_kind(action::WEBSOCKET_REGISTRY_APPLY);
+        let body = json!({
+            "name": "n",
+            "host": "10.0.0.9",
+            "ssh_host_fingerprint": FP,
+            "roles": ["websocket"],
+        });
+        let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        let mut beat = false;
+        for _ in 0..500 {
+            if !beat && db::get_node("n").await.unwrap().unwrap().nats_key.is_some() {
+                agent_heartbeat(&agent).await;
+                beat = true;
+            }
+            if agent
+                .runs()
+                .iter()
+                .any(|r| r.kind == action::WEBSOCKET_REGISTRY_APPLY)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.kind == action::WEBSOCKET_REGISTRY_APPLY),
+            "websocket.registry_apply never reached the agent"
+        );
+        // Because apply_on has not finished yet, websocket must still be `pending`, never `active`.
+        assert_eq!(roles_of_n().await, [("websocket".into(), "pending".into())]);
+        assert!(wdb::node_records().await.unwrap().is_empty());
+        id
+    }));
+    agent.hold(false);
+
+    let second = app();
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        agent_heartbeat(&agent).await;
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(roles_of_n().await, [("websocket".into(), "active".into())]);
+        let records = wdb::node_records().await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].node, "n");
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Finding 1 resume: resumed `node.add` and `node.remove` operations reclaim the per-node lock,
+/// refusing concurrent mutations on that node with `409 operation.target_busy`.
+#[test]
+fn resumed_node_add_and_node_remove_hold_per_node_lock() {
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-gateway-resume-lock-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let app =
+        || crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Arc::clone(&bootstrap));
+
+    // 1. Start node.add and stop while node.setup is in flight.
+    let first = app();
+    let add_id = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        agent.hold_kind(action::NODE_SETUP);
+        let body = json!({"name": "n", "host": "10.0.0.9", "ssh_host_fingerprint": FP});
+        let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        let mut beat = false;
+        for _ in 0..500 {
+            if !beat && db::get_node("n").await.unwrap().unwrap().nats_key.is_some() {
+                agent_heartbeat(&agent).await;
+                beat = true;
+            }
+            if agent.runs().iter().any(|r| r.kind == action::NODE_SETUP) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(agent.runs().iter().any(|r| r.kind == action::NODE_SETUP));
+        id
+    }));
+
+    // Resume node.add while agent still holds node.setup: concurrent remove and role_add refuse 409 operation.target_busy.
+    let second = app();
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        agent_heartbeat(&agent).await;
+
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/n",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n/roles",
+            Some(json!({"role": "database"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+    }));
+
+    // Release node.setup and finish node.add on a third Gateway instance, then start a held node.remove.
+    agent.hold(false);
+    let third = app();
+    let remove_id = laravel::testing::__run(third.scope(async || {
+        let state = state(&third).await;
+        crate::operations::resume(&state).await.unwrap();
+        agent_heartbeat(&agent).await;
+        let done = finished(&state, &add_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        agent.hold_kind(action::NODE_REMOVE);
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/n",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let remove_id = res["data"]["id"].as_str().unwrap().to_owned();
+        for _ in 0..500 {
+            if agent.runs().iter().any(|r| r.kind == action::NODE_REMOVE) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(agent.runs().iter().any(|r| r.kind == action::NODE_REMOVE));
+        remove_id
+    }));
+
+    // Resume node.remove while agent still holds node.remove: role:add gateway refuses 409 operation.target_busy.
+    let fourth = app();
+    laravel::testing::__run(fourth.scope(async || {
+        let state = state(&fourth).await;
+        crate::operations::resume(&state).await.unwrap();
+        agent_heartbeat(&agent).await;
+
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n/roles",
+            Some(json!({"role": "gateway"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+        assert!(db::get_role("n", "gateway").await.unwrap().is_none());
+    }));
+
+    // Release node.remove and finish on a fifth Gateway instance: node is removed.
+    agent.hold(false);
+    let fifth = app();
+    laravel::testing::__run(fifth.scope(async || {
+        let state = state(&fifth).await;
+        crate::operations::resume(&state).await.unwrap();
+        agent_heartbeat(&agent).await;
+        let done = finished(&state, &remove_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_node("n").await.unwrap().is_none());
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

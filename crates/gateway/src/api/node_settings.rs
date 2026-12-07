@@ -19,7 +19,7 @@ use super::{
     ApiError, ApiResult, accepted,
     nodes::{
         assigned_role_conflict, check_managed_node_eligible, check_role, check_role_mutable, claim,
-        claim_role_operation, ensure_no_running_role_operation, find_node, valid_name, view,
+        claim_node_operation, ensure_no_running_node_operation, find_node, valid_name, view,
     },
 };
 use crate::{
@@ -333,10 +333,10 @@ async fn relocate(
             format!("Orbit does not serve node {source}'s public sites; adopt its Caddy first"),
         ));
     }
-    let claim = claim_role_operation(&state, &[source.clone(), node.clone()])?;
+    let claim = claim_node_operation(&state, &[source.clone(), node.clone()])?;
     let op = super::transaction(async || {
-        ensure_no_running_role_operation(&source).await?;
-        ensure_no_running_role_operation(&node).await?;
+        ensure_no_running_node_operation(&source).await?;
+        ensure_no_running_node_operation(&node).await?;
         let current_source = find_node(&source).await?;
         let current_target = find_node(&node).await?;
         check_managed_node_eligible(

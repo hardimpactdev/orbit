@@ -19,7 +19,7 @@ An optional JSON object. Each field is a JSON boolean and defaults to `false`.
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.remove` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Execution**:
-  1. Checks that the node exists and has no `node.remove` Operation currently `running`.
+  1. Checks that the node exists (`404 not_found`), claims the per-node lock, and atomically verifies in SQLite that no running node lifecycle, role, or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, or `node.converge`) already holds the node (`409 operation.target_busy`).
   2. Refuses the removal while the node has roles and `force` is not `true` (`422 node.confirmation_required`), while it still owns Instances (including as a clone source for another Instance), database servers, Routes, firewall rules, or Processes, while it has the `gateway` or `vpn` role, while it runs no Linux agent (`platform` other than `linux`) and `offline` is not `true`, and while it is offline (`last_seen` older than 15 seconds) and `offline` is not `true` (`503 node.liveness_unknown` when the heartbeat subscriber is not current). An `offline` removal requires `force: true` and does not count the node's own Processes; it deletes them with the node.
   3. Starts a `node.remove` Operation with `input: {"offline": <bool>, "force": <bool>}` and returns HTTP `202 Accepted`.
   4. Checks the same records again and claims the node in one transaction. From then on, no Instance, database server, Route, firewall rule or Process can be placed on the node. A refused check fails the Operation with its error code and leaves the node, its records and its agent as they were.
@@ -54,7 +54,7 @@ When `offline` is `false` and `orbit-agent` runs under systemd, the agent answer
 - Replaced the CLI caller lane with `HTTP / MCP`; the `--force` / `--offline` CLI flags are the `force` and `offline` body fields.
 - Replaced WireGuard node access grants and per-primitive planner steps with bearer token authentication (`401 unauthorized`) and a whole-action `node.remove` JetStream order (`<operation>.node.remove.0` on `orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`); the agent answers first, then a short-lived unit stops `orbit-agent.service`, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder while keeping the binary folder, login user, sudoers rule, and SSH hardening.
 - Kept SSH management key revocation, VPN hub peer removal, private DNS withdrawal, and Conn held-session withdrawal in the chart as not built yet.
-- Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `409 operation.idempotency_conflict`, `409 node.has_*` including clone-source Instances, `409 node.gateway_removal_forbidden`, `409 node.vpn_removal_forbidden`, `409 node.executor_unavailable`, `409 node.unreachable`, `422 node.confirmation_required`, `422 validation.failed`, `500 internal`, `503 node.liveness_unknown`, re-checking guards and claiming the node inside the Operation, and clearing `node` on generic Projects referencing the removed node).
+- Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 operation.target_busy`, `409 operation.idempotency_conflict`, `409 node.has_*` including clone-source Instances, `409 node.gateway_removal_forbidden`, `409 node.vpn_removal_forbidden`, `409 node.executor_unavailable`, `409 node.unreachable`, `422 node.confirmation_required`, `422 validation.failed`, `500 internal`, `503 node.liveness_unknown`, re-checking guards and claiming the node inside the Operation, and clearing `node` on generic Projects referencing the removed node).
 </Accordion>
 
 ## Error codes
@@ -63,7 +63,7 @@ When `offline` is `false` and `orbit-agent` runs under systemd, the agent answer
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name. |
-| `409` | `node.busy` | A `node.remove` Operation is already running for this node. |
+| `409` | `operation.target_busy` | Another node lifecycle, role, or converge Operation already holds this node. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.remove` request. |
 | `409` | `node.has_instances` | The node still owns Instances (including any Instance used as a clone source). |
 | `409` | `node.has_database_servers` | The node still runs a database server. |

@@ -297,14 +297,31 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
     Some(match op.kind.as_str() {
         kind::NODE_ADD => {
             let target: Target = serde_json::from_value(op.input.clone()).ok()?;
-            let deadline = op.created_at + state.node_add_timeout;
-            Box::pin(node_add(s, target, op.created_at, deadline))
+            let claim = state
+                .node_locks
+                .claim(std::slice::from_ref(&op.node))
+                .ok()?;
+            let started = op.created_at;
+            let deadline = started + state.node_add_timeout;
+            Box::pin(async move {
+                let res = node_add(s, target, started, deadline).await;
+                drop(claim);
+                res
+            })
         }
-        kind::NODE_REMOVE => Box::pin(node_remove(
-            s,
-            op.node.clone(),
-            op.input["offline"].as_bool()?,
-        )),
+        kind::NODE_REMOVE => {
+            let offline = op.input["offline"].as_bool()?;
+            let claim = state
+                .node_locks
+                .claim(std::slice::from_ref(&op.node))
+                .ok()?;
+            let node = op.node.clone();
+            Box::pin(async move {
+                let res = node_remove(s, node, offline).await;
+                drop(claim);
+                res
+            })
+        }
         kind::ACTION => Box::pin(node_action(
             s,
             op.node.clone(),
@@ -489,9 +506,12 @@ pub async fn node_add(
     deadline: DateTime<Utc>,
 ) -> JobResult {
     let name = target.name.clone();
+    let roles = target.roles.clone();
     let res = add_node(&state, target, started, deadline).await;
     if res.is_err() {
-        db::fail_pending_roles(&name).await.map_err(db_err)?;
+        db::fail_pending_roles(&name, &roles)
+            .await
+            .map_err(db_err)?;
     }
     res
 }
@@ -558,10 +578,16 @@ async fn add_node(
             out
         }
     };
-    // An active role finished before a restart; each other one is sent under its own step, so a role install still in
-    // flight is waited for and never answered with another role's result.
-    for role in node.roles.iter().filter(|r| r.status != "active") {
-        apply_role(state, &name, &role.role).await?;
+    // An active role finished before a restart; each other requested role is sent under its own step, so a role
+    // install still in flight is waited for and never answered with another role's result. Only this node.add's
+    // own target roles are touched.
+    for role in target.roles.iter().filter(|role| {
+        !node
+            .roles
+            .iter()
+            .any(|r| r.role == **role && r.status == "active")
+    }) {
+        apply_role(state, &name, role).await?;
     }
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
     Ok(json!({
@@ -612,30 +638,35 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
     apply_role(&state, &node, &role).await
 }
 
-/// Sends `role.add` and records the role active, or failed. A websocket role then takes the current app registry: the
-/// agent installs Reverb with an empty one, so without it Reverb serves no app until the next app change.
+/// Sends `role.add` (and for `websocket`, applies the current app registry so Reverb serves existing apps at once),
+/// then records the role `active` on success or `failed` if any step fails.
 async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
-    let res = match require_online(state, node).await {
-        Ok(()) => send_step(state, node, action::ROLE_ADD, role, json!({"role": role})).await,
-        Err(e) => Err(e),
-    };
-    let status = if res.is_ok() { "active" } else { "failed" };
+    let outcome = async {
+        require_online(state, node)
+            .await
+            .map_err(|e| format!("role {role}: {e}"))?;
+        let mut out = send_step(state, node, action::ROLE_ADD, role, json!({"role": role}))
+            .await
+            .map_err(|e| format!("role {role}: {e}"))?;
+        if role == "websocket" {
+            let registry = crate::api::websockets::apply_on(state.clone(), node.to_owned())
+                .await
+                .map_err(|e| format!("websocket registry on {node}: {e}"))?;
+            match out.as_object_mut() {
+                Some(map) => {
+                    map.insert("registry".into(), registry);
+                }
+                None => out = json!({"role": out, "registry": registry}),
+            }
+        }
+        Ok(out)
+    }
+    .await;
+    let status = if outcome.is_ok() { "active" } else { "failed" };
     db::set_role(node, role, status, Utc::now())
         .await
         .map_err(db_err)?;
-    let mut out = res.map_err(|e| format!("role {role}: {e}"))?;
-    if role == "websocket" {
-        let registry = crate::api::websockets::apply_on(state.clone(), node.to_owned())
-            .await
-            .map_err(|e| format!("websocket registry on {node}: {e}"))?;
-        match out.as_object_mut() {
-            Some(map) => {
-                map.insert("registry".into(), registry);
-            }
-            None => out = json!({"role": out, "registry": registry}),
-        }
-    }
-    Ok(out)
+    outcome
 }
 
 /// The `role.remove` params: with `purge`, the agent also deletes the data the role keeps.
@@ -1130,8 +1161,27 @@ mod resume_tests {
             let input = json!({"slug": "shop", "database": "shop", "mode": "query"});
             assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
         }
-        // A converge, a role change and a Tool write hold their node; a held node cannot resume beside them.
+        // A node lifecycle, converge, role change and Tool write hold their node; a held node cannot resume beside them.
         let held = state.node_locks.claim(&["n1".into()]).unwrap();
+        assert!(
+            resumable(
+                &state,
+                &op(
+                    kind::NODE_ADD,
+                    json!({"name": "n1", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "gateway",
+                        "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
+                        "harden_ssh": true, "roles": []})
+                )
+            )
+            .is_none()
+        );
+        assert!(
+            resumable(
+                &state,
+                &op(kind::NODE_REMOVE, json!({"offline": false, "force": true}))
+            )
+            .is_none()
+        );
         assert!(
             resumable(
                 &state,

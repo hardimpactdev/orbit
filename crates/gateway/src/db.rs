@@ -327,13 +327,13 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
         .await
 }
 
-/// Whether a running role or converge Operation already holds `node` (as its target, as a
-/// `node.role_relocate` source, or inside a multi-node `node.converge` batch).
-pub async fn has_running_role_operation(node: &str) -> Result<bool> {
+/// Whether a running node lifecycle, role, or converge Operation already holds `node` (as its
+/// target, as a `node.role_relocate` source, or inside a multi-node `node.converge` batch).
+pub async fn has_running_node_operation(node: &str) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations
          WHERE status = 'running'
            AND (
-             (kind IN ('node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
+             (kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
               AND node = ?1)
              OR (kind = 'node.role_relocate' AND json_extract(params, '$.from') = ?1)
              OR (kind = 'node.converge' AND node = '*'
@@ -360,12 +360,15 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
     Ok(())
 }
 
-/// Marks every `pending` role of `node` as `failed`.
-pub async fn fail_pending_roles(node: &str) -> Result<()> {
-    sql("UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND status = 'pending'")?
-        .bind(node)
-        .statement()
-        .await?;
+/// Marks each `pending` role of `node` in `roles` as `failed`.
+pub async fn fail_pending_roles(node: &str, roles: &[String]) -> Result<()> {
+    for role in roles {
+        sql("UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'pending'")?
+            .bind(node)
+            .bind(role)
+            .statement()
+            .await?;
+    }
     Ok(())
 }
 

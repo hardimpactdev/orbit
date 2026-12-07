@@ -17,9 +17,7 @@ use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, p
 use crate::{
     AppState,
     bootstrap::{self, Target},
-    converge,
-    db::{self, OperationFilter, Status},
-    nats_auth,
+    converge, db, nats_auth,
     operations::{self, kind},
     ssh::{self, Endpoint},
 };
@@ -371,24 +369,6 @@ async fn add(
     body.roles.dedup();
 
     let now = Utc::now();
-    // node.add issues the node's NATS key and installs its seed over SSH.
-    super::transaction(async || {
-        if db::get_node(&body.name).await?.is_some() {
-            return Err(ApiError::conflict(
-                "node.exists",
-                format!("node {} already exists", body.name),
-            ));
-        }
-        check_requested_roles_singleton(&body.name, &body.roles).await?;
-        if !db::insert_node(&body.name, host, &body.roles, now).await? {
-            return Err(ApiError::conflict(
-                "node.exists",
-                format!("node {} already exists", body.name),
-            ));
-        }
-        Ok(())
-    })
-    .await?;
     let deadline = now + state.node_add_timeout;
     let target = Target {
         name: body.name,
@@ -407,10 +387,31 @@ async fn add(
     // A struct of strings, numbers and booleans always serializes.
     let input = serde_json::to_value(&target).expect("node.add input serializes");
     let name = target.name.clone();
-    let op = operations::start(&state, &name, kind::NODE_ADD, input, move |s| {
-        operations::node_add(s, target, now, deadline)
+    let claim = claim_node_operation(&state, std::slice::from_ref(&name))?;
+    // node.add issues the node's NATS key and installs its seed over SSH.
+    let op = super::transaction(async || {
+        ensure_no_running_node_operation(&name).await?;
+        if db::get_node(&name).await?.is_some() {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {name} already exists"),
+            ));
+        }
+        check_requested_roles_singleton(&name, &target.roles).await?;
+        if !db::insert_node(&name, host, &target.roles, now).await? {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {name} already exists"),
+            ));
+        }
+        Ok(operations::record(&name, kind::NODE_ADD, input.clone()).await?)
     })
     .await?;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = operations::node_add(s, target, now, deadline).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
@@ -497,56 +498,49 @@ async fn remove(
     body: Bytes,
 ) -> ApiResult<Response> {
     let Removal { offline, force } = removal(&body)?;
-    let n = find_node(&node).await?;
-    let busy = db::list_operations(
-        &OperationFilter {
-            node: Some(&node),
-            kind: Some(kind::NODE_REMOVE),
-            status: Some(Status::Running),
-            before: None,
-        },
-        1,
-    )
+    find_node(&node).await?;
+    let claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
+    let op = super::transaction(async || {
+        ensure_no_running_node_operation(&node).await?;
+        let n = find_node(&node).await?;
+        if !n.roles.is_empty() && !force {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "node.confirmation_required",
+                "Offline or role-shedding removal requires explicit force confirmation.",
+            ));
+        }
+        if let Some(refused) = db::node_removal::refusal_for(&node, offline).await? {
+            return Err(ApiError::conflict(refused.code, refused.message));
+        }
+        if !offline && n.platform != "linux" {
+            return Err(ApiError::conflict(
+                "node.executor_unavailable",
+                "This Node runs no agent that can remove Orbit from it. Remove it with offline and force.",
+            ));
+        }
+        if !offline {
+            super::require_online_at_request(&state, &n, || {
+                ApiError::conflict(
+                    "node.unreachable",
+                    "The Node does not answer. Remove it with offline and force.",
+                )
+            })?;
+        }
+        Ok(operations::record(
+            &node,
+            kind::NODE_REMOVE,
+            json!({"offline": offline, "force": force}),
+        )
+        .await?)
+    })
     .await?;
-    if !busy.is_empty() {
-        return Err(ApiError::conflict(
-            "node.busy",
-            format!("node {node} is already being removed"),
-        ));
-    }
-    if !n.roles.is_empty() && !force {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "node.confirmation_required",
-            "Offline or role-shedding removal requires explicit force confirmation.",
-        ));
-    }
-    if let Some(refused) = db::node_removal::refusal_for(&node, offline).await? {
-        return Err(ApiError::conflict(refused.code, refused.message));
-    }
-    if !offline && n.platform != "linux" {
-        return Err(ApiError::conflict(
-            "node.executor_unavailable",
-            "This Node runs no agent that can remove Orbit from it. Remove it with offline and force.",
-        ));
-    }
-    if !offline {
-        super::require_online_at_request(&state, &n, || {
-            ApiError::conflict(
-                "node.unreachable",
-                "The Node does not answer. Remove it with offline and force.",
-            )
-        })?;
-    }
     let name = node.clone();
-    let op = operations::start(
-        &state,
-        &node,
-        kind::NODE_REMOVE,
-        json!({"offline": offline, "force": force}),
-        move |s| operations::node_remove(s, name, offline),
-    )
-    .await?;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = operations::node_remove(s, name, offline).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
@@ -581,11 +575,11 @@ async fn role_add(
             format!("node {node} already has role {role}"),
         ));
     }
-    let claim = claim_role_operation(&state, std::slice::from_ref(&node))?;
-    // Re-check under the node lock and transaction so concurrent role Operations, platform edits,
+    let claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
+    // Re-check under the node lock and transaction so concurrent node Operations, platform edits,
     // or cross-node singleton claims cannot race past admission.
     let op = super::transaction(async || {
-        ensure_no_running_role_operation(&node).await?;
+        ensure_no_running_node_operation(&node).await?;
         let current_node = find_node(&node).await?;
         check_managed_node_eligible(
             &current_node,
@@ -686,9 +680,9 @@ async fn role_remove(
     if let Some(refused) = db::node_removal::role_refusal(&node, &role).await? {
         return Err(ApiError::conflict(refused.code, refused.message));
     }
-    let claim = claim_role_operation(&state, std::slice::from_ref(&node))?;
+    let claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
     let (op, previous) = super::transaction(async || {
-        ensure_no_running_role_operation(&node).await?;
+        ensure_no_running_node_operation(&node).await?;
         let current_node = find_node(&node).await?;
         check_managed_node_eligible(&current_node, "Role removal requires a managed Linux Node.")?;
         let current = current_node
@@ -728,9 +722,10 @@ pub(super) fn claim(state: &AppState, node: &str) -> ApiResult<crate::converge::
     })
 }
 
-/// Holds every node in `nodes` for a role Operation (`node.role_add`, `node.role_remove`,
-/// `node.role_relocate`), matching Orbit's per-node Operation lock (`409 operation.target_busy`).
-pub(super) fn claim_role_operation(
+/// Holds every node in `nodes` for a node lifecycle, role, or converge Operation (`node.add`,
+/// `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`),
+/// matching Orbit's per-node `OperationStore::lockKey('node', id)` (`409 operation.target_busy`).
+pub(super) fn claim_node_operation(
     state: &AppState,
     nodes: &[String],
 ) -> ApiResult<crate::converge::Claim> {
@@ -742,10 +737,11 @@ pub(super) fn claim_role_operation(
     })
 }
 
-/// Refuses a role Operation when SQLite already records a running role or converge Operation on
-/// `node`, matching Orbit's per-node `lock_key` (`409 operation.target_busy`).
-pub(super) async fn ensure_no_running_role_operation(node: &str) -> ApiResult<()> {
-    if db::has_running_role_operation(node).await? {
+/// Refuses a node Operation when SQLite already records a running node lifecycle, role, or
+/// converge Operation on `node`, matching Orbit's per-node `lock_key`
+/// (`409 operation.target_busy`).
+pub(super) async fn ensure_no_running_node_operation(node: &str) -> ApiResult<()> {
+    if db::has_running_node_operation(node).await? {
         return Err(ApiError::conflict(
             "operation.target_busy",
             "Another Operation owns this target.",

@@ -583,7 +583,21 @@ async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let body = json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database", "app-dev", "database"]});
     let (status, _) = call(&state, Method::POST, "/api/v1/nodes", Some(body.clone())).await;
     assert_eq!(status, StatusCode::ACCEPTED);
+    // While node.add holds node "a", a second node:add for "a" is refused with 409 operation.target_busy.
     let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(res["error"]["code"], "operation.target_busy");
+    // Once a node already exists with no running Operation holding it, node:add refuses with 409 node.exists.
+    db::insert_node("existing", "h", &[], Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "existing", "host": "h", "ssh_host_fingerprint": FP})),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(res["error"]["code"], "node.exists");
     // The Instance proxy goes into the Operation's input, which the SSH step writes into the agent's config.
@@ -651,15 +665,9 @@ async fn heartbeat_from_unknown_node_is_ignored(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn offline_node_remove_deletes_without_contact(app: Application) {
     let state = state(&app).await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(
-            json!({"name": "gone", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database"]}),
-        ),
-    )
-    .await;
+    db::insert_node("gone", "h", &["database".into()], Utc::now())
+        .await
+        .unwrap();
     // A node-level Process goes with an offline removal.
     db::sql("INSERT INTO processes (node, name, runtime, spec, desired_state, status, created_at, updated_at)
              VALUES ('gone', 'p', 'systemd', '{}', 'running', 'active', 't', 't')")
@@ -702,15 +710,9 @@ async fn exec(query: &'static str) {
     db::sql(query).unwrap().statement().await.unwrap();
 }
 
-/// Adds node `n`, with the agent online.
-async fn online_node(state: &TestState) {
-    call(
-        state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
-    )
-    .await;
+/// Adds settled node `n`, with the agent online.
+async fn online_node(_state: &TestState) {
+    db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
     heartbeat("n").await;
 }
 
@@ -829,13 +831,7 @@ async fn node_remove_needs_force_for_offline_and_for_roles(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn unreachable_node_remove_needs_offline_and_force(app: Application) {
     let state = state(&app).await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
-    )
-    .await;
+    db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
     for body in [None, Some(json!({"force": true}))] {
         let (status, res) = call(&state, Method::DELETE, "/api/v1/nodes/n", body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
@@ -896,13 +892,7 @@ async fn failed_node_remove_contact_leaves_the_node_whole(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn role_add_on_offline_node_fails_and_marks_role_failed(app: Application) {
     let state = state(&app).await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
-    )
-    .await;
+    db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
     let (status, res) = call(
         &state,
         Method::POST,
@@ -931,13 +921,7 @@ async fn role_add_on_offline_node_fails_and_marks_role_failed(app: Application) 
 #[laravel::test(app = crate::app::testing)]
 async fn role_add_and_remove_refuse_conflicts(app: Application) {
     let state = state(&app).await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
-    )
-    .await;
+    db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
     db::set_role("n", "database", "active", Utc::now())
         .await
         .unwrap();
@@ -979,13 +963,7 @@ async fn role_add_and_remove_refuse_conflicts(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
     let state = state(&app).await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
-    )
-    .await;
+    db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
     db::set_role("n", "database", "active", Utc::now())
         .await
         .unwrap();
@@ -1043,13 +1021,7 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn role_remove_purge_needs_force_with_orbits_error(app: Application) {
     let state = state(&app).await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
-    )
-    .await;
+    db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
     db::set_role("n", "database", "active", Utc::now())
         .await
         .unwrap();
@@ -1170,10 +1142,11 @@ async fn operation_list_filters_and_pages(app: Application) {
         )
         .await;
     }
+    db::insert_node("d", "h", &[], Utc::now()).await.unwrap();
     let (_, removed) = call(
         &state,
         Method::DELETE,
-        "/api/v1/nodes/c",
+        "/api/v1/nodes/d",
         Some(json!({"offline": true, "force": true})),
     )
     .await;
@@ -1214,8 +1187,8 @@ async fn operation_list_filters_and_pages(app: Application) {
     )
     .await;
     assert_eq!(by_kind["data"].as_array().unwrap().len(), 3);
-    let (_, by_node) = call(&state, Method::GET, "/api/v1/operations?node=c", None).await;
-    assert_eq!(by_node["data"].as_array().unwrap().len(), 2);
+    let (_, by_node) = call(&state, Method::GET, "/api/v1/operations?node=d", None).await;
+    assert_eq!(by_node["data"].as_array().unwrap().len(), 1);
 
     let (_, p1) = call(&state, Method::GET, "/api/v1/operations?limit=3", None).await;
     let cursor = p1["meta"]["next_cursor"].as_str().unwrap();
@@ -1271,7 +1244,10 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
         finished_at: None,
     };
     db::insert_operation(&stale).await.unwrap();
-    crate::operations::resume(&state).await.unwrap();
+    // Simulate a Gateway restart with a fresh in-memory node_locks table.
+    let mut restarted = (*state).clone();
+    restarted.node_locks = crate::converge::NodeLocks::default();
+    crate::operations::resume(&restarted).await.unwrap();
     let done = finished(&state, &stale.id.to_string()).await;
     assert_eq!(done["error"], "interrupted: the Gateway restarted");
     let (_, adds) = call(
@@ -1282,6 +1258,8 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
     )
     .await;
     assert_eq!(adds["data"][0]["status"], "running");
+    // The resumed node.add reclaimed the per-node lock on the restarted Gateway.
+    assert!(restarted.node_locks.claim(&["n".into()]).is_err());
 }
 
 static RECORDING: std::sync::LazyLock<std::sync::Arc<FakeBootstrap>> =
@@ -2219,9 +2197,20 @@ async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: A
     assert_eq!(res["error"]["code"], "operation.target_busy");
     drop(held);
 
-    // 2. Durable running role/converge Operation in SQLite (with empty in-memory node_locks)
-    // refuses both role:add and role:remove with 409 operation.target_busy across all holding kinds.
+    // 2. Durable running node lifecycle/role/converge Operation in SQLite (with empty in-memory
+    // node_locks) refuses role:add and role:remove with 409 operation.target_busy across all
+    // holding kinds.
     for (op_node, op_kind, op_input) in [
+        (
+            "busy",
+            crate::operations::kind::NODE_ADD,
+            json!({"name": "busy", "roles": []}),
+        ),
+        (
+            "busy",
+            crate::operations::kind::NODE_REMOVE,
+            json!({"offline": false, "force": true}),
+        ),
         (
             "busy",
             crate::operations::kind::ROLE_ADD,
@@ -2558,4 +2547,464 @@ async fn role_add_and_remove_refuse_non_linux_operator_devices(app: Application)
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
     assert_eq!(res["error"]["code"], "validation.failed");
     assert!(db::get_node("mac-add").await.unwrap().is_none());
+}
+
+/// Finding 1 scenario (a): `DELETE /nodes/{node}` with `force: true` (and `offline: true`) is
+/// refused with `409 operation.target_busy` while `node.add` or `node.role_add` holds the node,
+/// and whenever any of the six per-node Operation kinds is recorded `running` in SQLite.
+#[test]
+fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("orbit-node-lock-a-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|kind, params| {
+        Ok(match kind {
+            action::ROLE_ADD => json!({"role": params["role"]}),
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+
+        // 1. Live `node.add` running on `adding`: `DELETE /nodes/adding` must refuse with 409 operation.target_busy.
+        let (status, add_res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({"name": "adding", "host": "10.0.0.40", "ssh_host_fingerprint": FP, "roles": ["database"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{add_res}");
+        for body in [
+            json!({"force": true}),
+            json!({"offline": true, "force": true}),
+        ] {
+            let (status, res) = call(&state, Method::DELETE, "/api/v1/nodes/adding", Some(body)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy");
+            assert_eq!(res["error"]["message"], "Another Operation owns this target.");
+        }
+        assert!(db::get_node("adding").await.unwrap().is_some());
+        assert_eq!(node_remove_operations().await, 0);
+
+        // 2. Live `node.role_add` running on `x` (fake agent holds the receipt): `DELETE /nodes/x {"force":true}`
+        // must refuse with `409 operation.target_busy` rather than stopping the agent mid-install.
+        db::insert_node("x", "10.0.0.41", &[], Utc::now()).await.unwrap();
+        db::record_seal_key("x", &agent.seal_key("x")).await.unwrap();
+        db::record_heartbeat("x", "0.1.0", Utc::now()).await.unwrap();
+        agent.hold_kind(action::ROLE_ADD);
+        let (status, role_op) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/x/roles",
+            Some(json!({"role": "database"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{role_op}");
+        for _ in 0..200 {
+            if agent.runs().iter().any(|r| r.kind == action::ROLE_ADD) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(agent.runs().iter().any(|r| r.kind == action::ROLE_ADD));
+
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/x",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+        assert!(db::get_node("x").await.unwrap().is_some());
+        assert_eq!(node_remove_operations().await, 0);
+
+        // 3. Durable running SQLite Operations (empty in-memory node_locks) across all 6 holding kinds
+        // refuse DELETE /nodes/y, POST /nodes (for name y), and POST /nodes/y/converge with 409 operation.target_busy.
+        db::insert_node("y", "10.0.0.45", &[], Utc::now()).await.unwrap();
+        db::set_role("y", "database", "active", Utc::now()).await.unwrap();
+        db::record_seal_key("y", &agent.seal_key("y")).await.unwrap();
+        db::record_heartbeat("y", "0.1.0", Utc::now()).await.unwrap();
+        for (op_node, op_kind, op_input) in [
+            ("y", crate::operations::kind::NODE_ADD, json!({"name": "y", "roles": []})),
+            ("y", crate::operations::kind::NODE_REMOVE, json!({"offline": false, "force": true})),
+            ("y", crate::operations::kind::ROLE_ADD, json!({"role": "app-dev"})),
+            ("y", crate::operations::kind::ROLE_REMOVE, json!({"role": "database", "purge_data": false, "previous": "active"})),
+            ("y", crate::operations::relocate::KIND, json!({"role": "websocket", "from": "other"})),
+            ("other", crate::operations::relocate::KIND, json!({"role": "websocket", "from": "y"})),
+            ("y", crate::operations::kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
+            ("*", crate::operations::kind::NODE_CONVERGE, json!({"nodes": ["other", "y"], "full": false})),
+        ] {
+            let mut running = crate::operations::record(op_node, op_kind, op_input)
+                .await
+                .unwrap();
+
+            let (status, res) = call(
+                &state,
+                Method::DELETE,
+                "/api/v1/nodes/y",
+                Some(json!({"force": true})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "remove under {op_kind} on {op_node}: {res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy");
+
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes",
+                Some(json!({"name": "y", "host": "10.0.0.45", "ssh_host_fingerprint": FP})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "add under {op_kind} on {op_node}: {res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy");
+
+            let (status, res) = call(&state, Method::POST, "/api/v1/nodes/y/converge", None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "converge under {op_kind} on {op_node}: {res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy");
+
+            running.status = db::Status::Succeeded;
+            running.finished_at = Some(Utc::now());
+            db::finish_operation(&running).await.unwrap();
+        }
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Finding 1 scenario (b): while `node.remove` runs on a node, `POST /nodes/{node}/roles`
+/// (including `gateway`) is refused with `409 operation.target_busy` so it cannot slip in and
+/// bypass `node.gateway_removal_forbidden`.
+#[test]
+fn role_add_gateway_is_refused_during_node_remove() {
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("orbit-node-lock-b-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let remove_id = laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        db::insert_node("x", "10.0.0.42", &[], Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("x", &agent.seal_key("x"))
+            .await
+            .unwrap();
+        db::record_heartbeat("x", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+
+        agent.hold_kind(action::NODE_REMOVE);
+        let (status, remove_op) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/x",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{remove_op}");
+        for _ in 0..200 {
+            if agent.runs().iter().any(|r| r.kind == action::NODE_REMOVE) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(agent.runs().iter().any(|r| r.kind == action::NODE_REMOVE));
+
+        // Concurrent role add for `gateway` must be refused with 409 operation.target_busy.
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/x/roles",
+            Some(json!({"role": "gateway"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+        assert!(db::get_role("x", "gateway").await.unwrap().is_none());
+
+        // A second node:remove on `x` is also refused with 409 operation.target_busy.
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/x",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+
+        remove_op["data"]["id"].as_str().unwrap().to_owned()
+    }));
+    // Release the held receipt and resume on a fresh Gateway instance: node.remove finishes cleanly.
+    agent.hold(false);
+    let resumed = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(resumed.scope(async || {
+        let state = state(&resumed).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &remove_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_node("x").await.unwrap().is_none());
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Finding 1 scenario (c): during `node.add`, concurrent `POST /nodes/{node}/roles` is refused
+/// with `409 operation.target_busy`, and `node.add`'s role loop and `fail_pending_roles` touch
+/// only `target.roles` (never installing or clobbering unrelated roles in `node_roles`).
+#[test]
+fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("orbit-node-lock-c-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+        action::ROLE_ADD if params["role"] == "app-prod" => Err("simulated role failure".into()),
+        action::ROLE_ADD => Ok(json!({"role": params["role"]})),
+        _ => Ok(json!({})),
+    });
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+
+        // 1. Admission fence: while node.add is running on `n1`, POST /nodes/n1/roles refuses with 409 operation.target_busy.
+        let (status, op) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({"name": "n1", "host": "10.0.0.43", "ssh_host_fingerprint": FP, "roles": ["app-dev"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n1/roles",
+            Some(json!({"role": "database"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+        assert!(db::get_role("n1", "database").await.unwrap().is_none());
+
+        // 2. Role loop isolation: even if an unrelated `pending` role exists in `node_roles`,
+        // `node.add` only installs its own `target.roles` and never touches the foreign role.
+        db::set_role("n1", "database", "pending", Utc::now()).await.unwrap();
+        while db::get_node("n1").await.unwrap().unwrap().nats_key.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        db::record_seal_key("n1", &agent.seal_key("n1")).await.unwrap();
+        db::record_heartbeat("n1", "0.1.0", Utc::now()).await.unwrap();
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let installed: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::ROLE_ADD && r.node == "n1")
+            .map(|r| r.params["role"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(installed, vec!["app-dev"]);
+        assert_eq!(db::get_role("n1", "app-dev").await.unwrap().unwrap().status, "active");
+        assert_eq!(
+            db::get_role("n1", "database").await.unwrap().unwrap().status,
+            "pending",
+            "node.add must not touch roles outside target.roles"
+        );
+
+        // 3. Failure isolation: when `node.add` fails, `fail_pending_roles` only marks its own
+        // `target.roles` failed and never clobbers an unrelated `pending` role.
+        let (status, op2) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({"name": "n2", "host": "10.0.0.44", "ssh_host_fingerprint": FP, "roles": ["app-prod", "ingress"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op2}");
+        db::set_role("n2", "database", "pending", Utc::now()).await.unwrap();
+        while db::get_node("n2").await.unwrap().unwrap().nats_key.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        db::record_seal_key("n2", &agent.seal_key("n2")).await.unwrap();
+        db::record_heartbeat("n2", "0.1.0", Utc::now()).await.unwrap();
+        let done2 = finished(&state, op2["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done2["status"], "failed", "{done2}");
+        assert_eq!(db::get_role("n2", "app-prod").await.unwrap().unwrap().status, "failed");
+        assert_eq!(db::get_role("n2", "ingress").await.unwrap().unwrap().status, "failed");
+        assert_eq!(
+            db::get_role("n2", "database").await.unwrap().unwrap().status,
+            "pending",
+            "fail_pending_roles must not clobber roles outside target.roles"
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Finding 5: when `websockets::apply_on` fails after `role.add` succeeds (registry failure or
+/// non-private host), `apply_role` marks the `websocket` role `failed` (never `active`), so a
+/// retry is admitted instead of answering `409 role.exists` and a non-private-host websocket node
+/// never poisons `websocket:app:*` with `422`.
+#[test]
+fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = std::env::temp_dir().join(format!("orbit-ws-apply-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    static FAIL_REGISTRY: AtomicBool = AtomicBool::new(true);
+    FAIL_REGISTRY.store(true, Ordering::SeqCst);
+    let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+        action::ROLE_ADD => Ok(json!({"role": params["role"]})),
+        action::WEBSOCKET_REGISTRY_APPLY => {
+            if FAIL_REGISTRY.load(Ordering::SeqCst) {
+                Err("registry timeout".into())
+            } else {
+                Ok(json!({
+                    "epoch": "e1",
+                    "revision": params["snapshot"]["revision"],
+                    "listener": {"bridge_address": "10.253.0.1", "certificate": "CERT"},
+                }))
+            }
+        }
+        _ => Ok(json!({})),
+    });
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+
+        // 1. Registry apply failure on a private-host node leaves role `failed` and retryable.
+        db::insert_node("ws", "10.0.0.50", &[], Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("ws", &agent.seal_key("ws"))
+            .await
+            .unwrap();
+        db::record_heartbeat("ws", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+
+        let (status, op1) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/ws/roles",
+            Some(json!({"role": "websocket"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op1}");
+        let done1 = finished(&state, op1["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done1["status"], "failed", "{done1}");
+        assert!(
+            done1["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("websocket registry on ws"),
+            "{done1}"
+        );
+        assert_eq!(
+            db::get_role("ws", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed",
+            "websocket role must not be marked active when apply_on fails"
+        );
+
+        // Retry succeeds once registry apply works (not refused with 409 role.exists).
+        FAIL_REGISTRY.store(false, Ordering::SeqCst);
+        let (status, op2) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/ws/roles",
+            Some(json!({"role": "websocket"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op2}");
+        let done2 = finished(&state, op2["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done2["status"], "succeeded", "{done2}");
+        assert_eq!(
+            db::get_role("ws", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert!(
+            crate::db::websockets::node_records()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.node == "ws")
+        );
+
+        // 2. Non-private-host websocket node fails apply_on -> role stays `failed` (not `active`),
+        // so `POST /api/v1/websocket-apps` does not fail with 422.
+        db::delete_role("ws", "websocket").await.unwrap();
+        db::insert_node("ws-pub", "203.0.113.10", &[], Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("ws-pub", &agent.seal_key("ws-pub"))
+            .await
+            .unwrap();
+        db::record_heartbeat("ws-pub", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+
+        let (status, op3) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/ws-pub/roles",
+            Some(json!({"role": "websocket"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op3}");
+        let done3 = finished(&state, op3["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done3["status"], "failed", "{done3}");
+        assert_eq!(
+            db::get_role("ws-pub", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+
+        let (status, app_res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/websocket-apps",
+            Some(json!({"name": "chat"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{app_res}");
+        assert_eq!(app_res["error"]["code"], "websocket.runtime_unavailable");
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -9,7 +9,11 @@ use laravel::{container::Inject, routing::Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{ApiError, ApiResult, accepted, nodes::check_role, optional_json};
+use super::{
+    ApiError, ApiResult, accepted,
+    nodes::{check_role, claim_node_operation, ensure_no_running_node_operation},
+    optional_json,
+};
 use crate::{
     AppState, db,
     operations::{self, converge::Target, kind},
@@ -42,6 +46,22 @@ struct ManyBody {
     full: bool,
 }
 
+/// Validates any requested role scope for `node` (before taking the per-node lock).
+fn validate_scope(node: &db::Node, scope: Option<&[String]>) -> ApiResult<()> {
+    if let Some(scope) = scope {
+        for role in scope {
+            check_role(role)?;
+            if !node.roles.iter().any(|r| &r.role == role) {
+                return Err(ApiError::validation(
+                    "roles",
+                    format!("node {} has no role {role}", node.name),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What converging `node` would converge: its assigned roles and its Tools, or only the roles in
 /// `scope` when given.
 fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
@@ -55,17 +75,6 @@ fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
             format!("role {} on node {} is changing", r.role, node.name),
         ));
     }
-    if let Some(scope) = scope {
-        for role in scope {
-            check_role(role)?;
-            if !node.roles.iter().any(|r| &r.role == role) {
-                return Err(ApiError::validation(
-                    "roles",
-                    format!("node {} has no role {role}", node.name),
-                ));
-            }
-        }
-    }
     Ok(Target::of(node, scope))
 }
 
@@ -74,17 +83,28 @@ async fn start(
     op_node: &str,
     op_kind: &str,
     input: serde_json::Value,
-    targets: Vec<Target>,
+    names: Vec<String>,
+    scope: Option<Vec<String>>,
     full: bool,
 ) -> ApiResult<Response> {
-    let names: Vec<String> = targets.iter().map(|t| t.node.clone()).collect();
-    let claim = state.node_locks.claim(&names).map_err(|busy| {
-        ApiError::conflict("node.busy", format!("another Operation holds node {busy}"))
-    })?;
-    let op = operations::start(state, op_node, op_kind, input, move |s| {
-        operations::converge::run(s, targets, full, false, claim)
+    let claim = claim_node_operation(state, &names)?;
+    let (op, targets) = super::transaction(async || {
+        let mut targets = Vec::with_capacity(names.len());
+        for name in &names {
+            ensure_no_running_node_operation(name).await?;
+            let n = db::get_node(name)
+                .await?
+                .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))?;
+            validate_scope(&n, scope.as_deref())?;
+            targets.push(admit(&n, scope.as_deref())?);
+        }
+        let op = operations::record(op_node, op_kind, input.clone()).await?;
+        Ok((op, targets))
     })
     .await?;
+    operations::run(state, op.clone(), move |s| {
+        operations::converge::run(s, targets, full, false, claim)
+    });
     Ok(accepted(op))
 }
 
@@ -97,14 +117,15 @@ async fn node_converge(
     let n = db::get_node(&node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
-    let target = admit(&n, b.roles.as_deref())?;
+    validate_scope(&n, b.roles.as_deref())?;
     let input = json!({"roles": b.roles, "full": b.full});
     start(
         &state,
         &node,
         kind::NODE_CONVERGE,
         input,
-        vec![target],
+        vec![node.clone()],
+        b.roles,
         b.full,
     )
     .await
@@ -133,15 +154,21 @@ async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Respo
             "there is no node to converge",
         ));
     }
-    let targets = chosen
-        .into_iter()
-        .map(|n| admit(n, None))
-        .collect::<ApiResult<Vec<_>>>()?;
+    let names: Vec<String> = chosen.into_iter().map(|n| n.name.clone()).collect();
     let input = json!({
-        "nodes": targets.iter().map(|t| &t.node).collect::<Vec<_>>(),
+        "nodes": names,
         "full": b.full,
     });
-    start(&state, MANY, kind::NODE_CONVERGE, input, targets, b.full).await
+    start(
+        &state,
+        MANY,
+        kind::NODE_CONVERGE,
+        input,
+        names,
+        None,
+        b.full,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -301,6 +328,7 @@ mod tests {
         let claim = state.node_locks.claim(&["n1".into()]).unwrap();
         let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "operation.target_busy");
         let (status, body) = post(
             &state,
             "/api/v1/nodes/n1/roles",
@@ -316,9 +344,41 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "operation.target_busy");
         drop(claim);
         let roles = db::list_roles("n1").await.unwrap();
         assert_eq!(roles.len(), 1, "the refused role add recorded nothing");
+
+        // Durable running node.add or node.remove in SQLite (even with empty node_locks) also
+        // refuses converge with 409 operation.target_busy.
+        for (op_kind, op_input) in [
+            (
+                crate::operations::kind::NODE_ADD,
+                json!({"name": "n1", "roles": []}),
+            ),
+            (
+                crate::operations::kind::NODE_REMOVE,
+                json!({"offline": false, "force": true}),
+            ),
+        ] {
+            let mut running = crate::operations::record("n1", op_kind, op_input)
+                .await
+                .unwrap();
+            let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{op_kind}: {body}");
+            assert_eq!(body["error"]["code"], "operation.target_busy");
+            let (status, body) = post(
+                &state,
+                "/api/v1/nodes/converge",
+                Some(json!({"nodes": ["n1"]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "many {op_kind}: {body}");
+            assert_eq!(body["error"]["code"], "operation.target_busy");
+            running.status = db::Status::Succeeded;
+            running.finished_at = Some(Utc::now());
+            db::finish_operation(&running).await.unwrap();
+        }
     }
 
     #[laravel::test(app = crate::app::testing)]
