@@ -93,7 +93,29 @@ The Gateway asks the vpn node to answer a Cluster's names with its Router at ste
 - TTL 30 s, so the Gateway's 31-second grace covers cached answers.
 - The action answers only after the vpn node serves the new answers (as Orbit's DNS publication step), so the grace starts from a served change.
 
-s5-1 names the kind and params; record them here.
+Built (s5-1/s5-2): call `crate::vpn::cluster_dns_switch(&state, ClusterAnswer)` from the Operation job at step 7 of set,
+and `crate::vpn::cluster_dns_withdraw(&state, cluster_id)` at step 2 of unset and on deactivate. Both return the job's
+`Result<Value, String>`: they answer after the vpn node saved and serves the new zone, so start the 31-second grace when
+they return `Ok`.
+
+```rust
+crate::vpn::ClusterAnswer {
+    cluster_id: 3,
+    tld: Some("omega".into()),            // the Cluster TLD (a suffix: itself and every name below it), or None
+    names: vec!["shop.example.com".into()], // Cluster Route domains outside the TLD
+    router_address: "10.44.0.4".parse()?, // the Router's WireGuard address: everyone's answer
+    router_lan: Some("192.168.6.21".parse()?), // the Router's LAN address, or None
+    lan_members: vec!["member-1".into()],  // node names of active members with their own LAN address
+}
+```
+
+- A switch records the answers (`vpn_cluster_answers`, one row per Cluster; a repeat replaces it) and sends the vpn node
+  the whole zone with `vpn.converge`. Answers carry TTL 30 s.
+- `cluster.dns_invalid` for a TLD or name that is not a lowercase DNS name; `vpn.hub_missing` when no node holds `vpn`
+  (nothing is recorded then). A failed send leaves the answers recorded: the next `vpn.converge` carries them.
+- A withdraw of a Cluster without answers is `{"changed": false}` and sends nothing.
+- Route domains under the TLD need no entry in `names`: the suffix answers them. A member whose name is not a node with
+  a WireGuard address gets no override (the vpn node could not recognise its questions).
 
 ## Proven
 

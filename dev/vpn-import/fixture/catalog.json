@@ -1,0 +1,1 @@
+{"requesters":{"10.44.0.2":2,"10.44.0.5":5,"10.44.0.6":6,"10.44.0.7":7,"10.44.0.50":42},"records":{"gateway.orbit":"10.44.0.2","reverb.orbit":"10.44.0.5","shop.example.com":"10.44.0.5","_acme.example.com":"10.44.0.5"},"suffixes":{"test":"10.44.0.5"},"overrides":{"node:5":{"test":"192.168.6.20","shop.example.com":"192.168.6.20"},"node:99":{"x.test":"10.44.0.5"},"node:6":[]}}

@@ -18,7 +18,11 @@ mod realtime;
 pub(crate) mod routes;
 pub(crate) mod schedules;
 mod tools;
+mod vpn;
 pub(crate) mod websockets;
+
+pub(crate) use node_settings::canonical_key as canonical_wireguard_key;
+pub(crate) use nodes::valid_name as valid_node_name;
 
 #[cfg(test)]
 mod resume_tests;
@@ -68,6 +72,7 @@ pub fn routes(route: &mut Router) {
             schedules::routes(route);
             tools::routes(route);
             extensions::routes(route);
+            vpn::routes(route);
         });
     route.middleware(require_token).group(crate::mcp::routes);
 }

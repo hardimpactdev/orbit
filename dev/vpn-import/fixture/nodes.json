@@ -1,0 +1,92 @@
+{
+ "data": [
+  {
+   "id": 1,
+   "name": "vpn",
+   "status": "active",
+   "platform": "linux",
+   "public_ssh_host": "203.0.113.10",
+   "wireguard_ip": "10.44.0.1",
+   "lan_ip": null,
+   "wireguard_public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+   "roles": [
+    "vpn"
+   ]
+  },
+  {
+   "id": 2,
+   "name": "gateway",
+   "status": "active",
+   "platform": "linux",
+   "public_ssh_host": "203.0.113.11",
+   "wireguard_ip": "10.44.0.2",
+   "lan_ip": null,
+   "wireguard_public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+   "roles": [
+    "gateway"
+   ]
+  },
+  {
+   "id": 5,
+   "name": "beast",
+   "status": "active",
+   "platform": "linux",
+   "public_ssh_host": "192.168.6.20",
+   "wireguard_ip": "10.44.0.5",
+   "lan_ip": "192.168.6.20",
+   "wireguard_public_key": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=",
+   "roles": [
+    "app-dev"
+   ]
+  },
+  {
+   "id": 6,
+   "name": "prod-1",
+   "status": "active",
+   "platform": "linux",
+   "public_ssh_host": "198.51.100.6",
+   "wireguard_ip": "10.44.0.6",
+   "lan_ip": null,
+   "wireguard_public_key": "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY=",
+   "roles": [
+    "app-prod"
+   ]
+  },
+  {
+   "id": 7,
+   "name": "nicks-mac",
+   "status": "active",
+   "platform": "macos",
+   "public_ssh_host": "nicks-mac.local",
+   "wireguard_ip": "10.44.0.7",
+   "lan_ip": null,
+   "wireguard_public_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+   "roles": []
+  },
+  {
+   "id": 8,
+   "name": "old-box",
+   "status": "removing",
+   "platform": "linux",
+   "public_ssh_host": "198.51.100.8",
+   "wireguard_ip": "10.44.0.8",
+   "lan_ip": null,
+   "wireguard_public_key": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=",
+   "roles": []
+  },
+  {
+   "id": 9,
+   "name": "fresh",
+   "status": "provisioning",
+   "platform": "linux",
+   "public_ssh_host": "198.51.100.9",
+   "wireguard_ip": null,
+   "lan_ip": null,
+   "wireguard_public_key": null,
+   "roles": []
+  }
+ ],
+ "meta": {
+  "request_id": "fixture"
+ }
+}

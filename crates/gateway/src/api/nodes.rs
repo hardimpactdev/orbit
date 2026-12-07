@@ -64,6 +64,7 @@ pub(super) fn view(
         "seal_key": n.seal_key,
         "platform": n.platform,
         "wireguard_public_key": n.wireguard_public_key,
+        "wireguard_ip": n.wireguard_ip,
     });
     if detail {
         out["drift"] = json!({
@@ -93,7 +94,7 @@ pub(super) async fn find_node(name: &str) -> ApiResult<db::Node> {
 }
 
 /// Node names are one NATS subject token: letters, digits, `-` and `_`, at most 63.
-pub(super) fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name
             .bytes()
@@ -229,6 +230,9 @@ async fn add(
     }
     body.roles.sort();
     body.roles.dedup();
+    if body.roles.iter().any(|r| r == "vpn") {
+        one_hub(&body.name).await?;
+    }
 
     let now = Utc::now();
     // node.add issues the node's NATS key and installs its seed over SSH.
@@ -384,6 +388,9 @@ async fn role_add(
         }
         _ => {}
     }
+    if role == "vpn" {
+        one_hub(&node).await?;
+    }
     let claim = claim(&state, &node)?;
     db::set_role(&node, &role, "pending", Utc::now()).await?;
     let (n2, r2) = (node.clone(), role.clone());
@@ -467,6 +474,17 @@ async fn role_remove(
     )
     .await?;
     Ok(accepted(op))
+}
+
+/// The fleet has one hub: `vpn` is refused while another node holds it (Orbit's singleton role).
+async fn one_hub(node: &str) -> ApiResult<()> {
+    if let Some(h) = db::vpn::role_holder("vpn", node).await? {
+        return Err(ApiError::conflict(
+            "role.singleton",
+            format!("node {h} is the vpn node; the fleet has one hub"),
+        ));
+    }
+    Ok(())
 }
 
 /// Holds `node` for a role change, so no converge runs beside it.

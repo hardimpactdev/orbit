@@ -133,6 +133,12 @@ async fn update(
                 format!("node {node} is the vpn node: the hub keeps its own WireGuard key"),
             ));
         }
+        if let Some(peer) = db::vpn::peer_by_key(k).await? {
+            return Err(ApiError::conflict(
+                "node.wireguard_key_taken",
+                format!("hub peer {peer} already has this WireGuard key"),
+            ));
+        }
         if let Some(holder) = sdb::node_by_wireguard_key(k).await?
             && holder != current.name
         {
@@ -192,9 +198,22 @@ async fn update(
         Ok(())
     })
     .await?;
+    // An operator device's new key is a new hub peer: it needs an address, and the hub the key.
+    let vpn = match key {
+        Some(_) => {
+            crate::vpn::ensure_address(&renamed)
+                .await
+                .map_err(|e| ApiError::conflict("vpn.peer_address_unavailable", e))?;
+            crate::vpn::request(&state).await?
+        }
+        None => None,
+    };
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
     let mut reply = json!({"data": view(&state, n, &tools, false)});
+    if let Some(op) = vpn {
+        reply["meta"] = json!({"vpn_operation": super::operations::view(op)});
+    }
     if unchanged {
         // Orbit's `UpdateNodeResult::Unchanged`: nothing was written.
         reply["meta"] = json!({"skipped": "node.unchanged"});

@@ -3,6 +3,7 @@
 //! a sandbox folder and stub tools.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -10,6 +11,45 @@ use std::{
     process::{Command as Process, Stdio},
     time::Duration,
 };
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use crypto_box::SecretKey;
+use orbit_firewall::netread::{DeviceRead, LinkRead};
+use serde_json::json;
+use zeroize::Zeroizing;
+
+use super::net::Cidr;
+
+/// The public state of a running WireGuard interface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Device {
+    pub public_key: Option<String>,
+    pub listen_port: u16,
+    /// Each peer's key and its allowed addresses, sorted and space-joined.
+    pub peers: BTreeMap<String, String>,
+}
+
+/// `wg show <if> allowed-ips`: each peer's key and its allowed addresses, sorted and space-joined.
+pub fn parse_allowed_ips(listing: &str) -> BTreeMap<String, String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let key = fields.next()?;
+            let mut ips: Vec<&str> = fields.filter(|ip| *ip != "(none)").collect();
+            ips.sort_unstable();
+            Some((key.to_string(), ips.join(" ")))
+        })
+        .collect()
+}
+
+/// The first line of `ip -4 -o address show dev <if>`: its address with the prefix.
+pub fn parse_address(listing: &str) -> Option<Cidr> {
+    let line = listing.lines().next()?;
+    let mut fields = line.split_whitespace();
+    fields.find(|f| *f == "inet")?;
+    fields.next()?.parse().ok()
+}
 
 /// The node's WireGuard files and tools for one interface.
 pub struct Host {
@@ -138,6 +178,69 @@ impl Host {
         Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
     }
 
+    /// A new private key, base64: 32 random bytes clamped as `wg genkey` clamps them. Tests take the stub `wg genkey`'s.
+    fn new_private(&self) -> Option<Zeroizing<String>> {
+        if self.bin.is_some() {
+            return self.read("wg", &["genkey"]).map(Zeroizing::new);
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *key).ok()?;
+        key[0] &= 248;
+        key[31] &= 127;
+        key[31] |= 64;
+        Some(Zeroizing::new(STANDARD.encode(*key)))
+    }
+
+    /// The running interface's public state, read over netlink (the old agent's `netread::device_read`); no private key
+    /// is copied. None when no device has the name. Tests read the stub `wg show`.
+    pub fn device(&self) -> Option<Device> {
+        if self.bin.is_none() {
+            let read = orbit_firewall::netread::device_read(&json!({"interface": self.interface}));
+            return match read {
+                Ok(DeviceRead::Present {
+                    public_key,
+                    listen_port,
+                    peers,
+                    ..
+                }) => Some(Device {
+                    public_key,
+                    listen_port,
+                    peers: peers
+                        .into_iter()
+                        .map(|(key, peer)| (key, peer.allowed_ips.join(" ")))
+                        .collect(),
+                }),
+                _ => None,
+            };
+        }
+        let show = |field: &str| self.read("wg", &["show", &self.interface, field]);
+        let listing = show("allowed-ips")?;
+        Some(Device {
+            public_key: show("public-key").filter(|k| is_key(k)),
+            listen_port: show("listen-port")
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or(0),
+            peers: parse_allowed_ips(&listing),
+        })
+    }
+
+    /// The interface's first IPv4 address with its prefix, read over netlink (`netread::link_read`). Tests read the stub
+    /// `ip`.
+    pub fn address(&self) -> Option<Cidr> {
+        if self.bin.is_none() {
+            let read = orbit_firewall::netread::link_read(&json!({"interface": self.interface}));
+            return match read {
+                Ok(LinkRead::Present { addresses, .. }) => addresses
+                    .iter()
+                    .find(|a| a.family == "inet")
+                    .and_then(|a| format!("{}/{}", a.address, a.prefix).parse().ok()),
+                _ => None,
+            };
+        }
+        let listing = self.read("ip", &["-4", "-o", "address", "show", "dev", &self.interface])?;
+        parse_address(&listing)
+    }
+
     /// Makes `/etc/wireguard` exist, owned by its creator, mode 0700.
     pub fn ensure_directory(&self) -> io::Result<()> {
         fs::create_dir_all(&self.wireguard)?;
@@ -233,31 +336,36 @@ pub fn is_key(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
 
-/// The node's key pair. A missing or empty key file gets a new key from `wg genkey`, written 0600 before anything
-/// reads it; an existing key is never replaced. Answers the public key and whether the key is new. Port of
-/// `wireguard_peer::prepare_key`.
+/// The node's key pair. A missing or empty key file gets a new key, written 0600 before anything reads it; an existing
+/// key is never replaced. Answers the public key and whether the key is new. Port of `wireguard_peer::prepare_key`; the
+/// key is made and its public key derived in-process (the old agent's `host::wireguard_key_read`), so no tool sees it.
 pub fn ensure_key(host: &Host) -> Result<(String, bool), &'static str> {
     const FAILED: &str = "wireguard.key_failed";
     host.ensure_directory().map_err(|_| FAILED)?;
     let path = host.key();
     let existing = fs::read(&path).ok().filter(|bytes| !bytes.is_empty());
     let (private, created) = match existing {
-        Some(bytes) => (bytes, false),
+        Some(bytes) => (Zeroizing::new(bytes), false),
         None => {
-            let key = host
-                .read("wg", &["genkey"])
-                .filter(|key| is_key(key.trim()))
-                .ok_or(FAILED)?;
-            let bytes = format!("{}\n", key.trim()).into_bytes();
+            let key = host.new_private().ok_or(FAILED)?;
+            let bytes = Zeroizing::new(format!("{}\n", key.trim()).into_bytes());
             host.publish_private(&path, &bytes).map_err(|_| FAILED)?;
             (bytes, true)
         }
     };
-    let public = host
-        .read_with_input("wg", &["pubkey"], &private)
-        .filter(|public| is_key(public))
-        .ok_or(FAILED)?;
+    let public = public_key(&private).ok_or(FAILED)?;
     Ok((public, created))
+}
+
+/// The public key of a private key file's content (base64 of 32 bytes, an optional newline). None for anything else.
+pub fn public_key(private: &[u8]) -> Option<String> {
+    let wire = private.strip_suffix(b"\n").unwrap_or(private);
+    let bytes = Zeroizing::new(STANDARD.decode(wire).ok()?);
+    let key: Zeroizing<[u8; 32]> = Zeroizing::new(bytes.as_slice().try_into().ok()?);
+    if key.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(STANDARD.encode(SecretKey::from(*key).public_key().as_bytes()))
 }
 
 /// The `PostUp` line that loads the private key from its file, so no configuration holds the key. Port of the old

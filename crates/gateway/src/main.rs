@@ -19,6 +19,7 @@ mod schedule_runs;
 mod secret;
 mod source;
 mod ssh;
+mod vpn;
 
 use std::process::ExitCode;
 use std::sync::Arc;

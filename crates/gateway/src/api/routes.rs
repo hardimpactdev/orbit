@@ -612,7 +612,7 @@ pub fn published(routes: Vec<Route>, publishing: &[i64]) -> Vec<Route> {
         .collect()
 }
 
-/// Sends the node every Route it serves; `publishing` names the pending Routes this converge makes live, and
+/// Sends the node every Route it serves, then the vpn node the zone; `publishing` names the pending Routes this converge makes live, and
 /// `retarget` points one Route at another Instance. The node skips a production site whose `upstream.caddy` is not
 /// there yet and serves the rest; a skipped Route this converge must serve fails it.
 pub async fn converge(
@@ -638,7 +638,7 @@ pub async fn converge(
         }
         sites
     };
-    let out = operations::send_action(
+    let mut out = operations::send_action(
         state,
         node,
         action::ROUTE_CADDY_CONVERGE,
@@ -650,12 +650,16 @@ pub async fn converge(
         .copied()
         .chain(retarget.map(|(id, _)| id))
         .collect();
-    match unserved(&out, &required) {
-        Some(id) => Err(format!(
+    if let Some(id) = unserved(&out, &required) {
+        return Err(format!(
             "route.target_not_ready: route {id}'s production Instance has no upstream.caddy on node {node}"
-        )),
-        None => Ok(out),
+        ));
     }
+    // The private DNS zone answers every served Route with its node's WireGuard address.
+    out["private_dns"] = crate::vpn::publish(state)
+        .await
+        .map_err(|e| format!("vpn.converge: {e}"))?;
+    Ok(out)
 }
 
 /// The first of `required` the node skipped.

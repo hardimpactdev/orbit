@@ -73,7 +73,10 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::TOOL_REMOVE
         | action::TOOL_APT_REPOSITORY_ADD
         | action::CADDY_ADOPT
-        | action::CADDY_ADOPT_RESTORE => ROLE_ACTION_TIMEOUT,
+        | action::CADDY_ADOPT_RESTORE
+        // The first run on a node without wireguard-tools installs it.
+        | action::VPN_CONVERGE
+        | action::NODE_WIREGUARD_CONVERGE => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY => DEPLOY_ACTION_TIMEOUT,
         action::INSTANCE_CREATE
         | action::INSTANCE_DESTROY
@@ -326,6 +329,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.input["from"].as_str()?.to_owned(),
             op.node.clone(),
         )),
+        crate::vpn::KIND => Box::pin(async move { crate::vpn::publish(&s).await }),
         k if k.starts_with("schedule.") => {
             schedules::job(s, k, op.input["schedule_id"].as_str()?.to_owned())?
         }
@@ -438,14 +442,35 @@ async fn add_node(
         apply_role(state, &name, &role.role).await?;
         roles.push(role.role.clone());
     }
+    let vpn = join_vpn(&state, &name).await?;
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
     Ok(json!({
         "version": node.version,
         "bootstrap": bootstrap,
         "setup": setup,
         "roles_added": roles,
+        "vpn": vpn,
         "timings_ms": {"bootstrap": ms(bootstrapped), "first_heartbeat": ms(heartbeat)},
     }))
+}
+
+/// A node joins the VPN: it gets its address (and DNS name), its tunnel with a new key pair, and the hub its peer.
+/// The vpn node itself became the hub in its `role.add`.
+async fn join_vpn(state: &AppState, node: &str) -> JobResult {
+    let hub = crate::vpn::hub().await?;
+    if hub.as_ref().is_some_and(|h| h.node.name == node) {
+        return Ok(json!({"hub": true}));
+    }
+    let address = crate::vpn::ensure_address(node).await?;
+    let mut peer = crate::vpn::converge_peer(state, node)
+        .await
+        .map_err(|e| format!("node.wireguard_converge: {e}"))?;
+    if peer.get("hub").is_none() {
+        peer["hub"] = crate::vpn::publish(state)
+            .await
+            .map_err(|e| format!("vpn.converge: {e}"))?;
+    }
+    Ok(json!({"address": address, "peer": peer}))
 }
 
 /// The `node.setup` params: the login user must still hold the Gateway's key before root login closes.
@@ -463,11 +488,40 @@ async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
         Ok(()) => send_action(state, node, action::ROLE_ADD, json!({"role": role})).await,
         Err(e) => Err(e),
     };
+    let res = match res {
+        Ok(out) if role == "vpn" => become_hub(state, node, out).await,
+        other => other,
+    };
     let status = if res.is_ok() { "active" } else { "failed" };
     db::set_role(node, role, status, Utc::now())
         .await
         .map_err(db_err)?;
     res.map_err(|e| format!("role {role}: {e}"))
+}
+
+/// After `role.add` of `vpn`: the node is the hub. It takes the hub address, gets the whole state with
+/// `vpn.converge` (which makes or keeps its key), and every peer gets its tunnel to it.
+async fn become_hub(state: &AppState, node: &str, mut out: Value) -> JobResult {
+    let vpn = async {
+        db::vpn::set_hub_node(Some(node), Utc::now())
+            .await
+            .map_err(db_err)?;
+        crate::vpn::ensure_address(node).await?;
+        let hub = crate::vpn::publish(state).await?;
+        let peers = match hub.get("peers_converged") {
+            Some(_) => Value::Null,
+            None => crate::vpn::converge_all_peers(state).await,
+        };
+        Ok::<_, String>(json!({"hub": hub, "peers_converged": peers}))
+    }
+    .await;
+    match vpn {
+        Ok(v) => {
+            out["vpn"] = v;
+            Ok(out)
+        }
+        Err(e) => Err(format!("vpn.converge: {e}")),
+    }
 }
 
 /// The `role.remove` params: with `purge`, the agent also deletes the data the role keeps.
@@ -492,6 +546,12 @@ pub async fn role_remove(
         Err(e) => Err(e),
     };
     match &res {
+        Ok(_) if role == "vpn" => {
+            db::delete_role(&node, &role).await.map_err(db_err)?;
+            db::vpn::set_hub_node(None, Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
         Ok(_) => db::delete_role(&node, &role).await.map_err(db_err)?,
         Err(_) => db::set_role(&node, &role, &previous, Utc::now())
             .await
@@ -511,8 +571,18 @@ pub async fn node_remove(state: AppState, node: String) -> JobResult {
     } else {
         None
     };
+    let was_hub = db::vpn::settings().await.map_err(db_err)?.hub_node.as_deref() == Some(node.as_str());
     db::delete_node(&node).await.map_err(db_err)?;
-    Ok(json!({"contacted": agent.is_some(), "agent": agent}))
+    if was_hub {
+        db::vpn::set_hub_node(None, Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
+    // The hub drops the peer and its names.
+    let vpn = crate::vpn::publish(&state)
+        .await
+        .map_err(|e| format!("node {node} removed; vpn.converge: {e}"))?;
+    Ok(json!({"contacted": agent.is_some(), "agent": agent, "vpn": vpn}))
 }
 
 /// node.action (debugging): sends any other action kind and returns its output.

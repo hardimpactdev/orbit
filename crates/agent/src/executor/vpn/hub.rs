@@ -222,7 +222,7 @@ fn apply_live(host: &Host, input: &Input, public_key: &str) -> Result<Live, Stri
     }
 
     // A changed hub address needs wg-quick to set it up again; every peer reconnects.
-    if interface_address(host).as_ref() != Some(&input.address) {
+    if host.address().as_ref() != Some(&input.address) {
         if !host.succeeds("systemctl", &["restart", &service]) || !host::active(host) {
             return Err("vpn.hub_start_failed".into());
         }
@@ -240,23 +240,15 @@ fn apply_live(host: &Host, input: &Input, public_key: &str) -> Result<Live, Stri
             Err("vpn.hub_apply_failed".into())
         }
     };
-    if host
-        .read("wg", &["show", &host.interface, "public-key"])
-        .as_deref()
-        != Some(public_key)
-    {
+    let device = host.device().ok_or("vpn.hub_apply_failed")?;
+    if device.public_key.as_deref() != Some(public_key) {
         wg(&["private-key", &host.key().to_string_lossy()])?;
     }
-    let port = input.listen_port.to_string();
-    if host
-        .read("wg", &["show", &host.interface, "listen-port"])
-        .as_deref()
-        != Some(port.as_str())
-    {
-        wg(&["listen-port", &port])?;
+    if device.listen_port != input.listen_port {
+        wg(&["listen-port", &input.listen_port.to_string()])?;
     }
 
-    let current = live_peers(host)?;
+    let current = device.peers;
     for peer in &input.peers {
         let wanted = format!("{}/32", peer.address);
         match current.get(&peer.public_key) {
@@ -279,43 +271,6 @@ fn apply_live(host: &Host, input: &Input, public_key: &str) -> Result<Live, Stri
         }
     }
     Ok(live)
-}
-
-/// `wg show <if> allowed-ips`: each peer's key and its allowed addresses, sorted and space-joined.
-fn live_peers(host: &Host) -> Result<BTreeMap<String, String>, String> {
-    let listing = host
-        .read("wg", &["show", &host.interface, "allowed-ips"])
-        .ok_or("vpn.hub_apply_failed")?;
-    Ok(parse_allowed_ips(&listing))
-}
-
-pub(super) fn parse_allowed_ips(listing: &str) -> BTreeMap<String, String> {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let key = fields.next()?;
-            let mut ips: Vec<&str> = fields.filter(|ip| *ip != "(none)").collect();
-            ips.sort_unstable();
-            Some((key.to_string(), ips.join(" ")))
-        })
-        .collect()
-}
-
-/// The interface's IPv4 address as `ip -4 -o address show dev <if>` reports it.
-fn interface_address(host: &Host) -> Option<Cidr> {
-    let listing = host.read(
-        "ip",
-        &["-4", "-o", "address", "show", "dev", &host.interface],
-    )?;
-    parse_address(&listing)
-}
-
-pub(super) fn parse_address(listing: &str) -> Option<Cidr> {
-    let line = listing.lines().next()?;
-    let mut fields = line.split_whitespace();
-    fields.find(|f| *f == "inet")?;
-    fields.next()?.parse().ok()
 }
 
 /// Stops and disables the hub and deletes its files; the key goes only with `purge`. Answers whether a hub file was

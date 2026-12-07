@@ -150,6 +150,11 @@ async fn apply(
     });
     if work.is_empty() {
         record_roles(target, &work.unchanged, None).await?;
+        // The vpn phase runs on a node that is online now; an unchanged node is not waited for.
+        let node = db::get_node(&target.node).await.map_err(db_err)?;
+        if node.is_some_and(|n| super::is_online(n.last_seen, Utc::now())) {
+            out["vpn"] = vpn_phase(state, &target.node).await?;
+        }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
         return Ok(out);
     }
@@ -183,8 +188,17 @@ async fn apply(
         let tools = tools::tools_by_id(&target.node, &ids).await?;
         out["tools"] = tools::converge_tools(state, &target.node, &tools).await?;
     }
+    out["vpn"] = vpn_phase(state, &target.node).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// The vpn phase: the node's tunnel and split DNS (`node.wireguard_converge`), or the whole hub on the vpn node. A node
+/// that lost its key gets a new pair here, and the hub its new key.
+async fn vpn_phase(state: &AppState, node: &str) -> Result<Value, String> {
+    crate::vpn::converge_node(state, node)
+        .await
+        .map_err(|e| format!("vpn: {e}"))
 }
 
 /// Records each role's status after a converge: a role that is in sync or converged is active;

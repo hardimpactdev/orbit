@@ -12,6 +12,8 @@ sha2 = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+# A WireGuard dump carries the device's private key: every copy of it is zeroed when it drops.
+zeroize = "1"
 
 # The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]

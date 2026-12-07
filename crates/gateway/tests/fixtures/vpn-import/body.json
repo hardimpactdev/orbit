@@ -1,0 +1,105 @@
+{
+ "catalog": {
+  "overrides": {
+   "node:5": {
+    "shop.example.com": "192.168.6.20",
+    "test": "192.168.6.20"
+   },
+   "node:6": [],
+   "node:99": {
+    "x.test": "10.44.0.5"
+   }
+  },
+  "records": {
+   "_acme.example.com": "10.44.0.5",
+   "gateway.orbit": "10.44.0.2",
+   "reverb.orbit": "10.44.0.5",
+   "shop.example.com": "10.44.0.5"
+  },
+  "requesters": {
+   "10.44.0.2": 2,
+   "10.44.0.5": 5,
+   "10.44.0.50": 42,
+   "10.44.0.6": 6,
+   "10.44.0.7": 7
+  },
+  "suffixes": {
+   "test": "10.44.0.5"
+  }
+ },
+ "domains": [
+  "orbit",
+  "test"
+ ],
+ "hub": {
+  "address": "10.44.0.1/24",
+  "endpoint": "vpn.example.net:51820",
+  "listen_port": 51820
+ },
+ "nodes": [
+  {
+   "id": 1,
+   "name": "vpn",
+   "roles": [
+    "vpn"
+   ],
+   "status": "active",
+   "wireguard_ip": "10.44.0.1",
+   "wireguard_public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  },
+  {
+   "id": 2,
+   "name": "gateway",
+   "roles": [
+    "gateway"
+   ],
+   "status": "active",
+   "wireguard_ip": "10.44.0.2",
+   "wireguard_public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+  },
+  {
+   "id": 5,
+   "name": "beast",
+   "roles": [
+    "app-dev"
+   ],
+   "status": "active",
+   "wireguard_ip": "10.44.0.5",
+   "wireguard_public_key": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="
+  },
+  {
+   "id": 6,
+   "name": "prod-1",
+   "roles": [
+    "app-prod"
+   ],
+   "status": "active",
+   "wireguard_ip": "10.44.0.6",
+   "wireguard_public_key": "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY="
+  },
+  {
+   "id": 7,
+   "name": "nicks-mac",
+   "roles": [],
+   "status": "active",
+   "wireguard_ip": "10.44.0.7",
+   "wireguard_public_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+  },
+  {
+   "id": 8,
+   "name": "old-box",
+   "roles": [],
+   "status": "removing",
+   "wireguard_ip": "10.44.0.8",
+   "wireguard_public_key": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg="
+  },
+  {
+   "id": 9,
+   "name": "fresh",
+   "roles": [],
+   "status": "provisioning",
+   "wireguard_ip": null,
+   "wireguard_public_key": null
+  }
+ ]
+}

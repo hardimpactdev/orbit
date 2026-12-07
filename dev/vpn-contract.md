@@ -1,6 +1,6 @@
 # vpn role: the contract the Gateway and the import need
 
-The agent side of slice 5's vpn role is built (`crates/agent/src/executor/vpn/`). The Gateway's part comes after the move onto laravel-rust (`laravel-rust-move.md`). User docs: `docs/concepts/vpn.mdx`.
+The agent side of slice 5's vpn role is built (`crates/agent/src/executor/vpn/`), and so is the Gateway side (`crates/gateway/src/vpn/`, `api/vpn.rs`, `db/vpn.rs`; see "Gateway side" below). User docs: `docs/concepts/vpn.mdx`.
 
 Every action goes to `<prefix>.agent.<node>.action` as `{"id", "kind", "params"}`. Params refuse unknown fields. A failure answers `ok: false` with `error` = `"<code>: <detail>"` or just `"<code>"`; the Gateway takes the part before the first `: ` as the Operation's `error_code`. No action answers or logs a private key. The default 30 s timeout fits both kinds, except the first run on a node without `wireguard-tools`, which installs it with apt (give both kinds the role timeout, 30 min).
 
@@ -90,3 +90,62 @@ What to read, per old source:
 The hub key: when Omega takes over the existing hub, peers keep working only if the hub keeps its key. Copy `/etc/wireguard/orbit.key` to `/etc/wireguard/<prefix>.key` on the vpn node as root (`install -m 600`), on the node; it never leaves the node or reaches the Gateway. A peer keeps its own key the same way. With `ORBIT_NAME_PREFIX=orbit` the files already have the right names.
 
 Changes from the old catalog: the most specific suffix wins (the old listener took the first in file order; they differ only for nested TLDs), a non-A question on a zone name answers NODATA (the old listener forwarded it, and answered unknown types as A), and a failed upstream answers SERVFAIL (the old one answered NXDOMAIN).
+
+## Gateway side
+
+Records (migration `2026_12_07_510000_vpn_peers_and_private_dns`):
+
+| Record | Holds |
+| --- | --- |
+| `vpn` (one row) | The hub address with the VPN prefix (default `10.44.0.1/24`, Orbit's), `listen_port` (51820), `endpoint` (null: the vpn node's host and port), the VPN `domain` (`orbit`), `hub_node`, the old Gateway's peer DNS domains, the last zone digest and when the hub took it. |
+| `nodes.wireguard_ip` | Each node's VPN address, unique. Given at node add (or the first converge, or an operator key): the lowest free address outside `10.44.0.128/25` (Orbit's `WireGuardAddressAllocator`); the vpn node takes the hub address. `nodes.wireguard_public_key` is the key the node reported. |
+| `vpn_peers` | Hub peers that are no Omega node yet (from the import). A node add with the same name takes the peer over, with its address and key. |
+| `private_dns_records` | The imported answers: `record` or `suffix`, for everyone or one requester (node or peer name). |
+| `vpn_cluster_answers` | One Cluster's Router answers (the cluster family's DNS switch, `cluster-contract.md`). |
+
+The zone (`vpn/zone.rs`): imported answers, then `<node>.<domain>` for every node with an address, every served Route
+(pending or active) at its node's address, the Cluster answers, and the platform names (`gateway.orbit`, `reverb.orbit`)
+last. Requesters are every node and hub peer with an address. Records and overrides a suffix already answers the same for
+everyone are left out; names the agent would refuse (such as `_acme.example.com`) are dropped.
+
+Pushes (`vpn.converge`, the whole state, one at a time):
+
+| After | Where |
+| --- | --- |
+| `role.add vpn` succeeded | `node.role_add` (then `node.wireguard_converge` on every online node: the new hub's key) |
+| node add | `node.add`, after `node.wireguard_converge` on the new node |
+| node remove | `node.remove`, after the record is gone |
+| a Route publish or removal (any `route.caddy_converge` the Gateway sends) | the same Operation |
+| an operator device's key (`PATCH /nodes/{node}`) | a `vpn.converge` Operation on the hub |
+| `PATCH /vpn`, `POST /vpn/converge` | a `vpn.converge` Operation on the hub |
+| a Cluster DNS switch or withdraw | the cluster Operation |
+| node converge of the vpn node | its vpn phase |
+
+Node converge runs `node.wireguard_converge` on every other Linux node as its vpn phase, even when nothing else differs.
+A node that reports another key than recorded (`key_created`, or a key the Gateway did not know) gets it recorded, and
+the hub gets it. A hub that reports another key gets it recorded, and every online peer gets `node.wireguard_converge`.
+Operator devices (`macos`, `ipados`) get no action: their key comes from `PATCH /nodes/{node}`.
+
+Without a vpn node every push answers `{"skipped": "vpn.hub_missing"}` and nodes still get their addresses.
+
+API: `GET /vpn` (settings, hub, peers, peer DNS domains, the zone), `PATCH /vpn` (`address`, `listen_port`, `endpoint`,
+`domain`; a new network must keep every given address, else `vpn.address_in_use`), `POST /vpn/converge` (202, or
+`vpn.hub_missing`), `POST /vpn/import` (below). `role.singleton` refuses a second vpn node.
+
+## The import, step by step
+
+Built and proven against fixtures (`dev/vpn-import/fixture`); it has not run against the old Gateway. The switch waits for
+Nick's go.
+
+1. On a fleet node that sees every node through the old Gateway's API: `dev/vpn-import/vpn-import.py --old <url>
+   --old-token-file <file> --vpn-ssh root@<vpn node> --peer-ssh root@<a peer> --dry-run`, and read the body. Only the
+   `Address`, `ListenPort` and `Endpoint` lines of `orbit.conf` leave a node (the remote commands select them), plus
+   `orbit.dns-link` lines 3 on and the catalog.
+2. The same with `--omega <url> --omega-token-file <file>` instead of `--dry-run`: `POST /api/v1/vpn/import` checks it all
+   first (`vpn.import_invalid`, `vpn.import_conflict`) and writes it in one transaction. A repeat replaces what an earlier
+   import wrote. It is closed (`vpn.import_closed`) once the vpn node took a zone from Omega.
+3. On the vpn node, as root: `dev/vpn-import/move-hub-key.sh <prefix>` (nothing to do with prefix `orbit`). Stop the old
+   private DNS listener (`orbit-private-dns.socket` and `.service`) so the agent can bind port 53 on the hub address.
+4. Add the vpn node to Omega (node add matches it by name: it takes the hub address), then `role add vpn`: the first
+   `vpn.converge` writes `<prefix>.conf` with every peer and serves the zone. The hub keeps its key, so peers stay up.
+5. Nodes the old Gateway still runs stay hub peers until node add takes them over (address and key kept).

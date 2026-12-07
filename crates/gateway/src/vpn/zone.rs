@@ -1,0 +1,386 @@
+//! The private DNS zone the vpn node serves, built from Gateway records. Ported from the branch Gateway's
+//! `route_publication/dns.rs` (`capture`, `Facts::render`, `redundant`) and Orbit's `DevelopmentDnsConfigRenderer`
+//! (`render`, `withoutAnsweredRecords`, `withoutAnsweredOverrides`): the Gateway answers with a catalog of exact
+//! records, suffixes, requesters and per-requester overrides, never a dnsmasq file.
+//!
+//! Each name has one answer; a later source wins: imported records, node names, Routes, Cluster Router answers, then
+//! the platform names. A record or override that the most specific suffix already answers the same for every
+//! requester is left out (the agent picks the most specific suffix; Orbit's listener took the first).
+
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+
+use serde::Serialize;
+
+/// A role of a node with its status.
+pub type RoleStatus = (String, String);
+
+/// What the zone needs to know about one node.
+#[derive(Debug, Clone)]
+pub struct NodeFacts {
+    pub name: String,
+    pub address: Option<Ipv4Addr>,
+    pub roles: Vec<RoleStatus>,
+}
+
+/// A Cluster's names answered by its Router (see `crate::vpn::ClusterAnswer`).
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct ClusterAnswer {
+    pub cluster_id: i64,
+    pub tld: Option<String>,
+    pub names: Vec<String>,
+    pub router_address: Ipv4Addr,
+    pub router_lan: Option<Ipv4Addr>,
+    pub lan_members: Vec<String>,
+}
+
+/// An imported answer: `record` or `suffix`, for everyone (`requester` empty) or one requester.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Imported {
+    pub kind: String,
+    pub name: String,
+    pub address: Ipv4Addr,
+    pub requester: String,
+}
+
+/// Everything the zone is built from.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    /// The VPN domain: each node answers as `<node>.<domain>`.
+    pub domain: String,
+    pub nodes: Vec<NodeFacts>,
+    /// Hub peers that are no node: name and address.
+    pub peers: Vec<(String, Ipv4Addr)>,
+    /// Served Routes (pending or active): domain and node.
+    pub routes: Vec<(String, String)>,
+    pub clusters: Vec<ClusterAnswer>,
+    pub imported: Vec<Imported>,
+}
+
+/// The `dns` part of `vpn.converge`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Zone {
+    pub records: BTreeMap<String, Ipv4Addr>,
+    pub suffixes: BTreeMap<String, Ipv4Addr>,
+    pub requesters: BTreeMap<Ipv4Addr, String>,
+    pub overrides: BTreeMap<String, BTreeMap<String, Ipv4Addr>>,
+}
+
+/// The platform names and the role whose node answers each (Orbit's `ReservedPrivateHostname`, `WebSocketHostname`).
+pub const PLATFORM_NAMES: &[(&str, &str)] =
+    &[("gateway.orbit", "gateway"), ("reverb.orbit", "websocket")];
+
+/// Lowercase, without the final dot.
+pub fn normalize(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// A DNS name the agent accepts (`net::valid_domain`): 1 to 253 bytes of lowercase labels of letters, digits and inner
+/// hyphens, each 1 to 63 bytes.
+pub fn valid_name(name: &str) -> bool {
+    (1..=253).contains(&name.len())
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+pub fn build(facts: &Facts) -> Zone {
+    let mut zone = Zone::default();
+    let address_of = |node: &str| {
+        facts
+            .nodes
+            .iter()
+            .find(|n| n.name == node)
+            .and_then(|n| n.address)
+    };
+    for n in &facts.nodes {
+        if let Some(a) = n.address {
+            zone.requesters.insert(a, n.name.clone());
+        }
+    }
+    for (name, a) in &facts.peers {
+        zone.requesters.entry(*a).or_insert_with(|| name.clone());
+    }
+
+    for i in &facts.imported {
+        let name = normalize(&i.name);
+        match (i.kind.as_str(), i.requester.is_empty()) {
+            ("suffix", true) => {
+                zone.suffixes.insert(name, i.address);
+            }
+            ("record", true) => {
+                zone.records.insert(name, i.address);
+            }
+            _ => {
+                zone.overrides
+                    .entry(i.requester.clone())
+                    .or_default()
+                    .insert(name, i.address);
+            }
+        }
+    }
+    for n in &facts.nodes {
+        if let Some(a) = n.address {
+            zone.records
+                .insert(normalize(&format!("{}.{}", n.name, facts.domain)), a);
+        }
+    }
+    for (domain, node) in &facts.routes {
+        if let Some(a) = address_of(node) {
+            zone.records.insert(normalize(domain), a);
+        }
+    }
+    for c in &facts.clusters {
+        let tld = c.tld.as_deref().map(normalize);
+        if let Some(tld) = &tld {
+            zone.suffixes.insert(tld.clone(), c.router_address);
+        }
+        for name in &c.names {
+            zone.records.insert(normalize(name), c.router_address);
+        }
+        if let Some(lan) = c.router_lan {
+            for member in &c.lan_members {
+                let answers = zone.overrides.entry(member.clone()).or_default();
+                for name in tld.iter().chain(&c.names) {
+                    answers.insert(normalize(name), lan);
+                }
+            }
+        }
+    }
+    for (name, role) in PLATFORM_NAMES {
+        // An active holder wins over one being added.
+        let holder = ["active", "pending"].iter().find_map(|status| {
+            facts.nodes.iter().find(|n| {
+                n.address.is_some() && n.roles.iter().any(|(r, s)| r == role && s == status)
+            })
+        });
+        if let Some(a) = holder.and_then(|n| n.address) {
+            zone.records.insert((*name).into(), a);
+        }
+    }
+
+    // The agent refuses an override for a node it cannot recognise.
+    zone.overrides
+        .retain(|node, answers| zone.requesters.values().any(|n| n == node) && !answers.is_empty());
+    zone.records.retain(|name, _| valid_name(name));
+    zone.suffixes.retain(|name, _| valid_name(name));
+    for answers in zone.overrides.values_mut() {
+        answers.retain(|name, _| valid_name(name));
+    }
+    without_answered(zone)
+}
+
+/// The most specific suffix that is `name` or one of its parents.
+fn suffix_of<'a>(suffixes: &'a BTreeMap<String, Ipv4Addr>, name: &str) -> Option<&'a str> {
+    let mut candidate = name;
+    loop {
+        if let Some((key, _)) = suffixes.get_key_value(candidate) {
+            return Some(key);
+        }
+        candidate = candidate.split_once('.')?.1;
+    }
+}
+
+/// Leaves out a record every requester already gets from its suffix, then an override its requester already gets
+/// from its suffix override (Orbit's `withoutAnsweredRecords` and `withoutAnsweredOverrides`).
+fn without_answered(mut zone: Zone) -> Zone {
+    let Zone {
+        records,
+        suffixes,
+        overrides,
+        ..
+    } = &mut zone;
+    records.retain(|name, address| {
+        let Some(suffix) = suffix_of(suffixes, name) else {
+            return true;
+        };
+        let default = suffixes[suffix];
+        let same_for_all = default == *address
+            && overrides.values().all(|answers| {
+                answers.contains_key(name)
+                    || answers.get(suffix).copied().unwrap_or(default) == *address
+            });
+        !same_for_all
+    });
+    for answers in overrides.values_mut() {
+        let given: Vec<String> = answers
+            .iter()
+            .filter(|(name, address)| {
+                if suffixes.contains_key(*name) || records.contains_key(*name) {
+                    return false;
+                }
+                suffix_of(suffixes, name).is_some_and(|suffix| {
+                    answers.get(suffix).copied().unwrap_or(suffixes[suffix]) == **address
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in given {
+            answers.remove(&name);
+        }
+    }
+    zone.overrides.retain(|_, answers| !answers.is_empty());
+    zone
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    fn node(name: &str, address: &str, roles: &[(&str, &str)]) -> NodeFacts {
+        NodeFacts {
+            name: name.into(),
+            address: Some(ip(address)),
+            roles: roles
+                .iter()
+                .map(|(r, s)| ((*r).into(), (*s).into()))
+                .collect(),
+        }
+    }
+
+    fn facts() -> Facts {
+        Facts {
+            domain: "orbit".into(),
+            nodes: vec![
+                node("gw", "10.44.0.2", &[("gateway", "active")]),
+                node("dev", "10.44.0.3", &[("app-dev", "active"), ("websocket", "active")]),
+                node("router", "10.44.0.4", &[("app-prod", "active")]),
+                node("member", "10.44.0.5", &[("app-prod", "active")]),
+                NodeFacts {
+                    name: "fresh".into(),
+                    address: None,
+                    roles: vec![],
+                },
+            ],
+            peers: vec![("prod-1".into(), ip("10.44.0.9"))],
+            routes: vec![
+                ("shop.omega".into(), "dev".into()),
+                ("Docs.Example.com.".into(), "dev".into()),
+                ("gone.omega".into(), "fresh".into()),
+            ],
+            clusters: vec![],
+            imported: vec![],
+        }
+    }
+
+    #[test]
+    fn nodes_routes_and_platform_names_answer_with_wireguard_addresses() {
+        let z = build(&facts());
+        assert_eq!(z.records["gw.orbit"], ip("10.44.0.2"));
+        assert_eq!(z.records["dev.orbit"], ip("10.44.0.3"));
+        assert_eq!(z.records["gateway.orbit"], ip("10.44.0.2"));
+        assert_eq!(z.records["reverb.orbit"], ip("10.44.0.3"));
+        assert_eq!(z.records["shop.omega"], ip("10.44.0.3"));
+        assert_eq!(z.records["docs.example.com"], ip("10.44.0.3"));
+        // A node without an address answers nothing, and neither do its Routes.
+        assert!(!z.records.contains_key("fresh.orbit"));
+        assert!(!z.records.contains_key("gone.omega"));
+        // Every node and hub peer with an address is a requester.
+        assert_eq!(z.requesters[&ip("10.44.0.9")], "prod-1");
+        assert_eq!(z.requesters.len(), 5);
+        assert!(z.suffixes.is_empty() && z.overrides.is_empty());
+    }
+
+    #[test]
+    fn cluster_members_with_a_lan_address_get_the_router_lan_answer() {
+        let mut f = facts();
+        f.routes.push(("router-site.test".into(), "router".into()));
+        f.clusters.push(ClusterAnswer {
+            cluster_id: 3,
+            tld: Some("test".into()),
+            names: vec!["shop.example.net".into()],
+            router_address: ip("10.44.0.4"),
+            router_lan: Some(ip("192.168.6.20")),
+            lan_members: vec!["member".into(), "not-a-node".into()],
+        });
+        let z = build(&f);
+        assert_eq!(z.suffixes["test"], ip("10.44.0.4"));
+        assert_eq!(z.records["shop.example.net"], ip("10.44.0.4"));
+        assert_eq!(
+            z.overrides["member"],
+            BTreeMap::from([
+                ("shop.example.net".to_string(), ip("192.168.6.20")),
+                ("test".to_string(), ip("192.168.6.20")),
+            ])
+        );
+        // An override for a name nobody resolves from is dropped (the agent refuses it).
+        assert!(!z.overrides.contains_key("not-a-node"));
+        // The Route under the Cluster TLD gives the Router's address to everyone and the member its suffix override:
+        // the record says nothing the suffix does not.
+        assert!(!z.records.contains_key("router-site.test"));
+    }
+
+    #[test]
+    fn a_record_stays_when_a_requester_would_get_another_answer() {
+        // The branch Gateway's keeps_exact_records_when_a_requester_or_dnsmasq_would_answer_differently.
+        let f = Facts {
+            domain: "orbit".into(),
+            nodes: vec![node("seven", "10.0.0.2", &[])],
+            imported: vec![
+                Imported { kind: "suffix".into(), name: "example.test".into(), address: ip("10.0.0.1"), requester: String::new() },
+                Imported { kind: "suffix".into(), name: "specific.example.test".into(), address: ip("10.0.0.3"), requester: String::new() },
+                Imported { kind: "record".into(), name: "omit.example.test".into(), address: ip("10.0.0.1"), requester: String::new() },
+                Imported { kind: "record".into(), name: "keep.example.test".into(), address: ip("10.0.0.1"), requester: String::new() },
+                Imported { kind: "record".into(), name: "specific.example.test".into(), address: ip("10.0.0.1"), requester: String::new() },
+                Imported { kind: "suffix".into(), name: "example.test".into(), address: ip("192.168.0.1"), requester: "seven".into() },
+                Imported { kind: "record".into(), name: "omit.example.test".into(), address: ip("192.168.0.1"), requester: "seven".into() },
+            ],
+            ..Facts::default()
+        };
+        let z = build(&f);
+        // keep: seven gets 192.168.0.1 from its suffix override, so the record matters.
+        // specific: its own suffix answers 10.0.0.3, so the record matters.
+        // omit: seven names it itself, everyone else gets the suffix's 10.0.0.1.
+        assert_eq!(
+            z.records.keys().collect::<Vec<_>>(),
+            ["keep.example.test", "seven.orbit", "specific.example.test"]
+        );
+        // seven's own override for omit equals its suffix override: dropped.
+        assert_eq!(
+            z.overrides["seven"],
+            BTreeMap::from([("example.test".to_string(), ip("192.168.0.1"))])
+        );
+    }
+
+    #[test]
+    fn later_sources_win_and_an_active_platform_holder_beats_a_pending_one() {
+        let mut f = facts();
+        f.nodes.push(node("gw2", "10.44.0.7", &[("gateway", "pending")]));
+        f.imported.push(Imported {
+            kind: "record".into(),
+            name: "shop.omega".into(),
+            address: ip("10.44.0.99"),
+            requester: String::new(),
+        });
+        f.imported.push(Imported {
+            kind: "record".into(),
+            name: "legacy.example".into(),
+            address: ip("10.44.0.99"),
+            requester: String::new(),
+        });
+        let z = build(&f);
+        assert_eq!(z.records["shop.omega"], ip("10.44.0.3"));
+        assert_eq!(z.records["legacy.example"], ip("10.44.0.99"));
+        assert_eq!(z.records["gateway.orbit"], ip("10.44.0.2"));
+    }
+
+    #[test]
+    fn names_are_checked_as_the_agent_checks_them() {
+        assert!(valid_name("shop.omega"));
+        assert!(!valid_name("_acme.example"));
+        assert!(!valid_name("-a.example"));
+        assert!(!valid_name("Shop.omega"));
+        assert!(!valid_name("a..b"));
+        assert!(!valid_name(""));
+        assert_eq!(normalize("Docs.Example.COM."), "docs.example.com");
+    }
+}

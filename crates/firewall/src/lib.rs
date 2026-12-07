@@ -5,6 +5,7 @@
 //! - [`policy`]: the matches each rule renders as, the table around them, and the read-back of a live rule.
 //! - [`nft`], [`nl`], [`kernel`]: the one atomic netlink batch that replaces the table, and the dumps that read it back.
 //!   No `nft`, `ufw` or other program runs.
+//! - [`netread`]: read-only link and `WireGuard` device reads over netlink, for the vpn actions.
 //! - [`store`]: the rules file that survives a reboot, and the whole actions the agent runs (`allow`, `deny`, `remove`,
 //!   `list`, and the restore at agent start).
 //!
@@ -13,6 +14,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod kernel;
+pub mod netread;
 pub mod nft;
 pub mod nl;
 pub mod policy;

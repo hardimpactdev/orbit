@@ -12,12 +12,12 @@ use std::{
 
 use super::host::Host;
 
-/// The stub `wg genkey` key and the public key the stub `wg pubkey` derives from it.
+/// The stub `wg genkey` key and its real public key (the agent derives it in-process).
 pub const PRIVATE: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
-pub const PUBLIC: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+pub const PUBLIC: &str = "fE/wdxzl0klVp/IR8UcaoGUMjqaWi3jAd7KzHKFS6Ds=";
 /// A second key pair, for a node whose key file already exists.
 pub const OTHER_PRIVATE: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=";
-pub const OTHER_PUBLIC: &str = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=";
+pub const OTHER_PUBLIC: &str = "jUd41n3XYa3yXBzyBvWqlLhYgRef5RiBD7jwo70U+Rw=";
 
 const SYSTEMCTL: &str = r#"log systemctl "$@"
 unit=${@: -1}
@@ -53,7 +53,7 @@ const WG_QUICK: &str = r#"log wg-quick "$@"
 ! grep -q INVALID "$2""#;
 
 const WG: &str = r#"log wg "$@"
-pub() { case "$1" in BBBB*) echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= ;; CCCC*) echo DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD= ;; *) return 1 ;; esac; }
+pub() { case "$1" in BBBB*) echo fE/wdxzl0klVp/IR8UcaoGUMjqaWi3jAd7KzHKFS6Ds= ;; CCCC*) echo jUd41n3XYa3yXBzyBvWqlLhYgRef5RiBD7jwo70U+Rw= ;; *) return 1 ;; esac; }
 case "$1" in
     genkey) echo BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB= ;;
     pubkey) pub "$(cat)" ;;
