@@ -212,7 +212,7 @@
                       "$ref": "#/components/schemas/RoleName"
                     },
                     "default": [],
-                    "description": "Optional initial roles to apply once the node agent connects. Sorted and deduplicated before saving.",
+                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`gateway`, `vpn`, `websocket`) already held by another node are refused with `422 node.role_conflict`. `vpn` is protected from generic mutation after enrollment and must be assigned here.",
                     "example": [
                       "app-dev"
                     ]
@@ -284,7 +284,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`).",
+            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
             "content": {
               "application/json": {
                 "schema": {
