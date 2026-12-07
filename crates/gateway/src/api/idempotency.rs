@@ -281,13 +281,13 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "POST",
         "/api/v1/processes",
         "process.create",
-        &["environment"],
+        &["environment", "command", "health_check.command"],
     ),
     secret_endpoint(
         "PATCH",
         "/api/v1/processes/{}",
         "process.update",
-        &["environment"],
+        &["environment", "command", "health_check.command"],
     ),
     endpoint("DELETE", "/api/v1/processes/{}", "process.destroy"),
     endpoint("POST", "/api/v1/processes/{}/start", "process.start"),
@@ -304,10 +304,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("POST", "/api/v1/tools/{}/update", "tool.update"),
     endpoint("DELETE", "/api/v1/tools/{}", "tool.remove"),
     endpoint("POST", "/api/v1/nodes/{}/tools/converge", "tool.converge"),
-    endpoint(
+    secret_endpoint(
         "POST",
         "/api/v1/apt-repositories",
         "tool.apt_repository_add",
+        &["definition.auth"],
     ),
     endpoint(
         "DELETE",
@@ -490,7 +491,7 @@ fn compute_digest(
 }
 
 /// Computes `(public_fingerprint, optional_secret_verifier)` for a buffered request body.
-fn request_fingerprints(
+pub(crate) fn request_fingerprints(
     endpoint: &Endpoint,
     target: &BTreeMap<String, String>,
     query: &[(String, String)],

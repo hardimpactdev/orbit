@@ -10,7 +10,9 @@ use laravel::crypt::{Cipher, Encrypter};
 use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
-use super::idempotency::{ENDPOINTS, HEADER, caller_scope, normalize, select_idempotency_key};
+use super::idempotency::{
+    ENDPOINTS, HEADER, caller_scope, normalize, request_fingerprints, select_idempotency_key,
+};
 use super::tests::{TestState, call, finished, state};
 use crate::bus::fake::Agent;
 use crate::db::{self, databases as ddb, idempotency as idb, websockets as wdb};
@@ -924,5 +926,386 @@ fn openapi_and_middleware_cover_every_operation_starting_endpoint() {
             e.method,
             e.path
         );
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn apt_repository_add_keeps_password_out_of_plain_fingerprint_and_detects_changes(
+    app: Application,
+) {
+    let s = state(&app).await;
+    db::insert_node("dev", "10.0.0.9", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("dev", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    db::test_heartbeat("dev", Utc::now()).await.unwrap();
+
+    let repo_body = |password: &str| {
+        json!({
+            "node": "dev",
+            "name": "private-pkg",
+            "definition": {
+                "uris": ["https://packages.example.test/apt"],
+                "suites": ["noble"],
+                "components": ["main"],
+                "signing_key": {
+                    "url": "https://packages.example.test/gpg.asc",
+                    "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567"
+                },
+                "auth": {
+                    "login": "apt-reader",
+                    "password": password
+                }
+            }
+        })
+    };
+
+    let body1 = repo_body("repo-secret-pass-one");
+    let body2 = repo_body("repo-secret-pass-two");
+    let body_no_auth = {
+        let mut v = body1.clone();
+        v["definition"].as_object_mut().unwrap().remove("auth");
+        v
+    };
+
+    // Unit check: the plain fingerprint is independent of definition.auth (holds no password-derived hash),
+    // while the encrypted verifier differs whenever the password changes.
+    let ep = ENDPOINTS
+        .iter()
+        .find(|e| e.method == "POST" && e.path == "/api/v1/apt-repositories")
+        .expect("apt-repositories endpoint registered");
+    let target = std::collections::BTreeMap::new();
+    let (fp1, v1) = request_fingerprints(ep, &target, &[], b"{}", Some(&body1));
+    let (fp2, v2) = request_fingerprints(ep, &target, &[], b"{}", Some(&body2));
+    let (fp_no_auth, _) = request_fingerprints(ep, &target, &[], b"{}", Some(&body_no_auth));
+    assert_eq!(fp1, fp2, "plain fingerprint must not depend on password");
+    assert_eq!(
+        fp1, fp_no_auth,
+        "plain fingerprint must match the auth-stripped payload"
+    );
+    assert!(v1.is_some(), "secret_verifier must be computed");
+    assert_ne!(
+        v1, v2,
+        "secret_verifier must distinguish different passwords"
+    );
+
+    // End-to-end HTTP check: admit with Idempotency-Key, inspect raw SQLite row, replay, and conflict.
+    let (status, first) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/apt-repositories",
+        "apt-repo-key-1",
+        Some(body1.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let op_id = first["data"]["id"].as_str().unwrap().to_owned();
+
+    let raw = db::sql(
+        "SELECT fingerprint, secret_verifier FROM operation_idempotency_keys WHERE key = 'apt-repo-key-1'",
+    )
+    .unwrap()
+    .select_one()
+    .await
+    .unwrap()
+    .unwrap();
+    let stored_fp: String = raw.try_get(0).unwrap();
+    let stored_verifier: Option<String> = raw.try_get(1).unwrap();
+    assert_eq!(
+        stored_fp, fp_no_auth,
+        "stored plain fingerprint must not hash definition.auth"
+    );
+    let raw_verifier = stored_verifier.expect("encrypted verifier must be stored");
+    assert!(!raw_verifier.contains("repo-secret-pass-one"));
+    assert_ne!(
+        raw_verifier.len(),
+        64,
+        "secret_verifier must be encrypted at rest, not raw sha256 hex"
+    );
+
+    // Exact replay with same password returns the original Operation.
+    let (status, replay) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/apt-repositories",
+        "apt-repo-key-1",
+        Some(body1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], op_id);
+
+    // Same key with a changed password is refused via the encrypted verifier.
+    let (status, conflict) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/apt-repositories",
+        "apt-repo-key-1",
+        Some(body2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+}
+
+#[test]
+fn process_commands_and_health_check_stay_out_of_plain_fingerprint() {
+    let target = std::collections::BTreeMap::new();
+    for (method, path) in [
+        ("POST", "/api/v1/processes"),
+        ("PATCH", "/api/v1/processes/{}"),
+    ] {
+        let ep = ENDPOINTS
+            .iter()
+            .find(|e| e.method == method && e.path == path)
+            .unwrap_or_else(|| panic!("missing endpoint {method} {path}"));
+        let b1 = json!({
+            "name": "worker",
+            "command": ["/usr/bin/app", "--token=secret-a"],
+            "environment": {"API_KEY": "k1"},
+            "health_check": {"command": ["curl", "-H", "Authorization: Bearer tok-a"], "timeout_seconds": 5}
+        });
+        let b2 = json!({
+            "name": "worker",
+            "command": ["/usr/bin/app", "--token=secret-b"],
+            "environment": {"API_KEY": "k2"},
+            "health_check": {"command": ["curl", "-H", "Authorization: Bearer tok-b"], "timeout_seconds": 5}
+        });
+        let (fp1, v1) = request_fingerprints(ep, &target, &[], b"{}", Some(&b1));
+        let (fp2, v2) = request_fingerprints(ep, &target, &[], b"{}", Some(&b2));
+        assert_eq!(
+            fp1, fp2,
+            "{method} {path}: plain fingerprint must not hash command, environment, or health_check.command"
+        );
+        assert!(v1.is_some());
+        assert_ne!(
+            v1, v2,
+            "{method} {path}: secret verifier must detect changes in command, environment, or health_check.command"
+        );
+    }
+}
+
+/// Walks every endpoint in `ENDPOINTS` against its request schema in `docs/openapi.json` and checks that
+/// every secret-looking field (by name, `writeOnly`, `format: password`, or description) is registered in
+/// `secret_inputs`, and that every registered `secret_inputs` path corresponds to a real schema field.
+#[test]
+fn openapi_secret_fields_are_registered_in_idempotency_endpoints() {
+    let spec: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/openapi.json"
+        ))
+        .expect("read docs/openapi.json"),
+    )
+    .expect("valid openapi JSON");
+
+    fn resolve<'a>(spec: &'a Value, node: &'a Value) -> &'a Value {
+        let mut cur = node;
+        let mut depth = 0;
+        while let Some(r) = cur.get("$ref").and_then(Value::as_str) {
+            depth += 1;
+            assert!(depth < 32, "cyclic $ref {r}");
+            let mut target = spec;
+            for part in r.trim_start_matches("#/").split('/') {
+                target = &target[part];
+            }
+            cur = target;
+        }
+        cur
+    }
+
+    #[derive(Debug)]
+    struct FieldInfo {
+        path: String,
+        write_only: bool,
+        format: Option<String>,
+        description: String,
+    }
+
+    fn collect_fields(spec: &Value, schema: &Value, prefix: &str, out: &mut Vec<FieldInfo>) {
+        let schema = resolve(spec, schema);
+        for combinator in ["oneOf", "anyOf", "allOf"] {
+            if let Some(subs) = schema.get(combinator).and_then(Value::as_array) {
+                for sub in subs {
+                    collect_fields(spec, sub, prefix, out);
+                }
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (name, raw_sub) in props {
+                let sub = resolve(spec, raw_sub);
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                out.push(FieldInfo {
+                    path: path.clone(),
+                    write_only: sub.get("writeOnly").and_then(Value::as_bool) == Some(true),
+                    format: sub.get("format").and_then(Value::as_str).map(str::to_owned),
+                    description: sub
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                });
+                collect_fields(spec, sub, &path, out);
+            }
+        }
+        if let Some(items) = schema.get("items") {
+            collect_fields(spec, items, prefix, out);
+        }
+    }
+
+    // Explicitly audited non-secret fields whose names contain `key` or similar terms.
+    let non_secret_allowlist: &[(&str, &str, &str)] = &[
+        // Key file name in Gateway's key folder (never a raw private key).
+        ("POST", "/api/v1/nodes", "ssh_key"),
+        // Public GPG signing key URL and fingerprint.
+        ("POST", "/api/v1/apt-repositories", "definition.signing_key"),
+        (
+            "POST",
+            "/api/v1/apt-repositories",
+            "definition.signing_key.url",
+        ),
+        (
+            "POST",
+            "/api/v1/apt-repositories",
+            "definition.signing_key.fingerprint",
+        ),
+    ];
+
+    fn looks_secret(method: &str, endpoint_path: &str, f: &FieldInfo) -> bool {
+        if f.write_only || f.format.as_deref() == Some("password") {
+            return true;
+        }
+        let desc = f.description.to_ascii_lowercase();
+        if desc.contains("write-only")
+            || desc.contains("store encrypted")
+            || desc.contains("stored encrypted")
+            || desc.contains("stored as secret")
+            || desc.contains("secret value")
+            || desc.contains("redacted in read")
+        {
+            return true;
+        }
+        let leaf = f
+            .path
+            .rsplit('.')
+            .next()
+            .unwrap_or(&f.path)
+            .to_ascii_lowercase();
+        let exact_names = [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "auth",
+            "credential",
+            "credentials",
+            "private_key",
+            "passphrase",
+            "api_key",
+            "access_key",
+            "webhook_secret",
+            "signing_secret",
+            "environment",
+            "env",
+            "command",
+            "commands",
+            "script",
+            "sql",
+            "steps",
+            "pem",
+        ];
+        if exact_names.contains(&leaf.as_str()) {
+            return true;
+        }
+        let substrings = [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "credential",
+            "private_key",
+            "passphrase",
+            "_key",
+            "_steps",
+        ];
+        if substrings.iter().any(|s| leaf.contains(s)) {
+            return true;
+        }
+        // Environment single-key write (`PUT /api/v1/instances/{}/environment/{}`).
+        if method == "PUT" && endpoint_path.contains("/environment/") && leaf == "value" {
+            return true;
+        }
+        false
+    }
+
+    fn covered(secret_inputs: &[&str], field_path: &str) -> bool {
+        secret_inputs.iter().any(|s| {
+            field_path == *s
+                || field_path
+                    .strip_prefix(s)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
+    let paths = spec["paths"].as_object().unwrap();
+    for ep in ENDPOINTS {
+        let mut fields = Vec::new();
+        for (raw_path, item) in paths {
+            if normalize(raw_path) != ep.path {
+                continue;
+            }
+            let Some(op) = item.get(ep.method.to_ascii_lowercase()) else {
+                continue;
+            };
+            let Some(rb) = op.get("requestBody") else {
+                continue;
+            };
+            let rb = resolve(&spec, rb);
+            if let Some(schema) = rb
+                .get("content")
+                .and_then(|c| c.get("application/json"))
+                .and_then(|m| m.get("schema"))
+            {
+                collect_fields(&spec, schema, "", &mut fields);
+            }
+        }
+
+        // Every secret-looking field in the schema must be covered by `secret_inputs`.
+        for f in &fields {
+            if non_secret_allowlist
+                .iter()
+                .any(|(m, p, path)| *m == ep.method && *p == ep.path && *path == f.path)
+            {
+                continue;
+            }
+            if looks_secret(ep.method, ep.path, f) {
+                assert!(
+                    covered(ep.secret_inputs, &f.path),
+                    "{} {}: secret-looking field `{}` is not registered in idempotency::ENDPOINTS secret_inputs ({:?})",
+                    ep.method,
+                    ep.path,
+                    f.path,
+                    ep.secret_inputs
+                );
+            }
+        }
+
+        // Every registered `secret_inputs` path must match a top-level (or nested) field in the schema.
+        for secret in ep.secret_inputs {
+            let root = secret.split('.').next().unwrap();
+            assert!(
+                fields.iter().any(|f| f.path == *secret || f.path == root),
+                "{} {}: registered secret_inputs path `{}` does not match any field in docs/openapi.json",
+                ep.method,
+                ep.path,
+                secret
+            );
+        }
     }
 }
