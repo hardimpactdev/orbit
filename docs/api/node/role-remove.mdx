@@ -2,7 +2,7 @@
 title: "node:role:remove"
 sidebarTitle: "node:role:remove"
 openapi: "/openapi.json DELETE /api/v1/nodes/{node}/roles/{role}"
-description: "Remove a role from a node."
+description: "Remove an active role or clear a failed role from a node."
 ---
 
 ## Behavior
@@ -13,10 +13,10 @@ description: "Remove a role from a node."
   - Pass a JSON object with optional booleans `force` and `purge_data` (no other keys are accepted).
   - `purge_data: true` also deletes data the role keeps (the `database` role's PostgreSQL volume; the `vpn` role's WireGuard private key) and requires `force: true`. Sending `purge_data: true` without `force: true` returns `422` (`validation_failed`) with message `The force field must be true when purge data is requested.`. Sending `force: true` without `purge_data: true` is accepted and keeps role data.
 - **Execution**:
-  1. Validates the optional body, then checks that the node exists, holds the role, and that the role is not currently `pending` or `removing`. Both `active` and `failed` roles can be removed.
+  1. Validates the optional body, then checks that the node exists, holds the role, and that the role is not currently `pending` or `removing`. Both `active` and `failed` roles can be removed—use this endpoint to clear a `failed` role left by a failed [`node:add`](/api/node/add) or [`node:role:add`](/api/node/role-add) when you do not want to retry it.
   2. Claims the node lock so no converge or other role change runs alongside it (`409` `node.busy` if another Operation holds the node).
-  3. Sets the role to `removing`, starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>}`, and returns HTTP `202 Accepted`.
-  4. Checks that the node is online (`last_seen` within 15 seconds) and publishes a `role.remove` order (`{"role": "<role>", "purge": <bool>}`) to NATS JetStream (`orbit.agent.<node>.orders`), waiting up to 30 minutes for its receipt (`orbit.agent.<node>.receipts`).
+  3. Sets the role to `removing`, starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>, "previous": "<active|failed>"}`, and returns HTTP `202 Accepted`. Storing `previous` in `input` lets `node.role_remove` resume automatically after Gateway downtime and restore the right status if removal fails.
+  4. Checks that the node is online (`last_seen` within 15 seconds) and publishes a sealed `role.remove` order (`{"role": "<role>", "purge": <bool>}`, deterministic ID `<operation>.<n>`, 30-minute timeout) to NATS JetStream (`orbit.agent.<node>.orders`), waiting for its receipt (`orbit.agent.<node>.receipts`).
   5. On success, the Gateway deletes the role assignment, releases the node lock, and marks the Operation `succeeded`.
 - **What removal removes and keeps**:
   - Stops and removes the services and software installed for the role (`app-dev`: Incus development container host and Caddy; `app-prod`: Incus production container host, Caddy, and the shared production runtime; `database`: PostgreSQL container; `websocket`: Reverb and Caddy; `vpn`: stops the WireGuard hub and private DNS and deletes their files; `gateway`: removes no node software).
@@ -31,7 +31,8 @@ description: "Remove a role from a node."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed the `--offline` CLI flag; `force` and `purge_data` remain supported in the optional JSON request body.
-- Replaced WireGuard access grants, fleet withdrawal (Caddy/PHP pools/DNS/Metrics/Router), CI seed listener retirement, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), a node lock (`409 node.busy`), an online check, and a `role.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` removes the role's software while keeping shared parts and kept data unless `purge_data` is set.
+- Replaced WireGuard access grants, fleet withdrawal (Caddy/PHP pools/DNS/Metrics/Router), CI seed listener retirement, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), a node lock (`409 node.busy`), an online check, and a sealed `role.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` removes the role's software while keeping shared parts and kept data unless `purge_data` is set.
+- Recorded `previous` in `node.role_remove` `input` so the Operation resumes after Gateway downtime and restores `active` or `failed` on error; documented clearing `failed` roles left by `node:add` or `node:role:add`.
 - Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 role.busy`, `409 node.busy`, `422 validation_failed`, `500 internal`; restoring the previous role status on failure).
 </Accordion>
 

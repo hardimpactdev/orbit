@@ -12,17 +12,17 @@ sequenceDiagram
   participant N as Target node<br/>orbit-agent
   C->>GW: node:add<br/>POST /api/v1/nodes
   %%> Request:
-  %%> - `POST /api/v1/nodes` with `name`, `host`, and optional `roles`
+  %%> - `POST /api/v1/nodes` with `name`, `host`, `ssh_host_fingerprint`, and optional `ssh_port`, `ssh_user`, `ssh_key`, `login_user`, `http_port`, `https_port`, `harden_ssh`, `instance_proxy`, and `roles`
   %%> What it does:
-  %%> - registers the node, waits for its agent heartbeat, and applies its initial roles
+  %%> - registers the node, bootstraps `orbit-agent` over pinned SSH, runs `node.setup`, and applies its initial roles
   Note over GW: Validate, record the node<br/>SQLite · roles pending
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
-  %%> - `name`: 1 to 63 ASCII letters, digits, `-`, or `_`; `host`: trimmed hostname or address, 1 to 255 characters, no whitespace; `roles`: subset of `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn` (`422 validation_failed`)
+  %%> - `name`: 1 to 63 ASCII letters, digits, `-`, or `_`; `host`: valid SSH host; `ssh_host_fingerprint`: `SHA256:<base64>`; optional SSH, login user, port, and `roles` fields (`422 validation_failed`)
   %%> - `name` must not already exist (`409 node.exists`); database errors return `500` (`internal`)
   %%> Result:
   %%> - sorts and deduplicates `roles`, inserts the node in SQLite (`version` and `last_seen` start as `null`) with each role set to `pending`
-  %%> - records a `node.add` Operation (`status: running`) with a heartbeat deadline (default 600 seconds) and spawns the background job
+  %%> - records a `node.add` Operation (`status: running`) with its target parameters and a heartbeat deadline (default 600 seconds), and spawns the background job
   alt refused
     GW--xC: Error reply<br/>401 · 409 · 422
     %%> Errors:
@@ -31,24 +31,36 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (2 seconds)
+    GW->>N: Bootstrap over SSH<br/>pinned host key · nats.nkey · agent unit
+    %%> What it does:
+    %%> - issues a NATS nkey (storing only `nats_key`), checks `ssh_host_fingerprint`, creates or reuses `login_user` with sudo and the Gateway's key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if missing, writes `/etc/orbit/nats.nkey` and `/etc/orbit/agent.env` (with `ORBIT_INSTANCE_PROXY` when set), and starts `orbit-agent.service` (5-minute budget)
     loop poll every 1 s until first heartbeat or deadline
       N->>B: Publish Heartbeat<br/>orbit.agent.{node}.heartbeat
       %%> What it does:
-      %%> - once `orbit-agent` starts on the node, its observer publishes a heartbeat every 5 seconds with node name and agent version
+      %%> - once `orbit-agent` starts on the node, its observer publishes a heartbeat every 5 seconds with node name, agent version, and public `seal_key`
       B->>GW: Deliver Heartbeat<br/>orbit.agent.*.heartbeat
       %%> What it does:
-      %%> - verifies the payload node name matches the subject and saves `version` and `last_seen` in SQLite using the Gateway clock
+      %%> - verifies the payload node name matches the subject and saves `version`, `seal_key`, and `last_seen` in SQLite using the Gateway clock
     end
+    GW->>B: Publish node.setup order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - publishes a sealed JetStream `Order` (`node.setup`) with `login_user`, Gateway `public_key`, and `harden_ssh`
+    B->>N: Pull node.setup order
+    Note over N: Run node.setup<br/>gnupg · harden SSH
+    %%> What it does:
+    %%> - installs `gnupg` and, when `harden_ssh` is `true`, verifies `login_user` key access and closes root SSH login with rollback checks
+    N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
+    B-->>GW: Deliver receipt
     opt roles requested
       loop each non-active role
         Note over GW: Check node online<br/>last_seen within 15 s
         GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
         %%> What it does:
-        %%> - publishes a JetStream `Order` (`role.add`, 30-minute timeout per role) with deterministic order ID `<operation-id>.<step>`
+        %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout per role) with deterministic order ID `<operation-id>.<step>`
         B->>N: Pull role.add order
         Note over N: Install role software<br/>idempotent steps · record digest
         %%> What it does:
-        %%> - runs idempotent steps to install what the role needs (`app-dev` and `app-prod`: Incus container host, Caddy, shared runtime; `database`: PostgreSQL; `websocket`: Caddy, shared runtime, Reverb; `vpn`: `wireguard-tools`; `gateway`: no extra node software)
+        %%> - runs idempotent steps to install what the role needs (`app-dev` and `app-prod`: Incus container host, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `vpn`: `wireguard-tools`; `gateway`: no extra node software)
         %%> - sends JetStream progress acks while running, writes the step plan digest to the role mark after success, and journals the result
         N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
         B-->>GW: Deliver receipt
@@ -60,17 +72,17 @@ sequenceDiagram
     alt every step passes
       Note over GW: Finish node.add<br/>succeeded · version · roles_added
       %%> Result:
-      %%> - marks `node.add` as `succeeded` with `result` containing `version` and `roles_added`
-    else timeout, node removed, or role fails
-      Note over GW: Mark Operation failed<br/>status: failed
+      %%> - marks `node.add` as `succeeded` with `result` containing `version`, `bootstrap`, `setup`, `roles_added`, and `timings_ms`
+    else SSH, timeout, node.setup, or role fails
+      Note over GW: Fail remaining roles and Operation<br/>pending -> failed · status: failed
       %%> When:
-      %%> - no heartbeat arrives before the deadline, the node is removed while waiting, the node goes offline, or any `role.add` fails
+      %%> - SSH bootstrap fails, no heartbeat arrives before the deadline, the node is removed while waiting, `node.setup` fails, the node goes offline, or any `role.add` fails
       %%> Result:
-      %%> - marks `node.add` as `failed` with the error message and `finished_at`
+      %%> - marks every remaining `pending` role on the node as `failed` (already-applied roles stay `active`) and marks `node.add` as `failed` with `error` and `finished_at`
       %%> On the node:
       %%> - finished steps stay; there is no rollback
-      %%> Retry:
-      %%> - retry any failed role with `node:role:add` or remove the node with `node:remove`
+      %%> Retry or clear:
+      %%> - retry any failed role with `node:role:add`, clear it with `node:role:remove`, or remove the node with `node:remove`
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

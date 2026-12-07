@@ -1,6 +1,6 @@
 ---
 title: "Nodes and roles"
-description: "How Orbit enrolls Linux machines into a fleet, runs the node agent, assigns the six roles, tracks drift, and converges a node fast."
+description: "How Orbit enrolls Linux machines into a fleet, runs the node agent, assigns the six roles, handles failed roles, tracks drift, and converges a node fast."
 ---
 
 Orbit manages the Linux machines you own as one **fleet** through a single control plane, the **Gateway**. Humans steer and review; coding agents operate the fleet directly through Orbit's HTTP API and MCP server.
@@ -33,17 +33,13 @@ A **node** is a Linux machine enrolled in your fleet. Each node record reports:
 
 ### Enrollment and liveness
 
-Enrolling a new machine registers it first, then uses a short SSH bootstrap path to bring `orbit-agent` online with the credentials the Gateway issued. After that the agent takes over all ongoing management:
+Enrolling a new machine registers it, runs one pinned SSH bootstrap session from the Gateway to bring `orbit-agent` online with issued NATS credentials, runs `node.setup`, and applies the initial roles. After check-in, the agent owns all ongoing management:
 
-1. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, and optional initial `roles`. The Gateway records each requested role as `pending`, issues the node its own NATS nkey, starts a `node.add` Operation, and returns HTTP `202 Accepted` with the nkey seed. The seed appears only in this answer, so save it to a file only you can read.
-2. **Bootstrap over SSH.** Give Orbit a new Linux machine with SSH access. The bootstrap copies the agent into `/opt/orbit-agent/current/bin/orbit-agent` when it is not there. The bootstrap creates the `orbit` login user with passwordless sudo, verifies key login and sudo, installs `gnupg` if missing, installs the seed as `/etc/orbit/nats.nkey` (root, mode `0600`), writes `/etc/orbit/agent.env`, starts `orbit-agent`, and disables root SSH login as the final step once `orbit` login is verified.
-3. **First check-in.** Once `orbit-agent` connects with its nkey and sends its first heartbeat, the Gateway records the node's seal key, applies each pending role on the node, and marks the Operation `succeeded`.
+1. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, `ssh_host_fingerprint`, and optional SSH options, `instance_proxy`, and initial `roles`. The Gateway records each requested role as `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted` immediately.
+2. **Bootstrap over pinned SSH.** Inside `node.add`, the Gateway issues a NATS nkey (storing only its public half), connects over key-only SSH after verifying `ssh_host_fingerprint`, creates or reuses `login_user` (`orbit` by default) with passwordless sudo and the Gateway's public key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` when it is not there, installs the nkey seed as `/etc/orbit/nats.nkey` (root, mode `0600`) and writes `/etc/orbit/agent.env`, and starts `orbit-agent.service`.
+3. **First check-in and `node.setup`.** Once `orbit-agent` connects with its nkey and sends its first heartbeat, the Gateway records the node's `seal_key`, sends `node.setup` (installing `gnupg` and, when `harden_ssh` is `true`, closing root SSH login after verifying `login_user` key access), applies each pending role in order, and marks `node.add` `succeeded`.
 
-<Note>
-  **Being built:** Running the short SSH bootstrap directly inside `node:add` is being wired into the Gateway. Today, call `node:add` first, then prepare the machine over SSH with the issued seed so `orbit-agent` connects. See [Add a node](/guides/add-a-node).
-</Note>
-
-If no heartbeat arrives within the enrollment timeout (600 seconds by default), the `node.add` Operation ends as `failed`. When `node.add` fails, for a missing heartbeat or a role that does not apply, every role it did not apply becomes `failed`. Retry each one with [`node:role:add`](/api/node/role-add) or drop it with [`node:role:remove`](/api/node/role-remove). A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
+If `node.add` fails at any step—SSH bootstrap error, no heartbeat within the enrollment timeout (600 seconds by default), `node.setup` error, or a role that fails to apply—roles already installed stay `active` and **every role it did not apply becomes `failed`**, never left stuck in `pending`. Retry any failed role with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
 A node counts as `online` while its last heartbeat is less than 15 seconds old. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online.
 
@@ -90,14 +86,14 @@ A **role** is a named responsibility assigned to a node. A single machine can ho
 Manage roles on an existing node with:
 
 - [`node:role:list`](/api/node/role-list) (`GET /api/v1/nodes/{node}/roles`) — list every role assigned to the node and its status.
-- [`node:role:add`](/api/node/role-add) (`POST /api/v1/nodes/{node}/roles`) — install a role's software on the node (`node.role_add` Operation).
-- [`node:role:remove`](/api/node/role-remove) (`DELETE /api/v1/nodes/{node}/roles/{role}`) — stop and remove a role's software (`node.role_remove` Operation).
+- [`node:role:add`](/api/node/role-add) (`POST /api/v1/nodes/{node}/roles`) — install a role's software on the node (`node.role_add` Operation), or retry a `failed` role.
+- [`node:role:remove`](/api/node/role-remove) (`DELETE /api/v1/nodes/{node}/roles/{role}`) — stop and remove an `active` role's software, or clear a `failed` role (`node.role_remove` Operation).
 
 Role installation and removal run as idempotent steps on the node and wait up to 30 minutes. If a step fails, the run stops at that error with no automatic rollback, and you can safely repeat the Operation to skip completed steps.
 
 Removing a role keeps shared software (such as the web proxy or a shared runtime) while another installed role still uses it, and **keeps role data by default** (such as database volumes). To also delete role data during removal, send `{"purge_data": true, "force": true}`—`purge_data` requires `force: true` as explicit consent.
 
-### Role status
+### Role status and failed roles
 
 Each role assignment on a node tracks its own lifecycle status:
 
@@ -106,15 +102,24 @@ Each role assignment on a node tracks its own lifecycle status:
 | `pending` | The role was recorded and is waiting for the node agent to finish applying it. |
 | `active` | The node agent applied the role successfully. |
 | `removing` | A `node.role_remove` Operation is in progress on the node. |
-| `failed` | The last attempt to apply the role failed on the node (for example, the node was offline or the action returned an error). |
+| `failed` | The role was not applied cleanly—either its own install failed, or `node.add` stopped before reaching it. |
+
+How failed roles arise:
+
+- **During [`node:add`](/api/node/add).** Roles are applied in sorted order. If SSH bootstrap fails, no heartbeat arrives before the deadline, `node.setup` fails, or one `role.add` fails, any roles already applied stay `active` and **every remaining unapplied role** (both the failing role and every role still `pending`) is marked `failed`. For example, if `node:add` requests `app-dev`, `database`, and `websocket`, and `database` fails, the node ends with `app-dev` `active` and both `database` and `websocket` `failed`.
+- **During [`node:role:add`](/api/node/role-add).** If the node is offline, the `role.add` order returns an error, or the 30-minute timeout expires, that role becomes `failed`.
+
+Because guard rules refuse both adding and removing a `pending` role (`409 role.busy`), marking every unapplied role `failed` ensures no role is left stranded when `node:add` stops early. You have two clean ways to resolve any `failed` role:
+
+- **Retry it with [`node:role:add`](/api/node/role-add).** Transitions the `failed` role back to `pending` and runs the idempotent `role.add` order again, skipping steps that already succeeded on the node.
+- **Clear it with [`node:role:remove`](/api/node/role-remove).** Transitions the `failed` role to `removing`, cleans up any partially installed software for that role on the node, and deletes the role assignment. If removal itself fails, the role returns to `failed`.
 
 Guard rules keep role state consistent:
 
 - Adding a role that is already `active` returns `409` (`role.exists`).
 - Adding or removing a role that is `pending` or `removing` returns `409` (`role.busy`).
 - Starting a role change or converge while another converge or role change holds the node returns `409` (`node.busy`).
-- Retrying [`node:role:add`](/api/node/role-add) on a `failed` role transitions it back to `pending` and tries again.
-- If [`node:role:remove`](/api/node/role-remove) fails on the node, the role returns to the status it had before removal started.
+- If [`node:role:remove`](/api/node/role-remove) fails on the node, the role returns to the status it had before removal started (`active` or `failed`).
 
 ## Node converge and drift
 
@@ -131,7 +136,7 @@ Pass `{"roles": ["app-dev"]}` to converge specific assigned roles, or `{"full": 
 
 ## Firewall, Tools, VPN, and Cluster Routers
 
-In addition to roles, the node agent already carries out four node-level capabilities whose dedicated Gateway HTTP APIs are being built:
+In addition to roles, the node agent already carries out four node-level capabilities:
 
 - **Firewall rules.** Operator allow and deny rules are kept in one agent-owned `nftables` table, applied atomically and restored on boot. Manage them with [`firewall-rule:create`](/api/firewall-rule/create), [`firewall-rule:destroy`](/api/firewall-rule/destroy) and [`firewall-rule:list`](/api/firewall-rule/list).
 - **Tools.** Optional host packages, signed apt repositories, release binaries, and the self-updating `orbit-agent` core Tool. See [Tools](/concepts/tools).

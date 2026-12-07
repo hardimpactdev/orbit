@@ -19,7 +19,7 @@ sequenceDiagram
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
   %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation_failed`); `purge_data: true` without `force: true` is refused: `The force field must be true when purge data is requested.`
   %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 role.busy`), and claims the node lock (`409 node.busy`)
-  %%> - both `active` and `failed` roles can be removed; database errors return `500` (`internal`)
+  %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
@@ -27,7 +27,7 @@ sequenceDiagram
   else admitted
     Note over GW: Mark removing<br/>save previous status · node.role_remove
     %%> Result:
-    %%> - holds the node lock, saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>}`
+    %%> - holds the node lock, saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>, "previous": "<active|failed>"}`
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (2 seconds)
@@ -39,7 +39,7 @@ sequenceDiagram
     else node is online
       GW->>B: Publish role.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a JetStream `Order` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; 30-minute timeout)
+      %%> - publishes a sealed JetStream `Order` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; deterministic order ID `<operation-id>.<step>`, 30-minute timeout)
       B->>N: Pull role.remove order
       Note over N: Remove the role<br/>keep shared parts · clear mark
       %%> What it does:

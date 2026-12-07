@@ -2,7 +2,7 @@
 title: "node:add"
 sidebarTitle: "node:add"
 openapi: "/openapi.json POST /api/v1/nodes"
-description: "Register a node, issue its NATS credentials, wait for its agent heartbeat, and apply its initial roles."
+description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.setup, and apply its initial roles."
 ---
 
 ## Behavior
@@ -10,17 +10,26 @@ description: "Register a node, issue its NATS credentials, wait for its agent he
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Validation**:
   - `name`: 1 to 63 ASCII letters, digits, `-`, or `_`.
-  - `host`: trimmed hostname or address, 1 to 255 characters, with no whitespace.
-  - `roles`: optional list of role names (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`). Roles are sorted and deduplicated before saving.
+  - `host`: trimmed hostname or address, 1 to 255 characters, valid SSH host (no whitespace, cannot start with `-`).
+  - `ssh_host_fingerprint`: required, formatted as `SHA256:<base64>` (as `ssh-keygen -l` prints it).
+  - `ssh_port`: optional non-zero port (default `22`).
+  - `ssh_user`: optional SSH bootstrap user (default `"root"`).
+  - `ssh_key`: optional key name in the Gateway's key folder (default `"gateway"`; never a raw private key).
+  - `login_user`: optional Linux login user other than `root` (default `"orbit"`).
+  - `http_port`, `https_port`: optional non-zero ports that must differ (defaults `80` and `443`).
+  - `harden_ssh`: optional boolean (default `true`). When `true`, `node.setup` closes root SSH login after verifying key login for `login_user`.
   - `instance_proxy`: optional `http://<host>:<port>` with no user, path, or query. It is the egress proxy that the node's Instance containers, and the build container of the Instance image, reach the internet through. The bootstrap writes it into the agent's config as `ORBIT_INSTANCE_PROXY`. Containers get no DNS of their own.
+  - `roles`: optional list of role names (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`). Roles are sorted and deduplicated before saving.
+  - Unknown fields are rejected with `422` (`validation_failed`).
 - **Execution**:
-  1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`, and issues the node its own NATS nkey. The Gateway stores only the public half (`nats_key`).
-  2. Starts a `node.add` Operation with `input` containing `name`, trimmed `host`, and sorted deduplicated `roles`, and returns HTTP `202 Accepted` with the Operation in `data` and the nkey seed in `credentials.nats_seed`. This answer is the only place the seed appears: it is not stored, not in the Operation, and not shown again. Install it on the node as `/etc/orbit/nats.nkey` (root, mode 0600), for example with the `node-bootstrap` workflow's `nats_credentials_file` input. If it is lost, call [`node:credentials`](/api/node/credentials).
-  3. Polls every second for the node's first heartbeat on `orbit.agent.<node>.heartbeat` until the configured wait timeout (default 600 seconds). The first heartbeat also records the node's public seal key (`seal_key`), which every later order's params are sealed to. If the node is removed while waiting or no heartbeat arrives in time, the Operation fails.
-  4. Once the first heartbeat arrives, applies each non-active role in order by publishing a `role.add` order to NATS JetStream (`orbit.agent.<node>.orders`) and waiting up to 30 minutes per role for its receipt (`orbit.agent.<node>.receipts`). The agent installs each role's software in idempotent steps (see [`node:role:add`](/api/node/role-add) for what each role provides) and journals each order result so retries do not repeat completed work. Each applied role becomes `active`.
-  5. If a role fails or times out, Orbit marks that role `failed`, stops applying later roles, and fails the Operation. Finished changes stay on the node with no rollback; fix the cause and retry the failed role with [`node:role:add`](/api/node/role-add).
-  6. On success, the Operation `result` contains `version` and `roles_added`.
-- **NATS access**: the node's agent can connect only with its issued nkey. It may pull and acknowledge only its own orders and publish only its own receipts, heartbeats and observations. See [Nodes and roles](/concepts/nodes-and-roles#nats-access-and-sealed-orders).
+  1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`, starts a `node.add` Operation with the validated target parameters in `input`, and returns HTTP `202 Accepted` with the Operation in `data`.
+  2. Issues a new NATS nkey for the node (storing only its public half `nats_key` in SQLite; the seed stays only in job memory and is delivered over the SSH session's stdin) and runs one pinned, key-only SSH bootstrap session (5-minute budget). The bootstrap verifies `ssh_host_fingerprint`, creates or reuses `login_user` with passwordless sudo and the Gateway's key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if absent, writes `/etc/orbit/nats.nkey` (root, mode `0600`) and `/etc/orbit/agent.env` (including `ORBIT_INSTANCE_PROXY` when set), and starts `orbit-agent.service`. Because the SSH step is idempotent, a resumed `node.add` issues a new key and runs it again while keeping its original enrollment deadline.
+  3. Polls every second for the node's first heartbeat on `orbit.agent.<node>.heartbeat` until the configured wait timeout (default 600 seconds). The first heartbeat records `version`, `last_seen`, and the node's public X25519 `seal_key`, which every later order's params are sealed to.
+  4. Sends a sealed `node.setup` order (`{"login_user", "public_key", "harden_ssh"}`) over NATS JetStream so the agent installs `gnupg` and, when `harden_ssh` is `true`, verifies `login_user` key access and closes root SSH login with rollback checks.
+  5. Applies each non-active role in sorted order by checking that the node is online (`last_seen` within 15 seconds), publishing a sealed `role.add` order to NATS JetStream (`orbit.agent.<node>.orders`, deterministic ID `<operation>.<n>`, 30-minute timeout per role), and waiting for its receipt (`orbit.agent.<node>.receipts`). The agent installs each role's software in idempotent steps (see [`node:role:add`](/api/node/role-add)) and journals each result so retries do not repeat completed work. Each applied role becomes `active`.
+  6. **Failed roles on failure**: If `node.add` fails at any step—SSH bootstrap error, node removed while waiting, heartbeat timeout, `node.setup` error, node offline, or a `role.add` failure—Orbit marks the failing role `failed`, stops applying later roles, marks **every remaining `pending` role** on the node as `failed`, and fails the Operation. Roles already applied stay `active`, and finished steps stay on the node with no rollback. No unapplied role stays `pending` (which role endpoints refuse with `409 role.busy`). Fix the cause and retry each failed role with [`node:role:add`](/api/node/role-add), or clear it with [`node:role:remove`](/api/node/role-remove).
+  7. On success, the Operation `result` contains `version`, `bootstrap`, `setup`, `roles_added`, and `timings_ms` (`bootstrap`, `first_heartbeat`).
+- **NATS access**: the node's agent can connect only with its issued nkey. It may pull and acknowledge only its own orders and publish only its own receipts, heartbeats, and observations. If credentials are lost later, call [`node:credentials`](/api/node/credentials). See [Nodes and roles](/concepts/nodes-and-roles#nats-access-and-sealed-orders).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -28,8 +37,9 @@ description: "Register a node, issue its NATS credentials, wait for its agent he
 <div className="flow-at" data-chart="node/add"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP` and removed CLI flags, SSH host key fingerprint checks, and macOS steps.
-- Replaced Swamp, Ansible phases, SSH bootstrap steps, WireGuard hub peering, and private DNS publication with waiting for the node's `orbit-agent` heartbeat on `orbit.agent.<node>.heartbeat` and installing pending roles via `role.add` JetStream orders (`orbit.agent.<node>.orders`) and receipts (`orbit.agent.<node>.receipts`).
+- Replaced the CLI caller lane with `HTTP / MCP` and removed CLI flags, existing-node convergence through `node:add`, and macOS steps.
+- Replaced Swamp, Ansible phases, WireGuard hub peering, and private DNS publication with the Gateway's pinned SSH bootstrap session (installing `orbit-agent` in `/opt/orbit-agent/current/bin/orbit-agent` and its NATS credentials), waiting for the first heartbeat on `orbit.agent.<node>.heartbeat`, a sealed `node.setup` order, and sealed `role.add` JetStream orders (`orbit.agent.<node>.orders`) and receipts (`orbit.agent.<node>.receipts`).
+- Added `instance_proxy` (`ORBIT_INSTANCE_PROXY`) and failed-role handling: when `node.add` fails at any step, every role it did not apply is marked `failed` (never left `pending`), so callers can retry it with `node:role:add` or clear it with `node:role:remove`.
 - Updated validation and error codes to match the current endpoint (`401 unauthorized`, `409 node.exists`, `422 validation_failed`, `500 internal`).
 </Accordion>
 
@@ -39,5 +49,5 @@ description: "Register a node, issue its NATS credentials, wait for its agent he
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `409` | `node.exists` | A node with this name already exists. |
-| `422` | `validation_failed` | `name`, `host`, `instance_proxy`, a role name, or the JSON body is invalid. |
+| `422` | `validation_failed` | `name`, `host`, `ssh_host_fingerprint`, SSH/port/login options, `instance_proxy`, a role name, or the JSON body is invalid. |
 | `500` | `internal` | Internal database error. |

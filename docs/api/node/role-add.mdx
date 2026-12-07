@@ -2,7 +2,7 @@
 title: "node:role:add"
 sidebarTitle: "node:role:add"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/roles"
-description: "Assign a role to a node."
+description: "Assign a role to a node, or retry a failed role."
 ---
 
 ## Behavior
@@ -10,10 +10,10 @@ description: "Assign a role to a node."
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**:
   1. Validates `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, or `vpn`) and checks that the node exists.
-  2. Checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`). A `failed` role can be retried.
+  2. Checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`). A `failed` role—whether left by a failed [`node:add`](/api/node/add) (directly or because an earlier step or role failed) or by an earlier `node:role:add`—is accepted and retried.
   3. Claims the node lock so no converge or other role change runs alongside it (`409` `node.busy` if another Operation holds the node).
   4. Sets the role to `pending`, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and returns HTTP `202 Accepted`.
-  5. Checks that the node is online (`last_seen` within 15 seconds) and publishes a `role.add` order to NATS JetStream (`orbit.agent.<node>.orders`), waiting up to 30 minutes for its receipt (`orbit.agent.<node>.receipts`).
+  5. Checks that the node is online (`last_seen` within 15 seconds) and publishes a sealed `role.add` order to NATS JetStream (`orbit.agent.<node>.orders`, deterministic ID `<operation>.<n>`, 30-minute timeout), waiting for its receipt (`orbit.agent.<node>.receipts`). `node.role_add` resumes automatically after Gateway downtime.
   6. On success, the role becomes `active` and the Operation succeeds.
 - **What each role installs**:
   - `app-dev` — Incus development container host, Caddy (the web proxy), and the shared development runtime (PHP with FrankenPHP and Composer).
@@ -22,7 +22,7 @@ description: "Assign a role to a node."
   - `websocket` — Caddy (the web proxy), the shared development runtime, and Reverb (the realtime websocket server).
   - `vpn` — `wireguard-tools` (the WireGuard hub and private DNS zone are configured when `vpn.converge` runs).
   - `gateway` — no extra node software; the Gateway runs from its own bootstrap.
-- **Safe to repeat and failure handling**: Every installation step is idempotent. On the node, `orbit-agent` holds the role lock and writes the step plan digest to the role mark only after every step passes. If a step fails, the run stops at that step and finished changes stay on the node with no rollback. On failure (including when the node is offline or times out after 30 minutes), the role becomes `failed` and the Operation fails. Fix the cause and call `node:role:add` again to retry; completed steps are skipped.
+- **Safe to repeat and failure handling**: Every installation step is idempotent. On the node, `orbit-agent` holds the role lock and writes the step plan digest to the role mark only after every step passes. If a step fails, the run stops at that step and finished changes stay on the node with no rollback. On failure (including when the node is offline or times out after 30 minutes), the role becomes `failed` and the Operation fails. Fix the cause and call `node:role:add` again to retry (completed steps are skipped), or call [`node:role:remove`](/api/node/role-remove) to clear the failed role instead.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -32,7 +32,8 @@ description: "Assign a role to a node."
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed local CLI validation and `--converge` / Analytics / Swamp / PHP pool / Metrics / DNS / certificate phases.
 - Replaced WireGuard peer identity and node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp workflow and Ansible phases with an online heartbeat check, a node lock (`409 node.busy`), and a `role.add` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` installs the role's software directly on the node.
+- Replaced Swamp workflow and Ansible phases with an online heartbeat check, a node lock (`409 node.busy`), and a sealed `role.add` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` installs the role's software directly on the node.
+- Noted retrying a `failed` role (including roles marked `failed` when `node:add` stops early) and clearing a failed role with `node:role:remove`.
 - Updated role guard codes to match the current endpoint (`404 not_found`, `409 role.exists`, `409 role.busy`, `409 node.busy`, `422 validation_failed`, `500 internal`).
 </Accordion>
 
