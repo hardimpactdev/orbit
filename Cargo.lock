@@ -2960,6 +2960,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-ext-conn"
+version = "0.1.0"
+dependencies = [
+ "laravel-rust",
+ "orbit-extension",
+ "serde_json",
+]
+
+[[package]]
 name = "orbit-ext-probe"
 version = "0.1.0"
 dependencies = [
@@ -3010,11 +3019,13 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-database",
  "nkeys",
+ "orbit-ext-conn",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
  "orbit-extension",
  "orbit-proto",
  "orbit-redact",
+ "ring",
  "serde",
  "serde_json",
  "sha1_smol",
@@ -3023,6 +3034,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

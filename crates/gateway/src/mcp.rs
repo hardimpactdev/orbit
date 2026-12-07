@@ -180,6 +180,10 @@ fn github_tools() -> Vec<Entry> {
             input_schema: json!({"type": "object", "properties": {}}),
             read_only: true,
             extension: None,
+            route: Some(Route {
+                method: Method::GET,
+                uri: "/api/v1/github/app",
+            }),
             call: Call::Core(|_| Box::pin(gh::show_data())),
         },
         Entry {
@@ -197,6 +201,10 @@ fn github_tools() -> Vec<Entry> {
             }),
             read_only: false,
             extension: None,
+            route: Some(Route {
+                method: Method::POST,
+                uri: "/api/v1/github/app/install",
+            }),
             call: Call::Core(|arguments| {
                 Box::pin(async move {
                     let body = serde_json::from_value(arguments)
@@ -211,6 +219,10 @@ fn github_tools() -> Vec<Entry> {
             input_schema: json!({"type": "object", "properties": {}}),
             read_only: false,
             extension: None,
+            route: Some(Route {
+                method: Method::POST,
+                uri: "/api/v1/github/app/sync",
+            }),
             call: Call::Core(|_| {
                 Box::pin(async move {
                     let state = laravel::container::resolve::<crate::AppState>().await?;
@@ -224,6 +236,10 @@ fn github_tools() -> Vec<Entry> {
             input_schema: json!({"type": "object", "properties": {}}),
             read_only: false,
             extension: None,
+            route: Some(Route {
+                method: Method::DELETE,
+                uri: "/api/v1/github/app",
+            }),
             call: Call::Core(|_| Box::pin(gh::destroy_data())),
         },
     ]
