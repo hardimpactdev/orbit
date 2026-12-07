@@ -66,7 +66,7 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 
 <Accordion title="Changes from Orbit">
 - Orbit took `node_id`; this endpoint takes the node name in `node`.
-- The role-owned packages come from Orbit Omega's own role definitions, so the list differs from Orbit's (no PHP packages; Orbit Omega runs a static PHP build).
+- The role-owned packages come from the agent's role definitions, so the list differs from Orbit's (no PHP packages: the PHP build is a static one).
 - `version_constraint` is apt only. Orbit's file mode and its `tool.file_override` and `tool.not_in_catalog` codes are gone with `tool:mode`.
 - Replaced Swamp and SSH steps with one whole-action `tool.install` order over NATS JetStream and a journaled receipt.
 - The agent Tool is not installed through this endpoint: every node has it, and `manager: "agent"` answers `409 tool.core`.

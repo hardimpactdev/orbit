@@ -28,7 +28,7 @@ On success, `result` is the agent's answer: `package`, `manager`, `status: "remo
 <div className="flow-at" data-chart="tool/remove"></div>
 
 <Accordion title="Changes from Orbit">
-- As in Orbit, removing a Tool for a reserved package only gives up the record. The role-owned packages come from Orbit Omega's own role definitions.
+- As in Orbit, removing a Tool for a reserved package only gives up the record. The role-owned packages come from the agent's role definitions.
 - Added `tool.core` for the agent Tool and `tool.in_use` for a Tool a Process runs.
 - Replaced Swamp and SSH steps with one whole-action `tool.remove` order over NATS JetStream and a journaled receipt.
 </Accordion>
