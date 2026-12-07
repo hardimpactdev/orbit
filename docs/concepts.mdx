@@ -1,58 +1,64 @@
 ---
 title: "Concepts"
-description: "Core architecture of Orbit: the Gateway, node agent, NATS, nodes, roles, and Operations."
+description: "Core ideas behind Orbit: your fleet, Gateway, nodes, roles, instances, and Operations."
 ---
 
-These are the core concepts of Orbit. Read [Mission](/mission) for Orbit's goals and [Architecture](/architecture) for how these parts connect.
+These are the core ideas shared across Orbit's API, MCP server, and documentation. Read [Mission](/mission) for why Orbit exists and [Architecture](/architecture) for how the components connect under the hood.
+
+## Fleet
+
+Your **fleet** is the set of machines you own and manage through Orbit. Every server joins your fleet explicitly, takes on clear responsibilities, and is operated through one control plane.
 
 ## Gateway
 
-The **Gateway** is the control plane for an Orbit fleet. It runs on the gateway node and owns:
+The **Gateway** is the control plane for your fleet. It is the single source of truth for what nodes exist, what roles they hold, and what work is in progress.
 
-- **State**: Keeps nodes, roles, and Operations in SQLite (WAL mode).
-- **API**: Serves the versioned HTTP API under `/api/v1` and an MCP server. There is no CLI.
-- **Authentication**: Requires a bearer token in the `Authorization` header for every `/api/v1` request.
-- **Orchestration**: Records asynchronous [Operations](#operations), sends actions to node agents over [NATS](#nats), and stores the results.
-
-## Node agent
-
-Every managed Linux node runs the **agent** as a systemd unit. The single Rust binary has two modules:
-
-- **Observer**: Watches local liveness and health, and publishes periodic heartbeats to the Gateway over NATS.
-- **Executor**: Subscribes to actions from the Gateway over NATS, applies node changes such as adding or removing roles, and sends back the result.
-
-When a node is added with [`node:add`](/api/node/add), the Gateway records the node and waits for its agent's first heartbeat. Once the agent is online, the Gateway drives node work through the executor over NATS.
-
-## NATS
-
-**NATS** is the message bus between the Gateway and every node agent. Shared message types and NATS subjects live in one protocol crate.
-
-Each agent publishes heartbeats on its own heartbeat subject. The Gateway sends actions as request/reply messages on each node's action subject.
+- **One interface for humans and agents.** Exposes a versioned HTTP API under `/api/v1` and an MCP server backed by the same handlers. There is no CLI.
+- **Explicit authorization.** Requires a bearer token in the `Authorization` header for every `/api/v1` request.
+- **Coordinated changes.** Validates requests, records every change as an [Operation](#operations), dispatches work to the right node, and stores the result.
 
 ## Nodes
 
-A **node** is a machine enrolled in an Orbit fleet. Each node has a unique name (1 to 63 letters, digits, `-`, or `_`), a host address, assigned [roles](#roles), agent version, and liveness state.
+A **node** is a Linux machine enrolled in your fleet. Each node has a unique name (1 to 63 letters, digits, `-`, or `_`), a host address, assigned [roles](#roles), agent version, and live online status.
 
-A node counts as online when its last heartbeat arrived within the liveness window. Heartbeats from unknown node names are ignored until the node is added with [`node:add`](/api/node/add).
+A node joins the fleet only when you register it with [`node:add`](/api/node/add) and its agent checks in. A node counts as online while its last heartbeat arrived within the liveness window. Check-ins from unregistered node names are ignored.
+
+## Node agent
+
+Every managed node runs a **node agent** that connects the machine to the Gateway. It splits its work into two parts:
+
+- **Observer.** Watches local liveness and health and sends periodic heartbeats back to the Gateway.
+- **Executor.** Carries out whole, self-contained actions requested by the Gateway, such as applying a role or creating an instance, and reports the result.
+
+The Gateway decides what should happen across the fleet; each node agent owns how to carry out that work on its own machine.
 
 ## Roles
 
-A **role** is a named responsibility assigned to a node during [`node:add`](/api/node/add) or via [`node:role:add`](/api/node/role-add). Orbit defines five roles:
+A **role** is a named responsibility assigned to a node during [`node:add`](/api/node/add) or changed later with [`node:role:add`](/api/node/role-add) and [`node:role:remove`](/api/node/role-remove). Orbit defines five roles:
 
 | Role | Responsibility |
 | --- | --- |
-| `gateway` | Runs the Gateway, NATS, and the Gateway SQLite database. |
-| `app-dev` | Hosts development instances. |
+| `gateway` | Runs the Orbit control plane for the fleet. |
+| `app-dev` | Hosts isolated development instances. |
 | `app-prod` | Hosts production instances. |
 | `database` | Runs managed database services. |
 | `websocket` | Runs realtime websocket services. |
 
-Each role assignment on a node has a status: `pending`, `active`, `removing`, or `failed`.
+Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`.
+
+## Projects and instances
+
+Orbit models your running software around two concepts:
+
+- **Project.** A repository and its shared runtime configuration.
+- **Instance.** One running copy of a project on a node, either an isolated development environment on an `app-dev` node or a production deployment on an `app-prod` node.
 
 ## Operations
 
-An **Operation** is a durable record in the Gateway's SQLite database for asynchronous work, such as `node.add`, `node.remove`, `node.role_add`, or `node.role_remove`.
+An **Operation** is a durable record of asynchronous fleet work, such as `node.add`, `node.remove`, `node.role_add`, or `node.role_remove`.
 
-- **Admission (`202 Accepted`)**: Starting an Operation records it as `running` and returns the Operation record with `poll_after_seconds`.
-- **Lifecycle**: An Operation starts in `running` and ends in `succeeded` or `failed`. Once it finishes, `finished_at` is set and `poll_after_seconds` is `null`.
-- **Inspection**: List Operations with [`operation:list`](/api/operation/list) and read one with [`operation:show`](/api/operation/show).
+- **Admission (`202 Accepted`).** Starting an Operation records it as `running` immediately and returns the Operation record with `poll_after_seconds`.
+- **Lifecycle.** An Operation starts in `running` and ends in `succeeded` or `failed`. Once finished, `finished_at` is set and `poll_after_seconds` is `null`.
+- **Inspection.** List Operations with [`operation:list`](/api/operation/list) and read one with [`operation:show`](/api/operation/show).
+
+Next, read [Architecture](/architecture) to see how the Gateway, node agents, NATS, and Swamp bootstrap connect.

@@ -6,9 +6,9 @@ Mintlify documentation site for Orbit.
 
 - `index.mdx`: Introduction and navigation hub
 - `mission.mdx`: Why Orbit exists, goals, and design principles
+- `concepts.mdx`: Core ideas: fleet, Gateway, nodes, roles, instances, and Operations
 - `architecture.mdx`: Gateway, node agent, NATS, Swamp bootstrap, and roles
 - `tech-stack.mdx`: Rust workspace crates, runtime tools, and checks
-- `concepts.mdx`: Core Orbit vocabulary
 - `decisions.mdx`: Architecture decision record (ADR) lifecycle
 - `api/` and `openapi.json`: Versioned HTTP API reference
 

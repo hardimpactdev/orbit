@@ -1,34 +1,34 @@
 ---
 title: "Introduction"
 sidebarTitle: "Introduction"
-description: "Orbit is a self-hosted platform for managing servers and software with a Rust Gateway and node agent over NATS."
+description: "Orbit is a self-hosted platform for managing your own hardware and software with an agent-first approach."
 ---
 
-Orbit is a self-hosted platform for managing servers and running software on machines you own. A Rust Gateway coordinates the fleet, and a Rust node agent runs on each managed Linux machine. Both talk over NATS.
+Orbit is a self-hosted platform for managing your own hardware and running software with an agent-first approach. It puts your servers, application environments, and operational history under one control plane that coding agents operate directly while you steer.
 
 <Note>
-  Orbit is under active development. API reference pages describe the target contract while the Gateway is being built.
+  Orbit is under active development. API reference pages describe the target contract while the control plane is being built.
 </Note>
 
-## How Orbit is built
+## What Orbit gives you
 
-- **Gateway**: Serves the HTTP API (`/api/v1`) and MCP server. It stores fleet state in SQLite (WAL mode), checks bearer token authentication, and runs asynchronous Operations over NATS.
-- **Node agent**: Runs as a single Rust binary and systemd unit on each managed Linux node. Its observer reports heartbeats and live state. Its executor carries out actions sent by the Gateway.
-- **NATS**: Carries heartbeats, events, and actions between the Gateway and every node agent.
-- **No CLI**: Orbit has no command-line client. Panels, tools, and coding agents call the HTTP API or MCP directly.
+- **Your own hardware, one fleet.** Enroll Linux machines you own, assign each machine clear roles, and monitor live health from one control plane.
+- **Agent-first by design.** Every capability is exposed through a structured HTTP API and MCP server with no CLI to wrap or parse. Coding agents run real operations while you set direction and review outcomes.
+- **Isolated environments.** Run development workloads in isolated containers alongside production instances, databases, and background services on your own servers.
+- **Tracked changes.** Every change across your fleet runs as a durable [Operation](/concepts#operations) with recorded inputs, live status, and clear results.
 
 <CardGroup cols={2}>
   <Card title="Mission" icon="compass" href="/mission">
     Why Orbit exists, the autonomous coding factory goal, and its design principles.
   </Card>
+  <Card title="Concepts" icon="book-open" href="/concepts">
+    Core ideas: fleet, Gateway, nodes, roles, instances, and Operations.
+  </Card>
   <Card title="Architecture" icon="network" href="/architecture">
-    How the Rust Gateway, node agent, NATS, roles, and Swamp bootstrap work together.
+    How the control plane, node agents, message bus, and bootstrap work together.
   </Card>
   <Card title="Tech stack" icon="layers" href="/tech-stack">
-    Rust crates, NATS, SQLite, Incus, Caddy, Swamp, and quality checks.
-  </Card>
-  <Card title="Concepts" icon="book-open" href="/concepts">
-    Core terms: Gateway, node agent, NATS, nodes, roles, and Operations.
+    Languages, crates, Linux infrastructure, and quality checks.
   </Card>
 </CardGroup>
 
