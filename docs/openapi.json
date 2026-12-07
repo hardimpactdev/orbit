@@ -1992,7 +1992,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node when the Instance gets a Route (`route.publication_held`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node when the Instance gets a Route (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12256,7 +12256,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`); or another Route publication or withdrawal is running on the source or destination node (`route.publication_held`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no confirmed listener (`websocket.registry_pending`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`); or another Route publication or withdrawal is running on the source or destination node (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12354,7 +12354,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is busy (`instance.lifecycle_busy`) or not active (`instance.rename_inactive`), has no Route domain to replace (`instance.rename_unsupported`), another Route serves the domain (`route.domain_conflict`), the Route's node cannot change now (`route.executor_unavailable`, `route.publication_held`), or the `Idempotency-Key` belongs to another domain change (`operation.idempotency_conflict`).",
+            "description": "The Instance is busy (`instance.lifecycle_busy`), is a production Instance (`instance.production_refused`), is not active (`instance.rename_inactive`), does not have the requested branch checked out (`instance.branch_not_checked_out`), has no Route domain to replace (`instance.rename_unsupported`), another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the Route's node cannot change now (`route.executor_unavailable`, `route.publication_held`), or the `Idempotency-Key` belongs to another domain change (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

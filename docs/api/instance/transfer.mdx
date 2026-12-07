@@ -20,19 +20,20 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 ## Behavior
 
-The Gateway checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, and that a Project's `default` has no copies left (copies use its seed, which stays behind). It starts an `instance.transfer` Operation and returns `202 Accepted` with `poll_after_seconds` starting at `2` seconds, growing by `1` second every `10` seconds after the first `10` seconds, capping at `15`, and becoming `null` once finished.
+The Gateway checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, that the Instance stores environment configuration (`409 env.configuration_missing`), that every attached database server and WebSocket app is reachable from the destination node, and that a Project's `default` has no copies left (copies use its seed, which stays behind). It starts an `instance.transfer` Operation and returns `202 Accepted` with `poll_after_seconds` starting at `2` seconds, growing by `1` second every `10` seconds after the first `10` seconds, capping at `15`, and becoming `null` once finished.
 
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.transfer` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 
 Then:
 
 1. The source exports the container (it stops) into the Gateway's transfer store.
-2. The destination imports and starts it, and checks the export's size and SHA-256.
-3. The destination waits until the Instance serves.
-4. The Instance, its Processes and its Routes move to the destination; both nodes render their Routes again.
-5. The source deletes its old container.
+2. The destination ensures the Instance's network ACL, imports and starts the container, and checks the export's size and SHA-256.
+3. The Gateway sends `instance.connection_environment` to the destination to re-render `.env` and container network access (database server ACL rules, Reverb `/etc/hosts` line, and CA trust) for the destination node.
+4. The destination waits until the Instance serves.
+5. The Instance, its updated stored `.env`, its Processes, and its Routes move to the destination; both nodes render their Routes again.
+6. The source deletes its old container.
 
-A failure in steps 1 to 4 moves the records back, deletes the destination's container, starts the source container again and waits until it serves. When only step 5 fails, the Instance runs on the destination and the Operation fails with `instance.transfer_cleanup_failed`.
+A failure in steps 1 to 5 moves the records and stored `.env` back, renders both nodes' Routes again, deletes the destination's container, starts the source container again, and waits until it serves. When only step 6 fails, the Instance runs on the destination and the Operation fails with `instance.transfer_cleanup_failed`.
 
 A default's seed snapshot does not move, so after a transfer the default has no seed until its next [`instance:deploy`](/api/instance/deploy).
 
@@ -43,7 +44,7 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 <Accordion title="Changes from Orbit">
 - Replaced CLI downtime confirmation (`--force`) and WireGuard access grants with HTTP / MCP bearer token authentication and a `{node}` JSON body.
 - Replaced Swamp, pinned SSH, host-checkout tar/worktree checks, `.env` vault push, and setup-step reruns with Incus container export/import through the NATS JetStream object store (`<prefix>-transfers`): the container carries its checkout, `.env`, Processes, and installed dependencies.
-- Replaced Swamp child workflows and CSR signing with whole-action NATS JetStream orders (`instance.transfer_export`, `instance.transfer_import`, `instance.wake`, `route.caddy_converge`, `instance.destroy`, `instance.transfer_restore`) and journaled receipts; signed orders are being built.
+- Replaced Swamp child workflows and CSR signing with whole-action NATS JetStream orders (`instance.transfer_export`, `instance.transfer_import`, `instance.connection_environment`, `instance.wake`, `route.caddy_converge`, `instance.destroy`, `instance.transfer_restore`) and journaled receipts; signed orders are being built.
 - Accepts `Idempotency-Key` via HTTP header (`409 operation.idempotency_conflict` on mismatch) and answers `503 node.liveness_unknown` when the Gateway cannot judge source or destination node liveness.
 - Destination rename (`--name`), `--sqlite-source-path`, pausing and re-registering Instance Schedules across transfer, and Route-node publication holds across concurrent Route writes are kept in the flow as not built yet.
 </Accordion>
@@ -58,11 +59,14 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 | `409` | `instance.node_not_app_dev` | The source or destination has no active `app-dev` role. |
 | `409` | `instance.node_inactive` | The source or destination is offline. |
 | `409` | `instance.default_has_copies` | The Instance is a default that still has copies. |
+| `409` | `env.configuration_missing` | The Instance has no stored environment configuration to render on the destination node. |
+| `409` | `websocket.registry_pending` | An attached WebSocket app has no confirmed listener node yet. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active` or has no container. |
 | `409` | `conn.port_unavailable` | The Instance runs a Conn Server and the destination node has no free Conn Server port. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.transfer` request. |
 | `409` | `route.publication_held` | Another Route publication or withdrawal is running on the source or destination node; the transfer holds both. |
+| `422` | `database.network_unavailable` | An attached database server records no address the destination node can reach. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, names an unknown node, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `503` | `node.liveness_unknown` | The Gateway cannot judge whether the source or destination node is online (for example, while NATS is unreachable or right after Gateway startup). |
 
