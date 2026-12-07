@@ -30,16 +30,18 @@ sequenceDiagram
   Note over GW: Validate, hold the nodes<br/>token · scope · all or none
   %%> Requirements:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - admission uses recorded node and role state; no live preflight
+  %%> - admission uses recorded node and role state; no live preflight; database errors return `500` (`internal`)
   alt unauthorized
     %% path: access-refused
     GW--xC: Refused<br/>401 unauthorized
   else unknown node
     %% path: unknown-node
     GW--xC: Refused<br/>404 not_found
-  else invalid body, unassigned role, or no node
+  else invalid body, key, unassigned role, or no node
     %% path: unassigned-role
     GW--xC: Refused<br/>422 validation.failed
+    %%> Result:
+    %%> - invalid JSON body or unknown field, invalid `Idempotency-Key`, unknown or unassigned role (single-node), or no node to converge (multi-node); message `The request data is invalid.` with per-field `details`
   else singleton role held by another node
     %% path: singleton-conflict
     GW--xC: Refused<br/>422 node.role_conflict
@@ -91,7 +93,7 @@ sequenceDiagram
         %%> - records each Tool's result; for an agent swap, waits for the heartbeat that reports it
       end
       opt websocket node owes current app registry
-        GW->>B: Publish websocket.registry_apply order<br/>orbit.agent.{node}.orders
+        GW->>B: Publish websocket.registry_apply order<br/>&lt;op&gt;.websocket.registry-apply.node-&lt;i&gt; on orbit.agent.{node}.orders
         B->>N: Pull websocket.registry_apply order
         N-->>B: Publish receipt<br/>revision · address · certificate
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts

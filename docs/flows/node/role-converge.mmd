@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/node/role-converge.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/role-converge.mmd
   %% kind: node.role_converge
   autonumber
   %% lane GW icon=gateway pill=intent tone=blue
@@ -9,7 +9,7 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
-  GW->>B: Publish node.converge order<br/>orbit.agent.{node}.orders
+  GW->>B: Publish node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
   B->>N: Pull node.converge order
   %% deviation: compares agent-side role marks and live drift instead of Gateway-stored phase digests — drift triggers re-apply directly on the agent
   Note over N: Read the node<br/>role marks · drift

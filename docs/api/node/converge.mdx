@@ -107,7 +107,7 @@ A node that needs work but is offline fails with `node is offline`. A Tool that 
 - Converges a list of nodes, or every node, in parallel in one `node.converge` Operation through `POST /api/v1/nodes/converge` instead of one node at a time. It replaces `fleet:converge`.
 - Tools converge with the roles. The agent is a Tool, so a new agent version rolls out through converge: one node first, then the rest. Orbit's `fleet:rollout` is gone.
 - Removed `base`: `node:add` sets up the node's base layer (`node.setup`) when the node is added, and converge has no base phase.
-- Added `Idempotency-Key` safe retries (`409 operation.idempotency_conflict`, `422 validation.failed`), `poll_after_seconds` backoff, and step-keyed `<operation>.<kind>.<step>` order IDs (`<operation>.node.converge.node-<i>`, `<operation>.tool.converge.node-<i>`).
+- Added `Idempotency-Key` safe retries (`409 operation.idempotency_conflict`, `422 validation.failed`), `poll_after_seconds` backoff, per-node claims (`409 operation.target_busy`, `409 node.busy`), singleton role guards (`422 node.role_conflict`), websocket app registry catch-up (`<operation>.websocket.registry-apply.node-<i>`), and step-keyed `<operation>.<kind>.<step>` order IDs (`<operation>.node.converge.node-<i>`, `<operation>.tool.converge.node-<i>`).
 - Removed the CI seed listener, the CLI plan and run-folder cleanup; kept Orbit's WireGuard network phase and role certificate/fleet-site/DNS steps in the charts as not built yet.
 </Accordion>
 
@@ -116,6 +116,6 @@ A node that needs work but is offline fails with `node is offline`. A Tool that 
 <div className="flow-at" data-chart="node/role-converge"></div>
 
 <Accordion title="Changes from Orbit">
-- Runs inside the agent's `node.converge` action, one role after another, instead of as its own Swamp run per role.
-- A role runs its install steps again; each step checks before it acts. Site publication, the firewall, certificates and Metrics are not role steps here.
+- Runs inside the agent's `node.converge` action (`<operation>.node.converge.node-<i>`), one role after another, instead of as its own Swamp run per role.
+- A role runs its install steps again; each step checks before it acts. Kept Orbit's role certificate signing, fleet role-site publication, and private DNS publication in the chart as not built yet; Analytics, PHP-pools, Metrics, and CI-seed-listener phases are removed.
 </Accordion>
