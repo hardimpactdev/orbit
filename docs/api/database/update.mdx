@@ -17,7 +17,7 @@ description: "Check fields on a managed database connection. Managed connections
   - The database must not be `pending`, `removing`, or importing (`409 operation.target_busy`).
 - **Execution**:
   1. Compares each supplied field against the stored managed connection (`node` against the server's node name and `port` against the server's port).
-  2. Managed PostgreSQL connections keep their identity and credentials. If any supplied field differs from the stored value, Orbit refuses with `409` (`database.server_connection_managed`); create a new connection and move its consumers instead.
+  2. Managed PostgreSQL, MySQL, and Valkey connections keep their identity and credentials. If any supplied field differs from the stored value, Orbit refuses with `409` (`database.server_connection_managed`); create a new connection and move its consumers instead.
   3. When every supplied field matches the stored record, Orbit records a `database.update` Operation that is already `succeeded`—with `slug` and `fields` (field names only, never the password) in `input` and `{"backend": "active"}` in `result`—and returns HTTP `202 Accepted`. No node is contacted.
 - **Redaction**: Submitted passwords are never written to Operation inputs or returned in responses.
 
@@ -28,7 +28,7 @@ description: "Check fields on a managed database connection. Managed connections
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane, `database.update_required` client check, Swamp/SSH lane, and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), and optional `Idempotency-Key` safe retries.
 - `node` takes the server's node name instead of a numeric node ID.
-- Kept Orbit's external/SQLite record updates (`host`, `path`, credentials) and managed Valkey database-index live check in the chart as not built yet; matching managed PostgreSQL updates settle immediately in the Gateway with no node contact.
+- Kept Orbit's external/SQLite record updates (`host`, `path`, credentials) and managed Valkey database-index live check in the chart as not built yet; matching managed PostgreSQL, MySQL, and Valkey updates settle immediately in the Gateway with no node contact, while differing fields return `409 database.server_connection_managed`.
 </Accordion>
 
 ## Error codes

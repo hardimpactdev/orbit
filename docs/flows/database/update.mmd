@@ -31,14 +31,14 @@ sequenceDiagram
     %%> Status:
     %%> - being built: updating fields on external or SQLite connections (`host`, `path`, `password`, etc.)
   else new managed Valkey index (being built)
-    %% not built yet: live Valkey CONFIG GET databases check on database:update
+    %% not built yet: changing a managed Valkey connection's database index with a live CONFIG GET databases check on database:update — currently any field change on a managed connection returns 409 database.server_connection_managed
     Note over G: Check Valkey index fits via agent order (being built)<br/>database.index_invalid on overflow
     %%> Status:
-    %%> - being built: checking the live Valkey server's database count over NATS JetStream before updating a managed Valkey index
-  else managed PostgreSQL admitted
+    %%> - being built: checking the live Valkey server's database count over NATS JetStream before updating a managed Valkey index (currently changing `database` on a managed Valkey connection returns `409 database.server_connection_managed`)
+  else managed connection admitted (pgsql · mysql · redis)
     Note over G: Compare supplied fields<br/>against stored managed connection
     %%> What it checks:
-    %%> - compares `driver`, `node` (server node name), `port` (server port), `database`, `username`, and `password` with the stored record
+    %%> - compares `driver`, `node` (server node name), `port` (server port), `database`, `username`, and `password` with the stored record for any managed PostgreSQL, MySQL, or Valkey connection
     alt any field differs
       G--xC: 409 database.server_connection_managed<br/>identity and credentials immutable
       %%> Failure:

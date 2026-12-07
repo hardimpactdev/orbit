@@ -31,8 +31,8 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
 
 <Accordion title="Changes from Orbit">
 - Removed the CLI lane and interactive `--force` confirmation step; replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`) and an explicit admission refusal branch (`401`, `404`, `409`, `422`, `503`) including `Idempotency-Key` safe retries and `503 node.liveness_unknown`.
-- Replaced separate `docker.container.read`, `database.removal.read`, and `database.removal.drop` actions with a whole-action sealed `database.destroy` order (`<operation>.database.destroy.0`) over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), where `orbit-agent` drops only the tagged owner, its database, and the recorded logins, closes the database before it checks the blockers again (`database.in_use`), and restores `ALLOW_CONNECTIONS` on failure.
-- Kept Orbit's synchronous external/SQLite record-only deletion (`200 OK`), MySQL/Valkey destroy, and test-pool drop in the chart as not built yet.
+- Replaced separate `docker.container.read`, `database.removal.read`, and `database.removal.drop` actions with a whole-action sealed `database.destroy` order (`<operation>.database.destroy.0`) over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), where `orbit-agent` drops only the tagged owner, its database, and the recorded logins on PostgreSQL (with `ALLOW_CONNECTIONS` fencing and OID binding) and MySQL (TLS required, `USER_ATTRIBUTES` attempt tag, `PROCESSLIST`/foreign-key blocker checks, and re-verification before drop), or removes the Valkey ACL user from `/data/users.acl` via `ACL LOAD` and confirms `ACL GETUSER` returns nil.
+- Kept Orbit's synchronous external/SQLite record-only deletion (`200 OK`) and Instance-owned test-pool drop in the chart as not built yet.
 </Accordion>
 
 ## Error codes
