@@ -8,12 +8,12 @@
 //! - [`error`]: the agent's `firewall.*` codes as the API's `firewall_rule.*` codes.
 //!
 //! Ported from the old Rust Gateway (`firewall.rs`: `validated`, `normalize_port`, `normalize_source`, `within`;
-//! `firewall_deny.rs`: `guard`, `overlaps`) and Orbit's `FirewallPort`, `FirewallSource` and `FirewallProtectedPorts`.
-//! The rule order and the checks of a canonical rule are the agent's own (`orbit_firewall::rules`), not copied.
+//! `firewall_deny.rs`: `guard`, `overlaps`; `firewall_policy.rs`: `order`, `overlap`, `contains`) and Orbit's
+//! `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts` and `FirewallRuleOrder`, all on branch
+//! `feat/gateway-rust-migration` (`e3644ad`) of hardimpactdev/orbit.
 
 use std::net::IpAddr;
 
-use orbit_firewall::rules::{FirewallRule, Transport, Verdict};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -228,40 +228,84 @@ pub fn repeats(protected: &[Protected], port: &str) -> bool {
         .any(|p| bounds(&p.port).is_some_and(|(b0, b1)| b0 <= a0 && a1 <= b1))
 }
 
-/// The rule as the agent keeps it.
-pub fn agent_rule(rule: &Rule) -> Option<FirewallRule> {
-    Some(FirewallRule {
-        id: u64::try_from(rule.id).ok()?,
-        action: match rule.action.as_str() {
-            "allow" => Verdict::Allow,
-            "deny" => Verdict::Deny,
-            _ => return None,
-        },
-        port: rule.port.clone(),
-        protocol: match rule.protocol.as_str() {
-            "tcp" => Transport::Tcp,
-            "udp" => Transport::Udp,
-            "any" => Transport::Any,
-            _ => return None,
-        },
-        source: rule.source.clone(),
-    })
+/// Whether two rules can match the same packet by protocol and port.
+fn overlap(a_protocol: &str, a_port: &str, b_protocol: &str, b_port: &str) -> bool {
+    if a_protocol != "any" && b_protocol != "any" && a_protocol != b_protocol {
+        return false;
+    }
+    if a_port == "any" || b_port == "any" {
+        return true;
+    }
+    match (bounds(a_port), bounds(b_port)) {
+        (Some(a), Some(b)) => a.0 <= b.1 && b.0 <= a.1,
+        _ => false,
+    }
 }
 
-/// The node's rules in the order the table checks them: by id, each above the first earlier rule that overlaps it with
-/// a broader source (the agent's own order).
-pub fn ordered(rules: Vec<Rule>) -> Vec<Rule> {
-    let agent: Vec<FirewallRule> = rules.iter().filter_map(agent_rule).collect();
-    let order = orbit_firewall::rules::order(&agent);
-    let mut rest = rules;
-    let mut out = Vec::with_capacity(rest.len());
-    for r in order {
-        if let Some(i) = rest.iter().position(|x| x.id as u64 == r.id) {
-            out.push(rest.remove(i));
-        }
+fn network(source: &str) -> Option<(Vec<u8>, u32)> {
+    let (address, bits) = source
+        .split_once('/')
+        .map_or((source, None), |(a, b)| (a, Some(b)));
+    let ip: IpAddr = address.parse().ok()?;
+    let bytes = match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    let max = u32::try_from(bytes.len() * 8).ok()?;
+    let bits = bits.map_or(Some(max), |b| b.parse().ok())?;
+    Some((bytes, bits))
+}
+
+/// `FirewallRuleOrder::contains`: whether `wide` strictly contains `narrow`.
+pub fn contains(wide: &str, narrow: &str) -> bool {
+    if wide == narrow {
+        return false;
     }
-    out.append(&mut rest);
-    out
+    if wide == "any" {
+        return true;
+    }
+    if narrow == "any" {
+        return false;
+    }
+    let (Some((wide, wide_bits)), Some((narrow, narrow_bits))) = (network(wide), network(narrow))
+    else {
+        return false;
+    };
+    if wide.len() != narrow.len() || narrow_bits < wide_bits {
+        return false;
+    }
+    let whole = usize::try_from(wide_bits / 8).unwrap_or(usize::MAX);
+    let rest = wide_bits % 8;
+    if wide.get(..whole) != narrow.get(..whole) {
+        return false;
+    }
+    if rest == 0 {
+        return true;
+    }
+    let mask = 0xFFu8 << (8 - rest);
+    wide.get(whole)
+        .zip(narrow.get(whole))
+        .is_some_and(|(w, n)| w & mask == n & mask)
+}
+
+/// `FirewallRuleOrder::sort`: the node's rules in the order its table checks them. By id, each placed above the first
+/// earlier rule that overlaps it with a broader source, so one address sits above a CIDR above `any`, allow or deny
+/// alike. The agent renders the table in the same order.
+pub fn ordered(rules: Vec<Rule>) -> Vec<Rule> {
+    let mut created = rules;
+    created.sort_by_key(|r| r.id);
+    let mut placed: Vec<Rule> = Vec::with_capacity(created.len());
+    for rule in created {
+        let at = placed
+            .iter()
+            .position(|other| {
+                overlap(&rule.protocol, &rule.port, &other.protocol, &other.port)
+                    && contains(&other.source, &rule.source)
+            })
+            .unwrap_or(placed.len());
+        placed.insert(at, rule);
+    }
+    placed
 }
 
 /// One input rule of the table, as `firewall.list` reads it back.
@@ -413,11 +457,6 @@ mod tests {
         for bad in ["0", "65536", "10:9", "1:", ":2", "a", "", "1:2:3", "123456"] {
             assert_eq!(normalize_port(bad), None, "{bad}");
         }
-        // Every port it answers is one the agent takes.
-        for p in ["1", "65535", "1:65535", "80:81"] {
-            let n = normalize_port(p).unwrap();
-            assert!(orbit_firewall::policy::port_range(&n).is_some(), "{n}");
-        }
     }
 
     #[test]
@@ -438,11 +477,7 @@ mod tests {
             ("2001:0db8::1/64", Some("2001:db8::/64")),
             ("2001:0db8::1/128", Some("2001:db8::1")),
         ] {
-            let got = normalize_source(source);
-            assert_eq!(got.as_deref(), expected, "{source}");
-            if let Some(n) = got {
-                assert!(orbit_firewall::rules::canonical_source(&n), "{n}");
-            }
+            assert_eq!(normalize_source(source).as_deref(), expected, "{source}");
         }
     }
 
@@ -565,6 +600,16 @@ mod tests {
         ];
         let ids: Vec<i64> = ordered(rules).iter().map(|r| r.id).collect();
         assert_eq!(ids, [3, 2, 1]);
+        // Rules that cannot meet keep creation order: other protocol, other port.
+        let rules = vec![
+            rule(1, "deny", "udp", "53", "any"),
+            rule(2, "allow", "tcp", "53", "10.0.0.1"),
+            rule(3, "allow", "udp", "54", "10.0.0.1"),
+        ];
+        let ids: Vec<i64> = ordered(rules).iter().map(|r| r.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(contains("10.0.0.0/8", "10.1.2.3") && !contains("10.0.0.0/8", "any"));
+        assert!(contains("any", "::1") && !contains("10.0.0.0/8", "11.0.0.1"));
     }
 
     #[test]

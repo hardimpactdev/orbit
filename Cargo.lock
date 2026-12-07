@@ -2984,7 +2984,6 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-database",
  "nkeys",
- "orbit-firewall",
  "orbit-proto",
  "orbit-redact",
  "serde",
