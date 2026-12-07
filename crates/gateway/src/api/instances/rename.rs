@@ -8,13 +8,15 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::{container::Inject, routing::Router};
-use serde_json::Value;
+use orbit_proto::action;
+use serde_json::{Value, json};
 
 use super::{project_of, rules, settled, view};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted, data, projects::rules::Errors, routes as route_api},
-    db::{instances as idb, routes as rdb},
+    db::{self, instances as idb, routes as rdb},
+    operations,
 };
 
 pub fn routes(route: &mut Router) {
@@ -63,6 +65,41 @@ fn validate(body: Value) -> ApiResult<Rename> {
     Ok(Rename { branch, domain })
 }
 
+/// Ported from `php:RenameInstanceAction::verify`: a development Instance's checkout on its node must currently have
+/// `branch` checked out, verified live via `instance.source_read` on the online node.
+async fn verify_branch(state: &AppState, i: &idb::Instance, branch: &str) -> ApiResult<()> {
+    let offline = || {
+        ApiError::conflict(
+            "instance.branch_not_checked_out",
+            "Orbit can't verify the checkout: the Node agent is offline. Try again when the agent reports.",
+        )
+    };
+    let node = db::get_node(&i.node).await?.ok_or_else(offline)?;
+    crate::api::require_online_at_request(state, &node, offline)?;
+    let source = operations::send_action(
+        state,
+        &i.node,
+        action::INSTANCE_SOURCE_READ,
+        json!({"instance_id": i.id}),
+    )
+    .await
+    .map_err(|err| {
+        ApiError::conflict(
+            "instance.branch_not_checked_out",
+            format!("Orbit can't verify the checkout: {err}"),
+        )
+    })?;
+    if source["branch"].as_str() != Some(branch) {
+        return Err(ApiError::conflict(
+            "instance.branch_not_checked_out",
+            format!(
+                "The checkout has not checked out {branch}. Check it out, then run instance:rename again."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// 200 with the Instance when only the branch changes; 202 with the `route.update` Operation when the domain does.
 async fn rename(
     state: Inject<AppState>,
@@ -72,6 +109,9 @@ async fn rename(
     let Json(body) = body?;
     let r = validate(body)?;
     let i = settled(&id, "instance.rename_inactive").await?;
+    if let Some(branch) = &r.branch {
+        verify_branch(&state, &i, branch).await?;
+    }
     let mut op = None;
     if let Some(domain) = r.domain.filter(|d| i.domain.as_ref() != Some(d)) {
         let unsupported = || {

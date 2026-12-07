@@ -4,10 +4,12 @@
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::{Application, testing::MakesHttpRequests};
+use orbit_proto::action;
 use serde_json::{Value, json};
 
 use super::tests::instance_on;
 use crate::api::tests::{TestState, call, state};
+use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, instances as idb, routes as rdb};
 use crate::operations;
 
@@ -262,10 +264,30 @@ async fn move_to_takes_the_processes_and_routes_along(app: Application) {
     );
 }
 
-#[laravel::test(app = crate::app::testing)]
+fn rename_agent_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_SOURCE_READ => {
+                let branch = if params["instance_id"] == 1 {
+                    json!("feature/x")
+                } else {
+                    Value::Null
+                };
+                Ok(json!({"branch": branch, "commit": "abc1234", "dirty": false}))
+            }
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+#[laravel::test(app = rename_agent_app)]
 async fn rename_records_the_branch_and_checks_the_body(app: Application) {
     let s = state(&app).await;
     dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &s.bus.agent().unwrap().seal_key("dev"))
+        .await
+        .unwrap();
     let id = instance_on("dev", "shop", "laravel-app", "active").await;
     let uri = format!("/api/v1/instances/{id}/rename");
     for body in [
@@ -278,6 +300,15 @@ async fn rename_records_the_branch_and_checks_the_body(app: Application) {
         let (status, res) = post(&s, &uri, Some(body.clone())).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
     }
+    // Checkout is on `feature/x`, so renaming to another branch is refused.
+    let (status, res) = post(&s, &uri, Some(json!({"branch": "other"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.branch_not_checked_out");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().branch.as_deref(),
+        Some("main")
+    );
+
     let (status, res) = post(&s, &uri, Some(json!({"branch": "feature/x"}))).await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["branch"], "feature/x");
@@ -285,6 +316,46 @@ async fn rename_records_the_branch_and_checks_the_body(app: Application) {
         idb::get(id).await.unwrap().unwrap().branch.as_deref(),
         Some("feature/x")
     );
+    // Detached HEAD refuses rename with branch_not_checked_out.
+    let detached = instance_on("dev", "detached", "laravel-app", "active").await;
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{detached}/rename"),
+        Some(json!({"branch": "feature/x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.branch_not_checked_out");
+
+    // Offline node cannot verify the checkout.
+    dev_node("off", "10.9.0.8", false).await;
+    let offline = instance_on("off", "offline", "laravel-app", "active").await;
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{offline}/rename"),
+        Some(json!({"branch": "feature/x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.branch_not_checked_out");
+
+    // Production Instance is refused before checkout verification.
+    let prod = instance_on("dev", "prodapp", "laravel-app", "active").await;
+    db::sql("UPDATE instances SET kind = 'production' WHERE id = ?1")
+        .unwrap()
+        .bind(prod)
+        .update()
+        .await
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{prod}/rename"),
+        Some(json!({"branch": "feature/x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.production_refused");
+
     // No Route domain to replace.
     let (status, res) = post(&s, &uri, Some(json!({"domain": "new.orbit"}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
