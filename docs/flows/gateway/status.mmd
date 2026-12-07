@@ -19,7 +19,7 @@ sequenceDiagram
   %%> Authentication:
   %%> - requires a valid bearer token in `Authorization`
   alt allowed
-    %% deviation: returns version, started_at, uptime_secs, nats_connected, database_ok and node counts instead of health, release and fleet targets — matches built Gateway status handler
+    %% deviation: returns version, started_at, uptime_secs, nats_connected, database_ok, heartbeat_subscriber and node counts instead of health, release and fleet targets — matches built Gateway status handler
     %% not built yet: release and fleet targets in gateway:status
     G->>D: Read the records<br/>ping · node counts
     %%> What it does:

@@ -2,7 +2,7 @@
 title: "gateway:status"
 sidebarTitle: "gateway:status"
 openapi: "/openapi.json GET /api/v1/gateway/status"
-description: "Show Gateway version, uptime, NATS state, database health, and node counts."
+description: "Show Gateway version, uptime, NATS state, database health, heartbeat subscriber state, and node counts."
 ---
 
 ## Behavior
@@ -18,7 +18,7 @@ description: "Show Gateway version, uptime, NATS state, database health, and nod
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP and Rust handler contrast and used plain `orbit-gateway` naming.
-- Updated the database read and `200` response fields to match the current endpoint (`version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes`, returning `database_ok: false` and `nodes: null` if SQLite cannot be reached, in `data` without a `meta` wrapper); release and fleet targets are not built yet.
+- Updated the database read and `200` response fields to match the current endpoint (`version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, `heartbeat_subscriber`, and `nodes`, returning `database_ok: false` and `nodes: null` if SQLite cannot be reached, in `data` without a `meta` wrapper); release and fleet targets are not built yet.
 </Accordion>
 
 ## Error codes

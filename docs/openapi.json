@@ -24,7 +24,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Returns the Gateway version, uptime, NATS connection state, database health, and node counts.",
+        "description": "Returns the Gateway version, uptime, NATS connection state, database health, heartbeat subscriber status, and node counts.",
         "responses": {
           "200": {
             "description": "Gateway status.",
@@ -11978,7 +11978,7 @@
           },
           "online": {
             "type": "integer",
-            "description": "Nodes whose last heartbeat arrived within the liveness window."
+            "description": "Nodes whose last heartbeat arrived within the 15-second liveness window while the heartbeat subscriber is current."
           }
         }
       },
