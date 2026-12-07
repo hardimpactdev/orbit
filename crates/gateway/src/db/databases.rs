@@ -134,6 +134,44 @@ pub async fn set_server_status(
     Ok(())
 }
 
+/// Why a server cannot be removed (Orbit's `DestroyDatabaseServerAction`).
+#[derive(Debug, PartialEq)]
+pub enum ServerRemovalRefused {
+    /// A database still lives on the server.
+    InUse,
+    /// The server is still being created or removed.
+    Busy(String),
+}
+
+/// Marks a server `removing` when no database lives on it and it is not changing. Answers the status it had.
+pub async fn begin_server_removal(
+    id: i64,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<String, ServerRemovalRefused>> {
+    laravel::db::transaction(async |_| {
+        let Some(server) = get_server_by_id(id).await? else {
+            return Err(laravel::Error::msg(format!("database server {id} is gone")));
+        };
+        if count_databases(id).await? > 0 {
+            return Ok(Err(ServerRemovalRefused::InUse));
+        }
+        if matches!(server.status.as_str(), "pending" | "removing") {
+            return Ok(Err(ServerRemovalRefused::Busy(server.status)));
+        }
+        set_server_status(id, "removing", None, now).await?;
+        Ok(Ok(server.status))
+    })
+    .await
+}
+
+pub async fn delete_server(id: i64) -> Result<()> {
+    sql("DELETE FROM database_servers WHERE id = ?1")?
+        .bind(id)
+        .delete()
+        .await?;
+    Ok(())
+}
+
 // ---- databases (database connections) ----
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -472,10 +510,33 @@ mod tests {
         assert!(username_elsewhere(server, 999, "reader").await.unwrap());
         assert!(!username_elsewhere(server, id, "reader").await.unwrap());
         assert!(username_elsewhere(server, id, "app").await.unwrap());
+        // A server with a database stays.
+        assert_eq!(
+            begin_server_removal(server, now).await.unwrap(),
+            Err(ServerRemovalRefused::InUse)
+        );
         // The secrets never reach a view.
         let json = serde_json::to_string(&get_database("app").await.unwrap()).unwrap();
         assert!(!json.contains("secret"));
         delete_database(id).await.unwrap();
         assert!(list_users(id).await.unwrap().is_empty());
+        // A pending server is busy; an active one turns `removing` once, then goes.
+        assert_eq!(
+            begin_server_removal(server, now).await.unwrap(),
+            Err(ServerRemovalRefused::Busy("pending".into()))
+        );
+        set_server_status(server, "active", None, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            begin_server_removal(server, now).await.unwrap(),
+            Ok("active".into())
+        );
+        assert_eq!(
+            begin_server_removal(server, now).await.unwrap(),
+            Err(ServerRemovalRefused::Busy("removing".into()))
+        );
+        delete_server(server).await.unwrap();
+        assert!(get_server("pg").await.unwrap().is_none());
     }
 }

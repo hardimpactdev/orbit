@@ -103,7 +103,7 @@ pub async fn environment(id: i64) -> Result<Map<String, Value>> {
 
 /// Stores one `.env` value, encrypted with `APP_KEY`. A value that is not a string is stored as its
 /// JSON text.
-async fn put_environment(id: i64, key: &str, value: &Value) -> Result<()> {
+pub(crate) async fn put_environment(id: i64, key: &str, value: &Value) -> Result<()> {
     let value = value
         .as_str()
         .map_or_else(|| value.to_string(), str::to_owned);

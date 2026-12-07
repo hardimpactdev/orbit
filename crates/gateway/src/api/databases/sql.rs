@@ -1,0 +1,261 @@
+//! `database:tables` and `database:query`: one read or one write on a database, as its owner login, on the node that
+//! runs its server (Orbit's `DatabaseConnectionsController::tables` and `::query`).
+//!
+//! Each call starts an Operation whose result is the agent's answer, as in Orbit. The SQL is the caller's: the Gateway
+//! only passes it to the agent, which holds every SQL rule (`database.sql_multiple_statements`,
+//! `database.write_required`, the read allowlist, the size limits). The SQL is never stored: the Operation's input
+//! names the database and the kind of call only, as Orbit keeps `sql` out of the recorded input.
+
+use axum::{
+    Json,
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    response::Response,
+};
+use laravel::container::Inject;
+use orbit_proto::action;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{find, kind, settled};
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, accepted},
+    db::databases::Database,
+    operations,
+};
+
+/// The database, active and on a reachable server: what a read or write needs. Answers its node.
+async fn ready(state: &AppState, slug: &str) -> ApiResult<(Database, String)> {
+    let d = find(slug).await?;
+    let server = settled(state, &d).await?;
+    if d.status != "active" {
+        return Err(ApiError::conflict(
+            "database.connection_inactive",
+            format!("database {slug} is {}", d.status),
+        ));
+    }
+    Ok((d, server.node))
+}
+
+/// The login part of every `database.read` and `database.write`. Secret.
+fn login(d: &Database) -> Value {
+    json!({"database": d.database, "username": d.username, "password": d.password.as_str()})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TablesQuery {
+    include: Option<String>,
+}
+
+/// `GET /database-connections/{database}/tables`: the database's tables; with `include=columns` each table with its
+/// columns (Orbit's `database:schema`, which with `database:describe` this replaces).
+pub(super) async fn tables(
+    state: Inject<AppState>,
+    Path(slug): Path<String>,
+    query: Result<Query<TablesQuery>, QueryRejection>,
+) -> ApiResult<Response> {
+    let Query(q) = query?;
+    let mode = match q.include.as_deref() {
+        None => "tables",
+        Some("columns") => "schema",
+        Some(_) => return Err(ApiError::validation("include must be columns")),
+    };
+    let (d, node) = ready(&state, &slug).await?;
+    let mut params = login(&d);
+    params["mode"] = json!(mode);
+    let input = json!({"slug": d.slug, "database": d.database, "mode": mode});
+    let op =
+        operations::start(
+            &state,
+            &node.clone(),
+            kind::READ,
+            input,
+            move |s| async move {
+                operations::send_action(&s, &node, action::DATABASE_READ, params).await
+            },
+        )
+        .await?;
+    Ok(accepted(op))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QueryBody {
+    sql: String,
+    #[serde(default)]
+    write: Option<Value>,
+}
+
+/// Orbit's `write` flag (`QueryDatabaseConnectionRequest`): true, false, 1, 0, "1" or "0".
+fn write_flag(value: Option<&Value>) -> ApiResult<bool> {
+    match value {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(v) if v.as_i64() == Some(1) || v.as_str() == Some("1") => Ok(true),
+        Some(v) if v.as_i64() == Some(0) || v.as_str() == Some("0") => Ok(false),
+        Some(_) => Err(ApiError::validation(
+            "The write field must be true or false.",
+        )),
+    }
+}
+
+/// `POST /database-connections/{database}/query` with `{"sql", "write"?}`: one statement. Without `write` it is a
+/// `database.read` (at most 500 rows, read-only); with it a `database.write` that answers the row count.
+pub(super) async fn query(
+    state: Inject<AppState>,
+    Path(slug): Path<String>,
+    body: Result<Json<QueryBody>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    let write = write_flag(body.write.as_ref())?;
+    let (d, node) = ready(&state, &slug).await?;
+    let mut params = login(&d);
+    params["sql"] = json!(body.sql);
+    let (op_kind, action) = if write {
+        (kind::WRITE, action::DATABASE_WRITE)
+    } else {
+        params["mode"] = json!("query");
+        (kind::READ, action::DATABASE_READ)
+    };
+    let input = json!({"slug": d.slug, "database": d.database, "mode": if write { "write" } else { "query" }});
+    let op = operations::start(&state, &node.clone(), op_kind, input, move |s| async move {
+        operations::send_action(&s, &node, action, params).await
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use axum::http::{Method, StatusCode};
+    use chrono::Utc;
+    use laravel::Application;
+
+    use super::*;
+    use crate::{
+        api::tests::{call, state},
+        db::{self, databases as ddb},
+    };
+
+    /// An active database `shop` (password `shop-secret`) on server `pg` on the online node `db`.
+    pub(crate) async fn active_database() -> i64 {
+        db::insert_node("db", "h", &["database".into()], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("db", "database", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_heartbeat("db", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_status(server, "active", None, Utc::now())
+            .await
+            .unwrap();
+        let id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "shop",
+                driver: "pgsql",
+                server_id: server,
+                database: "shop",
+                locale: None,
+                username: "shop",
+                password: "shop-secret",
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(id, "active", Utc::now())
+            .await
+            .unwrap();
+        id
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn tables_take_include_columns_for_the_schema(app: Application) {
+        let s = state(&app).await;
+        let (status, _) = call(
+            &s,
+            Method::GET,
+            "/api/v1/database-connections/shop/tables",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        active_database().await;
+        let (status, _) = call(
+            &s,
+            Method::GET,
+            "/api/v1/database-connections/shop/tables?include=rows",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        for (uri, mode) in [
+            ("/api/v1/database-connections/shop/tables", "tables"),
+            (
+                "/api/v1/database-connections/shop/tables?include=columns",
+                "schema",
+            ),
+        ] {
+            let (status, res) = call(&s, Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            assert_eq!(res["data"]["kind"], "database.read");
+            assert_eq!(res["data"]["node"], "db");
+            assert_eq!(res["data"]["input"]["mode"], mode);
+        }
+        crate::api::tests::assert_operations_hold_none_of(&["shop-secret"]).await;
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn query_reads_or_writes_and_never_stores_the_sql(app: Application) {
+        let s = state(&app).await;
+        let id = active_database().await;
+        let uri = "/api/v1/database-connections/shop/query";
+        for body in [
+            json!({}),
+            json!({"sql": 1}),
+            json!({"sql": "SELECT 1", "write": "yes"}),
+            json!({"sql": "SELECT 1", "extra": true}),
+        ] {
+            let (status, _) = call(&s, Method::POST, uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        // The Gateway leaves every SQL rule to the agent: a write without `write` still starts the read.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            uri,
+            Some(json!({"sql": "DELETE FROM secret_table"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "database.read");
+        assert_eq!(res["data"]["input"]["mode"], "query");
+        for flag in [json!(true), json!(1), json!("1")] {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                uri,
+                Some(json!({"sql": "DELETE FROM secret_table", "write": flag})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            assert_eq!(res["data"]["kind"], "database.write");
+        }
+        crate::api::tests::assert_operations_hold_none_of(&["secret_table", "shop-secret"]).await;
+        // A database that is not active takes no SQL.
+        ddb::set_database_status(id, "failed", Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(&s, Method::POST, uri, Some(json!({"sql": "SELECT 1"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "database.connection_inactive");
+    }
+}

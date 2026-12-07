@@ -105,6 +105,55 @@ pub async fn delete(name: &str) -> Result<Option<Version>> {
     .await
 }
 
+/// What a rotation changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rotated {
+    pub version: Version,
+    pub credential_generation: i64,
+    /// The Instances whose stored keys now hold the new secret.
+    pub instance_ids: Vec<i64>,
+}
+
+/// Orbit's `rotate` registry change, in one transaction: the app takes `secret` and its next credential generation,
+/// each attached Instance stores `values` (the app's keys with the new secret), and the revision advances. None when
+/// the app is gone.
+pub async fn rotate(
+    app: i64,
+    secret: &str,
+    values: &serde_json::Map<String, Value>,
+) -> Result<Option<Rotated>> {
+    laravel::db::transaction(async |_| {
+        let changed = sql("UPDATE websocket_apps SET secret = ?2, credential_generation = credential_generation + 1
+                           WHERE id = ?1")?
+        .bind(app)
+        .bind(&encrypt(secret.to_owned()).await?)
+        .update()
+        .await?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let credential_generation: i64 =
+            sql("SELECT credential_generation FROM websocket_apps WHERE id = ?1")?
+                .bind(app)
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+        let instance_ids = attached_instance_ids(app).await?;
+        for id in &instance_ids {
+            for (key, value) in values {
+                super::instances::put_environment(*id, key, value).await?;
+            }
+        }
+        let version = advance().await?;
+        Ok(Some(Rotated {
+            version,
+            credential_generation,
+            instance_ids,
+        }))
+    })
+    .await
+}
+
 async fn advance() -> Result<Version> {
     sql("UPDATE websocket_registry SET revision = revision + 1 WHERE id = 1")?
         .update()

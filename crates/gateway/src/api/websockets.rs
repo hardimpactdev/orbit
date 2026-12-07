@@ -41,6 +41,7 @@ use crate::{
 pub mod kind {
     pub const APP_CREATE: &str = "websocket.app_create";
     pub const APP_DESTROY: &str = "websocket.app_destroy";
+    pub const APP_ROTATE: &str = "websocket.app_rotate";
 }
 
 /// The app Orbit keeps for the Gateway's own broadcasts.
@@ -54,6 +55,7 @@ pub fn routes(route: &mut Router) {
     route.post("/websocket-apps", create);
     route.get("/websocket-apps/{app}", show);
     route.delete("/websocket-apps/{app}", destroy);
+    route.post("/websocket-apps/{app}/rotate", rotate);
     route.get("/websocket-registry", registry);
 }
 
@@ -216,6 +218,110 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
     Ok(accepted(op))
 }
 
+/// Orbit's `websocket:app:rotate` (`ChangeWebSocketRegistryAction` for `rotate`): the Gateway issues a new secret,
+/// stores it with the next credential generation, writes the new keys into the stored environment of each attached
+/// Instance (they reach `.env` with the next environment sync, as in Orbit) and advances the revision. The Operation
+/// then sends `websocket.app_rotate` to every runtime at once; each checks that Reverb takes the new secret and refuses
+/// the previous one.
+async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
+    let app = find(&name).await?;
+    if app.name == GATEWAY_APP {
+        return Err(ApiError::conflict(
+            "websocket.app_reserved",
+            "the gateway app is reserved",
+        ));
+    }
+    let nodes = runtimes().await?;
+    let secret = secret::random(SECRET_LENGTH).map_err(internal)?;
+    let mut next = app.clone();
+    next.secret = db::encrypt(secret.clone()).await?;
+    let values = crate::operations::attach::reverb_values(&next, &state.domain_suffix);
+    let rotated = wdb::rotate(app.id, &secret, &values)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))?;
+    let input = json!({
+        "name": name, "app_id": app.app_id, "revision": rotated.version.revision,
+        "credential_generation": rotated.credential_generation, "instance_ids": rotated.instance_ids,
+    });
+    let check = json!({
+        "app_id": app.app_id, "key": app.key, "secret": secret, "previous_secret": app.secret.as_str(),
+    });
+    let first = nodes[0].node.clone();
+    let op = operations::start(&state, &first, kind::APP_ROTATE, input, move |s| {
+        rotate_job(s, nodes, check)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+/// Sends `websocket.app_rotate` with the current registry to every runtime at once. A node that took it holds the new
+/// revision, so its record follows.
+async fn rotate_job(state: AppState, nodes: Vec<Runtime>, check: Value) -> JobResult {
+    let snapshot = wdb::snapshot().await.map_err(|err| {
+        tracing::error!(%err, "read websocket registry");
+        "database error".to_string()
+    })?;
+    let revision = snapshot["revision"].clone();
+    let sends = nodes.iter().map(|runtime| {
+        let params = json!({"snapshot": snapshot, "check": check});
+        let state = state.clone();
+        async move {
+            let out = operations::send_action(
+                &state,
+                &runtime.node,
+                action::WEBSOCKET_APP_ROTATE,
+                params,
+            )
+            .await;
+            (runtime, out)
+        }
+    });
+    let db_err = |err: laravel::Error| {
+        tracing::error!(%err, "record websocket node");
+        "database error".to_string()
+    };
+    let records = wdb::node_records().await.map_err(db_err)?;
+    let mut rotated = Vec::new();
+    let mut failed = Vec::new();
+    for (runtime, out) in futures::future::join_all(sends).await {
+        match out {
+            Ok(out) => {
+                if let Some(mut record) = records.iter().find(|r| r.node == runtime.node).cloned() {
+                    record.epoch = snapshot["epoch"].as_str().unwrap_or_default().to_owned();
+                    record.revision = out["revision"].as_i64().unwrap_or(record.revision);
+                    record.applied_at = Utc::now();
+                    wdb::record_node(&record).await.map_err(db_err)?;
+                }
+                rotated.push(json!({"node": runtime.node, "result": out}));
+            }
+            Err(e) => failed.push((runtime.node.clone(), e)),
+        }
+    }
+    if failed.is_empty() {
+        Ok(json!({"revision": revision, "nodes": rotated}))
+    } else {
+        Err(failure(&failed))
+    }
+}
+
+/// The error of a registry change some nodes did not take: `websocket.registry_superseded` when a node holds a later
+/// revision.
+fn failure(failed: &[(String, String)]) -> String {
+    let detail = failed
+        .iter()
+        .map(|(node, e)| format!("node {node}: {e}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if failed
+        .iter()
+        .any(|(_, e)| e.starts_with("websocket.registry_superseded"))
+    {
+        format!("websocket.registry_superseded: {detail}")
+    } else {
+        detail
+    }
+}
+
 /// The host name of Reverb's listener for Instances (Orbit's `reverb.orbit`).
 pub fn reverb_hostname(suffix: &str) -> String {
     format!("reverb.{suffix}")
@@ -284,19 +390,7 @@ async fn apply(state: AppState, nodes: Vec<Runtime>, check: Value, hostname: Str
     if failed.is_empty() {
         return Ok(json!({"revision": revision, "nodes": applied}));
     }
-    let detail = failed
-        .iter()
-        .map(|(node, e)| format!("node {node}: {e}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    if failed
-        .iter()
-        .any(|(_, e)| e.starts_with("websocket.registry_superseded"))
-    {
-        Err(format!("websocket.registry_superseded: {detail}"))
-    } else {
-        Err(detail)
-    }
+    Err(failure(&failed))
 }
 
 #[derive(Deserialize)]
@@ -476,5 +570,72 @@ mod tests {
         assert_eq!(res["data"]["kind"], "websocket.app_destroy");
         assert_eq!(res["data"]["input"]["revision"], 3);
         assert!(wdb::get("chat").await.unwrap().is_none());
+    }
+    #[laravel::test(app = crate::app::testing)]
+    async fn rotate_issues_a_new_secret_into_attached_instances(app: Application) {
+        let s = state(&app).await;
+        let uri = "/api/v1/websocket-apps/chat/rotate";
+        let (status, _) = call(&s, Method::POST, uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for name in ["gateway", "chat"] {
+            wdb::create(
+                name,
+                &format!("{name}-id"),
+                &format!("{name}-key"),
+                "old-secret",
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        let (status, res) = call(&s, Method::POST, uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "websocket.runtime_unavailable");
+        runtime().await;
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/websocket-apps/gateway/rotate",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "websocket.app_reserved");
+
+        let attached = crate::api::instances::tests::instance_on(
+            "ws",
+            "shop",
+            "laravel-app",
+            crate::db::instances::status::ACTIVE,
+        )
+        .await;
+        let chat = wdb::get("chat").await.unwrap().unwrap();
+        wdb::set_target(attached, chat.id, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(&s, Method::POST, uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "websocket.app_rotate");
+        assert_eq!(res["data"]["input"]["revision"], 4);
+        assert_eq!(res["data"]["input"]["credential_generation"], 2);
+        assert_eq!(res["data"]["input"]["instance_ids"], json!([attached]));
+        let rotated = wdb::get("chat").await.unwrap().unwrap();
+        assert_eq!(rotated.secret.len(), 40);
+        assert_ne!(rotated.secret.as_str(), "old-secret");
+        assert_eq!(rotated.key, chat.key);
+        assert_eq!(rotated.credential_generation, 2);
+        let env = crate::db::instances::environment(attached).await.unwrap();
+        assert_eq!(env["REVERB_APP_SECRET"], rotated.secret.as_str());
+        assert_eq!(env["REVERB_APP_KEY"], "chat-key");
+        assert_eq!(env["APP_KEY"], "k");
+        assert!(!res.to_string().contains(rotated.secret.as_str()));
+        crate::api::tests::assert_operations_hold_none_of(&[rotated.secret.as_str(), "old-secret"])
+            .await;
+        // The gateway app keeps its secret.
+        assert_eq!(
+            wdb::get("gateway").await.unwrap().unwrap().secret.as_str(),
+            "old-secret"
+        );
     }
 }

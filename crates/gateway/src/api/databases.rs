@@ -9,8 +9,11 @@
 //! node gets it for the first start only. The server publishes on the node's private address
 //! (its `host`) and on the Instance bridge; the agent reaches it as `postgres` over the
 //! container's socket.
-//! MySQL and Valkey servers, external registration, test databases, import and query are
-//! not part of this Gateway yet.
+//! MySQL and Valkey servers, external registration and test databases are not part of this
+//! Gateway yet. Reads, writes and imports live in `sql` and `import`.
+
+mod import;
+mod sql;
 
 use axum::{
     Json,
@@ -32,7 +35,10 @@ use crate::{
     AppState,
     db::{
         self,
-        databases::{self as ddb, Database, DatabaseTaken, NewDatabase, Server, ServerTaken, User},
+        databases::{
+            self as ddb, Database, DatabaseTaken, NewDatabase, Server, ServerRemovalRefused,
+            ServerTaken, User,
+        },
     },
     operations::{self, JobResult, is_online},
     secret,
@@ -44,6 +50,11 @@ pub mod kind {
     pub const CREATE: &str = "database.create";
     pub const DESTROY: &str = "database.destroy";
     pub const USER_CREATE: &str = "database_user.create";
+    pub const UPDATE: &str = "database.update";
+    pub const SERVER_DESTROY: &str = "database_server.destroy";
+    pub const READ: &str = "database.read";
+    pub const WRITE: &str = "database.write";
+    pub const IMPORT: &str = "database.import";
 }
 
 /// The PostgreSQL image tag the database role runs.
@@ -58,11 +69,18 @@ pub fn routes(route: &mut Router) {
     route.get("/database-servers", server_list);
     route.post("/database-servers", server_create);
     route.get("/database-servers/{server}", server_show);
+    route.patch("/database-servers/{server}", server_update);
+    route.delete("/database-servers/{server}", server_destroy);
     route.get("/database-connections", list);
     route.post("/database-connections", create);
     route.get("/database-connections/{database}", show);
+    route.patch("/database-connections/{database}", update);
     route.delete("/database-connections/{database}", destroy);
+    route.get("/database-connections/{database}/users", user_list);
     route.post("/database-connections/{database}/users", user_create);
+    route.get("/database-connections/{database}/tables", sql::tables);
+    route.post("/database-connections/{database}/query", sql::query);
+    route.post("/database-connections/{database}/import", import::import);
 }
 
 // ---- names ----
@@ -298,6 +316,82 @@ async fn server_list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResu
     Ok(page(items, next))
 }
 
+/// Orbit's `database:server:update`: `{"require_password": true}` closes an adopted Valkey server's passwordless
+/// default user (`CloseDatabaseServerAction`). The database role runs PostgreSQL only, whose logins always need a
+/// password, so every server answers `database.driver_unsupported`, as Orbit answers for a non-Valkey server.
+async fn server_update(
+    Path(slug): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    let fields = body
+        .as_object()
+        .ok_or_else(|| ApiError::validation("the body must be a JSON object"))?;
+    if let Some(key) = fields.keys().find(|k| *k != "require_password") {
+        return Err(ApiError::validation(format!("unknown field {key}")));
+    }
+    if fields.get("require_password") != Some(&Value::Bool(true)) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.require_password_required",
+            "The require_password field must be true.",
+        ));
+    }
+    let server = find_server(&slug).await?;
+    Err(ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "database.driver_unsupported",
+        format!(
+            "Only a redis server can close its default user; {} is {}.",
+            server.slug, server.driver
+        ),
+    ))
+}
+
+/// Orbit's `database:server:destroy`: removes an unused server's container; its data volume stays on the node.
+async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
+    let server = find_server(&slug).await?;
+    database_node(&server.node).await?;
+    let previous = ddb::begin_server_removal(server.id, Utc::now())
+        .await?
+        .map_err(|refused| match refused {
+            ServerRemovalRefused::InUse => ApiError::conflict(
+                "database.server_in_use",
+                format!(
+                    "database server {slug} still holds databases; destroy their connections first"
+                ),
+            ),
+            ServerRemovalRefused::Busy(status) => ApiError::conflict(
+                "database.server_busy",
+                format!("database server {slug} is {status}"),
+            ),
+        })?;
+    let input = json!({"slug": server.slug, "node": server.node, "driver": server.driver});
+    let params = json!({"driver": server.driver});
+    let op = operations::start(&state, &server.node, kind::SERVER_DESTROY, input, {
+        let node = server.node.clone();
+        move |s| server_destroy_job(s, node, server.id, previous, params)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+async fn server_destroy_job(
+    state: AppState,
+    node: String,
+    id: i64,
+    previous: String,
+    params: Value,
+) -> JobResult {
+    let res = operations::send_action(&state, &node, action::DATABASE_SERVER_DESTROY, params).await;
+    match &res {
+        Ok(_) => ddb::delete_server(id).await,
+        Err(_) => ddb::set_server_status(id, &previous, None, Utc::now()).await,
+    }
+    .map_err(db_err)?;
+    res
+}
+
 async fn server_show(Path(slug): Path<String>) -> ApiResult {
     let server = find_server(&slug).await?;
     let databases = ddb::list_databases(Some(server.id), None, 10_000).await?;
@@ -468,9 +562,106 @@ async fn show(Path(slug): Path<String>) -> ApiResult {
     Ok(data(view(d).await?))
 }
 
+/// The fields `database:update` takes (Orbit's `DatabaseConnectionFieldRules::updateKeys`, for what an Omega
+/// connection holds: `node` names the server's node).
+const UPDATE_FIELDS: [&str; 6] = ["driver", "node", "port", "database", "username", "password"];
+
+/// Orbit's `database:update` on a managed connection (`UpdateDatabaseConnectionAction` with
+/// `ManagedSqlConnectionUpdateHook`). Every Omega database lives on a managed PostgreSQL server, so its identity and
+/// credentials cannot change: a field that differs answers `database.server_connection_managed`. Fields that match
+/// what is stored record a succeeded `database.update` without a run, as Orbit does.
+async fn update(
+    Path(slug): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    let fields = body
+        .as_object()
+        .ok_or_else(|| ApiError::validation("the body must be a JSON object"))?;
+    if let Some(key) = fields.keys().find(|k| !UPDATE_FIELDS.contains(&k.as_str())) {
+        return Err(ApiError::validation(format!("unknown field {key}")));
+    }
+    if fields.is_empty() {
+        return Err(ApiError::validation(
+            "Provide at least one database connection field.",
+        ));
+    }
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "port" => value.is_null() || value.as_u64().is_some_and(|p| (1..=65535).contains(&p)),
+            "driver" => value
+                .as_str()
+                .is_some_and(|d| ["mysql", "pgsql", "sqlite", "redis"].contains(&d)),
+            _ => value.is_null() || value.is_string(),
+        };
+        if !valid {
+            return Err(ApiError::validation(format!("{key} is invalid")));
+        }
+    }
+    let d = find(&slug).await?;
+    if matches!(d.status.as_str(), "pending" | "removing") || import::busy(&d) {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            format!("database {} is changing", d.slug),
+        ));
+    }
+    let server = ddb::get_server_by_id(d.server_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
+    let current = |key: &str| match key {
+        "driver" => json!(d.driver),
+        "node" => json!(server.node),
+        "port" => json!(server.port),
+        "database" => json!(d.database),
+        "username" => json!(d.username),
+        _ => json!(d.password.as_str()),
+    };
+    if fields.iter().any(|(key, value)| *value != current(key)) {
+        return Err(ApiError::conflict(
+            "database.server_connection_managed",
+            "Create a new managed connection and move its consumers instead of changing its identity or credentials.",
+        ));
+    }
+    let fields: Vec<&String> = fields.keys().collect();
+    let op = crate::db::Operation {
+        id: uuid::Uuid::new_v4(),
+        node: server.node,
+        kind: kind::UPDATE.into(),
+        input: json!({"slug": d.slug, "fields": fields}),
+        status: crate::db::Status::Succeeded,
+        result: Some(json!({"backend": "active"})),
+        error: None,
+        created_at: Utc::now(),
+        finished_at: Some(Utc::now()),
+    };
+    crate::db::insert_operation(&op).await?;
+    Ok(accepted(op))
+}
+
+/// Orbit's `database:user:list` (`ListDatabaseUsersAction`): the users Orbit created, by username.
+async fn user_list(Path(slug): Path<String>) -> ApiResult {
+    let d = find(&slug).await?;
+    let users: Vec<Value> = ddb::list_users(d.id)
+        .await?
+        .into_iter()
+        .map(|u| {
+            let privileges = if u.read_only {
+                "read_only"
+            } else {
+                "read_write"
+            };
+            let mut v = json!(u);
+            v["database_connection"] = json!(d.slug);
+            v["privileges"] = json!(privileges);
+            v
+        })
+        .collect();
+    Ok(data(users))
+}
+
 /// The server and node of a database that is not changing.
 async fn settled(_state: &AppState, d: &Database) -> ApiResult<Server> {
-    if matches!(d.status.as_str(), "pending" | "removing") {
+    if matches!(d.status.as_str(), "pending" | "removing") || import::busy(d) {
         return Err(ApiError::conflict(
             "operation.target_busy",
             format!("database {} is {}", d.slug, d.status),
@@ -928,5 +1119,190 @@ mod tests {
         assert_eq!(res["data"]["kind"], "database_user.create");
         assert!(!res.to_string().contains("secret-pw"));
         crate::api::tests::assert_operations_hold_none_of(&["secret-pw"]).await;
+    }
+    #[laravel::test(app = crate::app::testing)]
+    async fn server_update_and_destroy_follow_orbit(app: Application) {
+        let s = state(&app).await;
+        let uri = "/api/v1/database-servers/pg";
+        for (body, code) in [
+            (json!({}), "database.require_password_required"),
+            (
+                json!({"require_password": false}),
+                "database.require_password_required",
+            ),
+            (
+                json!({"require_password": true, "port": 1}),
+                "validation_failed",
+            ),
+        ] {
+            let (status, res) = call(&s, Method::PATCH, uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(res["error"]["code"], code, "{body}");
+        }
+        let (status, _) = call(
+            &s,
+            Method::PATCH,
+            uri,
+            Some(json!({"require_password": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&s, Method::DELETE, uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let server = active_server(&s).await;
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            uri,
+            Some(json!({"require_password": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res["error"]["code"], "database.driver_unsupported");
+
+        let id = ddb::insert_database(
+            &NewDatabase {
+                slug: "shop",
+                driver: "pgsql",
+                server_id: server,
+                database: "shop",
+                locale: None,
+                username: "shop",
+                password: "p",
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (status, res) = call(&s, Method::DELETE, uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "database.server_in_use");
+        ddb::delete_database(id).await.unwrap();
+        let (status, res) = call(&s, Method::DELETE, uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "database_server.destroy");
+        assert_eq!(res["data"]["node"], "db");
+        let (_, shown) = call(&s, Method::GET, uri, None).await;
+        assert_eq!(shown["data"]["status"], "removing");
+        let (status, res) = call(&s, Method::DELETE, uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "database.server_busy");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn update_only_records_what_a_managed_connection_already_holds(app: Application) {
+        let s = state(&app).await;
+        let server = active_server(&s).await;
+        let id = ddb::insert_database(
+            &NewDatabase {
+                slug: "shop",
+                driver: "pgsql",
+                server_id: server,
+                database: "shop",
+                locale: None,
+                username: "shop",
+                password: "stored-secret",
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(id, "active", Utc::now())
+            .await
+            .unwrap();
+        let uri = "/api/v1/database-connections/shop";
+        for body in [
+            json!({}),
+            json!({"host": "x"}),
+            json!({"port": 0}),
+            json!({"driver": "oracle"}),
+            json!({"username": 3}),
+        ] {
+            let (status, _) = call(&s, Method::PATCH, uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        for body in [
+            json!({"password": "rotated-secret"}),
+            json!({"node": null}),
+            json!({"port": 5433}),
+            json!({"driver": "mysql"}),
+            json!({"database": "other"}),
+        ] {
+            let (status, res) = call(&s, Method::PATCH, uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                res["error"]["code"], "database.server_connection_managed",
+                "{body}"
+            );
+        }
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            uri,
+            Some(
+                json!({"password": "stored-secret", "node": "db", "port": 5432, "driver": "pgsql"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "database.update");
+        assert_eq!(res["data"]["status"], "succeeded");
+        assert_eq!(res["data"]["result"], json!({"backend": "active"}));
+        assert!(!res.to_string().contains("stored-secret"));
+        crate::api::tests::assert_operations_hold_none_of(&["stored-secret", "rotated-secret"])
+            .await;
+        assert_eq!(
+            ddb::get_database("shop")
+                .await
+                .unwrap()
+                .unwrap()
+                .password
+                .as_str(),
+            "stored-secret"
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn user_list_shows_privileges_and_no_password(app: Application) {
+        let s = state(&app).await;
+        let uri = "/api/v1/database-connections/shop/users";
+        let (status, _) = call(&s, Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let server = active_server(&s).await;
+        let id = ddb::insert_database(
+            &NewDatabase {
+                slug: "shop",
+                driver: "pgsql",
+                server_id: server,
+                database: "shop",
+                locale: None,
+                username: "shop",
+                password: "p",
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for (name, read_only) in [("writer", false), ("reader", true)] {
+            let user = User {
+                username: name.into(),
+                password: crate::db::encrypt("user-secret".to_owned()).await.unwrap(),
+                read_only,
+                replication: false,
+                created_at: Utc::now(),
+            };
+            ddb::upsert_user(id, &user).await.unwrap();
+        }
+        let (status, res) = call(&s, Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["data"][0]["username"], "reader");
+        assert_eq!(res["data"][0]["privileges"], "read_only");
+        assert_eq!(res["data"][1]["privileges"], "read_write");
+        assert_eq!(res["data"][1]["database_connection"], "shop");
+        assert_eq!(res["data"][1]["replication"], false);
+        assert!(!res.to_string().contains("user-secret"));
     }
 }
