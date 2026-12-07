@@ -90,6 +90,7 @@ A role that matches or converges becomes `active`, including one that was `faile
 | `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds a target node (`"Another Operation owns this target."`). No node is converged. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.converge` request. |
 | `409` | `node.busy` | A target node has a role left `pending` or `removing` with no Operation running for it. No node is converged. |
+| `422` | `node.role_conflict` | Converging would activate a singleton role (`gateway`, `vpn` or `websocket`) that another node already holds (`"Role [<role>] is already assigned to node [<holder>]."`). No node is converged. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, has an unknown field, names a role the node does not have, there is no node to converge, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
