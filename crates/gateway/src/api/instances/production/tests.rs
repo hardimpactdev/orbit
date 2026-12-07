@@ -203,3 +203,396 @@ async fn a_rollback_needs_a_production_instance_with_a_retained_release(app: App
     assert_eq!(st, StatusCode::ACCEPTED, "{res}");
     settle(&s, &res["data"]).await;
 }
+
+/// An active production Instance of Project `shop` serving `2…` with `1…` retained. Answers its id.
+async fn serving(s: &crate::api::tests::TestState) -> i64 {
+    prod_node().await;
+    let dev = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let (_, body) = call(
+        s,
+        Method::POST,
+        &clone_url(dev),
+        Some(json!({"node": "prod", "name": "production", "domain": "shop.orbit"})),
+    )
+    .await;
+    settle(s, &body["data"]).await;
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    idb::set_status(id, status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+    let (c1, c2) = ("1".repeat(40), "2".repeat(40));
+    idb::set_release(
+        id,
+        &idb::Release {
+            container: Some("instance-2-222222222222"),
+            address: Some("10.253.0.30"),
+            live: Some(&c2),
+            old: Some(&c1),
+            artifact: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn deploy_steps_keep_each_phase_in_order_and_reach_the_release_plan(app: Application) {
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let url = format!("/api/v1/instances/{id}/deploy-steps");
+    for (body, code) in [
+        (
+            json!({"name": "migrate", "command": "php artisan migrate --force"}),
+            StatusCode::CREATED,
+        ),
+        (
+            json!({"name": "warm", "command": "php artisan optimize", "phase": "after_activation", "timeout_seconds": 120}),
+            StatusCode::CREATED,
+        ),
+        (
+            json!({"name": "composer", "command": "composer install", "before": "migrate"}),
+            StatusCode::CREATED,
+        ),
+        (
+            json!({"name": "x", "command": "true", "before": "warm"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"name": "migrate", "command": "true"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"name": "y", "command": "   "}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"name": "z", "command": "true", "timeout_seconds": 3400}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (st, res) = call(&s, Method::POST, &url, Some(body.clone())).await;
+        assert_eq!(st, code, "{body}: {res}");
+    }
+    let (_, list) = call(&s, Method::GET, &url, None).await;
+    let names: Vec<&str> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["composer", "migrate", "warm"]);
+    // Moving a step to the other phase puts it at that phase's end.
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/composer"),
+        Some(json!({"phase": "after_activation"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    let (_, list) = call(&s, Method::GET, &url, None).await;
+    let names: Vec<&str> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["migrate", "warm", "composer"]);
+    let (st, _) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/composer"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let (st, res) = call(&s, Method::DELETE, &format!("{url}/nope"), None).await;
+    assert_eq!(
+        (st, res["error"]["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("deploy_step.not_found"))
+    );
+    let (st, _) = call(&s, Method::DELETE, &format!("{url}/composer"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // Commands are secrets: no Operation input holds one.
+    crate::api::tests::assert_operations_hold_none_of(&["artisan migrate"]).await;
+    // A development Instance has no deploy steps.
+    let dev = idb::get(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate_instance_id
+        .unwrap();
+    let (st, res) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{dev}/deploy-steps"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (st, res["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("deployment_config.unavailable"))
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_update_sets_the_branch_and_shared_paths_for_the_next_deploy(app: Application) {
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let url = format!("/api/v1/instances/{id}");
+    let (_, shown) = call(&s, Method::GET, &url, None).await;
+    assert_eq!(shown["data"]["shared_paths"], json!(["storage"]));
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &url,
+        Some(json!({"branch": "release", "shared_paths": ["storage", "var/uploads"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["deployment_branch"], "release");
+    assert_eq!(res["data"]["selected_branch"], "main");
+    assert_eq!(
+        res["data"]["shared_paths"],
+        json!(["storage", "var/uploads"])
+    );
+    let (_, res) = call(&s, Method::PATCH, &url, Some(json!({"shared_paths": []}))).await;
+    assert_eq!(res["data"]["shared_paths"], json!([]));
+    assert_eq!(
+        res["data"]["deployment_branch"], "release",
+        "the branch stays"
+    );
+    let (_, res) = call(&s, Method::PATCH, &url, Some(json!({"shared_paths": null}))).await;
+    assert_eq!(res["data"]["shared_paths"], json!(["storage"]));
+    for bad in [
+        json!({}),
+        json!({"branch": "a..b"}),
+        json!({"shared_paths": ["../x"]}),
+        json!({"auto_deploy": true}),
+    ] {
+        let (st, _) = call(&s, Method::PATCH, &url, Some(bad.clone())).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn releases_list_live_first_and_defaults_list_none(app: Application) {
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let (st, res) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{id}/releases"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["selected_release"], "222222222222");
+    assert_eq!(res["data"]["releases"][0]["selected"], true);
+    assert_eq!(res["data"]["releases"][1]["release"], "111111111111");
+    let dev = idb::get(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate_instance_id
+        .unwrap();
+    let (st, res) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{dev}/releases"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["data"]["releases"], json!([]));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_rollback_is_history_that_pauses_auto_deploy_and_blocks_the_rolled_away_commit(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let (c1, c2) = ("1".repeat(40), "2".repeat(40));
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/auto-deploy/enable"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["auto_deploy"]["enabled"], true);
+    assert!(res["data"]["warning"].is_string(), "no merge check warns");
+    // Enabled and unpaused, an automatic deploy of a new commit is admitted.
+    let c3 = "3".repeat(40);
+    let op = crate::operations::auto_deploy::admit(&s, id, &c3)
+        .await
+        .unwrap();
+    assert_eq!(op.input["origin"], "automatic");
+    settle(&s, &json!({"id": op.id})).await;
+    // The rollback (it fails at the missing node) is a history row all the same.
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    settle(&s, &res["data"]).await;
+    let (_, list) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{id}/deployments"),
+        None,
+    )
+    .await;
+    let rows = list["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["kind"], "rollback");
+    assert_eq!(rows[0]["commit"], json!(c1));
+    assert_eq!(rows[0]["from_commit"], json!(c2));
+    assert_eq!(rows[0]["status"], "failed");
+    assert_eq!(rows[1]["triggered_by"], "automatic");
+    assert_eq!(rows[1]["commit"], json!(c3));
+    let (st, shown) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/deployments/{}", rows[0]["id"]),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(shown["data"]["events"].is_array());
+    let (st, _) = call(&s, Method::GET, "/api/v1/deployments/999999", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // The rollback paused automatic deployment, and blocks c2 even after a resume.
+    let err = crate::operations::auto_deploy::admit(&s, id, &c3)
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "deployment.paused");
+    call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/auto-deploy/enable"),
+        None,
+    )
+    .await;
+    let err = crate::operations::auto_deploy::admit(&s, id, &c2)
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "deployment.commit_blocked");
+    // A manual deploy pauses it too.
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": c3})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    settle(&s, &res["data"]).await;
+    let err = crate::operations::auto_deploy::admit(&s, id, &c3)
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "deployment.paused");
+    // Disabled, nothing is admitted.
+    let (_, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/auto-deploy/disable"),
+        None,
+    )
+    .await;
+    assert_eq!(res["data"]["auto_deploy"]["enabled"], false);
+    let err = crate::operations::auto_deploy::admit(&s, id, &c3)
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, "deployment.paused");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_policy_sets_a_readable_merge_check(app: Application) {
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let url = format!("/api/v1/instances/{id}/auto-deploy/policy");
+    let (st, res) = call(&s, Method::PUT, &url, Some(json!({"merge_check": "ci"}))).await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["auto_deploy"]["merge_check"], "ci");
+    let (_, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/auto-deploy/enable"),
+        None,
+    )
+    .await;
+    assert!(res["data"]["warning"].is_null());
+    for bad in [
+        json!({}),
+        json!({"merge_check": ""}),
+        json!({"merge_check": 3}),
+        json!({"gate": "ci"}),
+    ] {
+        let (st, _) = call(&s, Method::PUT, &url, Some(bad.clone())).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    let (_, res) = call(&s, Method::PUT, &url, Some(json!({"merge_check": null}))).await;
+    assert_eq!(res["data"]["auto_deploy"]["merge_check"], json!(null));
+    // A gate on a Project read through the GitHub CLI cannot be read.
+    db::sql("UPDATE projects SET source_access = 'gh_cli'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (st, res) = call(&s, Method::PUT, &url, Some(json!({"merge_check": "ci"}))).await;
+    assert_eq!(
+        (st, res["error"]["code"].as_str()),
+        (
+            StatusCode::CONFLICT,
+            Some("instance.auto_deploy_gate_unreadable")
+        )
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn env_sync_of_a_production_instance_writes_live_and_keeps_its_values_secret(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let key = idb::get(id).await.unwrap().unwrap().environment["APP_KEY"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/environment/sync"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["kind"], "env.sync");
+    settle(&s, &res["data"]).await;
+    crate::api::tests::assert_operations_hold_none_of(&[&key]).await;
+    let dev = idb::get(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate_instance_id
+        .unwrap();
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{dev}/environment/sync"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (st, res["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("env.sync_unsupported"))
+    );
+}

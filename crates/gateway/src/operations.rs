@@ -2,7 +2,9 @@
 //! spawns its job and returns at once; the job's outcome finishes it.
 
 pub mod attach;
+pub mod auto_deploy;
 pub mod converge;
+pub mod deployments;
 pub mod firewall;
 pub mod ingress_watch;
 pub mod instances;
@@ -284,10 +286,15 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             s,
             int("instance_id")?,
             op.input["commit"].as_str().map(str::to_owned),
+            op.input["origin"]
+                .as_str()
+                .unwrap_or(crate::db::deployments::origin::MANUAL)
+                .to_owned(),
         )),
         instances::DESTROY => Box::pin(instances::destroy(s, int("instance_id")?)),
         production::CLONE => Box::pin(production::clone(s, int("instance_id")?)),
         production::ROLLBACK => Box::pin(production::rollback(s, int("instance_id")?)),
+        production::ENV_SYNC => Box::pin(production::sync_environment(s, int("instance_id")?)),
         kind::PROCESS_CREATE => Box::pin(processes::create(
             s,
             int("process")?,

@@ -226,6 +226,11 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             });
             // Record events only inform clients; a lost publisher loses no state.
             laravel::task::spawn(crate::realtime::run((*state).clone()));
+            let deploys = (*state).clone();
+            laravel::task::spawn(async move {
+                // Automatic deployment of production Instances, every minute at second 30.
+                operations::auto_deploy::run(deploys).await;
+            });
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         })

@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub mod activities;
 pub mod caddy;
 pub mod databases;
+pub mod deployments;
 pub mod extensions;
 pub mod firewall;
 pub mod instances;

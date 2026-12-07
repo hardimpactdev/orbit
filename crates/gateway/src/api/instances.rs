@@ -6,6 +6,11 @@
 //! default to its branch's new commit and retakes the seed; clones are refused while it runs.
 
 pub(crate) mod attachments;
+mod auto_deploy;
+mod deploy_steps;
+mod deployment_source;
+mod deployments;
+mod environment;
 mod production;
 pub(crate) mod setup_steps;
 mod teardown_steps;
@@ -32,7 +37,7 @@ use crate::{
         routes::{self as rdb, NewRoute},
     },
     operations::{
-        self, attach,
+        self,
         instances::{self as ops, DEVELOPMENT, WORKSPACE},
     },
 };
@@ -46,6 +51,11 @@ pub fn routes(route: &mut Router) {
     route.delete("/instances/{instance}", destroy);
     route.post("/instances/{instance}/deploy", deploy);
     production::routes(route);
+    deploy_steps::routes(route);
+    deployments::routes(route);
+    deployment_source::routes(route);
+    auto_deploy::routes(route);
+    environment::routes(route);
     setup_steps::routes(route);
     teardown_steps::routes(route);
     attachments::routes(route);
@@ -84,6 +94,10 @@ fn view(i: Instance, p: &Project) -> Value {
         "release": i.is_production().then(|| json!({
             "live": i.release_live, "old": i.release_old, "artifact": i.release_artifact,
         })),
+        "deployment_branch": i.deployment_branch,
+        "selected_branch": i.branch,
+        "shared_paths": i.is_production().then(|| production::shared_paths(&i, p)),
+        "auto_deploy": i.is_production().then(|| auto_deploy::view(&i)),
         "created_at": i.created_at,
         "updated_at": i.updated_at,
     })
@@ -506,15 +520,7 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
 
 /// Every Operation kind that holds an Instance while it runs.
 fn busy_kinds() -> Vec<&'static str> {
-    let mut kinds = vec![
-        ops::CREATE,
-        ops::DEPLOY,
-        ops::DESTROY,
-        operations::production::CLONE,
-        operations::production::ROLLBACK,
-    ];
-    kinds.extend(attach::kind::ALL);
-    kinds
+    ops::holding_kinds()
 }
 
 // ---- deploy ----
@@ -578,9 +584,10 @@ async fn deploy(
     })
     .await?;
     let id = i.id;
-    let input = json!({"instance_id": id, "commit": commit});
+    let manual = crate::db::deployments::origin::MANUAL;
+    let input = json!({"instance_id": id, "commit": commit, "origin": manual});
     let op = operations::start(&state, &i.node, ops::DEPLOY, input, move |s| {
-        ops::deploy(s, id, commit)
+        ops::deploy(s, id, commit, manual.to_owned())
     })
     .await?;
     Ok(accepted(op))

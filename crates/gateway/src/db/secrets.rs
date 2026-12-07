@@ -25,12 +25,18 @@ const ADMIN: Column = Column {
     update: "UPDATE database_servers SET root_password = ?2 WHERE rowid = ?1",
 };
 
-/// Schedule commands and the commands of setup, dev deploy and teardown steps, encrypted after the baseline.
-const LATER_TEXT: [Column; 4] = [
+/// Schedule commands and the commands of setup, dev deploy, teardown and production deploy steps, encrypted after the
+/// baseline.
+const LATER_TEXT: [Column; 5] = [
     Column {
         name: "project_setup_steps.command",
         select: "SELECT rowid, command FROM project_setup_steps",
         update: "UPDATE project_setup_steps SET command = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "instance_deploy_steps.command",
+        select: "SELECT rowid, command FROM instance_deploy_steps",
+        update: "UPDATE instance_deploy_steps SET command = ?2 WHERE rowid = ?1",
     },
     Column {
         name: "schedules.command",

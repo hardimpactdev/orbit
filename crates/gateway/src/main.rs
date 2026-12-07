@@ -17,6 +17,7 @@ mod realtime;
 mod redact;
 mod schedule_runs;
 mod secret;
+mod source;
 mod ssh;
 
 use std::process::ExitCode;

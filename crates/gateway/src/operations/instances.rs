@@ -382,13 +382,60 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
 
 /// instance.deploy: the default's whole `instance.deploy`. On success the seed and the Processes are recorded and the
 /// Processes marked `removing` go; a failure changes no record but the Operation, so clones keep the last seed.
-pub async fn deploy(state: AppState, id: i64, commit: Option<String>) -> JobResult {
-    let started = Instant::now();
+///
+/// Each run is one row of the Instance's deployment history; `origin` names who started it.
+pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: String) -> JobResult {
     let (i, p) = load(id).await?;
-    if i.is_production() {
-        return super::production::deploy(&state, &i, &p, commit).await;
-    }
-    require_online(&state, &i.node).await?;
+    let run = super::deployments::Run {
+        instance_id: i.id,
+        kind: crate::db::deployments::kind::DEPLOY,
+        origin: &origin,
+        branch: if i.is_production() {
+            i.deployment_branch()
+        } else {
+            i.branch.as_deref()
+        },
+        commit: commit.as_deref(),
+        from_commit: if i.is_production() {
+            i.release_live.as_deref()
+        } else {
+            i.seed_commit.as_deref()
+        },
+    };
+    let job = async {
+        if i.is_production() {
+            super::production::deploy(&state, &i, &p, commit.clone()).await
+        } else {
+            deploy_default(&state, &i, &p, commit.clone()).await
+        }
+    };
+    super::deployments::tracked(run, job).await
+}
+
+/// Every Operation kind that holds an Instance while it runs: a deploy, rollback or another lifecycle change waits.
+pub fn holding_kinds() -> Vec<&'static str> {
+    let mut kinds = vec![
+        CREATE,
+        DEPLOY,
+        DESTROY,
+        super::production::CLONE,
+        super::production::ROLLBACK,
+        super::production::ENV_SYNC,
+    ];
+    kinds.extend(attach::kind::ALL);
+    kinds
+}
+
+async fn deploy_default(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    commit: Option<String>,
+) -> JobResult {
+    let started = Instant::now();
+    let id = i.id;
+    let (i, p) = (i.clone(), p.clone());
+    require_online(state, &i.node).await?;
     let branch = i
         .branch
         .clone()
@@ -409,7 +456,7 @@ pub async fn deploy(state: AppState, id: i64, commit: Option<String>) -> JobResu
         "web": web(&i, &p),
         "processes": jobs::instance_params(&prepared.records),
     });
-    let out = send_action(&state, &i.node, action::INSTANCE_DEPLOY, params).await?;
+    let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
     let commit = out["commit"]
         .as_str()
         .ok_or("deploy: the answer has no commit")?
@@ -558,6 +605,9 @@ mod tests {
             release_live: None,
             release_old: None,
             release_artifact: None,
+            deployment_branch: None,
+            shared_paths: None,
+            auto_deploy: idb::AutoDeploy::default(),
         }
     }
 

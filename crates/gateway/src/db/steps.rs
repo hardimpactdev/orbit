@@ -26,6 +26,24 @@ pub struct TeardownStep {
     pub timeout_seconds: i64,
 }
 
+/// One deploy step of a production Instance: it runs in preparation before the switch (`before_activation`), or in
+/// the new live after the public check (`after_activation`). Its command is a secret.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DeployStep {
+    pub name: String,
+    /// `before_activation` or `after_activation`.
+    pub phase: String,
+    pub command: String,
+    pub timeout_seconds: i64,
+    /// A step that is not required may fail; the release records its name and goes on.
+    pub required: bool,
+}
+
+pub mod phase {
+    pub const BEFORE: &str = "before_activation";
+    pub const AFTER: &str = "after_activation";
+}
+
 fn command(r: &AnyRow, i: usize) -> Result<String> {
     Ok(r.try_get::<Encrypted<String>>(i)?.into_inner())
 }
@@ -77,6 +95,53 @@ pub async fn save_dev_deploy_steps(project_id: i64, steps: &[DevDeployStep]) -> 
     .await
 }
 
+/// The Instance's deploy steps: `before_activation` first, each phase in run order.
+pub async fn deploy_steps(instance_id: i64) -> Result<Vec<DeployStep>> {
+    sql(
+        "SELECT name, phase, command, timeout_seconds, required FROM instance_deploy_steps
+         WHERE instance_id = ?1 ORDER BY phase = 'after_activation', position",
+    )?
+    .bind(instance_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(DeployStep {
+            name: r.try_get(0)?,
+            phase: r.try_get(1)?,
+            command: command(r, 2)?,
+            timeout_seconds: r.try_get(3)?,
+            required: r.try_get::<i64>(4)? != 0,
+        })
+    })
+    .collect()
+}
+
+/// Replaces the Instance's deploy steps with `steps`, in order.
+pub async fn save_deploy_steps(instance_id: i64, steps: &[DeployStep]) -> Result<()> {
+    laravel::db::transaction(async |_| {
+        sql("DELETE FROM instance_deploy_steps WHERE instance_id = ?1")?
+            .bind(instance_id)
+            .delete()
+            .await?;
+        for (position, s) in steps.iter().enumerate() {
+            sql("INSERT INTO instance_deploy_steps (instance_id, position, name, phase, command, timeout_seconds, required)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+            .bind(instance_id)
+            .bind(position as i64)
+            .bind(&s.name)
+            .bind(&s.phase)
+            .bind(&encrypt(s.command.clone()).await?)
+            .bind(s.timeout_seconds)
+            .bind(i64::from(s.required))
+            .insert()
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// The Project's teardown steps in run order.
 pub async fn teardown_steps(project_id: i64) -> Result<Vec<TeardownStep>> {
     sql("SELECT name, command, timeout_seconds FROM project_teardown_steps WHERE project_id = ?1 ORDER BY position")?
@@ -120,7 +185,41 @@ pub async fn save_teardown_steps(project_id: i64, steps: &[TeardownStep]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::instances::tests::project;
+    use crate::db::instances::tests::{instance, project};
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn deploy_steps_list_before_activation_first_and_store_commands_encrypted() {
+        let i = instance("shop").await;
+        let step = |name: &str, phase: &str| DeployStep {
+            name: name.into(),
+            phase: phase.into(),
+            command: format!("php artisan {name} --token=s3cret"),
+            timeout_seconds: 60,
+            required: true,
+        };
+        save_deploy_steps(
+            i,
+            &[step("warm", phase::AFTER), step("migrate", phase::BEFORE)],
+        )
+        .await
+        .unwrap();
+        let names: Vec<String> = deploy_steps(i)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["migrate", "warm"]);
+        for r in sql("SELECT command FROM instance_deploy_steps")
+            .unwrap()
+            .select()
+            .await
+            .unwrap()
+        {
+            let raw: String = r.try_get(0).unwrap();
+            assert!(!raw.contains("s3cret"));
+        }
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn steps_keep_their_order_and_store_commands_encrypted() {

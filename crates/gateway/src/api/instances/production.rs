@@ -22,13 +22,170 @@ use super::{
 };
 use crate::{
     AppState,
-    db::{self, instances::DEFAULT, projects::Project},
+    db::{
+        self,
+        instances::{DEFAULT, Instance},
+        projects::Project,
+    },
     operations::{self, production as ops},
 };
 
 pub fn routes(route: &mut Router) {
     route.post("/instances/{instance}/clone", clone);
     route.post("/instances/{instance}/rollback", rollback);
+    route.get("/instances/{instance}/releases", releases);
+    route.patch("/instances/{instance}", update);
+}
+
+/// The Instance's effective shared paths: its own list, or the Project type's default.
+pub(super) fn shared_paths(i: &Instance, p: &Project) -> Vec<String> {
+    i.shared_paths.clone().unwrap_or_else(|| {
+        let app = super::ops::application(i, p);
+        let relative = app
+            .strip_prefix(super::ops::WORKSPACE)
+            .map(|r| r.trim_start_matches('/'))
+            .unwrap_or_default();
+        ops::default_shared_paths(p, relative)
+    })
+}
+
+/// `instance:release:list`: the releases a production Instance retains, from the Gateway's records: the verified live
+/// first, then old. A Project's default deploys in place and retains none; any other development Instance is refused.
+async fn releases(Path(id): Path<String>) -> ApiResult {
+    let i = find(&id).await?;
+    if !(i.is_production() && i.status == status::ACTIVE) && !i.is_default() {
+        return Err(ApiError::conflict(
+            "deployment.identity_invalid",
+            format!(
+                "instance {} is neither an active production Instance nor a default",
+                i.id
+            ),
+        ));
+    }
+    let short = |c: &str| c.get(..12).unwrap_or(c).to_owned();
+    let mut releases = Vec::new();
+    if i.is_production() {
+        if let Some(live) = &i.release_live {
+            releases.push(json!({"release": short(live), "commit": live, "selected": true}));
+        }
+        if let Some(old) = &i.release_old {
+            releases.push(json!({"release": short(old), "commit": old, "selected": false}));
+        }
+    }
+    Ok(super::data(json!({
+        "releases": releases,
+        "selected_release": i.release_live.as_deref().map(short),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateBody {
+    branch: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    shared_paths: Option<Value>,
+}
+
+/// A member that may be `null`: absent stays `None`, `null` becomes `Some(Value::Null)`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+/// A Git branch name Orbit accepts: at most 255 bytes, `git check-ref-format --branch` rules.
+fn valid_branch(b: &str) -> bool {
+    !b.is_empty()
+        && b.len() <= 255
+        && !b.starts_with(['-', '/', '.'])
+        && !b.ends_with(['/', '.'])
+        && !b.ends_with(".lock")
+        && !b.contains("..")
+        && !b.contains("//")
+        && !b.contains("@{")
+        && b != "@"
+        && !b
+            .split('/')
+            .any(|c| c.starts_with('.') || c.ends_with(".lock"))
+        && b.bytes()
+            .all(|c| c > b' ' && c != 0x7f && !b"~^:?*[\\".contains(&c))
+}
+
+/// Orbit's shared path rules: at most 32 distinct, non-overlapping directory paths of at most 255 bytes relative to the
+/// repository root, of components of ASCII letters, digits, `.`, `_` and `-` that do not start with a dot, and not under
+/// `releases`, `current`, `env` or `database.sqlite`.
+fn check_shared_paths(paths: &[String]) -> Result<(), ApiError> {
+    let bad = |p: &String| {
+        p.is_empty()
+            || p.len() > 255
+            || p.ends_with('/')
+            || p.split('/').any(|c| {
+                c.is_empty()
+                    || c.starts_with('.')
+                    || !c
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+            || matches!(
+                p.split('/').next(),
+                Some("releases" | "current" | "env" | "database.sqlite")
+            )
+    };
+    let overlaps = |a: &String, b: &String| {
+        a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+    };
+    if paths.len() > 32
+        || paths.iter().any(bad)
+        || paths
+            .iter()
+            .enumerate()
+            .any(|(n, a)| paths[..n].iter().any(|b| overlaps(a, b)))
+    {
+        return Err(ApiError::validation(
+            "body: the deployment configuration is invalid",
+        ));
+    }
+    Ok(())
+}
+
+/// `instance:update`: a production Instance's deployment branch and shared paths, for the next deploy. Touches no node.
+async fn update(
+    Path(id): Path<String>,
+    body: Result<Json<UpdateBody>, JsonRejection>,
+) -> ApiResult {
+    let Json(b) = body?;
+    if b.branch.is_none() && b.shared_paths.is_none() {
+        return Err(ApiError::validation("body: provide branch or shared_paths"));
+    }
+    let branch = match &b.branch {
+        None => None,
+        Some(Value::String(s)) if valid_branch(s) => Some(s.clone()),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "body: the deployment configuration is invalid",
+            ));
+        }
+    };
+    let shared = match &b.shared_paths {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => {
+            let list: Vec<String> = serde_json::from_value(v.clone()).map_err(|_| {
+                ApiError::validation("body: the deployment configuration is invalid")
+            })?;
+            check_shared_paths(&list)?;
+            Some(Some(list))
+        }
+    };
+    crate::api::transaction(async move || {
+        let i = find(&id).await?;
+        super::deploy_steps::deployable(&i)?;
+        let branch = branch.or_else(|| i.deployment_branch.clone());
+        let shared = shared.unwrap_or_else(|| i.shared_paths.clone());
+        idb::set_deployment(i.id, branch.as_deref(), shared.as_deref(), Utc::now()).await?;
+        let i = idb::get(i.id).await?.expect("the Instance exists");
+        let p = project_of(&i).await?;
+        Ok(super::data(super::view(i, &p)))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -228,6 +385,47 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
     )
     .await?;
     Ok(accepted(op))
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn branches_follow_git() {
+        for ok in ["main", "release/2026", "feat-x_1"] {
+            assert!(valid_branch(ok), "{ok}");
+        }
+        for bad in [
+            "", "-x", "a..b", "a b", "a~1", "x.lock", "a/.b", "a//b", "@", "a:b", "a\\b",
+        ] {
+            assert!(!valid_branch(bad), "{bad:?}");
+        }
+        assert!(!valid_branch(&"b".repeat(256)));
+    }
+
+    #[test]
+    fn shared_paths_follow_orbit() {
+        let ok =
+            |v: &[&str]| check_shared_paths(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert!(ok(&["storage", "var/uploads"]).is_ok());
+        assert!(ok(&[]).is_ok());
+        for bad in [
+            &["storage/"][..],
+            &[".env"],
+            &["releases/x"],
+            &["env"],
+            &["a b"],
+            &["storage", "storage/app"],
+            &["x", "x"],
+            &["a//b"],
+            &["über"],
+        ] {
+            assert!(ok(bad).is_err(), "{bad:?}");
+        }
+        let many: Vec<String> = (0..33).map(|n| format!("d{n}")).collect();
+        assert!(check_shared_paths(&many).is_err());
+    }
 }
 
 #[cfg(test)]

@@ -63,9 +63,30 @@ pub struct Instance {
     pub release_live: Option<String>,
     pub release_old: Option<String>,
     pub release_artifact: Option<String>,
+    /// A production Instance's deployment branch override; `None` deploys [`Instance::branch`].
+    pub deployment_branch: Option<String>,
+    /// A production Instance's shared paths; `None` is the Project type's default.
+    pub shared_paths: Option<Vec<String>>,
+    /// A production Instance's automatic deployment.
+    pub auto_deploy: AutoDeploy,
+}
+
+/// Automatic deployment of a production Instance: on or off, the check run that gates a commit, the deployment history
+/// row it resumed after (manual deploys and rollbacks after it pause it), and the last tick's result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AutoDeploy {
+    pub enabled: bool,
+    pub merge_check: Option<String>,
+    pub resumed_after: i64,
+    pub state: Option<Value>,
 }
 
 impl Instance {
+    /// The branch a production deploy takes: the override, else the branch the clone took.
+    pub fn deployment_branch(&self) -> Option<&str> {
+        self.deployment_branch.as_deref().or(self.branch.as_deref())
+    }
+
     pub fn is_default(&self) -> bool {
         self.name == DEFAULT && !self.is_production()
     }
@@ -73,6 +94,16 @@ impl Instance {
     pub fn is_production(&self) -> bool {
         self.kind == kind::PRODUCTION
     }
+}
+
+/// The `instances` columns [`row`] reads, in its order.
+macro_rules! columns {
+    () => {
+        "id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, \
+         source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
+         release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
+         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state"
+    };
 }
 
 /// An Instance row without its environment; [`load`] reads that from `instance_environment`.
@@ -100,6 +131,22 @@ fn row(r: &AnyRow) -> Result<Instance> {
         release_live: r.try_get(18)?,
         release_old: r.try_get(19)?,
         release_artifact: r.try_get(20)?,
+        deployment_branch: r.try_get(21)?,
+        shared_paths: r
+            .try_get::<Option<String>>(22)?
+            .map(|t| serde_json::from_str(&t))
+            .transpose()
+            .map_err(|e| laravel::Error::msg(format!("stored shared_paths: {e}")))?,
+        auto_deploy: AutoDeploy {
+            enabled: r.try_get::<i64>(23)? != 0,
+            merge_check: r.try_get(24)?,
+            resumed_after: r.try_get(25)?,
+            state: r
+                .try_get::<Option<String>>(26)?
+                .map(|t| serde_json::from_str(&t))
+                .transpose()
+                .map_err(|e| laravel::Error::msg(format!("stored auto_deploy_state: {e}")))?,
+        },
     })
 }
 
@@ -184,14 +231,31 @@ pub async fn insert(n: &NewInstance, now: DateTime<Utc>) -> Result<Instance> {
 }
 
 pub async fn get(id: i64) -> Result<Option<Instance>> {
-    match sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, release_live, release_old, release_artifact FROM instances WHERE id = ?1")?.bind(id).select_one().await? {
+    match sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM instances WHERE id = ?1"
+    ))?
+    .bind(id)
+    .select_one()
+    .await?
+    {
         Some(r) => Ok(Some(load(&r).await?)),
         None => Ok(None),
     }
 }
 
 pub async fn by_name(project_id: i64, name: &str) -> Result<Option<Instance>> {
-    match sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, release_live, release_old, release_artifact FROM instances WHERE project_id = ?1 AND name = ?2")?.bind(project_id).bind(name).select_one().await? {
+    match sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM instances WHERE project_id = ?1 AND name = ?2"
+    ))?
+    .bind(project_id)
+    .bind(name)
+    .select_one()
+    .await?
+    {
         Some(r) => Ok(Some(load(&r).await?)),
         None => Ok(None),
     }
@@ -207,9 +271,9 @@ pub struct Filter<'a> {
 
 /// Instances in id order.
 pub async fn list(f: &Filter<'_>, limit: usize) -> Result<Vec<Instance>> {
-    let rows = sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, release_live, release_old, release_artifact FROM instances
+    let rows = sql(concat!("SELECT ", columns!(), " FROM instances
          WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR node = ?2) AND (?3 IS NULL OR id > ?3)
-         ORDER BY id LIMIT ?4")?.bind(f.project_id).bind(f.node).bind(f.after).bind(limit as i64).select().await?;
+         ORDER BY id LIMIT ?4"))?.bind(f.project_id).bind(f.node).bind(f.after).bind(limit as i64).select().await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
         out.push(load(r).await?);
@@ -285,6 +349,80 @@ pub async fn set_release(id: i64, r: &Release<'_>, now: DateTime<Utc>) -> Result
     .statement()
     .await?;
     Ok(())
+}
+
+/// Stores a production Instance's deployment settings: the branch override and the shared paths (`None` is the
+/// default).
+pub async fn set_deployment(
+    id: i64,
+    branch: Option<&str>,
+    shared_paths: Option<&[String]>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE instances SET deployment_branch = ?2, shared_paths = ?3, updated_at = ?4 WHERE id = ?1")?
+        .bind(id)
+        .bind(branch)
+        .bind(shared_paths.map(|p| serde_json::to_string(p).expect("list of strings")))
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Turns automatic deployment on (resuming after deployment history row `resumed_after`) or off.
+pub async fn set_auto_deploy(
+    id: i64,
+    enabled: bool,
+    resumed_after: i64,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE instances SET auto_deploy = ?2, auto_deploy_resumed_after = ?3, updated_at = ?4 WHERE id = ?1")?
+        .bind(id)
+        .bind(i64::from(enabled))
+        .bind(resumed_after)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Stores the check run whose success gates an automatic deployment; `None` deploys every new head.
+pub async fn set_merge_check(id: i64, merge_check: Option<&str>, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE instances SET auto_deploy_merge_check = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(merge_check)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Stores the last automatic deployment tick's result. It changes no `updated_at`: the tick reads, it changes nothing.
+pub async fn set_auto_deploy_state(id: i64, state: &Value) -> Result<()> {
+    sql("UPDATE instances SET auto_deploy_state = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(state.to_string())
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Active production Instances with automatic deployment on, in id order.
+pub async fn auto_deploying() -> Result<Vec<Instance>> {
+    let rows = sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM instances WHERE kind = ?1 AND auto_deploy = 1 AND status = ?2 ORDER BY id"
+    ))?
+    .bind(kind::PRODUCTION)
+    .bind(status::ACTIVE)
+    .select()
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(load(r).await?);
+    }
+    Ok(out)
 }
 
 /// The project's production Instance on `node`, if any.
@@ -428,6 +566,21 @@ pub(crate) mod tests {
             instructions: None,
         };
         insert_project(&f, Utc::now()).await.unwrap().id
+    }
+
+    /// A node `n1`, a Project `slug` and its production Instance `production` on it. Answers the Instance's id.
+    pub(crate) async fn instance(slug: &str) -> i64 {
+        if db::get_node("n1").await.unwrap().is_none() {
+            db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        }
+        let p = project(slug).await;
+        let i = insert(&new(p, "production", None), Utc::now())
+            .await
+            .unwrap();
+        set_production(i.id, i.id, "main", &"c".repeat(40), Utc::now())
+            .await
+            .unwrap();
+        i.id
     }
 
     fn new(project_id: i64, name: &str, source: Option<i64>) -> NewInstance {

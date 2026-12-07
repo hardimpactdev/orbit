@@ -34,6 +34,8 @@ use crate::{
 
 pub const CLONE: &str = "instance.clone";
 pub const ROLLBACK: &str = "instance.rollback";
+/// `env:sync` of a production Instance.
+pub const ENV_SYNC: &str = "env.sync";
 
 /// The environment a Project process names to run in a production Instance.
 pub const PRODUCTION: &str = "production";
@@ -152,15 +154,18 @@ async fn plan(
         .strip_prefix(ops::WORKSPACE)
         .map(|r| r.trim_start_matches('/'))
         .unwrap_or_default();
-    // Orbit's default shared path: the application's `storage`.
-    let shared: Vec<String> = if laravel {
-        vec![if relative.is_empty() {
-            "storage".into()
-        } else {
-            format!("{relative}/storage")
-        }]
-    } else {
-        Vec::new()
+    // The Instance's shared paths, relative to the repository root; by default Orbit's: the application's `storage`.
+    let shared: Vec<String> = match &i.shared_paths {
+        Some(paths) => paths.clone(),
+        None => default_shared_paths(p, relative),
+    };
+    let steps = crate::db::steps::deploy_steps(i.id).await.map_err(db_err)?;
+    let (before, after): (Vec<_>, Vec<_>) = steps
+        .into_iter()
+        .partition(|s| s.phase == crate::db::steps::phase::BEFORE);
+    let step = |s: crate::db::steps::DeployStep| {
+        json!({"name": s.name, "command": s.command, "timeout_seconds": s.timeout_seconds,
+            "required": s.required})
     };
     Ok(json!({
         "flavor": "production",
@@ -170,17 +175,31 @@ async fn plan(
         "commit": commit,
         "expected_live": i.release_live,
         "repository_url": p.repository_url,
-        "branch": i.branch,
+        "branch": i.deployment_branch(),
         "routes": routes,
         "health_path": if laravel { "/up" } else { "/" },
         "application": app,
         "web": {"root": root, "application": app},
         "shared_paths": shared,
         "environment": render_env(&i.environment),
-        "steps": idb::setup_steps(p.id).await.map_err(db_err)?,
+        "steps": before.into_iter().map(step).collect::<Vec<_>>(),
+        "after_steps": after.into_iter().map(step).collect::<Vec<_>>(),
         "processes": jobs::instance_params(&prepared.records),
         "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
     }))
+}
+
+/// Orbit's shared path default for a Project type: a Laravel app shares its application's `storage`; others share
+/// nothing.
+pub fn default_shared_paths(p: &Project, application_relative: &str) -> Vec<String> {
+    if p.kind != "laravel-app" {
+        return Vec::new();
+    }
+    vec![if application_relative.is_empty() {
+        "storage".into()
+    } else {
+        format!("{application_relative}/storage")
+    }]
 }
 
 fn target(i: &Instance, p: &Project) -> jobs::InstanceTarget {
@@ -202,7 +221,8 @@ pub async fn deploy(
 ) -> JobResult {
     let started = Instant::now();
     require_online(state, &i.node).await?;
-    // The first release builds the commit the clone took; later ones name theirs.
+    // The first release builds the commit the clone took; later ones the named commit, else the branch's head, which the
+    // Gateway reads (Orbit's `RemoteBranchHeads`).
     let commit = match (commit, &i.release_live) {
         (Some(c), _) => c,
         (None, None) => i
@@ -210,12 +230,19 @@ pub async fn deploy(
             .clone()
             .ok_or("deployment.selection_invalid: the Instance has no commit to deploy")?,
         (None, Some(_)) => {
-            return Err(
-                "deployment.commit_required: name the commit to deploy to a production Instance that serves"
-                    .into(),
-            );
+            let url = p
+                .repository_url
+                .as_deref()
+                .ok_or("project.repository_required: the Project holds no repository")?;
+            let branch = i
+                .deployment_branch()
+                .ok_or("deployment_config.unavailable: the Instance has no deployment branch")?;
+            crate::source::head(url, branch)
+                .await
+                .map_err(|e| format!("source: {e}"))?
         }
     };
+    super::deployments::resolved(&commit).await?;
     if [&i.release_live, &i.release_old].contains(&&Some(commit.clone())) {
         return Err(format!(
             "deployment.selection_invalid: {commit} is already retained as live or old; deploy another commit, or roll back to old"
@@ -237,21 +264,78 @@ pub async fn deploy(
     finish(state, i, &prepared, res, started, Some(capacity_secs)).await
 }
 
-/// instance.rollback: the retained `old` serves again.
+/// instance.rollback: the retained `old` serves again. Its history row pauses automatic deployment and blocks the
+/// commit it moves away from.
 pub async fn rollback(state: AppState, id: i64) -> JobResult {
-    let started = Instant::now();
     let (i, p) = load(id).await?;
-    require_online(&state, &i.node).await?;
+    let run = super::deployments::Run {
+        instance_id: i.id,
+        kind: crate::db::deployments::kind::ROLLBACK,
+        origin: crate::db::deployments::origin::MANUAL,
+        branch: i.deployment_branch(),
+        commit: i.release_old.as_deref(),
+        from_commit: i.release_live.as_deref(),
+    };
+    super::deployments::tracked(run, roll_back(&state, &i, &p)).await
+}
+
+async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
+    let started = Instant::now();
+    let (i, p) = (i.clone(), p.clone());
+    require_online(state, &i.node).await?;
     let old = i
         .release_old
         .clone()
         .ok_or("rollback.release_not_retained: the Instance has no retained release")?;
     let prepared = jobs::prepare_instance_processes(&target(&i, &p)).await?;
-    let mut params = plan(&state, &i, &p, &old, &prepared).await?;
-    // A rollback runs no build steps.
+    let mut params = plan(state, &i, &p, &old, &prepared).await?;
+    // A rollback runs no deploy steps.
     params["steps"] = json!([]);
-    let res = send_action(&state, &i.node, action::INSTANCE_ROLLBACK, params).await;
-    finish(&state, &i, &prepared, res, started, None).await
+    params["after_steps"] = json!([]);
+    let res = send_action(state, &i.node, action::INSTANCE_ROLLBACK, params).await;
+    finish(state, &i, &prepared, res, started, None).await
+}
+
+/// env.sync of a production Instance (Orbit's production `env:sync`): the live release gets the `.env` the Gateway
+/// renders from the Instance's values, its configuration cache again when it has one and a web server reload; then the
+/// Instance's running Processes that restart on deploy restart. The next deploy renders the same `.env`.
+pub async fn sync_environment(state: AppState, id: i64) -> JobResult {
+    let started = Instant::now();
+    let (i, p) = load(id).await?;
+    require_online(&state, &i.node).await?;
+    let restart: Vec<Value> = crate::db::processes::list_processes(
+        &crate::db::processes::Owner::Instance(i.id),
+        None,
+        1000,
+    )
+    .await
+    .map_err(db_err)?
+    .into_iter()
+    .filter(|p| {
+        p.desired_state == "running" && p.spec.get("restart_on_deploy") != Some(&json!(false))
+    })
+    .map(|p| json!({"process_id": p.id, "name": p.name}))
+    .collect();
+    let out = send_action(
+        &state,
+        &i.node,
+        action::INSTANCE_RELEASE_ENVIRONMENT,
+        json!({
+            "flavor": "production",
+            "instance_id": i.id,
+            "application": application(&i, &p),
+            "environment": render_env(&i.environment),
+            "restart": restart,
+        }),
+    )
+    .await?;
+    Ok(json!({
+        "instance_id": i.id,
+        "live": out["live"],
+        "runtime": out["runtime"],
+        "restarted": out["restarted"],
+        "seconds": secs(started),
+    }))
 }
 
 /// Records the readback (after success and failure alike) and the Processes.
@@ -316,6 +400,7 @@ async fn finish(
         "address": read["address"],
         "artifact": read["artifact"],
         "drain": out["drain"],
+        "best_effort_failed": out["best_effort_failed"],
         "processes_removed": removed,
         "phases": phases,
         "seconds": secs(started),
