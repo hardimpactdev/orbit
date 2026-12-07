@@ -336,6 +336,15 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
     Ok(())
 }
 
+/// Marks every `pending` role of `node` as `failed`.
+pub async fn fail_pending_roles(node: &str) -> Result<()> {
+    sql("UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND status = 'pending'")?
+        .bind(node)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 pub async fn delete_role(node: &str, role: &str) -> Result<()> {
     sql("DELETE FROM node_roles WHERE node = ?1 AND role = ?2")?
         .bind(node)

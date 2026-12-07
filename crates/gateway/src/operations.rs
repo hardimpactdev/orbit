@@ -319,8 +319,24 @@ async fn load_node(name: &str) -> Result<Option<db::Node>, String> {
 
 /// node.add: bootstraps the node over SSH (login user, agent unit), waits for the agent's first heartbeat, sends
 /// `node.setup`, then `role.add` for each pending role. The SSH step is idempotent, so a resumed node.add runs it again.
+/// When it fails, every role it did not install is marked `failed`, as Orbit marks the roles of a failed enrollment: a
+/// failed role takes `role add` again or `role remove`, a pending one neither.
 pub async fn node_add(
     state: AppState,
+    target: Target,
+    started: DateTime<Utc>,
+    deadline: DateTime<Utc>,
+) -> JobResult {
+    let name = target.name.clone();
+    let res = add_node(&state, target, started, deadline).await;
+    if res.is_err() {
+        db::fail_pending_roles(&name).await.map_err(db_err)?;
+    }
+    res
+}
+
+async fn add_node(
+    state: &AppState,
     target: Target,
     started: DateTime<Utc>,
     deadline: DateTime<Utc>,
@@ -352,7 +368,7 @@ pub async fn node_add(
     };
     let heartbeat = Utc::now();
     let setup = send_action(
-        &state,
+        state,
         &name,
         action::NODE_SETUP,
         node_setup_params(
@@ -365,7 +381,7 @@ pub async fn node_add(
     .map_err(|e| format!("node.setup: {e}"))?;
     let mut roles = Vec::new();
     for role in node.roles.iter().filter(|r| r.status != "active") {
-        apply_role(&state, &name, &role.role).await?;
+        apply_role(state, &name, &role.role).await?;
         roles.push(role.role.clone());
     }
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();

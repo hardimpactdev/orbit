@@ -266,6 +266,67 @@ async fn node_add_fails_after_timeout(app: Application) {
     assert_eq!(done["error"], "no heartbeat from node slow within 0s");
 }
 
+/// A node.add that fails on its first role leaves no role `pending`: each one is `failed`, which
+/// role add retries and role remove clears.
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: Application) {
+    let state = state(&app).await;
+    let body = json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP, "roles": ["app-dev", "database"]});
+    let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+    // A heartbeat without a seal key: no order can be sealed, so node.add fails before any role.
+    db::record_heartbeat("n", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["error"].as_str().unwrap().starts_with("node.setup:"),
+        "{done}"
+    );
+
+    let statuses: Vec<_> = db::list_roles("n")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.role, r.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("app-dev".into(), "failed".into()),
+            ("database".into(), "failed".to_string())
+        ]
+    );
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes/n/roles",
+        Some(json!({"role": "database"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    let (status, res) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n/roles/database",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+}
+
+#[laravel::test(app = zero_timeout)]
+async fn node_add_without_a_heartbeat_fails_its_roles(app: Application) {
+    let state = state(&app).await;
+    let body =
+        json!({"name": "slow", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database"]});
+    let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+    finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    let role = db::get_role("slow", "database").await.unwrap().unwrap();
+    assert_eq!(role.status, "failed");
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let state = state(&app).await;

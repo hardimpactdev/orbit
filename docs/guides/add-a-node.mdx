@@ -109,7 +109,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     }
     ```
 
-    If `status` is `failed`, read `data.error` for the reason (for example, no heartbeat arrived within 600 seconds). See [Follow an Operation](/guides/follow-an-operation) for the complete polling and error-handling flow.
+    If `status` is `failed`, read `data.error` for the reason (for example, no heartbeat arrived within 600 seconds). Every role `node.add` did not apply is then `failed`; retry it with [`node:role:add`](/api/node/role-add). See [Follow an Operation](/guides/follow-an-operation) for the complete polling and error-handling flow.
   </Step>
 
   <Step title="Check node health and drift" titleSize="h2">

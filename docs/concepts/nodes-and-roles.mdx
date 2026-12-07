@@ -43,7 +43,7 @@ Enrolling a new machine registers it first, then uses a short SSH bootstrap path
   **Being built:** Running the short SSH bootstrap directly inside `node:add` is being wired into the Gateway. Today, call `node:add` first, then prepare the machine over SSH with the issued seed so `orbit-agent` connects. See [Add a node](/guides/add-a-node).
 </Note>
 
-If no heartbeat arrives within the enrollment timeout (600 seconds by default), the `node.add` Operation ends as `failed`. A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
+If no heartbeat arrives within the enrollment timeout (600 seconds by default), the `node.add` Operation ends as `failed`. When `node.add` fails, for a missing heartbeat or a role that does not apply, every role it did not apply becomes `failed`. Retry each one with [`node:role:add`](/api/node/role-add) or drop it with [`node:role:remove`](/api/node/role-remove). A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
 A node counts as `online` while its last heartbeat is less than 15 seconds old. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online.
 
