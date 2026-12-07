@@ -31,6 +31,10 @@ pub struct NodeState {
     /// [`ROLE_OWNED`] for a package a role's steps install, [`PROTECTED`] for one the host needs.
     #[serde(default)]
     pub reserved: BTreeMap<String, String>,
+    /// Managed apt repository files on the node (`/etc/apt/sources.list.d/<prefix>-*.sources` and
+    /// `/etc/apt/keyrings/<prefix>-*.gpg`), keyed by absolute path with base64-encoded bytes.
+    #[serde(default)]
+    pub apt_files: BTreeMap<String, String>,
 }
 
 /// The refusal of a Tool write to a package a node role installs.
@@ -102,6 +106,7 @@ mod tests {
             )]),
             settings: "s".into(),
             reserved: BTreeMap::new(),
+            apt_files: BTreeMap::new(),
         }
     }
 

@@ -60,6 +60,29 @@ pub fn installed() -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The node's managed apt `.sources` and `.gpg` files (`<prefix>-*.sources`, `<prefix>-*.gpg`),
+/// keyed by absolute path with base64-encoded bytes, for [`orbit_proto::state::NodeState::apt_files`].
+pub fn apt_repository_files(prefix: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let tag = format!("{prefix}-");
+    for (dir, suffix) in [
+        ("/etc/apt/sources.list.d", ".sources"),
+        ("/etc/apt/keyrings", ".gpg"),
+    ] {
+        for file in small_files(Path::new(dir), &[suffix]) {
+            if let (Some(path), Some(content)) = (file["path"].as_str(), file["content"].as_str())
+                && Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&tag))
+            {
+                out.insert(path.to_owned(), content.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// The apt fact: installed packages, the source files and the public signing keys, which the Gateway compares with a
 /// Tool's repository.
 pub fn apt() -> Value {

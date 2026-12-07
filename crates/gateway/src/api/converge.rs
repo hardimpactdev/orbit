@@ -207,6 +207,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 reserved: BTreeMap::new(),
+                apt_files: BTreeMap::new(),
             },
             Utc::now(),
         );

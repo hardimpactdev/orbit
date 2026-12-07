@@ -154,7 +154,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
 /// What converge compares for a Tool: none for a Tool being removed, or for the agent Tool
 /// before its version is pinned (there is nothing to send it).
 pub fn desired_tool(tool: &db::tools::Tool) -> Option<DesiredTool> {
-    if tool.withdrawn() || tool.status == "removing" || (tool.is_core() && tool.release.is_none()) {
+    if tool.is_removing() || (tool.is_core() && tool.release.is_none()) {
         return None;
     }
     Some(DesiredTool {
@@ -319,6 +319,7 @@ mod tests {
             tools: BTreeMap::from([("apt".into(), BTreeMap::from([("jq".into(), "1.7".into())]))]),
             settings: "s".into(),
             reserved: BTreeMap::new(),
+            apt_files: BTreeMap::new(),
         }
     }
 

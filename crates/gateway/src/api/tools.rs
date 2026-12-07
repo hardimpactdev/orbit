@@ -1,8 +1,21 @@
 //! The Tool family: optional packages the Gateway manages per node, the signed apt repositories
-//! they come from, and the agent Tool every node has. Ported from Orbit's `routes/api/tool.php`,
-//! its requests (`StoreToolRequest`, `UpdateToolRequest`, `AdoptToolRequest`,
-//! `AptRepositoryRules`) and `StartToolOperationAction`'s admission; Tool versions live only in the
-//! database, so Orbit's `tool:mode` and `tool:mode:set` are gone.
+//! they come from, and the agent Tool every node has.
+//!
+//! Ported from Orbit PHP (`hardimpactdev/orbit` `main`):
+//! - `routes/api/tool.php` and `Http/Requests/Tools/{Store,Update,Adopt}ToolRequest`,
+//!   `ConvergeToolsRequest`, `AptRepositoryRules`: endpoints, package/version/repository validation
+//!   (Tool versions live only in SQLite, so Orbit's `tool:mode` and `tool:mode:set` are gone).
+//! - `Actions/Tools/StartToolOperationAction.php` and `Domain/Tools/ToolNodeEligibility.php`:
+//!   node and manager eligibility (`tool.node_unmanaged`, `tool.manager_unsupported`; Omega nodes
+//!   have no separate inactive status row so `tool.node_inactive` does not apply), the `$retryable`
+//!   failed-state retry matrix (`tool.state_invalid`), unsettled removal refusal
+//!   (`tool.removal_unsettled`), reserved-package guards and relinquish-on-remove.
+//! - `Domain/Tools/ToolConvergeIntent.php`: converge selection scope (`tool.scope_invalid` for
+//!   withdrawn or removing Tools).
+//! - `Domain/Tools/{ToolAdoption,OpenPgpPrimaryKeys}.php`: `tool:adopt` observation, constraint
+//!   and deb822 source + OpenPGP keyring verification (`tool.repository_adoption_mismatch`); Omega
+//!   omits Orbit's `ToolManagerRecord` setup table because `apt` and `release` need no separate
+//!   manager provisioning.
 //!
 //! Writes answer 202 with an Operation and hold the node, as a converge does, so one change runs
 //! on a node at a time. `tool:scan` and `tool:manager:list` ask the agent directly. A repository
@@ -15,11 +28,12 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
 use laravel::{container::Inject, routing::Router};
 use orbit_proto::{
     action,
-    state::{PROTECTED, ROLE_OWNED},
+    state::{NodeState, PROTECTED, ROLE_OWNED},
     version::{Constraint, normalize_debian},
 };
 use serde::{Deserialize, Deserializer};
@@ -99,8 +113,241 @@ fn invalid(code: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code, message)
 }
 
-/// The managers a Tool can name. `composer`, `vp` and `brew` are only read by `tool:scan`.
-const WRITABLE: &[&str] = &["apt", "release"];
+/// Ported from Orbit's `ToolNodeEligibility::allows()`: Linux and macOS nodes with a managed host
+/// address may carry Tools; operator devices such as iPadOS are refused (`tool.node_unmanaged`).
+fn check_node_eligible(node: &db::Node) -> ApiResult<()> {
+    if !matches!(node.platform.as_str(), "linux" | "macos") || node.host.trim().is_empty() {
+        return Err(refuse(
+            "tool.node_unmanaged",
+            format!(
+                "node {} ({}) is not eligible for managed Tools",
+                node.name, node.platform
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Ported from Orbit's `StartToolOperationAction::manager()`: checks node eligibility
+/// (`tool.node_unmanaged`) and whether `manager` supports `node`'s platform
+/// (`tool.manager_unsupported`). `composer`, `vp` and `brew` are read-only via `tool:scan`.
+fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
+    check_node_eligible(node)?;
+    let supported = match manager {
+        "apt" | "release" | tdb::AGENT_MANAGER => node.platform == "linux",
+        _ => false,
+    };
+    if !supported {
+        return Err(invalid(
+            "tool.manager_unsupported",
+            format!(
+                "Orbit writes no {manager} packages on node {} ({}); apt and release run on Linux",
+                node.name, node.platform
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Ported from Orbit's `StartToolOperationAction::$retryable`: which Tool states may be retried by
+/// which verb (`install`, `update`, `remove`, `adopt`). Any other combination refuses with
+/// `tool.state_invalid`.
+fn retryable(tool: &Tool, verb: &str) -> bool {
+    let allowed = match tool.status.as_str() {
+        "installed" => true,
+        "installing" => verb != "update",
+        "failed" if tool.withdrawn() => verb == "remove",
+        "failed" => {
+            verb == "adopt" || verb == "remove" || tool.failed_operation.as_deref() == Some(verb)
+        }
+        _ => false,
+    };
+    allowed && (verb != "update" || tool.owned)
+}
+
+/// Whether the node's newest fresh report observed after `after` confirms `tool`'s package is gone.
+fn observed_absent_after(state: &AppState, tool: &Tool, after: DateTime<Utc>) -> bool {
+    state
+        .node_states
+        .fresh(&tool.node, Utc::now())
+        .filter(|s| s.observed_at > after)
+        .is_some_and(|s| {
+            s.tools
+                .get(&tool.manager)
+                .is_some_and(|pkgs| !pkgs.contains_key(&tool.package))
+        })
+}
+
+/// Ported from Orbit's `StartToolOperationAction::unsettledRemoval`: a removal that is still in
+/// flight (`status == "removing"` or an open `tool.remove` Operation) or whose sent order timed
+/// out without post-timeout proof that the package is gone. Refusing with `tool.removal_unsettled`
+/// neither removes a possible replacement package nor silently drops the claim.
+async fn check_removal_settled(state: &AppState, tool: &Tool) -> ApiResult<()> {
+    let timed_out_unconfirmed = tool.withdrawn()
+        && tool.error_code.as_deref() == Some("operation.timed_out")
+        && !observed_absent_after(state, tool, tool.updated_at);
+    if tool.status == "removing" || timed_out_unconfirmed || tdb::has_open_removal(tool.id).await? {
+        return Err(refuse(
+            "tool.removal_unsettled",
+            format!(
+                "tool {} has an unsettled removal; wait for the node to confirm its state",
+                tool.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The deb822 `.sources` text the agent writes for `definition` pointing at `keyring_path`
+/// (`crates/agent/src/executor/tools/repository.rs::Repository::sources`).
+fn expected_sources(definition: &Value, keyring_path: &str) -> Option<String> {
+    let join = |key: &str| -> Option<String> {
+        let items: Vec<&str> = definition[key]
+            .as_array()?
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<_>>()?;
+        Some(items.join(" "))
+    };
+    let mut text = format!(
+        "Types: deb\nURIs: {}\nSuites: {}\nComponents: {}\n",
+        join("uris")?,
+        join("suites")?,
+        join("components")?,
+    );
+    if let Some(arch) = definition.get("architectures").and_then(Value::as_array)
+        && !arch.is_empty()
+    {
+        let list: Vec<&str> = arch.iter().map(Value::as_str).collect::<Option<_>>()?;
+        text.push_str(&format!("Architectures: {}\n", list.join(" ")));
+    }
+    text.push_str(&format!("Signed-By: {keyring_path}\n"));
+    Some(text)
+}
+
+/// The primary key fingerprints in a binary OpenPGP keyring, as `gpg --show-keys` names them:
+/// version 4 keys by SHA-1, version 6 keys by SHA-256 (RFC 9580 section 5.5.4). Ported from
+/// Orbit's `App\Domain\Tools\OpenPgpPrimaryKeys::fingerprints`.
+fn openpgp_primary_fingerprints(keyring: &[u8]) -> Vec<String> {
+    let mut fingerprints = Vec::new();
+    let mut offset = 0;
+    while offset < keyring.len() {
+        let header = keyring[offset];
+        if header & 0x80 == 0 {
+            return Vec::new();
+        }
+        let (tag, size, next) = if header & 0x40 != 0 {
+            let tag = header & 0x3F;
+            let Some((size, next)) = openpgp_new_length(keyring, offset + 1) else {
+                return Vec::new();
+            };
+            (tag, size, next)
+        } else {
+            let tag = (header >> 2) & 0x0F;
+            let len_bytes = match header & 0x03 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => return Vec::new(),
+            };
+            let start = offset + 1;
+            if start + len_bytes > keyring.len() {
+                return Vec::new();
+            }
+            let size = keyring[start..start + len_bytes]
+                .iter()
+                .fold(0usize, |acc, &b| (acc << 8) | usize::from(b));
+            (tag, size, start + len_bytes)
+        };
+        let Some(end) = next.checked_add(size) else {
+            return Vec::new();
+        };
+        if end > keyring.len() {
+            return Vec::new();
+        }
+        let body = &keyring[next..end];
+        offset = end;
+        if tag != 6 {
+            continue;
+        }
+        let version = body.first().copied().unwrap_or(0);
+        let fp = match version {
+            4 => {
+                let Ok(len) = u16::try_from(size) else {
+                    return Vec::new();
+                };
+                let mut h = sha1_smol::Sha1::new();
+                h.update(&[0x99]);
+                h.update(&len.to_be_bytes());
+                h.update(body);
+                data_encoding::HEXUPPER.encode(&h.digest().bytes())
+            }
+            6 => {
+                let Ok(len) = u32::try_from(size) else {
+                    return Vec::new();
+                };
+                use sha2::{Digest as _, Sha256};
+                let mut h = Sha256::new();
+                h.update([0x9B]);
+                h.update(len.to_be_bytes());
+                h.update(body);
+                data_encoding::HEXUPPER.encode(&h.finalize())
+            }
+            _ => return Vec::new(),
+        };
+        fingerprints.push(fp);
+    }
+    fingerprints
+}
+
+fn openpgp_new_length(keyring: &[u8], offset: usize) -> Option<(usize, usize)> {
+    let &first = keyring.get(offset)?;
+    match first {
+        0..=191 => Some((usize::from(first), offset + 1)),
+        192..=223 => {
+            let &second = keyring.get(offset + 1)?;
+            Some((
+                ((usize::from(first) - 192) << 8) + usize::from(second) + 192,
+                offset + 2,
+            ))
+        }
+        255 => {
+            let bytes: [u8; 4] = keyring.get(offset + 1..offset + 5)?.try_into().ok()?;
+            Some((usize::try_from(u32::from_be_bytes(bytes)).ok()?, offset + 5))
+        }
+        _ => None,
+    }
+}
+
+/// Ported from Orbit's `ToolAdoption::repositoryMatches()`: the node's observed deb822 `.sources`
+/// file and `.gpg` keyring must match `repo`'s stored definition and signing key fingerprint.
+fn repository_matches(observed: &NodeState, prefix: &str, repo: &AptRepository) -> bool {
+    let tag = format!("{prefix}-{}", repo.name);
+    let sources_path = format!("/etc/apt/sources.list.d/{tag}.sources");
+    let keyring_path = format!("/etc/apt/keyrings/{tag}.gpg");
+    let Some(expected_source) = expected_sources(&repo.definition, &keyring_path) else {
+        return false;
+    };
+    let Some(expected_fp) = repo.definition["signing_key"]["fingerprint"].as_str() else {
+        return false;
+    };
+    let decode = |path: &str| {
+        observed
+            .apt_files
+            .get(path)
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+    };
+    let Some(actual_source) = decode(&sources_path) else {
+        return false;
+    };
+    if actual_source != expected_source.as_bytes() {
+        return false;
+    }
+    let Some(keyring) = decode(&keyring_path) else {
+        return false;
+    };
+    openpgp_primary_fingerprints(&keyring) == [expected_fp]
+}
 
 /// A Debian package name, as the agent takes it.
 pub(crate) fn valid_package(name: &str) -> bool {
@@ -404,20 +651,15 @@ struct InstallBody {
     release: Option<Release>,
 }
 
-/// Checks the manager and package of a new Tool.
-fn check_new(manager: &str, package: &str) -> ApiResult<()> {
+/// Checks the manager, node eligibility and package of a new Tool.
+fn check_new(node: &db::Node, manager: &str, package: &str) -> ApiResult<()> {
     if manager == tdb::AGENT_MANAGER {
         return Err(refuse(
             "tool.core",
             "every node has the agent Tool; set its version with tool:update",
         ));
     }
-    if !WRITABLE.contains(&manager) {
-        return Err(invalid(
-            "tool.manager_unsupported",
-            format!("Orbit writes no {manager} packages; managers are apt and release"),
-        ));
-    }
+    check_manager(node, manager)?;
     if !valid_package(package) {
         return Err(invalid("tool.package_invalid", "package"));
     }
@@ -426,11 +668,22 @@ fn check_new(manager: &str, package: &str) -> ApiResult<()> {
 
 async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let b: InstallBody = body(&bytes)?;
-    require_node(&b.node).await?;
-    check_new(&b.manager, &b.package)?;
+    let node = require_node(&b.node).await?;
+    check_new(&node, &b.manager, &b.package)?;
     check_pin(&b.manager, b.desired_version.as_deref(), b.release.as_ref())?;
     check_reserved(&state, &b.node, &b.manager, &b.package)?;
     let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
+    if let Some(t) = &existing
+        && !retryable(t, "install")
+    {
+        return Err(refuse(
+            "tool.state_invalid",
+            format!(
+                "tool {} is {} and cannot be installed in this state",
+                t.id, t.status
+            ),
+        ));
+    }
     let constraint = kept_constraint(existing.as_ref(), b.version_constraint.as_deref())?;
     check_constraint(&b.manager, constraint, b.desired_version.as_deref())?;
     let repository = match &b.repository {
@@ -438,18 +691,20 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         None => None,
     };
     let claim = hold(&state, &b.node)?;
-    // An installed Tool installed again comes back to this when a Process check rolls it back.
+    // An installed Tool installed again comes back to its last confirmed intent when a Process check rolls it back.
     let previous = tdb::find(&b.node, &b.manager, &b.package)
         .await?
-        .filter(|t| t.status == "installed" && t.owned)
-        .map(|t| t.intent());
+        .and_then(|t| t.rollback_intent());
     let now = Utc::now();
     let tool = super::transaction(async || {
         let id = match tdb::find(&b.node, &b.manager, &b.package).await? {
-            Some(t) if t.withdrawn() => {
+            Some(t) if !retryable(&t, "install") => {
                 return Err(refuse(
                     "tool.state_invalid",
-                    "the Tool's removal failed; run tool:remove again",
+                    format!(
+                        "tool {} is {} and cannot be installed in this state",
+                        t.id, t.status
+                    ),
                 ));
             }
             Some(t) => {
@@ -525,6 +780,8 @@ async fn update(
         body(&bytes)?
     };
     let tool = find_tool(&raw).await?;
+    let node = require_node(&tool.node).await?;
+    check_manager(&node, &tool.manager)?;
     let desired = b.desired_version.unwrap_or(tool.desired_version.clone());
     let release = b.release.or(tool.release.clone());
     check_pin(&tool.manager, desired.as_deref(), release.as_ref())?;
@@ -539,23 +796,27 @@ async fn update(
         Some(name) => Some(usable_repository(&tool.node, &tool.manager, name).await?),
         None => None,
     };
-    // An update moves an owned, installed package; a first install that never finished runs as an
-    // install again.
-    if tool.withdrawn()
-        || !tool.owned
-        || tool.status == "installing"
-        || tool.failed_operation.as_deref() == Some("install")
-    {
-        return Err(refuse(
-            "tool.state_invalid",
-            format!(
-                "tool {} is {} and Orbit does not own an installed package",
-                tool.id, tool.status
-            ),
-        ));
-    }
+    // An update moves an owned, installed package (or retries a failed update); a first install
+    // that never finished runs as an install again.
+    let check_updatable = |t: &Tool| -> ApiResult<()> {
+        if !retryable(t, "update") {
+            return Err(refuse(
+                "tool.state_invalid",
+                format!(
+                    "tool {} is {} and Orbit does not own an installed package",
+                    t.id, t.status
+                ),
+            ));
+        }
+        Ok(())
+    };
+    check_updatable(&tool)?;
     let claim = hold(&state, &tool.node)?;
-    let previous = tool.intent();
+    let tool = tdb::get(tool.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("tool {} not found", tool.id)))?;
+    check_updatable(&tool)?;
+    let previous = tool.rollback_intent();
     tdb::set_intent(
         tool.id,
         desired.as_deref(),
@@ -569,7 +830,7 @@ async fn update(
         "desired_version": desired, "repository": repository_name, "previous": previous});
     let id = tool.id;
     let op = operations::start(&state, &tool.node, jobs::UPDATE, input, move |s| {
-        jobs::write(s, id, "update", Some(previous), claim)
+        jobs::write(s, id, "update", previous, claim)
     })
     .await?;
     Ok(accepted(op))
@@ -583,6 +844,18 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
             "the agent Tool cannot be removed or turned off",
         ));
     }
+    let node = require_node(&tool.node).await?;
+    check_manager(&node, &tool.manager)?;
+    check_removal_settled(&state, &tool).await?;
+    if !retryable(&tool, "remove") {
+        return Err(refuse(
+            "tool.state_invalid",
+            format!(
+                "tool {} is {} and cannot be removed in this state",
+                tool.id, tool.status
+            ),
+        ));
+    }
     let processes = tdb::dependents(tool.id).await?;
     if !processes.is_empty() {
         return Err(refuse(
@@ -591,8 +864,28 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
         ));
     }
     let claim = hold(&state, &tool.node)?;
-    // A reserved package is only given up: the agent forgets the record and never removes the package (Orbit's relinquish).
-    if tool.owned && reserved_code(&state, &tool.node, &tool.manager, &tool.package).is_some() {
+    let tool = tdb::get(tool.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("tool {} not found", tool.id)))?;
+    check_removal_settled(&state, &tool).await?;
+    if !retryable(&tool, "remove") {
+        return Err(refuse(
+            "tool.state_invalid",
+            format!(
+                "tool {} is {} and cannot be removed in this state",
+                tool.id, tool.status
+            ),
+        ));
+    }
+    // A reserved package — or a timed-out removal whose package the node now confirms absent — is
+    // only given up: the agent forgets the record and never removes the package (Orbit's relinquish).
+    let confirmed_gone = tool.withdrawn()
+        && tool.error_code.as_deref() == Some("operation.timed_out")
+        && observed_absent_after(&state, &tool, tool.updated_at);
+    if tool.owned
+        && (confirmed_gone
+            || reserved_code(&state, &tool.node, &tool.manager, &tool.package).is_some())
+    {
         tdb::relinquish(tool.id).await?;
     }
     tdb::set_status(tool.id, "removing", Utc::now()).await?;
@@ -624,7 +917,8 @@ async fn converge(
     } else {
         body(&bytes)?
     };
-    require_node(&node).await?;
+    let record = require_node(&node).await?;
+    check_node_eligible(&record)?;
     let tools = tdb::list(&node).await?;
     let chosen: Vec<&Tool> = match &b.tool_ids {
         Some(ids) if ids.is_empty() => {
@@ -642,6 +936,14 @@ async fn converge(
                     return Err(invalid(
                         "tool.release_invalid",
                         "the agent Tool has no pinned version; set one with tool:update",
+                    ));
+                }
+                if t.is_removing() {
+                    return Err(invalid(
+                        "tool.scope_invalid",
+                        format!(
+                            "tool {id} is being removed or its removal failed; finish with tool:remove"
+                        ),
                     ));
                 }
                 if !chosen.iter().any(|c: &&Tool| c.id == t.id) {
@@ -685,7 +987,7 @@ struct AdoptBody {
 async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let b: AdoptBody = body(&bytes)?;
     let node = require_node(&b.node).await?;
-    check_new(&b.manager, &b.package)?;
+    check_new(&node, &b.manager, &b.package)?;
     if b.manager != "apt" {
         return Err(refuse(
             "tool.adoption_unsupported",
@@ -708,16 +1010,26 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         None => {}
     }
     let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
+    if let Some(t) = &existing
+        && !retryable(t, "adopt")
+    {
+        return Err(refuse(
+            "tool.state_invalid",
+            format!(
+                "tool {} is {} and cannot be adopted in this state",
+                t.id, t.status
+            ),
+        ));
+    }
     let constraint = kept_constraint(existing.as_ref(), b.version_constraint.as_deref())?;
     let checked = check_constraint(&b.manager, constraint, b.desired_version.as_deref())?;
     let repository = match &b.repository {
         Some(name) => Some(usable_repository(&b.node, &b.manager, name).await?),
         None => None,
     };
-    let observed = state
+    let node_state = state
         .node_states
         .fresh(&b.node, Utc::now())
-        .and_then(|s| s.tools.get(&b.manager).cloned())
         .ok_or_else(|| {
             refuse(
                 "tool.not_observed",
@@ -727,6 +1039,15 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                 ),
             )
         })?;
+    let observed = node_state.tools.get(&b.manager).ok_or_else(|| {
+        refuse(
+            "tool.not_observed",
+            format!(
+                "the agent has not reported the {} packages on node {} yet",
+                b.manager, b.node
+            ),
+        )
+    })?;
     let version = observed.get(&b.package).cloned().ok_or_else(|| {
         refuse(
             "tool.package_absent",
@@ -756,14 +1077,28 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
             ));
         }
     }
+    if let Some(repo) = &repository
+        && !repository_matches(&node_state, &state.name_prefix, repo)
+    {
+        return Err(refuse(
+            "tool.repository_adoption_mismatch",
+            format!(
+                "the apt source or signing key on node {} does not match repository {}",
+                b.node, repo.name
+            ),
+        ));
+    }
     let _claim = hold(&state, &b.node)?;
     let now = Utc::now();
     let (tool, outcome) = super::transaction(async || {
         let repo = repository.as_ref().map(|r| r.id);
         match tdb::find(&b.node, &b.manager, &b.package).await? {
-            Some(t) if t.withdrawn() => Err(refuse(
+            Some(t) if !retryable(&t, "adopt") => Err(refuse(
                 "tool.state_invalid",
-                "the Tool's removal failed; run tool:remove again",
+                format!(
+                    "tool {} is {} and cannot be adopted in this state",
+                    t.id, t.status
+                ),
             )),
             Some(t) => {
                 let outcome = if t.status == "installed" && t.owned {
@@ -900,7 +1235,7 @@ pub(crate) async fn process_tool(
     if tool.is_core() {
         return Err(field("the agent Tool restarts its own unit".into()));
     }
-    if tool.withdrawn() || tool.status == "removing" {
+    if tool.is_removing() {
         return Err(field(format!("tool {} is being removed", tool.id)));
     }
     Ok(Some(tool.id))
@@ -1062,7 +1397,8 @@ fn entries(definition: &Value) -> Vec<(String, String)> {
 
 async fn repository_add(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let b: RepositoryBody = body(&bytes)?;
-    require_node(&b.node).await?;
+    let node = require_node(&b.node).await?;
+    check_manager(&node, "apt")?;
     if !valid_repository_name(&b.name) {
         return Err(invalid(
             "tool.repository_invalid",
@@ -1112,6 +1448,8 @@ async fn repository_remove(
     Path(raw): Path<String>,
 ) -> ApiResult<Response> {
     let repo = find_repository(&raw).await?;
+    let node = require_node(&repo.node).await?;
+    check_manager(&node, "apt")?;
     if repo.tool_count > 0 {
         return Err(refuse(
             "tool.repository_in_use",

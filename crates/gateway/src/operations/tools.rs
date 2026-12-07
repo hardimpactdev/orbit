@@ -56,6 +56,11 @@ pub fn error_code(error: &str) -> &str {
     }
 }
 
+/// Whether `error` came from the Gateway timing out while waiting for a receipt on a sent order.
+fn is_timeout(error: &str) -> bool {
+    error.contains("did not answer within")
+}
+
 /// The input an agent action takes for `tool`: the Tool, its repository with the login, the
 /// repository's owned packages, and a release pin. `removing` leaves the Tool out of its
 /// repository's packages; a write keeps it in.
@@ -127,14 +132,7 @@ pub async fn write(
         Err(e) => Err(e),
     };
     drop(claim);
-    match (&res, previous) {
-        (Err(e), Some(before)) if error_code(e) == ROLLED_BACK => {
-            tdb::restore(tool.id, &before, ROLLED_BACK, Utc::now())
-                .await
-                .map_err(db_err)?;
-        }
-        _ => record(&tool, verb, &res).await?,
-    }
+    record_write(&tool, verb, previous.as_ref(), &res).await?;
     res
 }
 
@@ -210,12 +208,21 @@ pub fn swap_outcome(hb: &Heartbeat, id: Uuid, version: &str) -> Option<Result<()
     }
 }
 
-/// Records a write's outcome on the Tool.
-async fn record(tool: &Tool, verb: &str, res: &JobResult) -> Result<(), String> {
+/// Records a write's outcome on the Tool: puts `previous` back when a Process check rolled the
+/// upgrade back (`ROLLED_BACK`), otherwise marks the Tool installed or failed.
+async fn record_write(
+    tool: &Tool,
+    verb: &str,
+    previous: Option<&Intent>,
+    res: &JobResult,
+) -> Result<(), String> {
     let now = Utc::now();
-    match res {
-        Ok(out) => tdb::set_installed(tool.id, out["installed_version"].as_str(), now).await,
-        Err(e) => tdb::set_failed(tool.id, verb, error_code(e), now).await,
+    match (res, previous) {
+        (Err(e), Some(before)) if error_code(e) == ROLLED_BACK => {
+            tdb::restore(tool.id, before, ROLLED_BACK, now).await
+        }
+        (Ok(out), _) => tdb::set_installed(tool.id, out["installed_version"].as_str(), now).await,
+        (Err(e), _) => tdb::set_failed(tool.id, verb, error_code(e), now).await,
     }
     .map_err(db_err)
 }
@@ -239,7 +246,14 @@ pub async fn remove(state: AppState, id: i64, claim: Claim) -> JobResult {
     drop(claim);
     match &res {
         Ok(_) => tdb::delete(id).await,
-        Err(e) => tdb::set_failed(id, "remove", error_code(e), Utc::now()).await,
+        Err(e) => {
+            let code = if is_timeout(e) {
+                "operation.timed_out"
+            } else {
+                error_code(e)
+            };
+            tdb::set_failed(id, "remove", code, Utc::now()).await
+        }
     }
     .map_err(db_err)?;
     res
@@ -334,7 +348,13 @@ pub async fn converge_tools(
                     failures.push(format!("tool {}/{}: {e}", tool.manager, tool.package));
                 }
             }
-            record(tool, verb_of(tool), &settled).await?;
+            record_write(
+                tool,
+                verb_of(tool),
+                tool.rollback_intent().as_ref(),
+                &settled,
+            )
+            .await?;
         }
     }
     if failures.is_empty() {

@@ -843,6 +843,7 @@ fn report(state: &TestState, installed: &[&str]) {
             .into(),
             settings: "s".into(),
             reserved: Default::default(),
+            apt_files: Default::default(),
         },
         Utc::now(),
     );

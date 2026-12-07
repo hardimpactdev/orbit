@@ -167,6 +167,8 @@ pub struct AppState {
     pub bus: Arc<bus::Bus>,
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
+    /// The file/unit name prefix (`ORBIT_NAME_PREFIX`), such as `orbit` or `orbit-omega`.
+    pub name_prefix: Arc<str>,
     pub token: Arc<str>,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// How long node.add waits for the node's first heartbeat.
@@ -213,6 +215,7 @@ impl AppState {
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
             nats,
             subject_prefix: config.subject_prefix.as_str().into(),
+            name_prefix: config.bootstrap.prefix.as_str().into(),
             token: config.token.as_str().into(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
@@ -247,6 +250,7 @@ impl AppState {
             )),
             nats,
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
+            name_prefix: orbit_proto::DEFAULT_NAME_PREFIX.into(),
             token: "t".into(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(600),

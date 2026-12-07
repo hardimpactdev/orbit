@@ -87,6 +87,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             .into_iter()
             .map(|(package, code)| (package, code.to_owned()))
             .collect(),
+        apt_files: super::packages::apt_repository_files(&s.prefix),
     }
 }
 
@@ -133,8 +134,14 @@ impl Sender {
 
 /// A digest of everything but the observation time.
 fn content(state: &NodeState) -> String {
-    let body = serde_json::to_vec(&(&state.roles, &state.tools, &state.settings, &state.reserved))
-        .expect("state serializes");
+    let body = serde_json::to_vec(&(
+        &state.roles,
+        &state.tools,
+        &state.settings,
+        &state.reserved,
+        &state.apt_files,
+    ))
+    .expect("state serializes");
     check::hex(&Sha256::digest(body))
 }
 
@@ -147,7 +154,11 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
             .ok()
             .map(|m| (m.ctime(), m.ctime_nsec()))
     };
-    let mut paths = vec![super::packages::DPKG_STATUS.to_string()];
+    let mut paths = vec![
+        super::packages::DPKG_STATUS.to_string(),
+        "/etc/apt/sources.list.d".to_string(),
+        "/etc/apt/keyrings".to_string(),
+    ];
     for r in role::installed_roles(&s.role_marks()) {
         paths.push(format!("{}/{r}", s.role_marks()));
         paths.extend(check::watched_paths(&roles::install(&r, s)));
