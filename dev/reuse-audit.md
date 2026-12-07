@@ -123,6 +123,8 @@ Compared on 2026-12-07 with `git diff origin/main origin/feat/gateway-rust-migra
 | `incus/src/{instance,snapshot,read,device,exec,fake}.rs` | same | a graceful stop that forces a non-ephemeral instance after its grace; copies that take the snapshot's profiles and isolation (`inherit_snapshot_settings`); `snapshot_rename` and `created_at`; reads of `last_used_at` and an interface's global IPv4 addresses; device `grow_only` and the guarded read-only bind | in the above |
 | `host/src/lock.rs` (`FileLock`) | `host/src/lock.rs` | `lock_exclusive` answers a guard that unlocks on drop; closing the file alone leaves the `flock` held while a forked child shares it. The role lock uses it. | 160 → 161 |
 
+Proof (2026-12-07): a throwaway Ubuntu 26.04 Incus container on Beast (`mvrbr0`, its own btrfs pool) ran `nats-server -js`, the Gateway and the agent from this branch's release build. `node:add` to itself succeeded; `node:role:add app-dev` succeeded (the first run stopped at `instance.host_unavailable` until `/var/lib/orbit/instance-pool` existed on the btrfs root); `node:role:add database` installed Docker; `instance:create` of a package Project's `default` (octocat/Hello-World, `master`) took 11.4 s through image, fetch, checkout and seed; a copy on branch `test` took 8.2 s from the seed; `instance:destroy` of the copy removed it. The container and pool were deleted afterwards.
+
 ### Left out, and why
 
 | Old path (`branch:`) | Why |
