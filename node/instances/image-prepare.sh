@@ -1,9 +1,8 @@
 set -eu
 # Runs as root in the image build container, as Orbit's InstanceImage prepare: packages, the accounts, the workspace and the
 # container environment. `www-data` (33) runs FrankenPHP and the Processes; `agent` (2750) owns the workspace and runs the
-# setup steps, with passwordless sudo.
+# setup steps, with passwordless sudo. instance-image.sh has read the package index through the proxy.
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -q
 apt-get install --yes -q --no-install-recommends ca-certificates acl git nftables sudo bind9-dnsutils gcc libc6-dev binutils
 mkdir -p /etc/cloud
 touch /etc/cloud/cloud-init.disabled

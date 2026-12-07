@@ -28,7 +28,7 @@ The Tool:
 }
 ```
 
-- `desired_version` is required. It names the version folder `/opt/<prefix>-runtime/<version>`: 1 to 64 characters of
+- `desired_version` is required. It names the version folder `/opt/<prefix>-agent/<version>`: 1 to 64 characters of
   `[A-Za-z0-9._+-]`, starting with a letter or digit, not `current`.
 - `release.url` is `https` only, without credentials; it reaches curl on standard input. `release.sha256` is the tarball's
   digest, checked before anything is unpacked. `release.source` is the agent binary's path in the tarball. `release.unit`
@@ -44,20 +44,19 @@ The Tool:
 
 ## What happens on the node
 
-1. The agent checks the pin, checks that it runs from `/opt/<prefix>-runtime/<version>/bin/orbit-agent` and that the folder
-   is writable (inside an Instance container it is a read-only mount: `tool.agent_runtime_read_only`).
+1. The agent checks the pin, checks that it runs from `/opt/<prefix>-agent/<version>/bin/orbit-agent` and that the folder
+   is writable (inside a container that mounts its host's agent folder it is read-only: `tool.agent_runtime_read_only`).
 2. When `<version>` already runs: `unchanged` if its `.orbit-sha256` marker is the pinned digest. A version without a marker
-   (laid down by node bootstrap or app-dev) is downloaded once; when its binary is the running binary, the markers are
+   (laid down by node bootstrap) is downloaded once; when its binary is the running binary, the markers are
    written and the answer is `unchanged`. Any other digest is `tool.agent_version_conflict`: pin a new version.
-3. Otherwise it downloads the tarball, checks the digest, unpacks it and builds the complete next version folder: every
-   other part of the current version (on an app-dev node the PHP build and Composer) as hard links, the new agent, and
+3. Otherwise it downloads the tarball, checks the digest, unpacks it and builds the next version folder: the new agent,
    `.orbit-version` and `.orbit-sha256`. It is built under a staging name and renamed last. `current` does not move.
 4. It journals the result and sends the receipt. Only then does it start the swap in the transient unit
    `<prefix>-agent-install.service`, running the previous version's binary (`orbit-agent agent-install-swap <plan>`). The
    swap restarts the agent; an order that comes back after the restart gets the journal's answer, never a second swap.
 5. The swap flips `current` with one rename, restarts `<agent unit>`, and waits up to 30 s for the unit's main process to
    run the new binary and publish a heartbeat, then 5 s more in which that process must stay active. Then it restarts the
-   agent unit in every running container of `<prefix>-instances` that mounts the runtime folder read-only (when the agent
+   agent unit in every running container of `<prefix>-instances` that mounts the agent folder read-only (when the agent
    runs there).
 6. On any failure it flips `current` back, restarts the agent and the container agents on the previous version, and
    records `rolled_back` (or `rollback_failed` when the previous version does not come back either).
@@ -68,7 +67,7 @@ The Tool:
 
 | Field | Meaning |
 | --- | --- |
-| `runtime_version` | The version folder the agent runs from, or `null` outside the runtime folder. |
+| `runtime_version` | The version folder the agent runs from, or `null` outside the agent folder. |
 | `sha256` | The running binary's SHA-256. |
 | `install` | The last swap: `{id, version, previous, outcome: "swapping" \| "installed" \| "rolled_back" \| "rollback_failed", error, at}`, or `null`. |
 
@@ -84,9 +83,8 @@ Older agents send none of these; the fields default to `null`.
   - `installed` with `runtime_version == desired_version`: done.
   - `rolled_back`: fail the node with `install.error`'s code. The previous version runs.
   - `rollback_failed`, or no such heartbeat in time: fail the node and alert; the node needs a person.
-- Drift: compare the heartbeat's `runtime_version` with `desired_version`. After app-dev rebuilds the runtime folder, the
-  version folder is named by app-dev's pins and the agent digest, so compare the binary too: the `binary_sha256` of the
-  last `unchanged` or the heartbeat's `sha256` after an install.
+- Drift: compare the heartbeat's `runtime_version` with `desired_version`, and the binary: the `binary_sha256` of the last
+  `unchanged` or the heartbeat's `sha256` after an install.
 - Rollout: converge one node, check it as above, then converge the rest.
 
 ## Error codes
@@ -99,8 +97,8 @@ Older agents send none of these; the fields default to `null`.
 | `tool.release_download_failed` | curl could not fetch the tarball. |
 | `tool.release_checksum_mismatch` | The tarball is not the pin. Nothing changed. |
 | `tool.release_layout_mismatch` | The tarball has no executable `source`. Nothing changed. |
-| `tool.agent_not_in_runtime` | The agent does not run from `/opt/<prefix>-runtime/<version>/bin/orbit-agent`. |
-| `tool.agent_runtime_read_only` | The runtime folder is a read-only mount; update the host that owns it. |
+| `tool.agent_not_in_runtime` | The agent does not run from `/opt/<prefix>-agent/<version>/bin/orbit-agent`. |
+| `tool.agent_runtime_read_only` | The agent folder is a read-only mount; update the host that owns it. |
 | `tool.agent_not_under_systemd` | The agent is not running under its systemd unit. |
 | `tool.agent_runtime_drift` | `current` already points at the pinned version, but the agent runs another one. |
 | `tool.agent_version_conflict` | The running version has another digest. |

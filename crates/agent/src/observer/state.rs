@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::executor::agent_install::runtime;
 use crate::executor::role;
-use crate::executor::roles::{self, Settings, check, runtime::Flavor};
+use crate::executor::roles::{self, Settings, check};
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
 
@@ -91,13 +91,13 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
 }
 
 /// Installed packages per Tool Manager: dpkg's `apt` packages, the `release` Tools in place, and
-/// the `agent` Tool (`orbit-agent`) at the runtime version it runs from.
+/// the `agent` Tool (`orbit-agent`) at the version of the agent folder it runs from.
 fn tools(
     s: &Settings,
     apt: BTreeMap<String, String>,
 ) -> BTreeMap<String, BTreeMap<String, String>> {
     let release = super::packages::release_versions(&Path::new(&s.opt()).join("tools"));
-    let root = PathBuf::from(roles::runtime::root(s, Flavor::Development));
+    let root = PathBuf::from(s.agent_folder());
     let agent = runtime::version_of(&root, Path::new(&s.agent.path))
         .map(|v| ("orbit-agent".to_owned(), v))
         .into_iter()

@@ -34,7 +34,7 @@ const COMMAND_SECS: &str = "90";
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     pub id: Uuid,
-    /// The runtime folder, `/opt/<prefix>-runtime`.
+    /// The agent folder, `/opt/<prefix>-agent`.
     pub root: PathBuf,
     pub version: String,
     /// The version the agent ran when the install started; the way back.

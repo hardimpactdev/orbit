@@ -27,7 +27,7 @@ Subject `<prefix>.agent.<node>.state`, payload `orbit_proto::state::NodeState` (
 - `drift` names each install step whose result is not in place: package missing (from one read of `/var/lib/dpkg/status`), file content or owner or mode differs, folder, link or user missing, service not enabled and active (one `systemctl show` for all units). A secret file is checked for presence, owner and mode only; its content is never read. Scripts and HTTP waits are not read; the plan digest covers them.
 - `tools.apt` is every installed dpkg package with its version.
 - `tools.release` is each release Tool in place: every link in `/opt/<prefix>/tools/bin/` that points into `<package>/<version folder>`, with the version from that folder's `.orbit-version` (`observer::packages::release_versions`). A link Orbit did not make is left out.
-- `tools.agent` is `orbit-agent` at the runtime version the agent runs from (`/opt/<prefix>-runtime/<version>`), or empty outside the runtime folder.
+- `tools.agent` is `orbit-agent` at the agent folder version the agent runs from (`/opt/<prefix>-agent/<version>`), or empty outside the agent folder.
 - **In sync:** `applied == planned` and `drift` is empty (`RoleState::in_sync`).
 
 When it is sent: after every action the executor answers, when dpkg's status or a role mark changes (stat every 5 s), and at least every `STATE_INTERVAL_SECS` (30 s). The observer publishes when the content (all but `observed_at`) changed or was not sent for 30 s. This is the change-or-resync rule of `FactSender` in old `apps/agent/src/facts.rs`.

@@ -1,4 +1,4 @@
-//! The agent Tool's write against a runtime folder and a fake curl; `tar` runs for real.
+//! The agent Tool's write against an agent folder and a fake curl; `tar` runs for real.
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -89,7 +89,7 @@ fn tarball(body: &str) -> (Vec<u8>, String) {
     (bytes, sha)
 }
 
-/// A node whose runtime folder has `v1` current and running, with a PHP build beside the agent.
+/// A node whose agent folder has `v1` current and running.
 struct Box_ {
     node: Node,
 }
@@ -97,11 +97,9 @@ struct Box_ {
 impl Box_ {
     fn new() -> Self {
         let base = std::env::temp_dir().join(format!("orbit-agent-tool-{}", Uuid::new_v4()));
-        let runtime = base.join("runtime");
+        let runtime = base.join("agent");
         fs::create_dir_all(runtime.join("v1/bin")).unwrap();
-        fs::create_dir_all(runtime.join("v1/php/8.5/bin")).unwrap();
         fs::write(runtime.join("v1").join(runtime::AGENT), "v1 binary").unwrap();
-        fs::write(runtime.join("v1/php/8.5/bin/php"), "php").unwrap();
         runtime::flip(&runtime, "v1").unwrap();
         Self {
             node: Node {
@@ -161,10 +159,6 @@ fn builds_the_pin_next_to_the_running_version_and_flips_nothing() {
     assert_eq!(
         fs::read_to_string(runtime::agent(b.root(), "v2")).unwrap(),
         "v2 binary"
-    );
-    assert_eq!(
-        fs::read_to_string(b.root().join("v2/php/8.5/bin/php")).unwrap(),
-        "php"
     );
     assert_eq!(
         runtime::marker(b.root(), "v2", ".orbit-sha256"),
@@ -340,7 +334,7 @@ fn the_agent_tool_cannot_be_removed() {
 fn a_prepared_swap_is_taken_once() {
     let plan = swap::Plan {
         id: Uuid::new_v4(),
-        root: "/opt/orbit-runtime".into(),
+        root: "/opt/orbit-agent".into(),
         version: "v2".into(),
         previous: "v1".into(),
         unit: "orbit-agent.service".into(),

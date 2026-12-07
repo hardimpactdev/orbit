@@ -45,7 +45,7 @@ An apt repository record has its own `status`: `adding` while it is published, `
 | --- | --- | --- | --- |
 | `apt` | Debian packages | Ubuntu package name | the Node's package database |
 | `release` | a binary from a checksummed tarball, such as the Conn Server | a name such as `conn-server` | `/opt/<prefix>/tools/<package>`, linked as `/opt/<prefix>/tools/bin/<binary>` |
-| `agent` | the agent itself, from a checksummed tarball | `orbit-agent` only | `/opt/<prefix>-runtime/<version>`, with `current` pointing at the version in use |
+| `agent` | the agent itself, from a checksummed tarball | `orbit-agent` only | `/opt/<prefix>-agent/<version>`, with `current` pointing at the version in use |
 | `composer`, `vp`, `brew` | read only | | `/opt/<prefix>/composer`, `/opt/<prefix>/vite-plus`, `/home/linuxbrew/.linuxbrew` |
 
 [`tool:scan`](/api/tool/scan) reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) and never invokes a package manager binary.
@@ -136,9 +136,9 @@ The agent is the core Tool `orbit-agent` (manager `agent`). Every node has it, a
 It takes the release Tools' pin: an exact `desired_version` and `release: {url, sha256, source}`, without `unit`. An install or update:
 
 1. Downloads the tarball and checks its SHA-256 before unpacking.
-2. Builds the complete next version folder `/opt/<prefix>-runtime/<version>`: every other part of the current version (the PHP build and Composer on an `app-dev` node, which Instance containers read through their read-only mount) as hard links, and the new agent binary. `current` does not move yet.
+2. Builds the next version folder `/opt/<prefix>-agent/<version>` with the new agent binary. The agent folder holds only the agent: the PHP build and Composer live in the runtime folders that roles build. `current` does not move yet.
 3. Answers with `status: "swapping"` and an `install_id`.
-4. Once the receipt is sent, starts a swap in the transient unit `<prefix>-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more. It then cycles the agent in each running Instance container that mounts the runtime folder read-only.
+4. Once the receipt is sent, starts a swap in the transient unit `<prefix>-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more. It then cycles the agent in each running Instance container that mounts the agent folder read-only.
 5. When the new agent fails its checks, flips `current` back and starts the previous version again.
 
 The heartbeat reports the result: `runtime_version`, the binary's `sha256`, and `install` with the swap's `id` and `outcome` (`installed`, `rolled_back`, or `rollback_failed`). The Gateway waits up to 80 seconds for that heartbeat. A version that already runs with the pinned digest is `unchanged`.

@@ -66,7 +66,7 @@ Agents publish heartbeats on `<prefix>.agent.<node>.heartbeat` and their node st
 node:add bootstraps the node over one short SSH session that installs and starts orbit-agent; then the agent takes over. The Gateway needs:
 
 - `<ORBIT_SSH_KEY_DIR>/gateway`: the Gateway's private SSH key (no passphrase, readable only by the Gateway). The login user gets its public half. A request may name another key in the same folder with `ssh_key`; it never carries a key.
-- `/opt/<prefix>-runtime/current/bin/orbit-agent`: the agent binary in the Gateway's runtime folder.
+- `/opt/<prefix>-agent/current/bin/orbit-agent`: the agent binary in the Gateway's agent folder.
 
 The node needs SSH as `ssh_user` (default `root`, as on a fresh server) by that key. Pin its host key with the fingerprint that `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the node:
 
@@ -86,6 +86,7 @@ curl -H "$A" -H "$J" -d '{"name":"app-dev","host":"10.0.0.12","ssh_host_fingerpr
 | `login_user` | `orbit` | Gets the Gateway's key and passwordless sudo. Never `root`. |
 | `http_port`, `https_port` | 80, 443 | The ports the node's Caddy serves on (`ORBIT_HTTP_PORT`, `ORBIT_HTTPS_PORT`). |
 | `harden_ssh` | `true` | `false` leaves root SSH login as the node has it. |
+| `instance_proxy` | none | `http://<host>:<port>`: the egress proxy the node's Instance containers (and the Instance image build) reach the internet through. Written as `ORBIT_INSTANCE_PROXY`. Containers have no DNS of their own. |
 | `roles` | none | Roles to add once the node is set up. |
 
 The `node.add` Operation:
@@ -94,7 +95,7 @@ The `node.add` Operation:
 2. Runs one SSH session. Every step is idempotent, so a repeat or a node.add resumed after a Gateway restart is safe:
    - creates `login_user` with a home and bash, or reuses an existing one, and adds the Gateway's public key to its `authorized_keys`;
    - writes `/etc/sudoers.d/<prefix>-<login_user>` with `<login_user> ALL=(ALL) NOPASSWD: ALL` once `visudo -cf` accepts it;
-   - uses `/opt/<prefix>-runtime/current/bin/orbit-agent` when it is there (a container that mounts its host's runtime folder). Otherwise it receives the Gateway's binary over the same session, checks its SHA-256, puts it in `/opt/<prefix>-runtime/<version>/bin` and points `current` at it;
+   - uses `/opt/<prefix>-agent/current/bin/orbit-agent` when it is there (a container that mounts its host's agent folder). Otherwise it receives the Gateway's binary over the same session, checks its SHA-256, puts it in `/opt/<prefix>-agent/<version>/bin` and points `current` at it;
    - installs the node's NATS nkey seed, which node.add issues just before (see "NATS authentication and sealed orders"), as `/etc/<prefix>/nats.nkey` (root, 0600). It travels on the session's stdin, never in a command argument, and the Gateway keeps only the public key;
    - writes `/etc/<prefix>/agent.env` (mode 0600, with `ORBIT_NATS_CREDENTIALS`) and `<prefix>-agent.service` (root, `Restart=always`, `RestartSec=2`), then enables and starts the unit, and restarts it when anything changed.
 3. Waits for the agent's first heartbeat.
@@ -105,17 +106,17 @@ The result shows what the bootstrap and `node.setup` did, and `timings_ms` from 
 
 Rules from Orbit's node add: the login user `orbit` and the bootstrap user `root` (`NodeEnrollmentPolicy`), the sudo rule (`NativeNodeEnrollmentInput`), the unit (`NodeAgentSshExecutor`) and the pinned host key (`node.ssh_host_fingerprint_required`). Orbit never closes root SSH login; that step is Orbit Omega's own. Orbit's unit also sets sandboxing options tied to its own paths; this unit leaves them out.
 
-### The runtime folder
+### The agent folder
 
-The agent runs from the runtime folder, like every tool in Orbit's `/opt/orbit-runtime`:
+The agent runs from its own folder, next to the runtime folders and apart from them, as Orbit keeps `/opt/orbit-agent` next to `/opt/orbit-runtime`:
 
 ```
-/opt/<prefix>-runtime/
-  <version>/bin/orbit-agent   one complete version per folder
+/opt/<prefix>-agent/
+  <version>/bin/orbit-agent   one version per folder
   current -> <version>        the version in use
 ```
 
-On a node, node:add puts the first version there with only `bin/orbit-agent`. Once the node has app-dev (or websocket), the agent builds each new version itself, with PHP, Composer and a copy of the running agent binary, and flips `current` to it, so `current/bin/orbit-agent` never goes away. Removing a role leaves the folder in place. Each Instance container mounts its host's folder read-only at the same path, so the same unit runs in a container and on a real node. To update, put a new version next to the old one, flip `current` to it, and restart `<prefix>-agent.service` on the host and in each container.
+node:add puts the first version there. The agent Tool (`tool.update`) puts each new version next to the old one, flips `current` and restarts `<prefix>-agent.service`, and flips back when the new agent does not come up. No role writes or removes the folder. The runtime folders that roles build (`/opt/<prefix>-runtime` for app-dev and websocket, `/opt/<prefix>-production-runtime` for app-prod) hold PHP and Composer, which Instance containers mount read-only; they never hold the agent. A container that runs an agent mounts its host's agent folder read-only at the same path, so the same unit runs in a container and on a real node.
 
 Calls that start work answer 202 with an Operation. Poll it with `GET $B/operations/<id>` until `poll_after_seconds` is null. Then:
 
@@ -207,7 +208,7 @@ Ported from Orbit's ADR 0271 auth callout, with per-node nkeys in place of the W
 On nodes shared with the running Orbit, this Orbit uses these config values so no name clashes:
 
 - Install prefix, user and unit names: `orbit-omega` (agent unit `orbit-omega-agent.service`, so `ORBIT_AGENT_UNIT=orbit-omega-agent.service`).
-- node:add on a shared node: the Gateway runs with `ORBIT_NAME_PREFIX=orbit-omega`, so node:add uses `/opt/orbit-omega-runtime`, `/etc/orbit-omega/agent.env`, `orbit-omega-agent.service`, `/etc/sudoers.d/orbit-omega-<login_user>` and `01-orbit-omega.conf`, and writes the prefix and unit into the agent's config. Pass the running Orbit's login user as `login_user` (`orbit`, or `nckrtl` on Sabre and Shark): node:add reuses it and only adds the Gateway's key. Pass `"harden_ssh": false`, because the running Orbit may still reach the node as root, and `http_port` and `https_port` that the running Orbit's Caddy does not use.
+- node:add on a shared node: the Gateway runs with `ORBIT_NAME_PREFIX=orbit-omega`, so node:add uses `/opt/orbit-omega-agent`, `/etc/orbit-omega/agent.env`, `orbit-omega-agent.service`, `/etc/sudoers.d/orbit-omega-<login_user>` and `01-orbit-omega.conf`, and writes the prefix and unit into the agent's config. Pass the running Orbit's login user as `login_user` (`orbit`, or `nckrtl` on Sabre and Shark): node:add reuses it and only adds the Gateway's key. Pass `"harden_ssh": false`, because the running Orbit may still reach the node as root, and `http_port` and `https_port` that the running Orbit's Caddy does not use.
 - NATS subjects: `ORBIT_SUBJECT_PREFIX=omega` on the Gateway and every agent.
 - Instance domain suffix: `.omega`.
 - nftables table: the agent derives it from the install prefix, so `orbit-omega` gives `inet orbit_omega_firewall`. It never touches the running Orbit's tables.

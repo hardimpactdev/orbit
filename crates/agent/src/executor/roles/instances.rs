@@ -568,6 +568,98 @@ esac
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Runs the image build with a stub `incus` whose build container has no DNS and whose `apt-get update` fails
+    /// `apt_failures` times before it reaches the archive (through the proxy), and a stub `sleep`. Answers the exit
+    /// status, stdout, stderr and the `incus` calls.
+    fn image_build(apt_failures: u32) -> (bool, String, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("orbit-image-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = |name: &str, script: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nd={}\n{script}", dir.display())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub(
+            "incus",
+            &format!(
+                r#"echo "incus $*" >> "$d/log"
+case "$*" in
+"image info orbit-instance-"*) [ -e "$d/published" ] && echo 'Fingerprint: f00d' ;;
+"image info orbit-instance "*) ;;
+"publish "*) touch "$d/published" ;;
+"exec "*getent*) exit 2 ;;
+"exec "*"apt-get update"*)
+  n=$(cat "$d/tries" 2>/dev/null || echo 0); echo $((n + 1)) > "$d/tries"
+  [ "$n" -ge {apt_failures} ] || {{ echo 'Temporary failure resolving archive.ubuntu.com'; exit 100; }} ;;
+esac
+exit 0
+"#
+            ),
+        );
+        stub("sleep", "exit 0\n");
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                IMAGE,
+                "sh",
+                "orbit-instances",
+                "orbit-instance",
+                STOCK_IMAGE,
+                "true",
+            ])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        std::fs::remove_dir_all(&dir).ok();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            log,
+        )
+    }
+
+    #[test]
+    fn the_image_build_needs_no_dns_and_retries_the_package_index_through_the_proxy() {
+        let (ok, out, err, log) = image_build(3);
+        assert!(ok, "{err}");
+        assert_eq!(out, "changed\n");
+        assert!(!log.contains("getent"), "{log}");
+        let index = log.lines().filter(|l| l.contains("apt-get update")).count();
+        assert_eq!(index, 4, "{log}");
+        assert!(log.contains("--env DEBIAN_FRONTEND=noninteractive -- apt-get update -q"));
+        let publish = log.find("incus publish").unwrap();
+        assert!(log.find("sh -c true").unwrap() < publish);
+        assert!(
+            log.contains("incus image alias create --project orbit-instances orbit-instance f00d")
+        );
+    }
+
+    #[test]
+    fn an_image_build_without_a_package_index_fails_and_removes_its_container() {
+        let (ok, _, err, log) = image_build(u32::MAX);
+        assert!(!ok);
+        assert!(
+            err.contains("cannot read the package index through its proxy"),
+            "{err}"
+        );
+        assert!(err.contains("Temporary failure resolving"), "{err}");
+        assert_eq!(
+            log.lines().filter(|l| l.contains("apt-get update")).count(),
+            30
+        );
+        assert!(!log.contains("incus publish"));
+        assert!(
+            log.lines()
+                .last()
+                .unwrap()
+                .starts_with("incus delete --force")
+        );
+    }
+
     #[test]
     fn install_ends_with_the_host_then_the_image() {
         let s = settings("orbit");

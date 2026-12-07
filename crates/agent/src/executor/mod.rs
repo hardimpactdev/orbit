@@ -174,8 +174,7 @@ pub(crate) mod tests {
                 state: state.clone(),
                 instance_proxy: None,
                 agent: roles::AgentBinary {
-                    path: "/opt/orbit-runtime/0123456789ab/bin/orbit-agent".into(),
-                    digest: "0123456789ab".into(),
+                    path: "/opt/orbit-agent/0123456789ab/bin/orbit-agent".into(),
                 },
             },
             nats: None,

@@ -133,6 +133,9 @@ struct AddBody {
     https_port: u16,
     #[serde(default = "default_harden_ssh")]
     harden_ssh: bool,
+    /// The HTTP proxy the node's Instance containers use: `http://<host>:<port>`.
+    #[serde(default)]
+    instance_proxy: Option<String>,
     #[serde(default)]
     roles: Vec<String>,
 }
@@ -163,6 +166,23 @@ fn default_https_port() -> u16 {
 
 fn default_harden_ssh() -> bool {
     true
+}
+
+/// `http://<host>:<port>`: a host of letters, digits, `.` and `-` and a port from 1 to 65535. It goes into the
+/// agent's config file as one line, so nothing else is allowed.
+fn valid_proxy(proxy: &str) -> bool {
+    let Some((host, port)) = proxy
+        .strip_prefix("http://")
+        .and_then(|rest| rest.rsplit_once(':'))
+    else {
+        return false;
+    };
+    (1..=253).contains(&host.len())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+        && port.bytes().all(|b| b.is_ascii_digit())
 }
 
 async fn add(
@@ -197,6 +217,13 @@ async fn add(
             "http_port and https_port must be two different ports",
         ));
     }
+    if let Some(proxy) = &body.instance_proxy
+        && !valid_proxy(proxy)
+    {
+        return Err(ApiError::validation(
+            "instance_proxy must be http://<host>:<port>, with no user, path or query",
+        ));
+    }
     for role in &body.roles {
         check_role(role)?;
     }
@@ -223,6 +250,7 @@ async fn add(
         http_port: body.http_port,
         https_port: body.https_port,
         harden_ssh: body.harden_ssh,
+        instance_proxy: body.instance_proxy,
         roles: body.roles,
     };
     // A struct of strings, numbers and booleans always serializes.

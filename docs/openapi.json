@@ -142,6 +142,12 @@
                     "example": [
                       "app-dev"
                     ]
+                  },
+                  "instance_proxy": {
+                    "type": "string",
+                    "pattern": "^http://[A-Za-z0-9.-]+:[0-9]+$",
+                    "description": "The HTTP egress proxy the node's Instance containers reach the internet through, as `http://<host>:<port>`. The agent gets it as `ORBIT_INSTANCE_PROXY`. Containers have no DNS of their own. Optional.",
+                    "example": "http://10.253.0.1:3128"
                   }
                 }
               }

@@ -1064,7 +1064,7 @@ fn the_agent_tool_is_core_and_is_never_removed() {
 
 #[test]
 fn converge_hands_the_agent_tool_to_the_agent_manager_last() {
-    // Here the agent does not run from a runtime folder (or not under systemd), so the agent manager refuses before it
+    // Here the agent does not run from an agent folder (or not under systemd), so the agent manager refuses before it
     // downloads anything; its `tool.agent_*` code shows where the Tool went.
     let ctx = crate::executor::tests::ctx();
     let out = converge_action(&ctx, &json!({"tools": [agent_tool(), agent_tool()]})).unwrap();

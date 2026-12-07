@@ -1,11 +1,11 @@
 //! The Instance containers whose agent runs the host's binary: running containers that mount the
-//! host's runtime folder read-only at the same path (README.md, "The runtime folder"). After a flip of `current`
+//! host's agent folder read-only at the same path (README.md, "The agent folder"). After a flip of `current`
 //! the host restarts their agent unit too.
 //!
 //! Ported from the old agent's `commands/agent_services.rs` (`containers_with`), which finds the
 //! Docker containers that run the installed binary through a read-only bind mount, so a pin
-//! replacement restarts them. Here the containers are Incus Instances and the mount is the profile's
-//! `runtime` disk device.
+//! replacement restarts them. Here the containers are Incus Instances and the mount is a disk device
+//! of the agent folder.
 
 use std::io;
 

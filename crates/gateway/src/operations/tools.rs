@@ -191,7 +191,7 @@ pub fn swap_outcome(hb: &Heartbeat, id: Uuid, version: &str) -> Option<Result<()
             "tool.agent_runtime_drift: the swap reported installed, but the agent runs {}",
             hb.runtime_version
                 .as_deref()
-                .unwrap_or("outside the runtime folder")
+                .unwrap_or("outside the agent folder")
         ))),
         InstallOutcome::RolledBack => Some(Err(if error().starts_with("tool.") {
             error()

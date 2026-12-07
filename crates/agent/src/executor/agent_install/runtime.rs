@@ -1,14 +1,13 @@
-//! The runtime folder the agent runs from (README.md, "The runtime folder"):
+//! The agent's own folder (README.md, "The agent folder"), next to the runtime folders and apart
+//! from them, as Orbit keeps `/opt/orbit-agent` next to `/opt/orbit-agent`:
 //!
 //! ```text
-//! <root>/<version>/bin/orbit-agent   one complete version per folder
+//! <root>/<version>/bin/orbit-agent   one version per folder
 //! <root>/current -> <version>        the version in use
 //! ```
 //!
-//! A version is complete: it holds every part `current` holds (the PHP build and Composer on an
-//! app-dev node), not only the agent. So a new agent version is built from `current`, with hard
-//! links for every other part, and the new binary as its agent. Orbit's `instance-folder.yml` keeps
-//! the same rule: a new version next to the old one, then a flip of `current`.
+//! A new version goes next to the old one, then `current` flips to it, as Orbit's
+//! `instance-folder.yml` does.
 
 use std::fs;
 use std::io::{self, Read as _};
@@ -107,11 +106,10 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         .collect())
 }
 
-/// Builds `<root>/<version>` from `current` and `binary`: every entry of `current` except its
-/// agent, as hard links, `binary` (moved, mode 0755) as the agent, and `markers` as new files. The
-/// folder is built under a staging name and renamed last, so a version that exists is complete. A
-/// `<version>` that exists already is replaced; the caller never builds the version `current`
-/// points at.
+/// Builds `<root>/<version>` from `binary` (moved, mode 0755) as its agent and `markers` as files.
+/// The folder is built under a staging name and renamed last, so a version that exists is
+/// complete. A `<version>` that exists already is replaced; the caller never builds the version
+/// `current` points at.
 pub fn build(
     root: &Path,
     version: &str,
@@ -121,17 +119,12 @@ pub fn build(
     let stage = root.join(format!(".{version}.stage"));
     remove_tree(&stage)?;
     let result = (|| {
-        fs::create_dir(&stage)?;
-        if let Some(from) = current(root)? {
-            link_tree(&root.join(from), &stage, Path::new(""))?;
-        }
         fs::create_dir_all(stage.join("bin"))?;
         let agent = stage.join(AGENT);
         fs::rename(binary, &agent)?;
         fs::set_permissions(&agent, fs::Permissions::from_mode(0o755))?;
         fs::File::open(&agent)?.sync_all()?;
         for (name, value) in markers {
-            // A new file, never a write into a link shared with `current`.
             crate::executor::tools::write_file(
                 &stage.join(name),
                 format!("{value}\n").as_bytes(),
@@ -149,30 +142,6 @@ pub fn build(
     result
 }
 
-/// Recreates `from` under `to`: folders with their mode, links as links, files as hard links.
-/// The agent is left out; the new version brings its own.
-fn link_tree(from: &Path, to: &Path, relative: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(from.join(relative))? {
-        let entry = entry?;
-        let name = relative.join(entry.file_name());
-        if name == Path::new(AGENT) {
-            continue;
-        }
-        let meta = fs::symlink_metadata(entry.path())?;
-        let target = to.join(&name);
-        if meta.file_type().is_symlink() {
-            symlink(fs::read_link(entry.path())?, &target)?;
-        } else if meta.is_dir() {
-            fs::create_dir(&target)?;
-            fs::set_permissions(&target, meta.permissions())?;
-            link_tree(from, to, &name)?;
-        } else {
-            fs::hard_link(entry.path(), &target)?;
-        }
-    }
-    Ok(())
-}
-
 fn remove_tree(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -183,7 +152,6 @@ fn remove_tree(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt as _;
 
     fn root() -> PathBuf {
         let root = std::env::temp_dir().join(format!("orbit-runtime-{}", uuid::Uuid::new_v4()));
@@ -212,31 +180,28 @@ mod tests {
 
     #[test]
     fn the_running_version_comes_from_the_binary_path() {
-        let root = Path::new("/opt/orbit-runtime");
+        let root = Path::new("/opt/orbit-agent");
         assert_eq!(
-            version_of(root, Path::new("/opt/orbit-runtime/v7/bin/orbit-agent")),
+            version_of(root, Path::new("/opt/orbit-agent/v7/bin/orbit-agent")),
             Some("v7".into())
         );
         for other in [
             "/usr/local/bin/orbit-agent",
-            "/opt/orbit-runtime/current/bin/orbit-agent",
-            "/opt/orbit-runtime/v7/orbit-agent",
-            "/opt/orbit-runtime/v7/bin/other",
-            "/opt/orbit-runtime-x/v7/bin/orbit-agent",
+            "/opt/orbit-agent/current/bin/orbit-agent",
+            "/opt/orbit-agent/v7/orbit-agent",
+            "/opt/orbit-agent/v7/bin/other",
+            "/opt/orbit-agent-x/v7/bin/orbit-agent",
         ] {
             assert_eq!(version_of(root, Path::new(other)), None, "{other}");
         }
     }
 
     #[test]
-    fn a_new_version_keeps_every_other_part_of_current_and_brings_its_own_agent() {
+    fn a_new_version_holds_its_own_agent_and_markers_and_does_not_flip() {
         let root = root();
-        let old = root.join("v1");
-        fs::create_dir_all(old.join("bin")).unwrap();
-        fs::create_dir_all(old.join("php/8.5/bin")).unwrap();
-        fs::write(old.join(AGENT), "old agent").unwrap();
-        fs::write(old.join("php/8.5/bin/php"), "php").unwrap();
-        symlink("../php/8.5/bin/php", old.join("bin/php")).unwrap();
+        fs::create_dir_all(root.join("v1/bin")).unwrap();
+        fs::write(root.join("v1").join(AGENT), "old agent").unwrap();
+        fs::write(root.join("v1/.orbit-sha256"), "v1sha\n").unwrap();
         flip(&root, "v1").unwrap();
 
         let download = root.join(".v2.download");
@@ -245,24 +210,27 @@ mod tests {
 
         let new = root.join("v2");
         assert_eq!(fs::read_to_string(new.join(AGENT)).unwrap(), "new agent");
-        assert_eq!(fs::read_to_string(old.join(AGENT)).unwrap(), "old agent");
+        assert_eq!(
+            fs::read_to_string(root.join("v1").join(AGENT)).unwrap(),
+            "old agent"
+        );
         assert_eq!(
             fs::metadata(new.join(AGENT)).unwrap().permissions().mode() & 0o777,
             0o755
         );
-        // The PHP build is the same file, not a copy.
+        let mut names: Vec<_> = fs::read_dir(&new)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".orbit-sha256", "bin"]);
+        assert_eq!(marker(&root, "v2", ".orbit-sha256").as_deref(), Some("abc"));
         assert_eq!(
-            fs::metadata(new.join("php/8.5/bin/php")).unwrap().ino(),
-            fs::metadata(old.join("php/8.5/bin/php")).unwrap().ino()
-        );
-        assert_eq!(
-            fs::read_link(new.join("bin/php")).unwrap(),
-            Path::new("../php/8.5/bin/php")
+            marker(&root, "v1", ".orbit-sha256").as_deref(),
+            Some("v1sha")
         );
         assert!(!download.exists());
         assert!(!root.join(".v2.stage").exists());
-        assert_eq!(marker(&root, "v2", ".orbit-sha256").as_deref(), Some("abc"));
-        // Building does not flip.
         assert_eq!(current(&root).unwrap().as_deref(), Some("v1"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -270,31 +238,15 @@ mod tests {
     #[test]
     fn a_version_that_exists_and_is_not_current_is_built_again() {
         let root = root();
-        fs::create_dir_all(root.join("v1/bin")).unwrap();
-        fs::write(root.join("v1").join(AGENT), "v1").unwrap();
-        fs::write(root.join("v1/tool"), "tool v1").unwrap();
-        fs::write(root.join("v1/.orbit-sha256"), "v1sha\n").unwrap();
-        flip(&root, "v1").unwrap();
         fs::create_dir_all(root.join("v2/bin")).unwrap();
         fs::write(root.join("v2").join(AGENT), "broken").unwrap();
         fs::write(root.join("v2/stale"), "stale").unwrap();
-
         let download = root.join(".v2.download");
         fs::write(&download, "v2").unwrap();
-        build(&root, "v2", &download, &[(".orbit-sha256", "v2sha")]).unwrap();
+        build(&root, "v2", &download, &[]).unwrap();
         assert_eq!(
             fs::read_to_string(root.join("v2").join(AGENT)).unwrap(),
             "v2"
-        );
-        assert_eq!(fs::read_to_string(root.join("v2/tool")).unwrap(), "tool v1");
-        // The marker is a new file; the version in use keeps its own.
-        assert_eq!(
-            marker(&root, "v2", ".orbit-sha256").as_deref(),
-            Some("v2sha")
-        );
-        assert_eq!(
-            marker(&root, "v1", ".orbit-sha256").as_deref(),
-            Some("v1sha")
         );
         assert!(!root.join("v2/stale").exists());
         fs::remove_dir_all(root).unwrap();

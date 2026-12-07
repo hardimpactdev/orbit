@@ -3,9 +3,8 @@
 //! Tools' pin (`release: {url, sha256, source}`), and `tool.remove` refuses it (`tool.core`).
 //!
 //! 1. [`write`] downloads the pinned tarball, checks its SHA-256 before unpacking it, and builds
-//!    the complete next version `/opt/<prefix>-runtime/<version>` next to the running version: the
-//!    current version's other contents (PHP and Composer on an app-dev node) as hard links, and the
-//!    new agent ([`runtime::build`]).
+//!    the next version `/opt/<prefix>-agent/<version>` next to the running version
+//!    ([`runtime::build`]).
 //! 2. Once the action's result is journaled and its receipt sent, the executor bus starts the swap ([`start`]) in the transient
 //!    unit `<prefix>-agent-install.service`, from the running version's binary. The swap ([`swap`])
 //!    flips `current`, restarts the agent and the container agents, and flips back when the new
@@ -40,7 +39,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::Context;
-use super::roles::runtime::{Flavor, root as runtime_root};
+use super::roles::runtime::Flavor;
 use super::tools::{ToolError, ToolInput, release};
 
 /// The agent Tool's manager.
@@ -108,7 +107,7 @@ pub fn take_pending() -> Option<swap::Plan> {
 /// Where the agent Tool lives on this node.
 #[derive(Debug, Clone)]
 pub struct Node {
-    /// `/opt/<prefix>-runtime`
+    /// `/opt/<prefix>-agent`, the agent's own folder
     pub runtime: PathBuf,
     pub unit: String,
     pub state: PathBuf,
@@ -121,7 +120,7 @@ pub struct Node {
 impl Node {
     pub fn of(ctx: &Context) -> Self {
         Self {
-            runtime: PathBuf::from(runtime_root(&ctx.roles, Flavor::Development)),
+            runtime: PathBuf::from(ctx.roles.agent_folder()),
             unit: ctx.agent_unit.clone(),
             state: PathBuf::from(&ctx.roles.state),
             project: super::roles::instances::project(&ctx.roles, Flavor::Development),
@@ -260,7 +259,7 @@ fn conflict(version: &str) -> ToolError {
     )
 }
 
-/// A private scratch folder in the runtime folder, removed on drop.
+/// A private scratch folder in the agent folder, removed on drop.
 struct Stage(PathBuf);
 
 impl Stage {

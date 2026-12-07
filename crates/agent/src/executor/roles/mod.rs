@@ -41,27 +41,22 @@ pub struct Settings {
     /// The HTTP proxy every process in an Instance container reaches the internet through
     /// (`ORBIT_INSTANCE_PROXY`), as Orbit's containers use the node's egress proxy.
     pub instance_proxy: Option<String>,
-    /// The running agent binary. The development runtime folder is the agent's home too, so each version of it carries
-    /// this binary at `bin/orbit-agent`.
+    /// The running agent binary, normally `<agent folder>/<version>/bin/orbit-agent`.
     pub agent: AgentBinary,
 }
 
-/// The agent binary a runtime version carries: its path and the first 12 hex digits of its SHA-256.
+/// The agent binary this process runs from.
 #[derive(Debug, Clone)]
 pub struct AgentBinary {
     pub path: String,
-    pub digest: String,
 }
 
 impl AgentBinary {
     /// The binary this process runs from.
     pub fn current() -> std::io::Result<Self> {
-        use sha2::{Digest, Sha256};
         let path = std::fs::canonicalize(std::env::current_exe()?)?;
-        let sum = Sha256::digest(std::fs::read(&path)?);
         Ok(Self {
             path: path.to_string_lossy().into_owned(),
-            digest: sum[..6].iter().map(|b| format!("{b:02x}")).collect(),
         })
     }
 }
@@ -84,6 +79,13 @@ impl Settings {
     }
     pub fn cache(&self) -> String {
         format!("/var/cache/{}", self.prefix)
+    }
+
+    /// `/opt/<prefix>-agent`: the agent's own folder, next to the runtime folders and apart from them, as Orbit keeps
+    /// `/opt/orbit-agent` next to `/opt/orbit-runtime`. It holds `<version>/bin/orbit-agent` and `current`; no role
+    /// writes or removes it.
+    pub fn agent_folder(&self) -> String {
+        format!("/opt/{}-agent", self.prefix)
     }
 
     /// Where the agent records the roles it installed, one empty file per role.
@@ -360,8 +362,7 @@ pub(crate) mod tests {
             state: format!("/var/lib/{prefix}/agent"),
             instance_proxy: None,
             agent: AgentBinary {
-                path: format!("/opt/{prefix}-runtime/0123456789ab/bin/orbit-agent"),
-                digest: "0123456789ab".into(),
+                path: format!("/opt/{prefix}-agent/0123456789ab/bin/orbit-agent"),
             },
         }
     }
@@ -427,7 +428,7 @@ pub(crate) mod tests {
         let steps = install("app-dev", &s);
         assert!(steps.contains(&Step::Link {
             path: "/opt/orbit-runtime/current".into(),
-            target: runtime::version(&s, runtime::Flavor::Development),
+            target: runtime::version(),
         }));
     }
 
@@ -438,10 +439,15 @@ pub(crate) mod tests {
         assert!(alone.contains(&Step::RemoveUnit {
             unit: "orbit-caddy.service".into()
         }));
-        // The development runtime folder is the agent's home and stays.
-        assert!(!alone.contains(&Step::Remove {
+        assert!(alone.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
         }));
+        // No role touches the agent's folder.
+        assert!(
+            !alone.iter().any(
+                |st| matches!(st, Step::Remove { path } if path.starts_with("/opt/orbit-agent"))
+            )
+        );
 
         // app-prod keeps Caddy; only app-dev's own Mailpit unit goes.
         let with_prod = uninstall("app-dev", &["app-prod".into()], false, &s);
@@ -455,7 +461,7 @@ pub(crate) mod tests {
                 unit: "orbit-mailpit.service".into()
             }]
         );
-        assert!(!with_prod.contains(&Step::Remove {
+        assert!(with_prod.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
         }));
         assert!(!with_prod.contains(&Step::Remove {

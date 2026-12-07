@@ -12,6 +12,7 @@ description: "Register a node, issue its NATS credentials, wait for its agent he
   - `name`: 1 to 63 ASCII letters, digits, `-`, or `_`.
   - `host`: trimmed hostname or address, 1 to 255 characters, with no whitespace.
   - `roles`: optional list of role names (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`). Roles are sorted and deduplicated before saving.
+  - `instance_proxy`: optional `http://<host>:<port>` with no user, path, or query. It is the egress proxy that the node's Instance containers, and the build container of the Instance image, reach the internet through. The bootstrap writes it into the agent's config as `ORBIT_INSTANCE_PROXY`. Containers get no DNS of their own.
 - **Execution**:
   1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`, and issues the node its own NATS nkey. The Gateway stores only the public half (`nats_key`).
   2. Starts a `node.add` Operation with `input` containing `name`, trimmed `host`, and sorted deduplicated `roles`, and returns HTTP `202 Accepted` with the Operation in `data` and the nkey seed in `credentials.nats_seed`. This answer is the only place the seed appears: it is not stored, not in the Operation, and not shown again. Install it on the node as `/etc/orbit/nats.nkey` (root, mode 0600), for example with the `node-bootstrap` workflow's `nats_credentials_file` input. If it is lost, call [`node:credentials`](/api/node/credentials).
@@ -38,5 +39,5 @@ description: "Register a node, issue its NATS credentials, wait for its agent he
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `409` | `node.exists` | A node with this name already exists. |
-| `422` | `validation_failed` | `name`, `host`, a role name, or the JSON body is invalid. |
+| `422` | `validation_failed` | `name`, `host`, `instance_proxy`, a role name, or the JSON body is invalid. |
 | `500` | `internal` | Internal database error. |

@@ -373,6 +373,12 @@ async fn node_add_validates_and_refuses_duplicates(app: Application) {
         json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "http_port": 443}),
         json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "login_user": "root"}),
         json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_private_key": "x"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "https://p:3128"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://u:s@p:3128"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:3128\nORBIT_NODE=x"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:3128/x"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://p"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:0"}),
     ];
     for body in bad {
         let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
@@ -385,6 +391,14 @@ async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(res["error"]["code"], "node.exists");
+    // The Instance proxy goes into the Operation's input, which the SSH step writes into the agent's config.
+    let body = json!({"name": "p", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://10.253.0.1:3128"});
+    let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(
+        res["data"]["input"]["instance_proxy"],
+        "http://10.253.0.1:3128"
+    );
 
     let (_, roles) = call(&state, Method::GET, "/api/v1/nodes/a/roles", None).await;
     let names: Vec<_> = roles["data"]

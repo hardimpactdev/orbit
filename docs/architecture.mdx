@@ -41,7 +41,7 @@ The Gateway (`orbit-gateway`) runs on the `gateway` node on `laravel-rust` and i
 
 ## Node agent
 
-Every managed Linux node runs `orbit-agent` as a systemd service (`orbit-agent.service` by default) from a versioned runtime folder (`/opt/orbit-runtime/current/bin/orbit-agent`).
+Every managed Linux node runs `orbit-agent` as a systemd service (`orbit-agent.service` by default) from its versioned agent folder (`/opt/orbit-agent/current/bin/orbit-agent`). The runtime folders that roles build (`/opt/orbit-runtime`) hold PHP and Composer and never the agent.
 
 ### Trust boundary and security
 
@@ -112,7 +112,7 @@ Before a machine can talk to the Gateway over NATS, [`node:add`](/api/node/add) 
 
 1. Connects as `root` on a new machine (or as `orbit` on later runs) after checking inputs.
 2. Creates the `orbit` login user, installs its SSH public key, grants passwordless sudo, and proves both key login and sudo work over a new SSH connection.
-3. Installs `gnupg` if missing and confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the versioned runtime folder.
+3. Installs `gnupg` if missing and confirms `/opt/orbit-agent/current/bin/orbit-agent` is present in the versioned agent folder.
 4. Writes `/etc/orbit/agent.env`, sets up and starts `orbit-agent.service`, and checks that the agent stays active and connected to NATS.
 5. Disables root SSH login as the final step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, the previous SSH state is restored and the run stops.
 

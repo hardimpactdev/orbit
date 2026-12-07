@@ -1,6 +1,9 @@
 # Builds the Instance image, as Orbit's instance-image.yml does: a build container from the stock Ubuntu image runs the
 # prepare script, stops, and is published under `<stable>-<digest>`, a digest of the whole definition, so a changed
 # definition is a new image. The stable alias, which Instance creates use, then points at it.
+# The build container has no DNS of its own, like every Instance container. It reaches the package archive through the
+# egress proxy that the project's default profile gives every `incus exec` session (ORBIT_INSTANCE_PROXY); the proxy
+# resolves the names.
 # Args: project stable-alias stock prepare-script. Prints `changed` or `unchanged`.
 set -eu
 project=$1 stable=$2 stock=$3 prepare=$4
@@ -9,25 +12,24 @@ changed=unchanged
 fingerprint() { incus image info "$1" --project "$project" 2>/dev/null | awk '/^Fingerprint:/ { print $2 }'; }
 if [ -z "$(fingerprint "$alias")" ]; then
 	build="$alias-build"
-	in_build() { incus exec --project "$project" "$build" -- "$@"; }
-	incus delete --force --project "$project" "$build" >/dev/null 2>&1 || true
-	incus launch --project "$project" "$stock" "$build" --config security.idmap.isolated=true >/dev/null
-	# The stock image needs its network before apt can run.
-	i=0
-	until in_build sh -c 'getent hosts archive.ubuntu.com' >/dev/null 2>&1; do
-		i=$((i + 1))
-		if [ "$i" -ge 120 ]; then
-			echo "the image build container has no network" >&2
-			incus delete --force --project "$project" "$build" >/dev/null 2>&1 || true
-			exit 1
-		fi
-		sleep 1
-	done
-	if ! in_build sh -c "$prepare" >/dev/null; then
-		echo "the image prepare script failed" >&2
+	in_build() { incus exec --project "$project" "$build" --env DEBIAN_FRONTEND=noninteractive -- "$@"; }
+	fail() {
+		echo "$1" >&2
 		incus delete --force --project "$project" "$build" >/dev/null 2>&1 || true
 		exit 1
-	fi
+	}
+	incus delete --force --project "$project" "$build" >/dev/null 2>&1 || true
+	incus launch --project "$project" "$stock" "$build" --config security.idmap.isolated=true >/dev/null
+	# The stock image starts its network a moment after the container: read the package index until the proxy answers.
+	i=0
+	until out=$(in_build apt-get update -q 2>&1); do
+		i=$((i + 1))
+		if [ "$i" -ge 30 ]; then
+			fail "the image build container cannot read the package index through its proxy: $(printf '%s\n' "$out" | tail -n 3)"
+		fi
+		sleep 2
+	done
+	in_build sh -c "$prepare" >/dev/null || fail "the image prepare script failed"
 	incus stop --project "$project" "$build" >/dev/null
 	incus publish --project "$project" "$build" --alias "$alias" >/dev/null
 	incus delete --force --project "$project" "$build" >/dev/null

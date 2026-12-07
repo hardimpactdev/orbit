@@ -37,7 +37,7 @@ pub fn tool_manager_list(ctx: &Context, params: &Value) -> Result<Value, String>
 }
 
 use crate::executor::agent_install::{self, Health, runtime};
-use crate::executor::roles::{self, runtime::Flavor};
+use crate::executor::roles;
 
 /// What every heartbeat carries about the agent itself; read once at start.
 pub struct Facts {
@@ -59,7 +59,7 @@ impl Facts {
         seal_key: String,
     ) -> Self {
         let exe = Path::new(&settings.agent.path);
-        let root = PathBuf::from(roles::runtime::root(settings, Flavor::Development));
+        let root = PathBuf::from(settings.agent_folder());
         Self {
             node: node.to_owned(),
             started_at,

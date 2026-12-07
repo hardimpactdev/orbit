@@ -36,7 +36,7 @@ A **node** is a Linux machine enrolled in your fleet. Each node record reports:
 Enrolling a new machine registers it first, then uses a short SSH bootstrap path to bring `orbit-agent` online with the credentials the Gateway issued. After that the agent takes over all ongoing management:
 
 1. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, and optional initial `roles`. The Gateway records each requested role as `pending`, issues the node its own NATS nkey, starts a `node.add` Operation, and returns HTTP `202 Accepted` with the nkey seed. The seed appears only in this answer, so save it to a file only you can read.
-2. **Bootstrap over SSH.** Give Orbit a new Linux machine with SSH access and `/opt/orbit-runtime/current/bin/orbit-agent` in place. The bootstrap creates the `orbit` login user with passwordless sudo, verifies key login and sudo, installs `gnupg` if missing, installs the seed as `/etc/orbit/nats.nkey` (root, mode `0600`), writes `/etc/orbit/agent.env`, starts `orbit-agent`, and disables root SSH login as the final step once `orbit` login is verified.
+2. **Bootstrap over SSH.** Give Orbit a new Linux machine with SSH access. The bootstrap copies the agent into `/opt/orbit-agent/current/bin/orbit-agent` when it is not there. The bootstrap creates the `orbit` login user with passwordless sudo, verifies key login and sudo, installs `gnupg` if missing, installs the seed as `/etc/orbit/nats.nkey` (root, mode `0600`), writes `/etc/orbit/agent.env`, starts `orbit-agent`, and disables root SSH login as the final step once `orbit` login is verified.
 3. **First check-in.** Once `orbit-agent` connects with its nkey and sends its first heartbeat, the Gateway records the node's seal key, applies each pending role on the node, and marks the Operation `succeeded`.
 
 <Note>
@@ -57,7 +57,7 @@ A node counts as `online` while its last heartbeat is less than 15 seconds old. 
 
 ## The node agent
 
-Every managed Linux node runs one daemon, `orbit-agent`, as `root` from `/opt/orbit-runtime/current/bin/orbit-agent`. It is itself a core [Tool](/concepts/tools) that updates itself with automatic rollback and cannot be removed.
+Every managed Linux node runs one daemon, `orbit-agent`, as `root` from its own folder, `/opt/orbit-agent/current/bin/orbit-agent`, next to the runtime folders that roles build. It is itself a core [Tool](/concepts/tools) that updates itself with automatic rollback and cannot be removed.
 
 - **Observer.** Publishes a heartbeat every 5 seconds (carrying the node's public seal key) and a state report after every action, within 5 seconds of a role file or package change, and at least every 30 seconds.
 - **Executor.** Pulls durable whole-action orders from the Gateway, runs each action locally, writes the outcome to a results journal so resent orders never run twice, and returns a receipt.

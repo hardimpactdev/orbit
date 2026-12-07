@@ -444,7 +444,7 @@ pub struct Heartbeat {
     pub version: String,
     pub started_at: DateTime<Utc>,
     pub sent_at: DateTime<Utc>,
-    /// The runtime folder version the agent runs from (`/opt/<prefix>-runtime/<version>`), or
+    /// The agent folder version the agent runs from (`/opt/<prefix>-agent/<version>`), or
     /// `None` when it runs from elsewhere.
     #[serde(default)]
     pub runtime_version: Option<String>,

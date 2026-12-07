@@ -5,7 +5,8 @@
 //! `/etc/sudoers.d/<prefix>-<user>` with `<user> ALL=(ALL) NOPASSWD: ALL` checked by `visudo -cf`
 //! (`NativeNodeEnrollmentInput`), the bootstrap user `root` and sudo only for another user (`NodeEnrollmentPolicy`,
 //! `operation-node-add.yml`), and the agent unit as root with `Restart=always` and `RestartSec=2`
-//! (`NodeAgentSshExecutor`). The agent runs from the runtime folder `/opt/<prefix>-runtime/current/bin`.
+//! (`NodeAgentSshExecutor`). The agent runs from its own folder `/opt/<prefix>-agent/current/bin`, as Orbit keeps
+//! `/opt/orbit-agent` apart from `/opt/orbit-runtime`.
 
 use std::{
     future::Future,
@@ -55,6 +56,10 @@ pub struct Target {
     /// Whether `node.setup` closes root SSH login. False on a node shared with the running Orbit, which may still reach
     /// the node as root.
     pub harden_ssh: bool,
+    /// The HTTP proxy the node's Instance containers reach the internet through (`ORBIT_INSTANCE_PROXY`), such as
+    /// `http://10.253.0.1:3128`. Orbit's containers have no DNS and use the node's egress proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_proxy: Option<String>,
     #[serde(default)]
     pub roles: Vec<String>,
 }
@@ -78,7 +83,7 @@ pub trait Bootstrap: Send + Sync {
 /// The settings the bootstrap writes into the node's agent config.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Names `/opt/<prefix>-runtime`, `/etc/<prefix>`, `<prefix>-agent.service` and the sudo rule.
+    /// Names `/opt/<prefix>-agent`, `/etc/<prefix>`, `<prefix>-agent.service` and the sudo rule.
     pub prefix: String,
     /// The NATS URL agents connect to.
     pub agent_nats_url: String,
@@ -88,8 +93,9 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn runtime(&self) -> PathBuf {
-        PathBuf::from(format!("/opt/{}-runtime", self.prefix))
+    /// The agent's folder: `<version>/bin/orbit-agent` behind `current`, on the Gateway's host and on every node.
+    pub fn agent_folder(&self) -> PathBuf {
+        PathBuf::from(format!("/opt/{}-agent", self.prefix))
     }
 }
 
@@ -123,7 +129,7 @@ impl SshBootstrap {
         } else {
             Identity::load(&self.settings.key_dir.join(&target.ssh_key)).await?
         };
-        let agent = Agent::read(&self.settings.runtime()).await?;
+        let agent = Agent::read(&self.settings.agent_folder()).await?;
         let host_key = ssh::scan(&endpoint, &target.ssh_host_fingerprint, deadline).await?;
         let script = script(&Script {
             settings: &self.settings,
@@ -171,7 +177,7 @@ impl Bootstrap for SshBootstrap {
     }
 }
 
-/// The agent binary in the Gateway's runtime folder: `<runtime>/<version>/bin/orbit-agent` behind `current`.
+/// The agent binary in the Gateway's agent folder: `<folder>/<version>/bin/orbit-agent` behind `current`.
 #[derive(Debug)]
 pub struct Agent {
     pub path: PathBuf,
@@ -181,8 +187,8 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub async fn read(runtime: &Path) -> Result<Self, String> {
-        let link = runtime.join("current/bin/orbit-agent");
+    pub async fn read(folder: &Path) -> Result<Self, String> {
+        let link = folder.join("current/bin/orbit-agent");
         let path = tokio::fs::canonicalize(&link)
             .await
             .map_err(|e| format!("{}: {e}", link.display()))?;
@@ -198,7 +204,7 @@ impl Agent {
             })
             .ok_or_else(|| {
                 format!(
-                    "{} is not <runtime>/<version>/bin/orbit-agent",
+                    "{} is not <agent folder>/<version>/bin/orbit-agent",
                     path.display()
                 )
             })?
@@ -243,7 +249,7 @@ pub struct Script<'a> {
 /// NATS seed and the agent binary arrive on stdin when it asks for them.
 pub fn script(s: &Script) -> String {
     let p = &s.settings.prefix;
-    let env = format!(
+    let mut env = format!(
         "ORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\nORBIT_HTTP_PORT={}\nORBIT_HTTPS_PORT={}",
         s.settings.agent_nats_url,
         s.target.name,
@@ -251,6 +257,9 @@ pub fn script(s: &Script) -> String {
         s.target.http_port,
         s.target.https_port,
     );
+    if let Some(proxy) = &s.target.instance_proxy {
+        env.push_str(&format!("\nORBIT_INSTANCE_PROXY={proxy}"));
+    }
     let unit = format!(
         "# Managed by Orbit (node:add).
 [Unit]
@@ -263,7 +272,7 @@ Type=simple
 User=root
 Group=root
 EnvironmentFile=/etc/{p}/agent.env
-ExecStart=/opt/{p}-runtime/current/bin/orbit-agent
+ExecStart=/opt/{p}-agent/current/bin/orbit-agent
 Restart=always
 RestartSec=2
 
@@ -318,18 +327,18 @@ head -c {seed_len} > "$tmp"
 if [ "$(wc -c < "$tmp")" -ne {seed_len} ]; then rm -f "$tmp"; echo 'the NATS credentials arrived short' >&2; exit 1; fi
 if cmp -s "$tmp" "$creds"; then rm -f "$tmp"; else chmod 0600 "$tmp"; mv -f "$tmp" "$creds"; changed=1; fi
 
-# The agent in the runtime folder. A container has it mounted; a node without it gets the Gateway's copy.
-rt="/opt/$p-runtime"
-if ! [ -x "$rt/current/bin/orbit-agent" ]; then
-  install -d -m 0755 "$rt/$ver/bin"
-  tmp=$(mktemp "$rt/$ver/bin/.orbit-agent.XXXXXX")
+# The agent in its own folder. A container has it mounted; a node without it gets the Gateway's copy.
+ag="/opt/$p-agent"
+if ! [ -x "$ag/current/bin/orbit-agent" ]; then
+  install -d -m 0755 "$ag/$ver/bin"
+  tmp=$(mktemp "$ag/$ver/bin/.orbit-agent.XXXXXX")
   echo {send}
   head -c {size} > "$tmp"
   if [ "$(sha256sum < "$tmp" | cut -d' ' -f1)" != {sha} ]; then rm -f "$tmp"; echo 'the agent binary arrived damaged' >&2; exit 1; fi
   chmod 0755 "$tmp"
-  mv -f "$tmp" "$rt/$ver/bin/orbit-agent"
-  ln -sfn "$ver" "$rt/.current.new"
-  mv -T "$rt/.current.new" "$rt/current"
+  mv -f "$tmp" "$ag/$ver/bin/orbit-agent"
+  ln -sfn "$ver" "$ag/.current.new"
+  mv -T "$ag/.current.new" "$ag/current"
   changed=1
 fi
 
@@ -411,7 +420,7 @@ mod tests {
 
     fn agent() -> Agent {
         Agent {
-            path: "/opt/orbit-omega-runtime/abc/bin/orbit-agent".into(),
+            path: "/opt/orbit-omega-agent/abc/bin/orbit-agent".into(),
             version: "abc".into(),
             size: 42,
             sha256: "00".repeat(32),
@@ -430,14 +439,19 @@ mod tests {
             http_port: 8080,
             https_port: 8443,
             harden_ssh: true,
+            instance_proxy: None,
             roles: vec![],
         }
     }
 
     fn render() -> String {
+        render_for(&target())
+    }
+
+    fn render_for(target: &Target) -> String {
         script(&Script {
             settings: &settings(),
-            target: &target(),
+            target,
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,
@@ -471,11 +485,14 @@ mod tests {
         assert!(s.contains("--shell /bin/bash"));
         assert!(s.contains("User=root\nGroup=root\n"));
         assert!(s.contains("Restart=always\nRestartSec=2\n"));
-        assert!(s.contains("ExecStart=/opt/orbit-omega-runtime/current/bin/orbit-agent"));
+        assert!(s.contains("ExecStart=/opt/orbit-omega-agent/current/bin/orbit-agent"));
+        assert!(s.contains(r#"ag="/opt/$p-agent""#));
+        assert!(!s.contains("-runtime"));
         assert!(s.contains("EnvironmentFile=/etc/orbit-omega/agent.env"));
         assert!(s.contains(
-            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=omega\nORBIT_NATS_CREDENTIALS=/etc/orbit-omega/nats.nkey\nORBIT_NAME_PREFIX=orbit-omega\nORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_HTTP_PORT=8080\nORBIT_HTTPS_PORT=8443"
+            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=omega\nORBIT_NATS_CREDENTIALS=/etc/orbit-omega/nats.nkey\nORBIT_NAME_PREFIX=orbit-omega\nORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_HTTP_PORT=8080\nORBIT_HTTPS_PORT=8443'"
         ));
+        assert!(!s.contains("ORBIT_INSTANCE_PROXY"));
         assert!(s.contains("head -c 42 "));
         // The seed arrives on stdin, owned by root and mode 0600, and replaces the old one only when it differs.
         assert!(s.contains("echo orbit:send-credentials\nhead -c 58 > \"$tmp\""));
@@ -484,6 +501,16 @@ mod tests {
         assert!(s.ends_with("echo orbit:done\n"));
         // Root login stays: closing it is the agent's node.setup.
         assert!(!s.contains("PermitRootLogin"));
+    }
+
+    #[test]
+    fn the_instance_proxy_goes_into_the_agent_config() {
+        let mut t = target();
+        t.instance_proxy = Some("http://10.253.0.1:3128".into());
+        assert!(
+            render_for(&t)
+                .contains("ORBIT_HTTPS_PORT=8443\nORBIT_INSTANCE_PROXY=http://10.253.0.1:3128'")
+        );
     }
 
     #[test]
@@ -509,7 +536,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_is_read_from_the_runtime_folder() {
+    async fn agent_is_read_from_the_agent_folder() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("v1/bin")).unwrap();
         std::fs::write(dir.path().join("v1/bin/orbit-agent"), b"bin").unwrap();

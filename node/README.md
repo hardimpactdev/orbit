@@ -16,7 +16,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `scripts/registry-cert.sh` | websocket | the registry endpoint's self-signed certificate in `/etc/<prefix>/websocket-registry/` |
 | `scripts/caddy-reload.sh` | websocket removal | reloads a running Caddy after the registry and listener sites went |
 | `scripts/incus-install.sh` | app-dev, app-prod | Incus 7.0.2 (`incus-base`, `incus-client`) from Orbit's pinned packages, once |
-| `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project |
+| `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project; the build container reads the package index through `ORBIT_INSTANCE_PROXY` |
 | `scripts/instance-host-remove.sh` | app-dev, app-prod | removes the project, then the bridge once unused |
 | `instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |
 
@@ -38,13 +38,13 @@ As Orbit's app-dev convergence prepares a Node:
 - **Bridge** with NAT on the first free `/24` of `10.253.0.0/16`. When ufw is active on the node, the containers get DHCP and DNS from the bridge and their traffic is forwarded, through ufw rules commented `<bridge>-dhcp`, `-dns-udp`, `-dns-tcp` and `-forward`, as Orbit does for its container bridges. Removing the bridge removes these rules.
 - **Project** with Orbit's restrictions: only that bridge, only isolated unprivileged containers (unprivileged containers on the shared map for `<prefix>-releases`), no VMs. Backups are allowed, because an Instance transfer moves the container as its `incus export`.
 - **Default profile**: the root disk on the pool, `eth0` on the bridge behind the guard ACL (below), and the runtime folder mounted read-only at its own path (idmapped, or unshifted on a nested node). Every session gets the runtime folder's `PATH` and, with `ORBIT_INSTANCE_PROXY`, the HTTP proxy.
-- **Image** `<prefix>-instance`, from `images:ubuntu/26.04` with Orbit's packages, the users `www-data` (FrankenPHP and Processes) and `agent` (2750, owner of `/srv/workspace`, passwordless sudo).
+- **Image** `<prefix>-instance`, from `images:ubuntu/26.04` with Orbit's packages, the users `www-data` (FrankenPHP and Processes) and `agent` (2750, owner of `/srv/workspace`, passwordless sudo). As in Orbit's `instance-image.yml`, the build container has no DNS of its own: it gets the proxy from the project's default profile like every container, and `apt-get update` runs until the archive answers through the proxy (30 tries, 2 s apart).
 
 - **Guard ACL** `<prefix>-instances` in Incus's default project, on every container NIC with default `reject` both ways: egress anywhere except TCP to the node's servers for Instances (`<ORBIT_POSTGRES_PORT>` and Reverb's `8443`) on the node's own addresses, and ingress only from the bridge's address (the node's Caddy). Incus applies `reject` rules before `allow` rules, so the guard is a set of `allow` rules around those endpoints. Incus matches them before Docker rewrites the destination.
 
 Each Instance is the container `instance-<id>`. When it attaches a server, it gets its own ACL `<prefix>-instance-<id>` with one `allow` rule per attached server, on its `eth0` beside the guard; it goes with its last attachment and with the container. A Project's default comes from the image and its `seed-<commit>` snapshot is the seed. Every other Instance copies the seed. The node keeps a bare mirror of each Instance's repository in `/var/lib/<prefix>/instance-repositories/<id>.git` and brings the branch into the container as a bundle.
 
-`role.remove` stops and removes what the role installed. Caddy and the production runtime folder stay while another installed role uses them. The development runtime folder always stays, because the agent runs from it: each of its versions carries the running agent binary as `bin/orbit-agent`, and the version name ends with the first 12 hex digits of its SHA-256; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
+`role.remove` stops and removes what the role installed. Caddy and the runtime folders stay while another installed role uses them. The agent runs from its own folder, `/opt/<prefix>-agent` (README.md, "The agent folder"), which no role writes or removes; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
 
 ## Libraries the agent calls
 
@@ -68,7 +68,7 @@ Packages, users, the Instance image build, the container host's removal, the dow
 | `ORBIT_WEBSOCKET_PORT` | `8790` |
 | `ORBIT_POSTGRES_PORT` | `5432` |
 | `ORBIT_MAILPIT_SMTP_PORT`, `ORBIT_MAILPIT_UI_PORT` | `1025`, `8025`: Mailpit's SMTP on the Instance bridge's address and its web UI on the node's loopback |
-| `ORBIT_INSTANCE_PROXY` | none: the HTTP proxy Instance containers reach the internet through, such as `http://10.253.0.1:3128` |
+| `ORBIT_INSTANCE_PROXY` | none: the HTTP proxy Instance containers and the image build container reach the internet through, such as `http://10.253.0.1:3128`. node:add writes it from its `instance_proxy` input. |
 
 ## Production release actions
 
