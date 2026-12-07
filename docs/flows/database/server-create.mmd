@@ -12,22 +12,22 @@ sequenceDiagram
   %% deviation: plain orbit-gateway and whole-action JetStream database_server.create order/receipt replace separate image pull, container create, health, and scrub orders — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
   participant A as Target node<br/>orbit-agent
-  participant PG as PostgreSQL<br/>database role
+  participant PG as Database server<br/>PostgreSQL · MySQL · Valkey
   C->>G: database:server:create<br/>POST /api/v1/database-servers
   %%> Request:
   %%> - `POST /api/v1/database-servers` with a bearer token in `Authorization`
   %%> Input:
   %%> - `slug`: 1 to 63 lowercase letters or digits joined by single hyphens
   %%> - `node`: name of an online node with an active `database` role
-  %%> - optional `driver` (`pgsql`, default `pgsql`), `tag` (`18`, default `18`), and `port` (1 to 65535, default `5432`)
+  %%> - optional `driver` (`pgsql` default, `mysql`, or `redis` for Valkey), `tag` (`18` for `pgsql`, `8.4` for `mysql`, `8.1` for `redis`), and `port` (1 to 65535; defaults `5432`, `3306`, `6379`)
   %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard peer access check (403) — bearer auth only
-  Note over G: Authenticate, validate and check node<br/>active database role · online · slug
+  Note over G: Authenticate, validate and check node<br/>active database role · online · slug · port
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid `slug`, `driver`, `tag`, and `port` with no unknown fields, and `node` has a private IPv4 `host` (`422 validation.failed`)
   %%> - `node` exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and sent a heartbeat within 15 s (`409 database.node_offline`, `503 node.liveness_unknown`)
-  %%> - `slug` is free (or retries a `failed` row on the same `node`) and `node` has no other database server (`409 database.server_slug_conflict`)
-  %%> - no docker Process on `node` publishes `port` (`409 database.server_port_in_use`); database errors return `500` (`internal`)
+  %%> - `slug` is free (or retries a `failed` row on the same `node`) (`409 database.server_slug_conflict`)
+  %%> - no other database server or docker Process on `node` publishes `port` (`409 database.server_port_in_use`); multiple servers may share one node on distinct ports; database errors return `500` (`internal`)
   alt refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
@@ -41,36 +41,42 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    %% deviation: binds server on the node's private address and Instance bridge gateway (with container ACL on attach) instead of an Incus proxy device — recorded database design decision
+    %% deviation: binds server on the node's private address and Instance bridge gateway (with ufw bridge rule and container ACL on attach) instead of an Incus proxy device — recorded database design decision
     G->>A: Order database_server.create<br/>&lt;op&gt;.database-server.create.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a sealed JetStream order with `driver`, `slug`, `tag`, `port`, private `address`, and admin `password` on `orbit.agent.{node}.orders`
-    %% not built yet: Valkey (ACL LOAD, NOAUTH/admin PING) and MySQL server creation drivers on database:server:create
-    alt Valkey (being built)
-      Note over A: Prepare ACL, start, ACL LOAD & probe (being built)
-      %%> Status:
-      %%> - being built: pulling Valkey, applying ACL via `ACL LOAD`, and verifying `NOAUTH` and admin `PING`
-    else PostgreSQL (built; MySQL being built)
-      A->>PG: Pull image, server volume, scrub<br/>postgres:{tag} · orbit-<slug>-data
+    %%> - publishes a sealed JetStream order with `driver`, `slug`, `tag`, `port`, private `address`, and admin `password` (plus `default_open` and recorded ACL `users` for `redis`) on `orbit.agent.{node}.orders` (15 min timeout)
+    %%> - `orbit-agent` ensures the engine's ufw bridge rule when the Instance bridge is present
+    alt Valkey (redis)
+      A->>PG: Pull image, volume, write /data/users.acl and start<br/>valkey/valkey:8.1 · orbit-<slug>-data · 0600 hashes
       %%> What it does:
-      %%> - pulls `postgres:{tag}`, makes the server's own volume `orbit-<slug>-data` when missing, and removes a container that still carries `POSTGRES_PASSWORD`, `POSTGRES_PASSWORD_FILE` or `POSTGRES_INITDB_ARGS`
+      %%> - ensures volume `orbit-<slug>-data` and pulls pinned `valkey/valkey:8.1`; when no container exists yet, atomically writes `/data/users.acl` (`0600`, SHA-256 hashes only) into the volume
+      %%> - starts `orbit-db-<slug>` with `valkey-server --appendonly yes --dir /data --aclfile /data/users.acl` on the private address and Instance bridge with no password in container env
+      A->>PG: Reconcile live ACL and probe<br/>ACL LOAD · NOAUTH · admin AUTH/PING · INFO server
+      %%> What it does:
+      %%> - publishes `/data/users.acl`, runs `ACL LOAD` (stopping and starting the container when live auth or `aclfile` requires it), and checks `ACL LIST` / `ACL GETUSER`
+      %%> - verifies passwordless `PING` returns `NOAUTH` (when `default_open` is `false`), proves wrong-password refusal and admin `AUTH`/`PING`, and checks `INFO server` matches `8.1`
+    else PostgreSQL or MySQL (pgsql · mysql)
+      A->>PG: Pull image, server volume, scrub<br/>postgres:18 · mysql:8.4 · orbit-<slug>-data
+      %%> What it does:
+      %%> - ensures volume `orbit-<slug>-data`, pulls pinned `postgres:18` or `mysql:8.4`, and removes any container that still carries first-start password variables (`POSTGRES_PASSWORD`, `POSTGRES_PASSWORD_FILE`, `POSTGRES_INITDB_ARGS`, `MYSQL_ROOT_PASSWORD`, or `MYSQL_ROOT_PASSWORD_FILE`)
       A->>PG: First start on an empty volume<br/>tmpfs password · admin login · remove
       %%> What it does:
-      %%> - only when the volume holds no cluster: starts with the admin password in a tmpfs file, checks the admin login, and removes that container again, also when the start or check fails
-      A->>PG: Run without password, set it over peer auth<br/>private address · bridge · SELECT 1 · SHOW server_version
+      %%> - only when the volume holds no initialized cluster (`PG_VERSION` or `mysql/`): starts `orbit-db-<slug>` with the admin password in a `0600` tmpfs file (deleted right after create), waits for readiness, checks admin TCP login (MySQL over TLS with wrong-password refusal), and removes that container again, also on failure
+      A->>PG: Run without password and verify login<br/>private address · bridge · version check
       %%> What it does:
-      %%> - runs on the node's private IPv4 address (and Instance bridge gateway when present) with no password in `docker inspect`, sets the admin password as a SCRAM verifier over peer auth on the container socket so kept data takes it, then checks admin TCP login and `SHOW server_version;` over `sqlx`
+      %%> - runs `orbit-db-<slug>` on the node's private IPv4 address and Instance bridge gateway with no password in `docker inspect`
+      %%> - for PostgreSQL, sets the admin SCRAM verifier over peer auth so a kept volume adopts it; verifies admin TCP login (MySQL requires TLS and wrong-password refusal) and version (`SHOW server_version` / `SELECT VERSION()`) over `sqlx`
     end
     alt server ready and login verified
-      PG-->>A: Running · postgres:{tag} · login verified
+      PG-->>A: Running · version verified · login verified
       %%> Returns:
-      %%> - confirmed running container, published addresses, and PostgreSQL server version
+      %%> - confirmed running container `orbit-db-<slug>`, published addresses, and verified engine version
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · container · port · version
       %%> Returns:
-      %%> - container name, published `port`, addresses, and `version`
-      Note over G: Mark server active and finish<br/>status: active · succeeded
+      %%> - container name, published `port`, `addresses`, `bridge_address`, and `version`
+      Note over G: Mark server active and finish<br/>status: active · addresses · succeeded
       %%> Result:
-      %%> - updates the server row to `active` with the reported `port` and marks `database_server.create` as `succeeded`
+      %%> - updates the server row to `active` with the reported `address` and `bridge_address` and marks `database_server.create` as `succeeded`
     else pull, container, login, or timeout fails
       A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:

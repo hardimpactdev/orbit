@@ -32,7 +32,6 @@ sequenceDiagram
     %%> Status:
     %%> - being built: deleting a server record immediately without contacting the node when no Process is linked
   else admitted
-    %% not built yet: MySQL and Valkey server destroy drivers
     Note over G: Mark removing and start Operation<br/>database_server.destroy · save previous status
     %%> What it does:
     %%> - rechecks guards and marks the server `removing` in one transaction, keeping its previous status for rollback on failure
@@ -44,8 +43,8 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database_server.destroy<br/>&lt;op&gt;.database-server.destroy.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a JetStream order with `{"driver": "pgsql"}` on `orbit.agent.{node}.orders` (30 s timeout)
-    %%> - `orbit-agent` removes the PostgreSQL container (`docker rm --force`) if present, confirms it is absent, and keeps the data volume on disk
+    %%> - publishes a sealed JetStream order with `{"driver": "<driver>", "slug": "<slug>"}` (`pgsql`, `mysql`, or `redis`) on `orbit.agent.{node}.orders` (30 s timeout)
+    %%> - `orbit-agent` removes the server container (`orbit-db-<slug>`) if present, confirms it is absent, and keeps the data volume (`orbit-<slug>-data`) on disk
     alt container absent confirmed
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · backend: absent
       %%> Returns:

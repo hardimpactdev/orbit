@@ -32,9 +32,8 @@ description: "Run a PostgreSQL, MySQL, or Valkey database server on a database n
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, added bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and an admission refusal branch (`401`, `404`, `409`, `422`, `503`) including `Idempotency-Key` safe retries and `503 node.liveness_unknown`.
-- Runs Orbit's pull, first start, login check, and recreation without the password as one whole-action sealed `database_server.create` JetStream order (`<operation>.database-server.create.0` on `orbit.agent.{node}.orders`) and receipt (`orbit.agent.{node}.receipts`), binding on the node's private address and Instance bridge gateway instead of an Incus proxy device.
-- Kept Orbit's Valkey (`ACL LOAD`, `NOAUTH` / admin `PING`) and MySQL server creation branches in the chart as not built yet.
-- Order parameters (including the admin password) are sealed to the node's X25519 key before publishing to NATS; on the node the password lives only in a tmpfs file during the first create.
+- Runs Orbit's pull, first start (or Valkey `/data/users.acl` setup and `ACL LOAD`), login check, and recreation without startup password as one whole-action sealed `database_server.create` JetStream order (`<operation>.database-server.create.0` on `orbit.agent.{node}.orders`) and receipt (`orbit.agent.{node}.receipts`), binding on the node's private address and Instance bridge gateway (with ufw bridge rules) instead of an Incus proxy device.
+- Order parameters (including the admin password and Valkey ACL user passwords) are sealed to the node's X25519 key before publishing to NATS; on the node, SQL admin passwords live only in a tmpfs file during first start and Valkey writes only SHA-256 hashes to `/data/users.acl`.
 - Kept the `failed` server retry path and added `operation:show` polling.
 </Accordion>
 
