@@ -1,0 +1,327 @@
+id: 5302c32a-ac4a-4a6e-a21b-1edba29a1897
+name: node-bootstrap
+description: Bootstrap a fresh Linux node for Orbit Omega over SSH. Create the orbit-omega user, harden SSH, install and start orbit-omega-agent.
+version: 1
+inputs:
+  type: object
+  properties:
+    host:
+      type: string
+      minLength: 1
+      description: Address of the node.
+    ssh_port:
+      type: integer
+      minimum: 1
+      maximum: 65535
+      default: 22
+    ssh_user:
+      type: string
+      description: A sudo user other than root. Root login is disabled by this workflow.
+    ssh_identity_file:
+      type: string
+      minLength: 1
+      description: Private key the workflow connects with, on the machine that runs Swamp.
+    node:
+      type: string
+      description: Node name, one NATS subject token (letters, digits, _ and -).
+    nats_url:
+      type: string
+    agent_source:
+      type: string
+      minLength: 1
+      description: http(s) URL or absolute local path of the orbit-omega-agent binary.
+    agent_sha256:
+      type: string
+      description: Optional SHA-256 of the binary. Used only for a URL source.
+    orbit_omega_public_key:
+      type: string
+      description: One SSH public key line for the orbit-omega user.
+  required:
+  - host
+  - ssh_user
+  - ssh_identity_file
+  - node
+  - nats_url
+  - agent_source
+  - orbit_omega_public_key
+  additionalProperties: false
+jobs:
+- name: bootstrap
+  steps:
+  # Root login is disabled below, so a root connection would lock this workflow out.
+  - name: Refuse a root connection
+    task:
+      type: assert
+      expr: inputs.ssh_user != "root"
+      severity: high
+      message: Connect as a sudo user other than root. This workflow disables root SSH login.
+
+  # The one place that checks input values: Swamp does not enforce the schema. ssh_user goes into a
+  # shell command, node and nats_url into agent.env and the key into authorized_keys.
+  - name: Check the inputs
+    dependsOn: [{step: Refuse a root connection, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        inputs.ssh_user.matches("^[a-z_][a-z0-9_-]*$") && inputs.node.matches("^[A-Za-z0-9_-]+$")
+        && inputs.nats_url.matches("^(nats|tls|ws|wss)://[^\\s\"'\\\\]+$")
+        && inputs.orbit_omega_public_key.matches("^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+( [^\\n\\r]*)?$")
+        && (!has(inputs.agent_sha256) || inputs.agent_sha256.matches("^[a-f0-9]{64}$"))
+      severity: high
+      message: 'Invalid input. ssh_user: lowercase user name. node: letters, digits, _ and -. nats_url: nats, tls, ws or wss URL
+        without spaces or quotes. orbit_omega_public_key: one public key line. agent_sha256: 64 lowercase hex digits.'
+
+  - name: Create the orbit-omega user
+    dependsOn: [{step: Check the inputs, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/user'
+      behaviorName: ${{ "omega-user-" + inputs.node }}
+      methodName: apply
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: true,
+        username: orbit-omega, ensure: present, system: true, home: /var/lib/orbit-omega, managehome: true, shell: /bin/bash}
+      inputs: {}
+
+  - name: Install the orbit-omega key
+    dependsOn: [{step: Create the orbit-omega user, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/authorized_key'
+      behaviorName: ${{ "omega-key-" + inputs.node }}
+      methodName: apply
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: true,
+        user: orbit-omega, key: '${{ inputs.orbit_omega_public_key }}', ensure: present}
+      inputs: {}
+
+  - name: Create the config folder
+    dependsOn: [{step: Check the inputs, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/directory'
+      behaviorName: ${{ "omega-etc-" + inputs.node }}
+      methodName: apply
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: true,
+        path: /etc/orbit-omega, ensure: present, owner: root, group: root, mode: '0755'}
+      inputs: {}
+
+  # Staged outside sshd_config.d. The next step moves it in only after sshd accepts it.
+  - name: Stage the SSH hardening
+    dependsOn: [{step: Create the config folder, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/file'
+      behaviorName: ${{ "omega-sshd-stage-" + inputs.node }}
+      methodName: apply
+      globalArgs:
+        nodeHost: ${{ inputs.host }}
+        nodeUser: ${{ inputs.ssh_user }}
+        nodePort: ${{ inputs.ssh_port }}
+        nodeIdentityFile: ${{ inputs.ssh_identity_file }}
+        become: true
+        path: /etc/orbit-omega/sshd-hardening.conf
+        ensure: present
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by Orbit Omega (swamp/workflows/workflow-node-bootstrap.yaml).
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+      inputs: {}
+
+  # Install the drop-in, then prove sshd accepts it and that the effective config
+  # still lets the connecting user in by key. Roll back on any failure. Reload only on change.
+  - name: Harden SSH
+    dependsOn:
+    - {step: Stage the SSH hardening, condition: {type: succeeded}}
+    - {step: Install the orbit-omega key, condition: {type: succeeded}}
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/exec'
+      behaviorName: ${{ "omega-sshd-" + inputs.node }}
+      methodName: apply
+      globalArgs:
+        nodeHost: ${{ inputs.host }}
+        nodeUser: ${{ inputs.ssh_user }}
+        nodePort: ${{ inputs.ssh_port }}
+        nodeIdentityFile: ${{ inputs.ssh_identity_file }}
+        become: true
+        command: |-
+          set -eu
+          user=${{ inputs.ssh_user }}
+          src=/etc/orbit-omega/sshd-hardening.conf
+          dst=/etc/ssh/sshd_config.d/01-orbit-omega.conf
+          if cmp -s "$src" "$dst"; then echo unchanged; exit 0; fi
+          install -d -m 0755 /etc/ssh/sshd_config.d /run/sshd
+          backup=''
+          if [ -e "$dst" ]; then backup=$(mktemp); cp -p "$dst" "$backup"; fi
+          rollback() { if [ -n "$backup" ]; then mv "$backup" "$dst"; else rm -f "$dst"; fi; }
+          install -m 0644 -o root -g root "$src" "$dst"
+          if ! /usr/sbin/sshd -t; then rollback; echo 'sshd -t rejected the drop-in' >&2; exit 1; fi
+          effective=$(/usr/sbin/sshd -T -C "user=$user,host=localhost,addr=127.0.0.1")
+          for want in 'permitrootlogin no' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'pubkeyauthentication yes'; do
+            if ! printf '%s\n' "$effective" | grep -qx "$want"; then rollback; echo "effective sshd config lacks: $want" >&2; exit 1; fi
+          done
+          methods=$(printf '%s\n' "$effective" | sed -n 's/^authenticationmethods //p')
+          keyonly=no
+          [ -n "$methods" ] || keyonly=yes
+          for m in $methods; do if [ "$m" = any ] || [ "$m" = publickey ]; then keyonly=yes; fi; done
+          if [ "$keyonly" != yes ]; then rollback; echo "$user could not log in by key alone: $methods" >&2; exit 1; fi
+          [ -z "$backup" ] || rm -f "$backup"
+          systemctl try-reload-or-restart ssh.service 2>/dev/null || systemctl try-reload-or-restart sshd.service
+          echo changed
+      inputs: {}
+
+  - name: Create the install folder
+    dependsOn: [{step: Check the inputs, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/directory'
+      behaviorName: ${{ "omega-opt-" + inputs.node }}
+      methodName: apply
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: true,
+        path: /opt/orbit-omega, ensure: present, owner: root, group: root, mode: '0755'}
+      inputs: {}
+
+  - name: Create the bin folder
+    dependsOn: [{step: Create the install folder, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/directory'
+      behaviorName: ${{ "omega-bin-" + inputs.node }}
+      methodName: apply
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: true,
+        path: /opt/orbit-omega/bin, ensure: present, owner: root, group: root, mode: '0755'}
+      inputs: {}
+
+  - name: Download the agent
+    dependsOn: [{step: Create the bin folder, condition: {type: succeeded}}]
+    guard: ${{ !inputs.agent_source.matches("^https?://") }}
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/fetch'
+      behaviorName: ${{ "omega-agent-fetch-" + inputs.node }}
+      methodName: apply
+      globalArgs:
+        nodeHost: ${{ inputs.host }}
+        nodeUser: ${{ inputs.ssh_user }}
+        nodePort: ${{ inputs.ssh_port }}
+        nodeIdentityFile: ${{ inputs.ssh_identity_file }}
+        become: true
+        url: ${{ inputs.agent_source }}
+        path: /opt/orbit-omega/bin/orbit-omega-agent
+        # Without a checksum an existing binary counts as current. Pass agent_sha256 to replace it.
+        checksum: '${{ has(inputs.agent_sha256) ? "sha256:" + inputs.agent_sha256 : "" }}'
+        owner: root
+        group: root
+        mode: '0755'
+      inputs: {}
+
+  - name: Copy the agent
+    dependsOn: [{step: Create the bin folder, condition: {type: succeeded}}]
+    guard: ${{ inputs.agent_source.matches("^https?://") }}
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/copy_file'
+      behaviorName: ${{ "omega-agent-copy-" + inputs.node }}
+      methodName: apply
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: true,
+        source: '${{ inputs.agent_source }}', path: /opt/orbit-omega/bin/orbit-omega-agent, ensure: present, owner: root, group: root, mode: '0755'}
+      inputs: {}
+
+  - name: Write the agent environment
+    dependsOn: [{step: Create the config folder, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/file'
+      behaviorName: ${{ "omega-agent-env-" + inputs.node }}
+      methodName: apply
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: true,
+        path: /etc/orbit-omega/agent.env, ensure: present, owner: root, group: root, mode: '0600',
+        content: '${{ "OMEGA_NATS_URL=" + inputs.nats_url + "\nOMEGA_NODE=" + inputs.node + "\n" }}'}
+      inputs: {}
+
+  - name: Install and start the agent unit
+    dependsOn:
+    - {step: Download the agent, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}
+    - {step: Copy the agent, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}
+    - {step: Write the agent environment, condition: {type: succeeded}}
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/systemd'
+      behaviorName: ${{ "omega-agent-unit-" + inputs.node }}
+      methodName: apply
+      globalArgs:
+        nodeHost: ${{ inputs.host }}
+        nodeUser: ${{ inputs.ssh_user }}
+        nodePort: ${{ inputs.ssh_port }}
+        nodeIdentityFile: ${{ inputs.ssh_identity_file }}
+        become: true
+        service: orbit-omega-agent.service
+        ensure: running
+        enabled: true
+        unitFile: |
+          # Managed by Orbit Omega (swamp/workflows/workflow-node-bootstrap.yaml).
+          [Unit]
+          Description=Orbit Omega node agent
+          Wants=network-online.target
+          After=network-online.target
+          StartLimitIntervalSec=0
+
+          [Service]
+          Type=simple
+          User=root
+          EnvironmentFile=/etc/orbit-omega/agent.env
+          ExecStart=/opt/orbit-omega/bin/orbit-omega-agent
+          Restart=on-failure
+          RestartSec=2
+
+          [Install]
+          WantedBy=multi-user.target
+      inputs: {}
+
+  # apply starts a stopped unit but does not restart a running one, so restart when its inputs changed.
+  - name: Restart the agent
+    dependsOn: [{step: Install and start the agent unit, condition: {type: succeeded}}]
+    guard: |-
+      ${{ !(["Download the agent", "Copy the agent", "Write the agent environment", "Install and start the agent unit"].exists(s,
+        steps[s].status == "succeeded" && "outputs" in steps[s] && "status" in steps[s].outputs && steps[s].outputs.status == "applied")) }}
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/systemd'
+      behaviorName: ${{ "omega-agent-restart-" + inputs.node }}
+      methodName: restart
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: true,
+        service: orbit-omega-agent.service}
+      inputs: {}
+
+  # Active now and still the same activation a few seconds later, so not a crash loop.
+  - name: Check the agent runs
+    dependsOn:
+    - {step: Restart the agent, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}
+    - {step: Harden SSH, condition: {type: succeeded}}
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/exec'
+      behaviorName: ${{ "omega-agent-check-" + inputs.node }}
+      methodName: apply
+      globalArgs:
+        nodeHost: ${{ inputs.host }}
+        nodeUser: ${{ inputs.ssh_user }}
+        nodePort: ${{ inputs.ssh_port }}
+        nodeIdentityFile: ${{ inputs.ssh_identity_file }}
+        become: true
+        command: |-
+          set -eu
+          unit=orbit-omega-agent.service
+          sleep 3
+          if ! systemctl is-active --quiet "$unit"; then systemctl status --no-pager "$unit" >&2 || true; exit 1; fi
+          since=$(systemctl show -p ActiveEnterTimestampMonotonic --value "$unit")
+          sleep 4
+          if ! systemctl is-active --quiet "$unit" || [ "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$unit")" != "$since" ]; then
+            journalctl -u "$unit" -n 30 --no-pager >&2 || true; echo "$unit is restarting" >&2; exit 1
+          fi
+          systemctl is-active "$unit"
+      inputs: {}
