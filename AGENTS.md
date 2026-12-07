@@ -11,7 +11,7 @@
 - Keep one rule in one place. The Gateway records state, starts Operations and sends actions; the agent carries out whole actions (such as `instance.create`) in `executor/` and reports node state in `observer/`.
 - Keep secrets out of logs, errors, and command arguments.
 - Follow the `rust-best-practices` skill when writing Rust and `rust-review` when reviewing it.
-- Every behavior change has a test that fails without it. Update `docs/` with the change (see the `writing-documentation` skill).
+- Every behavior change has a test that fails without it. Update `docs/` with the change (see the `writing-documentation` skill). The docs are Orbit's own: they use no other product or project name and never compare with an earlier Orbit.
 
 ## Build, test and lint
 
