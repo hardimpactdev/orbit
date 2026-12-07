@@ -21,15 +21,15 @@ sequenceDiagram
   %%> - `POST /api/v1/database-connections/{database}/import` with a bearer token in `Authorization`
   %%> Body:
   %%> - raw PostgreSQL `pg_dump` plain-format dump (`.sql` or gzipped), 1 byte to 4 GiB, up to 1 hour upload timeout
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer access check (node_access.required) and Idempotency-Key — bearer auth only
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer access check (node_access.required) — bearer auth with optional Idempotency-Key
   Note over G: Authenticate, check guards and take hold<br/>active · one import at a time
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`); database, server, and node exist (`404 not_found`)
   %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`)
-  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
+  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
   %%> - database and server are `active` (`422 database.import_unsupported`); server has a private address (`409 database.server_inactive`)
   alt refused before upload
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - stores nothing and starts no Operation
   else admitted
@@ -43,10 +43,10 @@ sequenceDiagram
       %%> - truncated upload (`400 database.import_upload_failed`), empty or over 4 GiB (`413 database.import_too_large`), or store unavailable (`503 database.import_store_unavailable`); releases database hold
     else dump stored
       Note over G: Start Operation<br/>database.import · import key · size · sha256
-      G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+      G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
       %%> Returns:
       %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
-      G->>A: Order database.import<br/>orbit.agent.{node}.orders
+      G->>A: Order database.import<br/>&lt;op&gt;.database.import.0 on orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a JetStream order with `import`, server private address, owner login, and `dump` metadata (`bucket`, `name`, `size`, `sha256`) (30 s timeout)
       A->>PG: Verify login, identity and emptiness<br/>private address · owner role
@@ -54,7 +54,7 @@ sequenceDiagram
       %%> - proves unprivileged database ownership, zero tables outside system schemas (`database.not_empty`), and matching dump object size (`database.import_file_refused`)
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>loading · or finished refusal
       loop every 2 s until finished or lost
-        G->>A: Order database.import_read<br/>orbit.agent.{node}.orders
+        G->>A: Order database.import_read<br/>&lt;op&gt;.database.import-read.&lt;step&gt; on orbit.agent.{node}.orders
         A->>O: Stream dump through statement splitter<br/>gunzip · verify size and SHA-256
         A->>PG: Load in one transaction<br/>3,600 s limit · recheck binding before commit
         %%> Rules:
@@ -70,7 +70,7 @@ sequenceDiagram
         %%> - `database.not_empty`, `database.import_login_failed`, `database.import_file_refused` (`database_state: unchanged`)
         %%> - `database.import_failed` (`database_state`: `empty`, `partial`, or `unknown`) with error code and line only
       end
-      loop every 2 s until terminal
+      loop poll after poll_after_seconds until terminal
         C->>G: operation:show<br/>GET /api/v1/operations/{id}
         %%> What it does:
         %%> - polls `operation:show` after `poll_after_seconds` while `running`

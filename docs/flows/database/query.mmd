@@ -19,27 +19,27 @@ sequenceDiagram
   %%> - `POST /api/v1/database-connections/{database}/query` with a bearer token in `Authorization`
   %%> Input:
   %%> - JSON `{"sql": "...", "write": false}`; `write` accepts `true`, `false`, `1`, `0`, `"1"`, `"0"`, or `null`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check (node_access.required) and Idempotency-Key; SQL validation moved to orbit-agent so Gateway never inspects or stores SQL — bearer auth and zero-SQL-storage design
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check (node_access.required) while keeping optional Idempotency-Key; SQL validation moved to orbit-agent so Gateway never inspects or stores SQL — bearer auth and zero-SQL-storage design
   Note over G: Authenticate, validate shape and check guards<br/>SQL not read or stored
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - `sql` is a string, `write` is valid, and no unknown fields are sent (`422 validation_failed`)
+  %%> - `sql` is a string, `write` is valid, and no unknown fields are sent (`422 validation.failed`)
   %%> - database, server, and node exist (`404 not_found`)
   %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`) and is `active` (`409 database.connection_inactive`)
-  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has a recorded private address (`409 database.server_inactive`)
+  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`); server has a recorded private address (`409 database.server_inactive`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - starts no Operation
   else admitted
     Note over G: Start Operation<br/>database.read or database.write
     %%> What it does:
     %%> - records `slug`, `database`, and `mode` (`query` or `write`) in `input`; never stores the SQL or owner password
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
     alt read (write is false)
-      G->>A: Order database.read<br/>orbit.agent.{node}.orders · mode query
+      G->>A: Order database.read<br/>&lt;op&gt;.database.read.0 on orbit.agent.{node}.orders · mode query
       %%> What it does:
       %%> - publishes a JetStream order with the server's private address, owner login, `mode: "query"`, and `sql` (30 s timeout)
       Note over A: Check SQL rules<br/>1 statement · read allowlist · 16,384 bytes
@@ -52,7 +52,7 @@ sequenceDiagram
       %%> Failure:
       %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or 30 s timeout
     else write (write is true)
-      G->>A: Order database.write<br/>orbit.agent.{node}.orders
+      G->>A: Order database.write<br/>&lt;op&gt;.database.write.0 on orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a JetStream order with the server's private address, owner login, and `sql` (30 s timeout)
       Note over A: Check SQL rules<br/>1 statement · 16,384 bytes
@@ -73,7 +73,7 @@ sequenceDiagram
       end
     end
     Note over G: Record Operation outcome<br/>succeeded or failed
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

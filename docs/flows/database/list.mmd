@@ -15,15 +15,15 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/database-connections` with a bearer token in `Authorization`
   %%> - optional query parameters: `server` (filter by server slug), `limit` (1 to 200, default 50), and opaque `cursor`
-  %% deviation: bearer token check (401 unauthorized), query validation (422 validation_failed), and explicit refusal branch replace WireGuard peer and Gateway access checks (403) — bearer auth only
+  %% deviation: bearer token check (401 unauthorized), query validation (422 validation.failed), and explicit refusal branch replace WireGuard peer and Gateway access checks (403) — bearer auth only
   Note over G: Authenticate and validate query<br/>server · limit · cursor
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - validates `limit` (1 to 200) and decodes `cursor` (`422 validation_failed`)
+  %%> - validates `limit` (1 to 200) and decodes `cursor` (`422 validation.failed`)
   alt refused
     G--xC: Error reply<br/>401 · 404 · 422
     %%> Failure:
-    %%> - returns `401` (`unauthorized`), `422` (`validation_failed`), or `404` (`not_found`) when `server` does not exist
+    %%> - returns `401` (`unauthorized`), `422` (`validation.failed`), or `404` (`not_found`) when `server` does not exist
   else valid
     opt server filter supplied
       G->>D: Resolve server by slug<br/>database_servers

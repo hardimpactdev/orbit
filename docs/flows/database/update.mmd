@@ -5,7 +5,7 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI database.update_required client check, no Idempotency-Key, no Swamp/SSH lane) — Orbit has no CLI or Swamp
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI database.update_required client check, no Swamp/SSH lane) — Orbit has no CLI or Swamp
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   %% deviation: node takes server node name instead of numeric node ID — nodes are keyed by name
@@ -18,7 +18,7 @@ sequenceDiagram
   Note over G: Authenticate, validate and check guards<br/>fields · types · settled
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - non-empty JSON object with only known fields of valid types (`422 validation_failed`)
+  %%> - non-empty JSON object with only known fields of valid types (`422 validation.failed`)
   %%> - database connection and its server exist (`404 not_found`)
   %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`)
   alt invalid request, missing, or busy

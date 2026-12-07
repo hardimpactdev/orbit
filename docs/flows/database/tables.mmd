@@ -16,18 +16,18 @@ sequenceDiagram
   %% deviation: bearer token auth (401) replaces WireGuard peer access check; guards check active/settled connection, active database role, online node, and recorded server private address
   Note over G: Authorize connection<br/>admit database.read
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`); `include` is `columns` if set (`422 validation_failed`)
+  %%> - valid bearer token (`401 unauthorized`); `include` is `columns` if set (`422 validation.failed`)
   %%> - connection, server, and node exist (`404 not_found`); connection settled (`409 operation.target_busy`) and `active` (`409 database.connection_inactive`)
-  %%> - node has active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has private address (`409 database.server_inactive`)
+  %%> - node has active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`); server has private address (`409 database.server_inactive`)
   %%> - starts `database.read` Operation (`mode: tables` or `schema`, never stores the password)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - starts no Operation
   else admitted
     %% deviation: NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) instead of plain NATS request/reply; agent dials PostgreSQL on server private address in READ ONLY tx (25 s)
     %% not built yet: sealed credentials for database.read orders (owner login currently travels inside the order until per-node sealing is built)
-    G->>E: Order database.read<br/>orbit.agent.{node}.orders · tables or schema
+    G->>E: Order database.read<br/>&lt;op&gt;.database.read.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes JetStream order `database.read` (30 s timeout) with server private address, owner login, and `mode`
     %%> - agent runs fixed catalog query in a `READ ONLY` transaction (25 s timeout), rolls back, caps at 500 rows / 64 KiB values / 15,000 B JSON, redacts owner password, and journals receipt on `orbit.agent.{node}.receipts` (`database.connect_failed` or `database.query_failed` on error)
@@ -36,12 +36,12 @@ sequenceDiagram
       E-->>G: Return catalog result<br/>orbit.agent.{node}.receipts
       G-->>C: 200 completed Operation<br/>result.tables (not built yet)
     else admitted or still running
-      G-->>C: 202 Operation receipt<br/>Operation ID · poll_after_seconds: 2
+      G-->>C: 202 Operation receipt<br/>Operation ID · poll_after_seconds
       %%> Returns:
       %%> - HTTP `202 Accepted` with the Operation record
       %% not built yet: operation.updated event stream follow (caller currently polls operation:show)
       Note over C: Follow operation.updated<br/>or read operation:show
       %%> Tracking:
-      %%> - poll `operation:show` every 2 s until `succeeded` (`result.tables`) or `failed`
+      %%> - poll `operation:show` after `poll_after_seconds` until `succeeded` (`result.tables`) or `failed`
     end
   end

@@ -4298,7 +4298,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, or `database.server_slug_conflict`).",
+            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4309,6 +4309,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -4437,7 +4447,20 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`database.server_in_use`, `database.server_busy`, `database.node_role_missing` or `database.node_offline`.",
+            "description": "Conflict (`database.server_in_use`, `database.server_busy`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4599,7 +4622,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict`, or `database.name_conflict`).",
+            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict`, `database.name_conflict`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4610,6 +4633,16 @@
           },
           "422": {
             "description": "Validation failed (`validation.failed`, `database.system_database`, or `database.user_reserved`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4694,7 +4727,20 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.connection_attached`, `operation.target_busy`, `database.node_role_missing`, or `database.node_offline`).",
+            "description": "Conflict (`database.connection_attached`, `operation.target_busy`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4794,7 +4840,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`database.server_connection_managed` or `operation.target_busy`.",
+            "description": "Conflict (`database.server_connection_managed`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4884,7 +4930,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy`, `database.node_role_missing`, `database.node_offline`, or `database.name_conflict`).",
+            "description": "Conflict (`operation.target_busy`, `database.node_role_missing`, `database.node_offline`, `database.name_conflict`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4895,6 +4941,16 @@
           },
           "422": {
             "description": "Validation failed (`validation.failed` or `database.user_reserved`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7686,7 +7742,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`operation.target_busy`, `database.connection_inactive`, `database.server_inactive`, `database.node_role_missing`, or `database.node_offline`.",
+            "description": "Conflict (`operation.target_busy`, `database.connection_inactive`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7697,6 +7753,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -7780,7 +7846,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`operation.target_busy`, `database.connection_inactive`, `database.server_inactive`, `database.node_role_missing`, or `database.node_offline`.",
+            "description": "Conflict (`operation.target_busy`, `database.connection_inactive`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7791,6 +7857,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -7862,7 +7938,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`operation.target_busy`, `database.server_inactive`, `database.node_role_missing`, or `database.node_offline`.",
+            "description": "Conflict (`operation.target_busy`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7882,7 +7958,7 @@
             }
           },
           "422": {
-            "description": "`database.import_unsupported`.",
+            "description": "`database.import_unsupported` or invalid `Idempotency-Key` (`validation.failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7892,7 +7968,7 @@
             }
           },
           "503": {
-            "description": "`database.import_store_unavailable`.",
+            "description": "`database.import_store_unavailable` or `node.liveness_unknown`.",
             "content": {
               "application/json": {
                 "schema": {

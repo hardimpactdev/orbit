@@ -6,7 +6,7 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane, interactive --force prompt, and Idempotency-Key — Orbit has no CLI
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane, interactive --force prompt, while keeping optional Idempotency-Key — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: plain orbit-gateway and whole-action JetStream database_server.destroy order/receipt replace Process-linked container identity inspection and database.executor_unavailable fence — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
@@ -23,7 +23,7 @@ sequenceDiagram
   %%> - no managed databases remain on the server (`409 database.server_in_use`)
   %%> - server is not `pending` or `removing` (`409 database.server_busy`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - keeps the server record and starts no Operation
   else no Process is linked (being built)
@@ -37,12 +37,12 @@ sequenceDiagram
     %%> What it does:
     %%> - rechecks guards and marks the server `removing` in one transaction, keeping its previous status for rollback on failure
     %%> - starts a `database_server.destroy` Operation with `slug`, `node`, `driver`, and `previous` in `input`
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: Order database_server.destroy<br/>orbit.agent.{node}.orders
+    G->>A: Order database_server.destroy<br/>&lt;op&gt;.database-server.destroy.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a JetStream order with `{"driver": "pgsql"}` on `orbit.agent.{node}.orders` (30 s timeout)
     %%> - `orbit-agent` removes the PostgreSQL container (`docker rm --force`) if present, confirms it is absent, and keeps the data volume on disk
@@ -62,7 +62,7 @@ sequenceDiagram
       %%> Result:
       %%> - restores the server's previous status and marks `database_server.destroy` as `failed`
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

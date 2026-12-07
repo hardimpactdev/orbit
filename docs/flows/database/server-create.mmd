@@ -24,24 +24,24 @@ sequenceDiagram
   Note over G: Authenticate, validate and check node<br/>active database role · online · slug
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - valid `slug`, `driver`, `tag`, and `port` with no unknown fields (`422 validation_failed`)
+  %%> - valid `slug`, `driver`, `tag`, and `port` with no unknown fields (`422 validation.failed`)
   %%> - `node` exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and sent a heartbeat within 15 s (`409 database.node_offline`)
   %%> - `slug` is free (or retries a `failed` row on the same `node`) and `node` has no other database server (`409 database.server_slug_conflict`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - records nothing and starts no Operation
   else admitted
     Note over G: Reserve server and start Operation<br/>database_server.create · status: pending
     %%> What it does:
     %%> - generates and stores the encrypted admin password, inserts a `pending` row in `database_servers` (or resets a `failed` row with the same `slug` and `node` to `pending` for retry), and starts a `database_server.create` Operation
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     %% deviation: binds server on the node's private address and Instance bridge gateway (with container ACL on attach) instead of an Incus proxy device — recorded database design decision
-    G->>A: Order database_server.create<br/>orbit.agent.{node}.orders
+    G->>A: Order database_server.create<br/>&lt;op&gt;.database-server.create.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a sealed JetStream order with `driver`, `tag`, `port`, private `address`, and admin `password` on `orbit.agent.{node}.orders`
     %% not built yet: Valkey (ACL LOAD, NOAUTH/admin PING) and MySQL server creation drivers on database:server:create
@@ -79,7 +79,7 @@ sequenceDiagram
       %%> - send the same `slug` and `node` again after fixing the node to reset the row to `pending` and reuse the volume and password
     end
     %% deviation: adds explicit operation:show polling loop — standard async API contract
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

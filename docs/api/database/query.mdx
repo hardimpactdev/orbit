@@ -8,28 +8,25 @@ description: "Run one SQL statement on a database as its owner login: a bounded 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Scoped to `database.write` when `write` is truthy (`true`, `1`, or `"1"`) and `database.read` otherwise. Reusing the same key for the same kind, target, and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). `sql` is verified through an encrypted verifier and never stored in plain text. See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
   - `sql`: required string containing one SQL statement (at most 16,384 bytes).
   - `write`: optional flag allowing a write statement (default `false`). Accepts `true`, `false`, `1`, `0`, `"1"`, `"0"`, or `null`.
-  - Unknown fields or values of the wrong type return `422` (`validation_failed`).
+  - Unknown fields or values of the wrong type return `422` (`validation.failed`).
 - **Guards**:
   - The database connection, its server, and its hosting node must exist (`404 not_found`).
   - The database must not be `pending`, `removing`, or importing (`409 operation.target_busy`) and must be `active` (`409 database.connection_inactive`).
-  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds (`409 database.node_offline`).
+  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds while the heartbeat subscriber is current (`503 node.liveness_unknown` when liveness cannot be judged, `409 database.node_offline` when offline).
   - The database server must have a recorded private address (`409 database.server_inactive`).
 - **SQL checks on the agent**:
   - `orbit-gateway` checks only JSON shape and never reads or stores the SQL. Operation `input` records only `slug`, `database`, and `mode` (`query` or `write`).
   - Before opening a database session, `orbit-agent` refuses empty or over-limit SQL (`validation.failed`) and multiple statements (`database.sql_multiple_statements`).
   - When `write` is `false`, `orbit-agent` refuses mutating verbs and write CTEs (`database.write_required`), and restricts statements to `SELECT`, `WITH`, `SHOW`, `EXPLAIN`, and `DESCRIBE` with allowlisted functions and no comments, backslashes, NUL bytes, or `$` (`database.query_refused`).
 - **Execution**:
-  - **Read** (`database.read`, mode `query`): Starts a `database.read` Operation (`202 Accepted`) and publishes a `database.read` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout). `orbit-agent` connects to the server's private address as the owner login, runs the statement in a `READ ONLY` transaction with a 25-second statement timeout, and rolls back. Returns `{"columns", "rows", "row_count", "truncated"}` capped at 500 rows, 64 KiB of values, 11,000 bytes of rows JSON, and 15,000 bytes total JSON. Values are text or `null`, and the owner password is redacted from any result string.
-  - **Write** (`database.write`): Starts a `database.write` Operation (`202 Accepted`) and publishes a `database.write` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout). `orbit-agent` runs the single statement with a 25-second statement timeout and returns `{"row_count", "truncated": false}`; rows are never returned.
+  - **Read** (`database.read`, mode `query`): Starts a `database.read` Operation (`202 Accepted`) and publishes a sealed `database.read` order (order ID `<operation>.database.read.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout). `orbit-agent` connects to the server's private address as the owner login, runs the statement in a `READ ONLY` transaction with a 25-second statement timeout, and rolls back. Returns `{"columns", "rows", "row_count", "truncated"}` capped at 500 rows, 64 KiB of values, 11,000 bytes of rows JSON, and 15,000 bytes total JSON. Values are text or `null`, and the owner password is redacted from any result string.
+  - **Write** (`database.write`): Starts a `database.write` Operation (`202 Accepted`) and publishes a sealed `database.write` order (order ID `<operation>.database.write.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout). `orbit-agent` runs the single statement with a 25-second statement timeout and returns `{"row_count", "truncated": false}`; rows are never returned.
 - **Recovery**: Neither `database.read` nor `database.write` resumes after a Gateway stop because the SQL is never stored. If a write fails with `database.write_outcome_unknown`, check its effect before running a new write.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
-
-<Note>
-  NATS authentication and sealed credentials for agent orders are being built.
-</Note>
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -38,7 +35,7 @@ description: "Run one SQL statement on a database as its owner login: a bounded 
 <Accordion title="Changes from Orbit">
 - Combined the separate `database/read` and `database/write` flow charts into one `database/query` chart with `read` and `write` branches.
 - Moved SQL validation from the Gateway to `orbit-agent` so the Gateway never inspects or stores SQL.
-- Replaced the CLI lane, WireGuard peer access checks, `Idempotency-Key`, and `docker.container.read` with bearer token authentication (`401 unauthorized`) and a single `database.read` or `database.write` order over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- Replaced the CLI lane, WireGuard peer access checks, and `docker.container.read` with bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, `503 node.liveness_unknown`, and a single sealed `database.read` (`<operation>.database.read.0`) or `database.write` (`<operation>.database.write.0`) order over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Kept Orbit's write-outcome recovery fence (plus MySQL, SQLite, and external database paths) in the chart as not built yet.
 - Write results return `row_count` and `truncated: false` without a `backend` field.
 </Accordion>
@@ -54,7 +51,9 @@ description: "Run one SQL statement on a database as its owner login: a bounded 
 | `409` | `database.server_inactive` | The database server has no recorded private address yet. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
-| `422` | `validation_failed` | `sql` is missing or not a string, `write` is invalid, or an unknown field was supplied. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.read` or `database.write` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `sql` is missing or not a string, `write` is invalid, an unknown field was supplied, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |
 
 When the Operation itself fails, its `error` carries the agent's code: `validation.failed`, `database.sql_multiple_statements`, `database.write_required`, `database.query_refused`, `database.connect_failed`, `database.query_failed`, or `database.write_outcome_unknown` (the write may have committed).

@@ -25,24 +25,24 @@ sequenceDiagram
   Note over G: Authenticate, validate and check conflicts<br/>active database · unique login
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - valid `username` and `password` with no unknown fields (`422 validation_failed`); reserved roles (`postgres`, `public`, `pg_*`, etc.) are refused (`422 database.user_reserved`)
-  %%> - database exists (`404 not_found`) and is `active` (`409 operation.target_busy`); server node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
+  %%> - valid `username` and `password` with no unknown fields (`422 validation.failed`); reserved roles (`postgres`, `public`, `pg_*`, etc.) are refused (`422 database.user_reserved`)
+  %%> - database exists (`404 not_found`) and is `active` (`409 operation.target_busy`); server node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
   %%> - `username` is not the owner of any database on this server or a user of another database on this server (`409 database.name_conflict`)
   %%> - checks whether `username` is already recorded on this database (`known_user`) so reruns update password and privileges
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - leaves users unchanged and starts no Operation
   else admitted
     Note over G: Start Operation<br/>database_user.create · password omitted
     %%> What it does:
     %%> - encrypts the password for storage and starts a `database_user.create` Operation as `running` with `database`, `username`, `read_only`, and `replication` in `input` (never `password`)
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: Order database_user.create<br/>orbit.agent.{node}.orders
+    G->>A: Order database_user.create<br/>&lt;op&gt;.database-user.create.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a sealed JetStream order with `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` on `orbit.agent.{node}.orders` (30 s timeout)
     opt replication enabled
@@ -83,7 +83,7 @@ sequenceDiagram
       %%> - leaves `database_users` unchanged and marks `database_user.create` as `failed`
     end
     %% deviation: adds explicit operation:show polling loop — standard async API contract
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

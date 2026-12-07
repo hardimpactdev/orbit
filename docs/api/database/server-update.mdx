@@ -9,8 +9,8 @@ description: "Require a password for a database server's default user."
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**:
-  - `require_password`: required boolean, must be `true`. Missing or `false` returns `422` (`database.require_password_required`).
-  - Any other field returns `422` (`validation_failed`).
+  - `require_password`: required boolean, must be `true`. Missing or `false` returns `422` (`validation.failed`, `"The request data is invalid."`, with `error.details.require_password`: `"The require_password field must be true."`).
+  - Any other field returns `422` (`validation.failed`).
 - **Execution**:
   1. Validates the JSON body before looking up the server.
   2. Resolves the database server by `slug` (`404 not_found` if unknown).
@@ -22,7 +22,7 @@ description: "Require a password for a database server's default user."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane, `Idempotency-Key`, and WireGuard peer access checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
-- Kept Orbit's Valkey `database_server.close` flow (default client check, ACL verification, and passwordless `PING` -> `NOAUTH` probe) in the chart as not built yet; PostgreSQL servers preserve the request contract and `422` refusal codes (`database.require_password_required`, `database.driver_unsupported`).
+- Kept Orbit's Valkey `database_server.close` flow (default client check, ACL verification, and passwordless `PING` -> `NOAUTH` probe) in the chart as not built yet; PostgreSQL servers preserve the request contract and `422` refusal codes (`validation.failed`, `database.driver_unsupported`).
 </Accordion>
 
 ## Error codes
@@ -31,7 +31,6 @@ description: "Require a password for a database server's default user."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No database server has this slug. |
-| `422` | `database.require_password_required` | `require_password` is missing or not `true`. |
-| `422` | `validation_failed` | The body is not a JSON object or contains an unknown field. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `require_password` is missing or not `true`, the body is not a JSON object, or the body contains an unknown field (per-field messages in `error.details`). |
 | `422` | `database.driver_unsupported` | The server driver does not support closing a passwordless default user. |
 | `500` | `internal` | Internal database error. |

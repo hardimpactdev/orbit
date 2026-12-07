@@ -8,9 +8,10 @@ description: "Check fields on a managed database connection. Managed connections
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database.update` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). `password` is verified through an encrypted verifier and never stored in plain text. See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
   - A JSON object with at least one of: `driver` (`mysql`, `pgsql`, `sqlite`, or `redis`), `node` (string or `null`), `port` (integer `1` to `65535` or `null`), `database` (string or `null`), `username` (string or `null`), or `password` (string or `null`).
-  - An empty object, any unknown field, or a value of the wrong type returns `422` (`validation_failed`).
+  - An empty object, any unknown field, or a value of the wrong type returns `422` (`validation.failed`).
 - **Guards**:
   - The database connection and its backing server must exist (`404 not_found`).
   - The database must not be `pending`, `removing`, or importing (`409 operation.target_busy`).
@@ -25,7 +26,7 @@ description: "Check fields on a managed database connection. Managed connections
 <div className="flow-at" data-chart="database/update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane, `database.update_required` client check, `Idempotency-Key`, Swamp/SSH lane, and WireGuard peer access checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane, `database.update_required` client check, Swamp/SSH lane, and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), and optional `Idempotency-Key` safe retries.
 - `node` takes the server's node name instead of a numeric node ID.
 - Kept Orbit's external/SQLite record updates (`host`, `path`, credentials) and managed Valkey database-index live check in the chart as not built yet; matching managed PostgreSQL updates settle immediately in the Gateway with no node contact.
 </Accordion>
@@ -38,5 +39,6 @@ description: "Check fields on a managed database connection. Managed connections
 | `404` | `not_found` | No database connection has this slug, or its backing server is missing. |
 | `409` | `database.server_connection_managed` | One or more supplied fields differ from the managed connection's stored values. |
 | `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing. |
-| `422` | `validation_failed` | The body is not a JSON object, supplies no fields, includes an unknown field, or has an invalid field value. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.update` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — the body is not a JSON object, supplies no fields, includes an unknown field, has an invalid field value, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

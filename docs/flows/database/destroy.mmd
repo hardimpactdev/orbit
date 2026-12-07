@@ -16,15 +16,15 @@ sequenceDiagram
   C->>G: database:destroy<br/>DELETE /api/v1/database-connections/{database}
   %%> Request:
   %%> - `DELETE /api/v1/database-connections/{database}` with a bearer token in `Authorization`
-  %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) and Idempotency-Key — bearer auth only
+  %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) — bearer auth with optional Idempotency-Key
   Note over G: Authenticate and check guards<br/>attachments · settled · online node
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
   %%> - database exists (`404 not_found`) and is neither attached to nor owned by an Instance (`409 database.connection_attached`)
   %%> - database status is not `pending` or `removing` (`409 operation.target_busy`)
-  %%> - server exists (`404 not_found`) and its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
+  %%> - server exists (`404 not_found`) and its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - keeps the database record and starts no Operation
   else external or SQLite connection (being built)
@@ -37,12 +37,12 @@ sequenceDiagram
     Note over G: Mark removing and start Operation<br/>database.destroy · owner and users
     %%> What it does:
     %%> - marks the row `removing` (keeping its previous status for rollback on failure) and starts a `database.destroy` Operation
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: Order database.destroy<br/>orbit.agent.{node}.orders
+    G->>A: Order database.destroy<br/>&lt;op&gt;.database.destroy.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a JetStream order with `database`, `owner`, the recorded `users`, the owner's create tag `attempt`, and `strict` (the create succeeded) on `orbit.agent.{node}.orders` (30 s timeout)
     A->>PG: Classify names and check blockers<br/>tag · owner · sessions · subscriptions
@@ -85,7 +85,7 @@ sequenceDiagram
         %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`
       end
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

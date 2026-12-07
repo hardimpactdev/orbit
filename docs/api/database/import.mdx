@@ -8,6 +8,7 @@ description: "Stream a plain or gzipped PostgreSQL dump into an empty managed da
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database.import` with the same target and dump bytes (hashed on the fly) replays the stored Operation (`202 Accepted`); reusing it with a different target or dump returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
   - Send the PostgreSQL dump itself as the raw request body (`pg_dump --no-owner --no-acl` in plain format), either plain `.sql` or gzipped (detected automatically from the gzip header).
   - Size must be `1` byte to `4 GiB`; an empty or larger body returns `413` (`database.import_too_large`). The route lifts the default 2 MB request body limit and allows up to 1 hour for the upload.
@@ -20,14 +21,14 @@ description: "Stream a plain or gzipped PostgreSQL dump into an empty managed da
 - **Guards**:
   - The database connection, its server, and its hosting node must exist (`404 not_found`).
   - The database must not be `pending`, `removing`, or already importing (`409 operation.target_busy`).
-  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds (`409 database.node_offline`).
+  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds while the heartbeat subscriber is current (`503 node.liveness_unknown` when liveness cannot be judged, `409 database.node_offline` when offline).
   - Both the database and its server must be `active` (`422 database.import_unsupported`), and the server must have a recorded private address (`409 database.server_inactive`).
   - Only one import runs per database at a time. While an import holds the database, no other import, query, table read, update, user creation, or destroy is admitted (`409 operation.target_busy`).
 - **Execution**:
   1. Streams the request body directly into the JetStream object store bucket `<prefix>-database-dumps` as `<import-key>.sql` or `<import-key>.sql.gz` (24-hour bucket age limit), counting bytes and computing SHA-256 while streaming. Nothing is buffered whole in memory or written to Gateway disk. If the upload cuts short (`400`), exceeds 4 GiB (`413`), or storage fails (`503`), any partial object is deleted.
   2. Starts a `database.import` Operation with `slug`, `server`, `database`, `import`, and `dump` (`bucket`, `name`, `size`, `sha256`) in `input` (never the owner password) and returns HTTP `202 Accepted`.
-  3. Publishes a `database.import` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) with the server's private address, owner login, import key, and dump metadata. `orbit-agent` connects on the server's private address as the owner login, proves the database is the recorded one and the owner has no wider role privileges, checks that the database has zero tables (or views), and opens the dump object verifying its size. Any pre-load refusal returns immediately as `finished` with `database_state: unchanged`; otherwise the load starts on a background thread and answers `loading`.
-  4. The Gateway polls `database.import_read` orders every 2 seconds until the load reports `finished` or `lost` (within a 3,720-second budget; the agent enforces a 3,600-second hard limit including rollback and recount). When the load ends, the Gateway deletes the dump object and releases the database hold regardless of outcome.
+  3. Publishes a sealed `database.import` order (order ID `<operation>.database.import.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) with the server's private address, owner login, import key, and dump metadata. `orbit-agent` connects on the server's private address as the owner login, proves the database is the recorded one and the owner has no wider role privileges, checks that the database has zero tables (or views), and opens the dump object verifying its size. Any pre-load refusal returns immediately as `finished` with `database_state: unchanged`; otherwise the load starts on a background thread and answers `loading`.
+  4. The Gateway polls sealed `database.import_read` orders (order IDs `<operation>.database.import-read.<step>`) every 2 seconds until the load reports `finished` or `lost` (within a 3,720-second budget; the agent enforces a 3,600-second hard limit including rollback and recount). When the load ends, the Gateway deletes the dump object and releases the database hold regardless of outcome.
   5. During the load, `orbit-agent` streams the object (gunzipping `.sql.gz`) while verifying size and SHA-256, splits statements without running `psql`, and executes the entire dump in a single transaction. Plain `pg_dump` output including `COPY ... FROM stdin` and its `\restrict`/`\unrestrict` lines is accepted; other `psql` meta-commands, explicit transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`), `COPY` from anything other than `stdin`, and non-UTF-8 encodings stop the import. Before committing, the agent confirms the database OID and postmaster start have not changed.
 - **Result**:
   - On success: `{"exit_code": 0, "bytes_read", "tables"}`. No table names or row data are returned.
@@ -41,11 +42,7 @@ description: "Stream a plain or gzipped PostgreSQL dump into an empty managed da
 | `database.import_failed` | `empty`, `partial`, or `unknown` | A statement failed, a line was refused, the SHA-256 did not match, the load timed out, or the agent no longer holds the load. |
 
 - **Recovery**: `database.import` Operations do not resume after a Gateway stop. Check the table count with [`database:tables`](/api/database/tables) before retrying.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
-
-<Note>
-  NATS authentication and sealed credentials for agent orders are being built.
-</Note>
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -54,7 +51,7 @@ description: "Stream a plain or gzipped PostgreSQL dump into an empty managed da
 <Accordion title="Changes from Orbit">
 - Replaced `--file=PATH` (reading a file owned by the node's SSH user) with uploading the dump directly as the HTTP request body; the Gateway streams it through a JetStream object store (`<prefix>-database-dumps`) with SHA-256 verification, removing `database.import_path_invalid` and host file ownership checks.
 - PostgreSQL only (no MySQL `DELIMITER`, `sql_mode`, or per-table commits).
-- Replaced the CLI lane, WireGuard peer access checks, `Idempotency-Key`, and `docker.container.read` with bearer token authentication (`401 unauthorized`) and `database.import` / `database.import_read` orders over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with journaled receipts (`orbit.agent.{node}.receipts`).
+- Replaced the CLI lane, WireGuard peer access checks, and `docker.container.read` with bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, `503 node.liveness_unknown`, and sealed `database.import` (`<operation>.database.import.0`) / `database.import_read` (`<operation>.database.import-read.<step>`) orders over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with journaled receipts (`orbit.agent.{node}.receipts`).
 </Accordion>
 
 ## Error codes
@@ -68,7 +65,10 @@ description: "Stream a plain or gzipped PostgreSQL dump into an empty managed da
 | `409` | `database.server_inactive` | The database server has no recorded private address yet. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.import` request. |
 | `413` | `database.import_too_large` | The body is empty or larger than 4 GiB. |
 | `422` | `database.import_unsupported` | The database or its server is not `active`. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 | `503` | `database.import_store_unavailable` | The Gateway could not store the dump in the JetStream object store. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |

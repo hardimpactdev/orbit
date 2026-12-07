@@ -20,15 +20,15 @@ sequenceDiagram
   %%> - `slug`: 1 to 63 lowercase letters or digits joined by single hyphens
   %%> - `server`: slug of an active PostgreSQL database server
   %%> - optional `locale` (`C` or `C.UTF-8`), `instance_id` (returns `404 not_found` while Instance-owned databases are being built), and `test_processes` (requires `instance_id`)
-  %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) and Idempotency-Key — bearer auth only
+  %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) — bearer auth with optional Idempotency-Key
   Note over G: Authenticate, validate and check server<br/>active server · online node · names
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - valid `slug`, `locale`, and `test_processes` with no unknown fields (`422 validation_failed`); derived database cannot be a system database (`422 database.system_database`) and derived owner login cannot be a reserved role (`422 database.user_reserved`)
-  %%> - `server` exists (`404 database.server_missing`) and is `active` (`409 database.server_inactive`); server node exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and is online (`409 database.node_offline`)
+  %%> - valid `slug`, `locale`, and `test_processes` with no unknown fields (`422 validation.failed`); derived database cannot be a system database (`422 database.system_database`) and derived owner login cannot be a reserved role (`422 database.user_reserved`)
+  %%> - `server` exists (`404 database.server_missing`) and is `active` (`409 database.server_inactive`); server node exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
   %%> - `slug` is free (`409 database.slug_conflict`) and derived `database` and `username` are free on the server (`409 database.name_conflict`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - records nothing and starts no Operation
   else register external or SQLite connection (being built)
@@ -48,12 +48,12 @@ sequenceDiagram
     %%> - derives PostgreSQL `database` name (up to 63 chars) and owner `username` (up to 32 chars) from `slug`
     %%> - generates a 40-character owner password privately, stores it encrypted in SQLite, and omits it from Operation `input`
     %%> - inserts a `pending` row in `database_connections` and starts a `database.create` Operation
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: Order database.create<br/>orbit.agent.{node}.orders
+    G->>A: Order database.create<br/>&lt;op&gt;.database.create.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a JetStream order with `database`, `username`, `password`, and `locale` on `orbit.agent.{node}.orders` (30 s timeout)
     A->>PG: Create owner and database<br/>SCRAM-SHA-256 · PUBLIC revoked
@@ -81,7 +81,7 @@ sequenceDiagram
       %%> Result:
       %%> - marks the `database_connections` row `failed` and marks `database.create` as `failed`
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

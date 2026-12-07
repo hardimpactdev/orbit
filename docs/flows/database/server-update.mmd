@@ -20,20 +20,20 @@ sequenceDiagram
   Note over G: Authenticate, validate and look up server<br/>require_password · slug
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - body is a JSON object with no unknown fields (`422 validation_failed`)
-  %%> - `require_password` is `true` (`422 database.require_password_required`)
+  %%> - body is a JSON object with no unknown fields (`422 validation.failed`)
+  %%> - `require_password` is `true` (`422 validation.failed`, `details.require_password`)
   %%> - server exists (`404 not_found`)
   alt invalid request or missing server
     G--xC: Error reply<br/>401 · 404 · 422
     %%> Failure:
-    %%> - returns `401` (`unauthorized`), `404` (`not_found`), `422` (`validation_failed`), or `422` (`database.require_password_required`)
+    %%> - returns `401` (`unauthorized`), `404` (`not_found`), or `422` (`validation.failed`)
   else PostgreSQL server (built)
     G--xC: 422 database.driver_unsupported<br/>PostgreSQL server · no Operation
     %%> Result:
     %%> - only Valkey (`redis`) servers have a passwordless default user to close; PostgreSQL servers always require credentials, so no Operation starts
   else Valkey server close admitted (being built)
     %% not built yet: Valkey database_server.close JetStream order (check default clients, close/verify live and saved ACL, probe passwordless PING -> NOAUTH)
-    G-->>C: 202 Accepted (being built)<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted (being built)<br/>Operation ID · poll_after_seconds
     G->>A: Order database_server.close (being built)<br/>orbit.agent.{node}.orders · ACL · NOAUTH
     %%> Status:
     %%> - being built: checking for active default clients (`database.server_in_use`), closing and verifying live and saved Valkey ACLs (`ACL LOAD`), and probing passwordless `PING` for `NOAUTH`
@@ -44,7 +44,7 @@ sequenceDiagram
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>default_open: false
       Note over G: Record server closed<br/>status: succeeded
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end

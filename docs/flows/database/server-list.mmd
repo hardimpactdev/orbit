@@ -14,15 +14,15 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/database-servers` with a bearer token in `Authorization`
   %%> - optional query parameters: `limit` (1 to 200, default 50) and opaque `cursor`
-  %% deviation: bearer token check (401 unauthorized), query validation (limit, cursor, 422 validation_failed), and explicit refusal branch replace WireGuard peer and Gateway access checks (403) — bearer auth and cursor pagination
+  %% deviation: bearer token check (401 unauthorized), query validation (limit, cursor, 422 validation.failed), and explicit refusal branch replace WireGuard peer and Gateway access checks (403) — bearer auth and cursor pagination
   Note over G: Authenticate and validate query<br/>limit · cursor
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - validates `limit` (1 to 200) and decodes `cursor` (`422 validation_failed`)
+  %%> - validates `limit` (1 to 200) and decodes `cursor` (`422 validation.failed`)
   alt refused
     G--xC: Error reply<br/>401 · 422
     %%> Failure:
-    %%> - returns `401` (`unauthorized`) or `422` (`validation_failed`)
+    %%> - returns `401` (`unauthorized`) or `422` (`validation.failed`)
   else valid
     %% deviation: returns cursor-paginated rows with node, created_at, and updated_at (without process_id or default_open) — matches built SQLite schema
     G->>D: Read servers by slug<br/>database_servers · counts
