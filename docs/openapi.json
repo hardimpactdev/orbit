@@ -2947,7 +2947,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The Tool this Process runs, on the same node. A Tool write restarts and checks the Process. systemd only."
+                    "description": "The Tool this Process runs, on the same node. A Tool write cycles and checks the Process. systemd only."
                   },
                   "health_check": {
                     "type": [
