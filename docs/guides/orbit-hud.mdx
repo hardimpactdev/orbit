@@ -1,0 +1,140 @@
+---
+title: "Orbit HUD"
+sidebarTitle: "Orbit HUD"
+description: "Run Orbit HUD to watch nodes, Instances, Routes, Processes, Operations, and activity live in a browser or Conn side panel."
+---
+
+Orbit HUD is a live, read-only fleet panel for Orbit (`apps/hud`). It displays nodes, Instances, Routes, Processes, Operations with phase progress, and recent activity, updating as the Gateway commits each change. Run it as a Conn side panel (`orbit-hud`) or open it directly in a browser.
+
+<Note>
+  Orbit HUD only reads. It starts no Operations and sends no mutating requests. The HUD server forwards only `GET` and `HEAD` under `/api/` (other methods return HTTP `405` `hud.read_only`), and the live event stream grants subscribe-only access.
+</Note>
+
+<Frame caption="Orbit HUD dashboard showing fleet counts, a running Operation, recent activity, Gateway health, and a live event connection.">
+  <img src="/images/hud/overview.png" alt="Orbit HUD dashboard in a browser window showing Nodes, Instances, Processes, running Operations, recent activity, Gateway status, and Live badge" />
+</Frame>
+
+## What the HUD shows
+
+The navigation bar organizes your fleet into seven sections:
+
+| Section | What it shows |
+| --- | --- |
+| **Dashboard** | Online node counts, active Instances and Routes, Process health compared against `desired_state`, running Operations with phase progress bars, recent changes and failures, and Gateway status. |
+| **Nodes** | Every enrolled node with its online status, health and drift state, roles, agent version, host address, and time since its last heartbeat. |
+| **Instances** | Instances across Projects and nodes with branch, status, URL, container name, and last update time. |
+| **Routes** | Published domains, visibility (`private` or `public`), owning node and Instance, upstream, and target counts. |
+| **Processes** | Node and Instance Processes with runtime, `desired_state`, record status, live systemd unit state, and on-demand log viewing (last 140 lines via [`process:logs`](/api/process/logs)). |
+| **Ops** | Running and recent Operations with kind, node, status, duration, error message, and per-phase progress when you inspect a record. |
+| **Activity** | Recent mutating and failed API calls with command, target node, status, and Operation link. |
+
+Select any row in Nodes, Instances, Routes, Processes, or Operations to open its record inspector. Press `/` to focus search, arrow keys and `Enter` to move through rows, and `Esc` to clear search or close the inspector.
+
+<Frame caption="Orbit HUD in Conn's side-panel width on the Nodes section.">
+  <img src="/images/hud/nodes-panel.png" alt="Orbit HUD Nodes section at side-panel width listing app-dev and app-prod with online status, roles, and heartbeat age" style={{ maxWidth: "360px", margin: "0 auto" }} />
+</Frame>
+
+## How live updates and tokens work
+
+```text
+browser / Conn panel ── GET /api/v1/* ──> HUD server ── + bearer token ──> Gateway API
+                     └── ws /realtime ──> HUD server ── CONNECT + token ──> Gateway NATS (WebSocket or plain port)
+```
+
+- **Token stays on the server.** The browser never holds `ORBIT_TOKEN`. The HUD server (`apps/hud/server.ts`) attaches `Authorization: Bearer` to read calls under `/api/v1/*` and injects `ORBIT_TOKEN` into the browser's NATS `CONNECT` line on `/realtime`.
+- **Live record updates.** On load, the HUD fetches fleet lists from [`gateway:status`](/api/gateway/status), [`node:list`](/api/node/list), [`instance:list`](/api/instance/list), [`route:list`](/api/route/list), [`process:list`](/api/process/list), [`operation:list`](/api/operation/list), and [`activity:list`](/api/activity/list). It then subscribes once to `<prefix>.events.>` (see [Live events](/concepts/live-events)) and updates or removes each record as events arrive.
+- **WebSocket or plain NATS relay.** By default, the relay reads the Gateway's [`realtime:show`](/api/realtime/show) `url` (`ws://` or `wss://`). Set `ORBIT_HUD_NATS_URL=nats://<host>:4222` to relay over the Gateway's plain NATS TCP port instead, so a NATS server without a WebSocket listener works without extra NATS configuration.
+- **Reconnect and polling fallback.** Because live events have no replay, the HUD reloads the lists after any reconnect. When neither `ORBIT_REALTIME_URL` on the Gateway nor `ORBIT_HUD_NATS_URL` is configured—or while the stream is disconnected—the HUD loads the lists every 30 seconds and shows **Polling** (or **Reconnecting** / **Offline**).
+- **Fast local cache.** Fleet lists are cached in IndexedDB per HUD origin so the panel paints immediately while new data loads, and a service worker caches the page shell.
+
+## Run the HUD server
+
+The HUD server requires [Bun](https://bun.sh) and runs from `apps/hud`.
+
+<Steps>
+  <Step title="Install dependencies and build the UI" titleSize="h3">
+    ```bash
+    cd apps/hud
+    bun install
+    bun run build
+    ```
+  </Step>
+
+  <Step title="Start the server" titleSize="h3">
+    Export `ORBIT_GATEWAY_URL` and `ORBIT_TOKEN` in the environment (never pass tokens as command-line arguments):
+
+    ```bash
+    export ORBIT_GATEWAY_URL="https://gateway.orbit:8080"
+    export ORBIT_TOKEN="your-gateway-bearer-token"
+    bun run serve
+    ```
+
+    The server listens on `http://127.0.0.1:5207` by default. Check `GET http://127.0.0.1:5207/health` to verify it is up, or open `http://127.0.0.1:5207` in any browser.
+  </Step>
+</Steps>
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ORBIT_GATEWAY_URL` | Required | Base URL of your Orbit Gateway API (for example `https://gateway.orbit:8080`). |
+| `ORBIT_TOKEN` | Required | Gateway API bearer token. Keep it in the environment; never place it in a URL or argument. |
+| `ORBIT_HUD_NATS_URL` | Gateway `realtime:show` `url` | Optional override for the `/realtime` relay: a `ws://` or `wss://` NATS WebSocket listener, or `nats://host:port` for the plain NATS port. |
+| `HOST` | `127.0.0.1` | Address the HUD server binds to. |
+| `PORT` | `5207` | Port the HUD server listens on. |
+
+For UI development with hot reload, keep `bun run serve` running on port `5207` and run `bun run dev` in a second terminal (Vite serves on port `5208` and proxies `/api` and `/realtime` to `http://127.0.0.1:5207`; override with `ORBIT_HUD_SERVER`).
+
+## Add Orbit HUD to Conn
+
+Orbit HUD ships a Conn panel manifest (`apps/hud/conn-panel.json`) with panel ID `orbit-hud` and `needsProject: false`, so you can open it from any thread. Conn loads the panel from your running HUD server.
+
+Choose either setup:
+
+- **Shared Orbit Conn profile:** Add a panel item to your Conn profile's `panels` list with `id: "orbit-hud"` and `url: "http://127.0.0.1:5207"` (or the URL where your HUD server is reachable).
+- **Local Conn panel link:** Symlink `apps/hud` into `~/.conn/panels/orbit-hud` and point the panel route at your running HUD server:
+
+  ```bash
+  cd apps/hud
+  bun run install:conn
+  ```
+
+  Then set the panel's active route in Conn to `http://127.0.0.1:5207` (for example with `panel_set_route` using `panelId: "orbit-hud"` and `url: "http://127.0.0.1:5207"`).
+
+When opened inside Conn, the HUD follows Conn's light or dark theme automatically.
+
+## Panel tools for agents
+
+When Orbit HUD is open as a Conn side panel, coding agents can steer it through three read-only panel tools declared in `apps/hud/conn-panel.json`:
+
+### `orbit_navigate`
+
+Switch the HUD to a section and apply optional filters.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `tab` | string | Section to show: `overview`, `nodes`, `instances`, `routes`, `processes`, `operations`, or `activity`. |
+| `query` | string | Free-text search filter for the active section. |
+| `node` | string | Node name to filter Instances, Routes, Processes, Operations, or Activity. |
+| `status` | string | Status filter such as `running`, `active`, `failed`, `online`, or `offline`. |
+
+### `orbit_inspect`
+
+Open a specific record in the inspector drawer.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `kind` | string (required) | Record type: `node`, `instance`, `route`, `process`, or `operation`. |
+| `id` | integer or string | Numeric ID (Instance, Route, Process), node name, or Operation UUID. |
+| `name` | string | Name, `project/name`, or domain used to match a record when `id` is omitted. |
+| `logs` | boolean | Default `false`. When `true` for a `process`, also loads the Process's recent logs. |
+
+### `orbit_refresh`
+
+Takes no arguments. Reloads all fleet lists from the Gateway and returns a compact summary with Gateway version and NATS status, realtime connection state, node and Process counts, Instance and Route totals, running Operation count, and any read errors.
+
+## Next steps
+
+- Learn how the Gateway streams record changes in [Live events](/concepts/live-events).
+- Inspect the realtime discovery endpoint in [`realtime:show`](/api/realtime/show).
+- Track asynchronous changes and phase progress in [Follow an Operation](/guides/follow-an-operation).
