@@ -72,27 +72,9 @@ pub fn environment(bind: &Bind, gateway: &str) -> String {
 }
 
 /// The ufw rule that lets the node's containers reach SMTP on the bridge's address (comment `<bridge>-mail`, which
-/// `instance-host-remove.sh` removes with the bridge).
+/// `mailpit::uninstall` and `instance-host-remove.sh` remove).
 pub fn ufw_rule(bind: &Bind, gateway: &str) -> (&'static str, Vec<String>) {
-    let port = bind.smtp_port.to_string();
-    (
-        "mail",
-        [
-            "allow",
-            "in",
-            "on",
-            &bind.bridge,
-            "to",
-            gateway,
-            "port",
-            &port,
-            "proto",
-            "tcp",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect(),
-    )
+    instances::bridge_tcp_rule(&bind.bridge, gateway, "mail", bind.smtp_port)
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
@@ -138,6 +120,11 @@ pub fn install(s: &Settings) -> Vec<Step> {
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
+        Step::BridgeFirewall(instances::BridgeFirewall {
+            bridge: instances::bridge(s),
+            tag: "mail",
+            state: instances::BridgeFirewallState::Absent,
+        }),
         Step::Remove {
             path: environment_file(s),
         },
@@ -222,6 +209,13 @@ mod tests {
                     .map(str::to_owned)
                     .collect()
             )
+        );
+        assert!(
+            uninstall(&s).contains(&Step::BridgeFirewall(instances::BridgeFirewall {
+                bridge: "orbitinst0".into(),
+                tag: "mail",
+                state: instances::BridgeFirewallState::Absent,
+            }))
         );
     }
 }

@@ -285,6 +285,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         // plan digest of the last apply covers them.
         Step::Script { .. }
         | Step::InstanceHost(_)
+        | Step::BridgeFirewall(_)
         | Step::PostgresRemove { .. }
         | Step::WaitHttp { .. } => true,
     }

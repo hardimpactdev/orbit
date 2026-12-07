@@ -716,6 +716,18 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
     )
     .map_err(incus::host_error)?
         > 0;
+    let host = bridge_gateway(s)?;
+    let bridge = instances::bridge(s);
+    instances::admit(
+        &bridge,
+        vec![instances::bridge_tcp_rule(
+            &bridge,
+            &host,
+            "mail",
+            s.mailpit_smtp_port,
+        )],
+        "ufw",
+    )?;
     let (mail, changed) = mail_path(s, &project, &name, p.instance_id, &p.application, p.mail)?;
     if mail["proxy"]["status"] != "skipped" {
         mail::check(&project, &name, 20)?;

@@ -214,16 +214,18 @@ pub fn guard_ensure(name: &str, ports: &BTreeSet<u16>, gateway: Ipv4Addr) -> Res
 
 /// The Instance bridge's address on this node, when the node has the bridge.
 pub fn bridge_gateway(s: &Settings) -> Result<Option<Ipv4Addr>, String> {
+    bridge_gateway_for(&super::instances::bridge(s))
+}
+
+/// The IPv4 gateway address of `bridge` on this node, or `None` when Incus is absent or the bridge does not exist.
+pub fn bridge_gateway_for(bridge: &str) -> Result<Option<Ipv4Addr>, String> {
     if !std::path::Path::new(orbit_incus::DEFAULT_SOCKET).exists() {
         return Ok(None);
     }
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let node = orbit_incus::Inner::node(None).map_err(incus)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let Some(cidr) = node
-        .network_address(&super::instances::bridge(s), deadline)
-        .map_err(incus)?
-    else {
+    let Some(cidr) = node.network_address(bridge, deadline).map_err(incus)? else {
         return Ok(None);
     };
     cidr.split('/')

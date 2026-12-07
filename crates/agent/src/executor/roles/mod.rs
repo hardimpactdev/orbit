@@ -169,6 +169,8 @@ pub enum Step {
     MailpitBind(mailpit::Bind),
     /// A Caddy configuration change or removal carried out under Orbit's Caddy publication lock ([`caddy::Publish`]).
     Caddy(caddy::Publish),
+    /// Admits or removes a role's TCP port on the Instance bridge in ufw ([`instances::BridgeFirewall`]).
+    BridgeFirewall(instances::BridgeFirewall),
     /// Waits until `url` answers with any HTTP status.
     WaitHttp {
         url: String,
@@ -441,6 +443,16 @@ pub(crate) mod tests {
                     lock,
                 } => vec![unit.clone(), conf_dir.clone(), lock.clone()],
             },
+            Step::BridgeFirewall(f) => {
+                // Bridge interface names strip hyphens to fit Linux's 15-character limit.
+                let prefix_stem: String = s.prefix.chars().filter(|c| *c != '-').take(10).collect();
+                assert!(
+                    f.bridge.starts_with(&prefix_stem),
+                    "bridge {} does not start with {prefix_stem}",
+                    f.bridge
+                );
+                vec![]
+            }
         }
     }
 

@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 
 use super::{
     Context, process,
-    roles::{access, database, pins},
+    roles::{access, database, instances, pins},
 };
 
 /// Statement and idle-in-transaction timeout for admin sqlx sessions, in milliseconds.
@@ -230,6 +230,14 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err(session::PASSWORD_ERROR.into());
     }
     let bridge = access::bridge_gateway(s)?;
+    if let Some(gateway) = bridge {
+        let name = instances::bridge(s);
+        instances::admit(
+            &name,
+            vec![database::ufw_rule(s, &gateway.to_string())],
+            "ufw",
+        )?;
+    }
     let mut binds = vec![address];
     binds.extend(bridge.filter(|b| *b != address));
     let server = database::server(s, slug);

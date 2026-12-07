@@ -31,7 +31,7 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
-use super::{Context, roles::access, roles::caddy, roles::websocket, route};
+use super::{Context, roles::access, roles::caddy, roles::instances, roles::websocket, route};
 
 /// How long the agent waits for Reverb to serve the change; below the Gateway's action timeout.
 const APPLY_WAIT: Duration = Duration::from_secs(25);
@@ -270,6 +270,14 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
         return Err("params.listener.address must be a private IPv4 address".into());
     }
     let bridge = access::bridge_gateway(s)?;
+    if let Some(gateway) = bridge {
+        let name = instances::bridge(s);
+        instances::admit(
+            &name,
+            vec![websocket::ufw_rule(s, &gateway.to_string())],
+            "ufw",
+        )?;
+    }
     let mut binds = vec![listener.address];
     binds.extend(bridge.filter(|b| *b != listener.address));
     let desired = BTreeMap::from([(

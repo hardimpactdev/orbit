@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Settings, Step, pins};
+use super::{Settings, Step, instances, pins};
 
 /// Orbit's `DatabaseServerProcess::POSTGRES_INITDB_ARGS`.
 const INITDB_ARGS: &str = "--auth-local=peer --auth-host=scram-sha-256";
@@ -31,7 +31,13 @@ pub fn first_start_dir(s: &Settings) -> String {
     format!("/run/{}/postgres", s.prefix)
 }
 
-pub fn install(_s: &Settings) -> Vec<Step> {
+/// The ufw rule that lets Instance containers reach PostgreSQL on the bridge's address
+/// (comment `<bridge>-database`).
+pub fn ufw_rule(s: &Settings, gateway: &str) -> (&'static str, Vec<String>) {
+    instances::bridge_tcp_rule(&instances::bridge(s), gateway, "database", s.postgres_port)
+}
+
+pub fn install(s: &Settings) -> Vec<Step> {
     vec![
         Step::Packages(vec!["docker.io|docker-ce".into()]),
         Step::Service {
@@ -39,6 +45,13 @@ pub fn install(_s: &Settings) -> Vec<Step> {
             restart_when: vec![],
             reload_when: vec![],
         },
+        Step::BridgeFirewall(instances::BridgeFirewall {
+            bridge: instances::bridge(s),
+            tag: "database",
+            state: instances::BridgeFirewallState::Present {
+                port: s.postgres_port,
+            },
+        }),
     ]
 }
 
@@ -346,13 +359,21 @@ fn answers(address: &SocketAddr) -> bool {
         && matches!(reply[0], b'S' | b'N')
 }
 
-/// Removes the server container. The data volumes stay unless `purge`, so a server made again finds its data.
+/// Removes the server container and its bridge ufw rule. The data volumes stay unless `purge`, so a server made again
+/// finds its data.
 pub fn uninstall(s: &Settings, purge: bool) -> Vec<Step> {
-    vec![Step::PostgresRemove {
-        container: container(s),
-        prefix: s.prefix.clone(),
-        purge,
-    }]
+    vec![
+        Step::PostgresRemove {
+            container: container(s),
+            prefix: s.prefix.clone(),
+            purge,
+        },
+        Step::BridgeFirewall(instances::BridgeFirewall {
+            bridge: instances::bridge(s),
+            tag: "database",
+            state: instances::BridgeFirewallState::Absent,
+        }),
+    ]
 }
 
 #[cfg(test)]
@@ -361,12 +382,20 @@ mod tests {
     use crate::executor::roles::tests::settings;
 
     #[test]
-    fn the_role_installs_only_docker() {
+    fn the_role_installs_docker_and_admits_the_bridge_port() {
         let s = settings("orbit-omega");
         let steps = install(&s);
-        assert_eq!(steps.len(), 2);
+        assert_eq!(steps.len(), 3);
         assert_eq!(steps[0], Step::Packages(vec!["docker.io|docker-ce".into()]));
         assert!(matches!(&steps[1], Step::Service { unit, .. } if unit == "docker.service"));
+        assert_eq!(
+            steps[2],
+            Step::BridgeFirewall(instances::BridgeFirewall {
+                bridge: "orbitomegainst0".into(),
+                tag: "database",
+                state: instances::BridgeFirewallState::Present { port: 5432 },
+            })
+        );
         let server = server(&s, "main-pg");
         assert_eq!(server.container, "orbit-omega-postgres");
         assert!(server.image.starts_with("postgres@sha256:"));
@@ -603,11 +632,19 @@ mod tests {
     fn removal_keeps_data_unless_purged() {
         let s = settings("orbit");
         let kept = uninstall(&s, false);
-        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.len(), 2);
         let Step::PostgresRemove { purge, .. } = &kept[0] else {
             panic!("{kept:?}")
         };
         assert!(!purge);
+        assert_eq!(
+            kept[1],
+            Step::BridgeFirewall(instances::BridgeFirewall {
+                bridge: "orbitinst0".into(),
+                tag: "database",
+                state: instances::BridgeFirewallState::Absent,
+            })
+        );
         assert!(matches!(
             &uninstall(&s, true)[0],
             Step::PostgresRemove { purge: true, .. }

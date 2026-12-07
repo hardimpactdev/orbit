@@ -43,6 +43,14 @@ pub(super) fn describe(step: &Step) -> String {
         Step::ReverbRelease(r) => format!("reverb release {} at {}", r.install, r.reference),
         Step::MailpitBind(b) => format!("mailpit settings {}", b.file.path),
         Step::Caddy(c) => c.describe(),
+        Step::BridgeFirewall(f) => match f.state {
+            super::instances::BridgeFirewallState::Present { port } => {
+                format!("bridge firewall allow {}-{} tcp/{port}", f.bridge, f.tag)
+            }
+            super::instances::BridgeFirewallState::Absent => {
+                format!("bridge firewall remove {}-{}", f.bridge, f.tag)
+            }
+        },
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
         Step::Remove { path } => format!("remove {path}"),
         Step::RemoveUser { name } => format!("remove user {name}"),
@@ -202,6 +210,7 @@ impl Run {
                 }
                 Ok(changed)
             }
+            Step::BridgeFirewall(rule) => super::instances::apply_bridge_firewall(rule, "ufw"),
             Step::RemoveUnit { unit } => self.remove_unit(unit),
             Step::Remove { path } => {
                 let changed = ensure(

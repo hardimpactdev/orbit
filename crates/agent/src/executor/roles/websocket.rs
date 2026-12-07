@@ -11,7 +11,9 @@
 
 use orbit_host::CaddyReload;
 
-use super::{Owned, Settings, Step, caddy, pins, render, reverb_release, runtime, script};
+use super::{
+    Owned, Settings, Step, access, caddy, instances, pins, render, reverb_release, runtime, script,
+};
 
 const UNIT: &str = include_str!("../../../../../node/systemd/websocket.service");
 const REGISTRY_SITE: &str = include_str!("../../../../../node/caddy/websocket-registry.caddy");
@@ -90,6 +92,17 @@ fn registry_site(s: &Settings) -> String {
 /// The drop-in that gives the Caddy serving the node's sites the registry token: `<prefix>-caddy` or an adopted Caddy.
 fn caddy_dropin(s: &Settings, server: &caddy::Server) -> String {
     server.dropin(&format!("{}-websocket", s.prefix))
+}
+
+/// The ufw rule that lets Instance containers reach Reverb's private listener on the bridge's address
+/// (comment `<bridge>-websocket`).
+pub fn ufw_rule(s: &Settings, gateway: &str) -> (&'static str, Vec<String>) {
+    instances::bridge_tcp_rule(
+        &instances::bridge(s),
+        gateway,
+        "websocket",
+        access::INSTANCE_REVERB_PORT,
+    )
 }
 
 pub fn health_url(s: &Settings) -> String {
@@ -224,6 +237,13 @@ fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
             ],
             reload_when: vec![],
         },
+        Step::BridgeFirewall(instances::BridgeFirewall {
+            bridge: instances::bridge(s),
+            tag: "websocket",
+            state: instances::BridgeFirewallState::Present {
+                port: access::INSTANCE_REVERB_PORT,
+            },
+        }),
         Step::WaitHttp {
             url: health_url(s),
             secs: 60,
@@ -259,6 +279,11 @@ fn uninstall_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
             server: server.clone(),
             lock: caddy::lock_path(s),
             reload_when: vec![dropin],
+        }),
+        Step::BridgeFirewall(instances::BridgeFirewall {
+            bridge: instances::bridge(s),
+            tag: "websocket",
+            state: instances::BridgeFirewallState::Absent,
         }),
         Step::Remove {
             path: registry_dir(s),
@@ -582,5 +607,36 @@ mod tests {
                     && names == &["websocket-registry.caddy", "websocket-instances.caddy"]
                     && lock == "/run/lock/orbit/caddy.lock"
         ));
+    }
+
+    #[test]
+    fn install_and_removal_manage_the_bridge_ufw_rule_for_reverb_8443() {
+        let s = settings("orbit-omega");
+        assert_eq!(
+            ufw_rule(&s, "10.253.4.1"),
+            (
+                "websocket",
+                "allow in on orbitomegainst0 to 10.253.4.1 port 8443 proto tcp"
+                    .split(' ')
+                    .map(str::to_owned)
+                    .collect()
+            )
+        );
+        let added = install(&s);
+        assert!(
+            added.contains(&Step::BridgeFirewall(instances::BridgeFirewall {
+                bridge: "orbitomegainst0".into(),
+                tag: "websocket",
+                state: instances::BridgeFirewallState::Present { port: 8443 },
+            }))
+        );
+        let removed = uninstall(&s);
+        assert!(
+            removed.contains(&Step::BridgeFirewall(instances::BridgeFirewall {
+                bridge: "orbitomegainst0".into(),
+                tag: "websocket",
+                state: instances::BridgeFirewallState::Absent,
+            }))
+        );
     }
 }
