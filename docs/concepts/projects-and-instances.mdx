@@ -1,12 +1,12 @@
 ---
 title: "Projects and instances"
-description: "How Orbit separates shared repository configuration (Projects) from running copies on your nodes (Instances), including setup steps, deploys, and service attachments."
+description: "How Orbit separates shared repository configuration (Projects) from running container copies on your nodes (Instances), including setup steps, Processes, Routes, and attachments."
 ---
 
 Orbit separates **what your software is** from **where it runs** using two concepts:
 
 - A **Project** is a repository and its shared runtime configuration stored in the Gateway.
-- An **Instance** is one running copy of a Project on a node—either a development environment on an `app-dev` node or a production copy on an `app-prod` node.
+- An **Instance** is one running copy of a Project on a node—either a development container on an `app-dev` node or a production copy on an `app-prod` node.
 
 One Project can have many development Instances for branches or coding-agent tasks, alongside production Instances serving live traffic.
 
@@ -42,11 +42,17 @@ A Project also owns shared [Project processes](/concepts/processes#project-proce
 
 ## Instances
 
+An **Instance** is one running copy of a repository Project in an isolated container on an `app-dev` or `app-prod` node. Each Instance has its own container, workspace (`/srv/workspace`), `.env` configuration, [Route](/concepts/routes), [Processes](/concepts/processes), and attached services.
+
 <Note>
-  **Being built:** The Instance API family, container provisioning, setup steps, deploys, and service attachments are under active development.
+  **What is built vs. being built:** Development Instance creation, listing, inspection, destruction, setup steps, Routes, container Processes, and database/websocket attachments are built. `instance:deploy`, production release containers on `app-prod`, and Gateway HTTP endpoints for sleep, wake, power on/off, transfer, and application logs are being built.
 </Note>
 
-An **Instance** is one running copy of a repository Project on a managed node. Each Instance has its own isolated runtime container, `.env` configuration, [Route](/concepts/routes), [Processes](/concepts/processes), and attached services.
+### Runtime inside each container
+
+- **Web traffic** for web-serving Projects is served by **FrankenPHP** listening on port `8080` inside the container. The node's web proxy forwards the Instance's [Route](/concepts/routes) directly to it.
+- **CLI commands** use **static PHP** (and Composer on `app-dev` nodes) mounted read-only from the node's shared runtime folder.
+- **Background and dev services** run inside the container through the [Process family](/concepts/processes) (`process.install_instance_definitions` creates one Process record per development Project process during Instance creation, and `instance.start` starts them alongside FrankenPHP).
 
 ### Development vs. production Instances
 
@@ -55,24 +61,30 @@ Orbit places Instances on nodes by role so development experiments stay isolated
 | Placement | Node role | Purpose |
 | --- | --- | --- |
 | Development Instance | `app-dev` | Isolated container for a branch, feature, or coding-agent task. |
-| Production Instance | `app-prod` | Dedicated runtime copy serving live traffic and updated through deploys. |
+| Production Instance | `app-prod` | Dedicated release container serving live traffic and updated through deploys (being built). |
 
-On an `app-dev` node, the first Instance created for a Project becomes its **seed**: Orbit creates a container from the stock image, clones the repository, and runs the Project's setup steps. Each additional development Instance clones from that seed container in seconds, checks out its target branch, writes its `.env`, starts its container, and gets its own `.orbit` [Route](/concepts/routes) and [Processes](/concepts/processes).
+On an `app-dev` node, a Project's first Instance must be its **`default`** Instance (named `default` or the Project's `default_branch`):
+
+1. Orbit creates the container from the stock image, checks out the default branch through the node's repository mirror, writes `.env`, runs the Project's setup steps, installs and starts FrankenPHP and matching development [Processes](/concepts/processes), and publishes its `.orbit` [Route](/concepts/routes).
+2. Orbit then snapshots the `default` container as **`seed-<commit>`**.
+3. Every additional development Instance of the Project copies that seed snapshot on the `default` Instance's node, checks out its branch, merges its own `.env`, installs its own Process records, and publishes its own Route.
+
+You cannot destroy a `default` Instance while copies made from it still exist (`instance.default_has_copies`).
 
 ### Instance endpoints
 
 | Endpoint | Purpose |
 | --- | --- |
-| [`instance:create`](/api/instance/create) | Create a development or production Instance on a node (`instance.create` Operation). |
+| [`instance:create`](/api/instance/create) | Create a development Instance on an `app-dev` node (`instance.create` Operation). |
 | [`instance:list`](/api/instance/list) | List Instances across the fleet or filtered by Project or node. |
-| [`instance:show`](/api/instance/show) | Inspect one Instance's state, branch, node, Route, and attachments. |
-| [`instance:destroy`](/api/instance/destroy) | Remove an Instance along with its container, Route, Processes, and service attachments (`instance.destroy` Operation). |
+| [`instance:show`](/api/instance/show) | Inspect one Instance by ID, including its node, branch, container, address, Route URL, seed, and status. |
+| [`instance:destroy`](/api/instance/destroy) | Withdraw the Instance's Routes and remove its container, Processes, and service attachments (`instance.destroy` Operation). |
 
 ## Instance setup steps
 
-A Project stores an ordered list of named **setup steps** that prepare a checkout before the Instance starts serving—such as installing packages, compiling assets, or initializing application state.
+A Project stores an ordered list of named **setup steps** that prepare a checkout before the Instance starts serving—such as installing dependencies, compiling assets, or initializing application state.
 
-Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order when an Instance is created and when the Project's default is deployed. A step may name `inputs`, paths such as `composer.lock`: a deploy then runs it again only when those files or its command changed. A step without inputs runs on every new commit.
+Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order (`instance.run_steps`) during `instance:create`.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -81,28 +93,37 @@ Storing setup steps as named records on the Project keeps every Instance of that
 | [`instance:setup-step:update`](/api/instance/setup-step-update) | Edit a step's command, timeout, or position in the list. |
 | [`instance:setup-step:destroy`](/api/instance/setup-step-destroy) | Delete a setup step from the Project. |
 
+## Sleep, power, transfer, and logs
+
+Development Instances support lifecycle controls beyond create and destroy:
+
+- **Sleep and wake.** Idle development Instances can be put to sleep (frozen with memory moved to swap, or stopped if memory does not fit) while keeping their Route and waking automatically on the next visit.
+- **Power on and off.** Instances can be powered off when not needed and powered back on without recreating the container or workspace.
+- **Transfer.** A development Instance can be transferred to another `app-dev` node with its container and workspace intact, updating its Route after verification.
+- **Logs.** Application logs and per-Process journal logs can be read or streamed with automatic secret redaction.
+
+See [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for how these work on the node (the node agent capabilities are built; Gateway HTTP endpoints for them are being built).
+
 ## Deploys
 
-A Project's default development Instance updates through [`instance:deploy`](/api/instance/deploy), which starts an `instance.deploy` Operation:
+<Note>
+  **Being built:** [`instance:deploy`](/api/instance/deploy) and production release containers are under active development.
+</Note>
 
-1. Fetches the branch and stops early when the default is already at the commit and its seed holds it.
-2. Checks out the commit, refusing a workspace with tracked changes or one that has diverged from the branch.
-3. Runs the setup steps whose inputs changed, and installs and starts the Processes.
-4. Retakes the seed, so new copies start from the new code. Existing copies keep running what they have.
+- **Development default deploys** update a Project's `default` container in place on its `app-dev` node and retake its `seed-<commit>` snapshot so new clones start from the latest commit. Clones are refused while a default deploy is in flight (`instance.default_seed_in_flight`).
+- **Production deploys** on `app-prod` nodes build each release in an isolated preparation container, clone a verified candidate container, check readiness privately, switch traffic through the Instance's `upstream.caddy` file, hand over Processes and Schedules, and keep the previous release stopped for fast rollback.
 
-A failed deploy keeps the previous seed. While a deploy runs, creating a copy of the default is refused. Production deploys in release containers are not built yet.
+## Routes and service attachments
 
-## Attached databases and websocket apps
+- **Routes:** Every web-serving Instance can reserve a `.orbit` or public domain at creation time (or have Routes pointed to it later). The Route forwards traffic to the Instance's FrankenPHP server on port `8080`, and [`instance:destroy`](/api/instance/destroy) withdraws its Routes automatically. See [Routes](/concepts/routes).
+- **Databases:** Attach a managed database with [`instance:database:add`](/api/instance/database-add) (`instance.database_add` Operation) to open the container's path to the server and write `DB_*` keys into `.env`, and detach with [`instance:database:remove`](/api/instance/database-remove). See [Databases](/concepts/databases).
+- **Websocket apps:** Attach a realtime app with [`instance:websocket:add`](/api/instance/websocket-add) (`instance.websocket_add` Operation) to write `BROADCAST_CONNECTION` and `REVERB_*` keys into `.env`, and detach with [`instance:websocket:remove`](/api/instance/websocket-remove). See [Websockets](/concepts/websockets).
 
-Instances connect to managed data and realtime services through explicit Gateway attachments rather than hand-copied credentials:
-
-- **Databases:** Attach a managed database with [`instance:database:add`](/api/instance/database-add) to write its `DB_*` keys into the Instance's `.env`, and detach it with [`instance:database:remove`](/api/instance/database-remove). See [Databases](/concepts/databases).
-- **Websocket apps:** Attach a realtime app with [`instance:websocket:add`](/api/instance/websocket-add) to write its `REVERB_*` keys into `.env`, and detach it with [`instance:websocket:remove`](/api/instance/websocket-remove). See [Websockets](/concepts/websockets).
-
-Because the Gateway owns these attachments, Orbit blocks deleting a database or websocket app while an Instance still depends on it.
+Because the Gateway owns these attachments, Orbit refuses to destroy a database or websocket app while an Instance still attaches it.
 
 ## Next steps
 
-- See how background and web services are defined and run in [Processes](/concepts/processes).
+- See how background and web services run inside containers in [Processes](/concepts/processes).
 - Learn how `.orbit` domains reach your Instances in [Routes](/concepts/routes).
+- Read [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for Instance lifecycle and log streaming.
 - Explore [Databases](/concepts/databases) and [Websockets](/concepts/websockets) for managed service attachments.

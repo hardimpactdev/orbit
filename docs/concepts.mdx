@@ -1,13 +1,13 @@
 ---
 title: "Concepts"
-description: "Core ideas behind Orbit: fleet, nodes, roles, Projects, Instances, Processes, Routes, Databases, Websockets, and Operations."
+description: "Core ideas behind Orbit: fleet, nodes, roles, Projects, Instances, Processes, Schedules, Tools, Routes, Databases, Websockets, VPN, and Operations."
 ---
 
 Orbit manages your own hardware and software through one agent-first control plane—the **Gateway** (`orbit-gateway`)—exposed over an HTTP API (`/api/v1`) and an MCP server. Every concept below uses the same name across the API, MCP tools, and documentation.
 
 <CardGroup cols={2}>
   <Card title="Nodes and roles" icon="server" href="/concepts/nodes-and-roles">
-    Enrolling Linux machines into your fleet, the node agent, the six roles, role status, and node converge.
+    Enrolling Linux machines into your fleet, the node agent, the six roles, role status, drift, and fast node converge.
   </Card>
   <Card title="Projects and instances" icon="boxes" href="/concepts/projects-and-instances">
     Shared repository configuration (Projects), isolated dev and prod copies (Instances), setup steps, deploys, and attachments.
@@ -15,14 +15,23 @@ Orbit manages your own hardware and software through one agent-first control pla
   <Card title="Processes" icon="cpu" href="/concepts/processes">
     Project process templates, running Instance Processes, lifecycle controls, and logs.
   </Card>
+  <Card title="Schedules" icon="clock" href="/concepts/schedules">
+    Calendar-driven commands running inside an Instance container with isolated execution and logs.
+  </Card>
+  <Card title="Tools" icon="wrench" href="/concepts/tools">
+    Managed host packages, signed apt repositories, release binaries, and the self-updating `orbit-agent` core Tool.
+  </Card>
+  <Card title="Sleep, transfer and logs" icon="moon" href="/concepts/sleep-transfer-and-logs">
+    Putting development Instances to sleep and waking them on visit, powering on or off, node transfers, and logs.
+  </Card>
   <Card title="Routes" icon="globe" href="/concepts/routes">
-    Mapping `.orbit` domains to targets such as Instances and keeping each node's web proxy in step.
+    Mapping `.orbit` domains to targets such as Instances, keeping web proxies in step, and Cluster Routers.
   </Card>
   <Card title="Databases" icon="database" href="/concepts/databases">
     Managed database servers on `database` nodes, databases, scoped users, and attaching databases to Instances.
   </Card>
   <Card title="Websockets" icon="radio" href="/concepts/websockets">
-    Isolated realtime websocket apps on `websocket` nodes and attaching them to Instances.
+    One Reverb server per `websocket` node, one websocket app per Project, and attaching apps to Instances.
   </Card>
   <Card title="VPN and private DNS" icon="shield" href="/concepts/vpn">
     The WireGuard hub on the `vpn` node, each node's tunnel, and private names that only Orbit nodes resolve.
@@ -34,9 +43,9 @@ Orbit manages your own hardware and software through one agent-first control pla
 
 ## How the pieces fit together
 
-- **Nodes:** Linux machines enrolled in your fleet, each running `orbit-agent` to report liveness and carry out actions from the Gateway. See [Nodes and roles](/concepts/nodes-and-roles).
-- **Roles:** Five named responsibilities (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`) assigned to nodes and converged so machines match expected state. See [Nodes and roles](/concepts/nodes-and-roles#roles).
-- **Applications and services:** You register a repository as a **Project**, run copies as **Instances** on `app-dev` or `app-prod` nodes, install **Processes** from Project templates, expose them through `.orbit` **Routes**, and attach managed **Databases** and **Websockets**.
+- **Nodes:** Linux machines enrolled in your fleet, each running `orbit-agent` to report liveness and state digests and carry out actions from the Gateway. See [Nodes and roles](/concepts/nodes-and-roles).
+- **Roles:** Six named responsibilities (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`) assigned to nodes and converged so machines match expected state. See [Nodes and roles](/concepts/nodes-and-roles#roles).
+- **Applications and services:** You register a repository as a **Project**, run copies as **Instances** on `app-dev` or `app-prod` nodes, install **Processes** and **Schedules** inside each container, expose them through `.orbit` **Routes**, and attach managed **Databases** and **Websockets**.
 - **Operations:** Every change that touches a node starts an asynchronous **Operation** returning `202 Accepted` so humans and coding agents can follow work to completion. See [Operations](/concepts/operations).
 
 Next, read [Nodes and roles](/concepts/nodes-and-roles) to start with your fleet, or jump to [Architecture](/architecture) for how the components connect under the hood.

@@ -1,45 +1,45 @@
 ---
 title: "Websockets"
-description: "How Orbit runs isolated realtime websocket apps on websocket nodes and attaches their credentials to Instances."
+description: "How Orbit runs one Reverb server per websocket node, isolates one websocket app per Project, and attaches credentials to Instances."
 ---
 
-<Note>
-  **Being built:** The Websocket API family and Instance websocket attachments are under active development.
-</Note>
+Orbit provides managed realtime messaging by running **one Reverb server per `websocket` node**, serving isolated **websocket apps**—with **one websocket app per Project**.
 
-Orbit provides managed realtime messaging by running a shared websocket server on nodes with the `websocket` [role](/concepts/nodes-and-roles#roles) and isolating each application as its own **websocket app**.
+<Note>
+  **What is built vs. being built:** `websocket:app:create/list/show/destroy` and `instance:websocket:add/remove` are built. Runtime reports, secret rotation endpoints, the private port `8443` listener for containers, and public websocket routing are being built.
+</Note>
 
 ## Websocket nodes and apps
 
-Instead of deploying a separate realtime server and port for every Project, a `websocket` node runs one Reverb runtime that serves multiple **websocket apps**.
+Instead of running a separate realtime server and port for every application, each node with the `websocket` [role](/concepts/nodes-and-roles#roles) runs one shared Reverb server that loads its app registry from the Gateway. Each Project gets its own isolated **websocket app** (with separate apps for development and production when needed).
 
-Each websocket app is an isolated tenant with its own generated credentials:
+Each websocket app has its own generated credentials stored in the Gateway:
 
 | Field | Description |
 | --- | --- |
-| `name` | Fleet-unique lowercase slug identifying the app (for example `fixture-dev` or `fixture-prod`). |
-| `app_id` | Server-assigned numeric or string identifier used by the websocket server. |
+| `name` | Fleet-unique lowercase slug identifying the app (for example `acme` or `acme-prod`). The name `gateway` is reserved for the Gateway itself. |
+| `app_id` | Server-assigned identifier used by the websocket server. |
 | `key` | Public app key used by browser or native clients to open a websocket connection. |
-| `secret` | Private signing secret stored only in the Gateway and never returned by list or show endpoints. |
+| `secret` | Private signing secret stored encrypted in the Gateway and never returned by API endpoints. |
 
-The websocket server isolates channels per app. Clients connect with an app's public `key` and can only subscribe to that app's channels, while backend publish requests must be signed with that app's `secret`.
+Reverb isolates channels per app. Clients connect with an app's public `key` and can only subscribe to that app's channels, while backend broadcast requests must be signed with that app's `secret`.
 
 ## Managing websocket apps
 
-All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations). When an app is added or removed, `orbit-agent` updates the websocket node and reloads the server's app list so other apps keep running.
+All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations). Each change advances the Gateway's registry revision and sends the updated snapshot to every online `websocket` node, where `orbit-agent` publishes the snapshot to Reverb and verifies with a signed request that Reverb serves (or dropped) the app—leaving existing connections for other apps open.
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
-| [`websocket:app:create`](/api/websocket/app-create) | `websocket.app_create` | Create a new websocket app, generate its credentials, and publish it to the `websocket` node. |
+| [`websocket:app:create`](/api/websocket/app-create) | `websocket.app_create` | Create a new websocket app, generate its credentials, and publish the updated registry to every `websocket` node. |
 | [`websocket:app:list`](/api/websocket/app-list) | — | List websocket apps with their public metadata (`name`, `app_id`, `key`) and no secrets. |
-| [`websocket:app:show`](/api/websocket/app-show) | — | Inspect one websocket app and see which Instances attach it. |
-| [`websocket:app:destroy`](/api/websocket/app-destroy) | `websocket.app_destroy` | Remove an unused websocket app from the Gateway and the `websocket` node. Refused while any Instance still attaches it. |
+| [`websocket:app:show`](/api/websocket/app-show) | — | Inspect one websocket app and see which Instance IDs attach it. |
+| [`websocket:app:destroy`](/api/websocket/app-destroy) | `websocket.app_destroy` | Remove an unused websocket app from the Gateway and every `websocket` node. Refused (`409 websocket.app_in_use`) while any Instance still attaches it. |
 
 ## Attaching a websocket app to an Instance
 
 Websocket apps connect to [Instances](/concepts/projects-and-instances#instances) through the same explicit attachment pattern used for [databases](/concepts/databases#attaching-a-database-to-an-instance):
 
-- **Attach:** Call [`instance:websocket:add`](/api/instance/websocket-add) to attach an app to an Instance. The Gateway records the attachment and writes the managed realtime variables into the Instance's `.env`:
+- **Attach:** Call [`instance:websocket:add`](/api/instance/websocket-add) (`PUT /api/v1/instances/{instance}/websocket-apps/{app}`) with no request body. When the attachment changes the Instance, the Gateway starts an `instance.websocket_add` Operation (`202 Accepted`), writes the managed realtime keys into `.env` in place, clears cached Laravel config, cycles running units, and records the attachment and encrypted keys only after `.env` is written. Repeating an unchanged attach returns `200 OK` with `changed: false`.
 
 | Key | Value |
 | --- | --- |
@@ -47,13 +47,13 @@ Websocket apps connect to [Instances](/concepts/projects-and-instances#instances
 | `REVERB_APP_ID` | The attached app's `app_id`. |
 | `REVERB_APP_KEY` | The attached app's public `key`. |
 | `REVERB_APP_SECRET` | The attached app's private `secret`. |
-| `REVERB_HOST` | Hostname of the websocket endpoint. |
-| `REVERB_PORT` | Port of the websocket endpoint. |
-| `REVERB_SCHEME` | Connection scheme (`https`). |
+| `REVERB_HOST` | Private websocket hostname (`reverb.<suffix>`, default `reverb.orbit`). |
+| `REVERB_PORT` | `8443` |
+| `REVERB_SCHEME` | `https` |
 
-- **Detach:** Call [`instance:websocket:remove`](/api/instance/websocket-remove) to remove the attachment and clear those managed keys while leaving the rest of `.env` untouched.
+- **Detach:** Call [`instance:websocket:remove`](/api/instance/websocket-remove) (`DELETE /api/v1/instances/{instance}/websocket-apps/{app}`) to start an `instance.websocket_remove` Operation (`202 Accepted`) that clears only the `.env` lines Orbit wrote (by fingerprint) and deletes the attachment while leaving the rest of `.env` untouched.
 
-An Instance attaches at most one websocket app at a time. Give development Instances and production Instances separate websocket apps so test broadcasts never cross into production channels.
+An Instance attaches at most one websocket app at a time (attaching a different app replaces the previous values).
 
 ## Next steps
 

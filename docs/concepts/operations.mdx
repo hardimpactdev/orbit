@@ -1,17 +1,17 @@
 ---
 title: "Operations"
-description: "How Orbit records every asynchronous fleet change as a durable Operation, returns HTTP 202 at admission, and lets callers follow work to completion."
+description: "How Orbit records every asynchronous fleet change as a durable Operation, delivers whole-action orders with receipts, and lets callers follow work to completion."
 ---
 
 Changing real hardware takes time: enrolling a machine, converging roles, cloning an Instance container, reloading a web proxy, or provisioning a database all happen on remote nodes. Orbit models every asynchronous fleet change as a durable **Operation** stored in the Gateway.
 
-Operations give both humans and coding agents one consistent contract for starting work, checking progress, and inspecting what succeeded or failed.
+Operations start **only** through the HTTP API, the MCP server, or the Gateway itself; node agents never start Operations. This gives humans and coding agents one consistent contract for starting work, checking progress, and inspecting outcomes.
 
 ## Synchronous vs. asynchronous calls
 
 Not every API call starts an Operation:
 
-- **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`) and Gateway-only record mutations (`project:create`, `project:update`, `project:destroy`) finish immediately in the HTTP request.
+- **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`), Gateway-only record mutations (`project:create`, `project:update`, `project:destroy`, `project:process:*`, `instance:setup-step:*`), and unchanged attachment repeats finish immediately in the HTTP request.
 - **Asynchronous (`202 Accepted`).** Any request that contacts a node agent or changes running infrastructure starts an Operation and returns immediately with the Operation record.
 
 ## Admission with `202 Accepted`
@@ -20,10 +20,16 @@ When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or 
 
 1. Validates authentication, request inputs, and resource guards (returning `401`, `404`, `409`, or `422` before recording anything if a check fails).
 2. Writes a new Operation record with `status: "running"` and a unique UUID.
-3. Spawns the background work to talk to the target node agent.
+3. Spawns the background job, which sends one durable whole-action order per step to the target node agent and waits for its receipt.
 4. Returns HTTP `202 Accepted` immediately with the Operation record and `poll_after_seconds`.
 
 Closing your HTTP connection never cancels an Operation. The Gateway finishes the work in the background and persists the final outcome.
+
+## Whole-action orders, receipts, and the results journal
+
+For each step of an Operation, the Gateway sends one durable whole-action order (`<operation>.<n>`) to the target node agent and waits for a receipt. While running a long step, the agent sends periodic progress acknowledgements so the step is not redelivered. Once the step completes, the agent writes the result to its local results journal before returning the receipt.
+
+Because every order carries a deterministic ID and the agent journals completed results, a resent order returns the stored answer without running twice. See [Architecture](/architecture#main-flow) for the JetStream transport details.
 
 ## The Operation record
 
@@ -32,9 +38,9 @@ Every Operation exposes the same fields:
 | Field | Type | Description |
 | --- | --- | --- |
 | `id` | UUID string | Unique identifier of the Operation. |
-| `node` | string | Target node name. |
+| `node` | string | Target node name (or `*` for `fleet.converge`). |
 | `kind` | string | Dot-separated action type (such as `node.add`, `node.converge`, or `instance.create`). |
-| `input` | object | Recorded request parameters for this Operation. |
+| `input` | object | Recorded request parameters for this Operation (secrets are never stored here). |
 | `status` | string | Lifecycle state: `running`, `succeeded`, or `failed`. |
 | `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`. |
 | `error` | string or `null` | Human-readable error message when `status` is `failed`. |
@@ -75,7 +81,10 @@ An Operation moves through three states:
 | `succeeded` | timestamp | `null` | Completed cleanly; inspect `result` for structured output. |
 | `failed` | timestamp | `null` | Ended with an error; inspect `error` for why it stopped. |
 
-If the Gateway experiences downtime while Operations are in flight, startup recovery handles every `running` record automatically. `node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.destroy` and the Process controls (`process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`) resume: their job runs again and sends the same order ids, so the agent answers what already ran from its results journal and the order in flight is waited for, not run twice. `node.add` keeps its original deadline. Every other kind is marked `failed` (`interrupted: the Gateway restarted`) so nothing remains stuck in `running`.
+If the Gateway recovers after downtime while Operations are in flight, startup recovery handles every `running` record automatically:
+
+- **Resumable Operations** (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.destroy`, `process.create`, `process.start`, `process.stop`, `process.restart`, and `process.destroy`) run their job again and send the same order IDs (`<operation>.<n>`). The agent answers already-finished orders from its results journal and waits for any in-flight order to complete rather than running it twice. `node.add` keeps its original enrollment deadline.
+- **Other kinds** are marked `failed` so nothing remains stuck in `running`.
 
 ## Operation kinds
 
@@ -83,28 +92,28 @@ Operation kinds use a `<family>.<verb>` naming pattern.
 
 ### Built today
 
-| Kind | Triggered by | Purpose |
-| --- | --- | --- |
-| `node.add` | [`node:add`](/api/node/add) | Wait for a node's first heartbeat and apply its initial roles. |
-| `node.remove` | [`node:remove`](/api/node/remove) | Stop an online node's agent and delete the node record. |
-| `node.role_add` | [`node:role:add`](/api/node/role-add) | Apply a role on a node. |
-| `node.role_remove` | [`node:role:remove`](/api/node/role-remove) | Remove a role from a node. |
-| `node.action` | `POST /api/v1/nodes/{node}/actions` | Send a diagnostic action (such as `ping`) to a node agent. Only kinds with no endpoint of their own and no secret in their params or answer are accepted; params that hold a secret are refused. |
+| Family | Operation kinds |
+| --- | --- |
+| Nodes | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.converge`, `fleet.converge`, `node.action` (allowlisted diagnostic actions without secrets) |
+| Instances | `instance.create`, `instance.destroy`, `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
+| Processes | `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy` |
+| Routes | `route.create`, `route.destroy`, `route.target_set`, `route.caddy_converge` |
+| Databases | `database_server.create`, `database.create`, `database.destroy`, `database_user.create` |
+| Websockets | `websocket.app_create`, `websocket.app_destroy` |
 
 ### Being built
 
 <Note>
-  **Being built:** The Operation kinds below are under active development alongside their API families.
+  **Being built:** The Operation kinds below are under active development alongside their Gateway API endpoints.
 </Note>
 
 | Family | Operation kinds |
 | --- | --- |
-| Nodes | `node.converge`, `node.role_converge` |
-| Instances | `instance.create`, `instance.destroy`, `instance.deploy` |
-| Processes | `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions` |
-| Routes | `route.create`, `route.destroy`, `route.target_set`, `route.caddy_converge` |
-| Databases | `database_server.create`, `database.create`, `database.destroy`, `database_user.create` |
-| Websockets | `websocket.app_create`, `websocket.app_destroy` |
+| Instances | `instance.deploy`, `instance.rollback`, `instance.sleep`, `instance.wake`, `instance.transfer` |
+| Schedules | `schedule.create`, `schedule.enable`, `schedule.disable`, `schedule.run`, `schedule.destroy` |
+| Firewall | `firewall.allow`, `firewall.deny`, `firewall.remove` |
+| Tools | `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove` |
+| VPN and Clusters | `vpn.converge`, `cluster.activate`, `cluster.deactivate`, `cluster.router_set`, `cluster.router_unset` |
 
 ## Following an Operation to the end
 
