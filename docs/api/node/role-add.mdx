@@ -55,5 +55,6 @@ description: "Assign a role to a node, or retry a failed role."
 | `409` | `node_role.claim_busy` | The role is currently `pending` or `removing` (`error.details` gives `role`, `reason: "claim_active"`, and `status`). |
 | `409` | `operation.target_busy` | Another role or converge Operation holds this node. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.role_add` request. |
+| `422` | `operation.kind_unavailable` | The node is not a managed Linux node (macOS or iPadOS). Role work runs only on managed Linux nodes. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the role name is unknown, is protected (`vpn`: `"Role [vpn] is protected from generic mutation."`), is a singleton (`gateway`, `vpn`, `websocket`) already assigned to another node, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

@@ -24,6 +24,8 @@ sequenceDiagram
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation.failed` with message `The request data is invalid.` and per-field `details`); `purge_data: true` without `force: true` is refused with `details.force`: `The force field must be true when purge data is requested.`
+  %%> - removing any role needs `force: true` (`422 validation.failed`, `Use --force to remove this node role.`, `details.reason: destructive_consent_required`)
+  %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
   %%> - validates `role` (`422 validation.failed` if unknown) and refuses protected role `vpn` (`422 validation.failed`, `details.role`: `Role [vpn] is protected from generic mutation.`)
   %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 node_role.claim_busy`), and claims the node lock while verifying no running role or converge Operation holds the node (`409 operation.target_busy`)
   %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)

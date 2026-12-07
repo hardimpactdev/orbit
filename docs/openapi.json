@@ -744,7 +744,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body, unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`).",
+            "description": "Invalid request body, unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -827,7 +827,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "Unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`).",
+            "description": "`force` is not `true` (`validation.failed`, message `Use --force to remove this node role.`, `details` `{field: force, reason: destructive_consent_required, role}`), unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -837,7 +837,7 @@
             }
           },
           "409": {
-            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes`).",
+            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket` or `ingress` role while it serves Routes).",
             "content": {
               "application/json": {
                 "schema": {
