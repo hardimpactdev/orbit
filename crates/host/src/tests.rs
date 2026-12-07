@@ -2098,3 +2098,24 @@ fn exec_hands_the_command_only_a_fixed_path() {
         .expect("env runs");
     assert_eq!(exit.stdout(), format!("PATH={CLEAN_PATH}\n"));
 }
+
+#[test]
+fn curl_keeps_only_the_proxy_settings_of_the_service() {
+    let service = |name: &str| match name {
+        "HTTPS_PROXY" | "https_proxy" => Some("http://10.232.2.1:3128".to_owned()),
+        "NO_PROXY" => Some("localhost,.orbit,10.45.0.0/24".to_owned()),
+        "http_proxy" => Some(String::new()),
+        "HTTP_PROXY" => Some("x".repeat(MAX_PROXY_SETTING + 1)),
+        "PATH" | "HOME" | "CURL_HOME" | "ORBIT_SECRET" | "ALL_PROXY" => Some("kept out".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        proxy_env(service),
+        vec![
+            ("HTTPS_PROXY", "http://10.232.2.1:3128".to_owned()),
+            ("https_proxy", "http://10.232.2.1:3128".to_owned()),
+            ("NO_PROXY", "localhost,.orbit,10.45.0.0/24".to_owned()),
+        ]
+    );
+    assert_eq!(proxy_env(|_| None), Vec::new());
+}

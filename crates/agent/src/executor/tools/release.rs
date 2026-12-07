@@ -256,7 +256,7 @@ fn restart<S: System>(system: &S, unit: &str) -> Result<(), String> {
 
 /// Installs, updates or converges one release Tool to its pinned version.
 /// Downloads `release`'s tarball to `tarball` and checks its SHA-256 before anything is unpacked. The URL goes to curl
-/// on standard input, never in its arguments.
+/// on standard input, never in its arguments; `exec_outbound` passes only `PATH` and the node's proxy variables.
 pub(crate) fn download<S: System>(
     system: &S,
     release: &ReleaseInput,
@@ -268,9 +268,9 @@ pub(crate) fn download<S: System>(
         tarball.display()
     );
     let exit = system
-        .exec(
+        .exec_outbound(
             660,
-            &strings(&["/usr/bin/curl", "--config", "-"]),
+            &strings(&["/usr/bin/curl", "-q", "--config", "-"]),
             Some(config.as_bytes()),
         )
         .map_err(|e| ToolError::new("tool.release_download_failed", format!("curl: {e}")))?;

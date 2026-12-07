@@ -296,7 +296,8 @@ impl<S: System> Apt<'_, S> {
         Ok(out)
     }
 
-    /// Downloads the signing key into the scratch folder. The URL goes to `curl` on standard input.
+    /// Downloads the signing key into the scratch folder. The URL goes to `curl` on standard input; `exec_outbound`
+    /// passes only `PATH` and the node's proxy variables.
     fn fetch_key(&self, scratch: &Scratch, url: &str) -> Result<PathBuf, ToolError> {
         let candidate = scratch.0.join("candidate");
         let config = format!(
@@ -305,9 +306,9 @@ impl<S: System> Apt<'_, S> {
         );
         let exit = self
             .system
-            .exec(
+            .exec_outbound(
                 60,
-                &strings(&["/usr/bin/curl", "--config", "-"]),
+                &strings(&["/usr/bin/curl", "-q", "--config", "-"]),
                 Some(config.as_bytes()),
             )
             .map_err(|e| ToolError::new("tool.repository_unavailable", format!("curl: {e}")))?;

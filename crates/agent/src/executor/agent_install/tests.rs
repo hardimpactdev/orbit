@@ -33,8 +33,12 @@ impl System for Fake {
         }
     }
 
-    fn exec(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
-        assert_eq!(argv, ["/usr/bin/curl", "--config", "-"]);
+    fn exec(&self, _: u32, argv: &[String], _: Option<&[u8]>) -> Result<Exit, String> {
+        Err(format!("unexpected exec {argv:?}"))
+    }
+
+    fn exec_outbound(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        assert_eq!(argv, ["/usr/bin/curl", "-q", "--config", "-"]);
         let config = String::from_utf8(stdin.unwrap().to_vec()).unwrap();
         // The URL reaches curl on standard input only.
         assert!(argv.iter().all(|a| !a.contains("https://")));

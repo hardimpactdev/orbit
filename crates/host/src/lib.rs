@@ -83,6 +83,19 @@ pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
 const CLEAN_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+/// The proxy settings an outbound command keeps from the service environment; everything else stays cleared. A node
+/// whose systemd manager sets a proxy (such as an inner fleet node's `90-fleet-proxy.conf`) reaches external hosts
+/// only through it. Ported from `apps/agent/crates/host/src/download.rs` on `feat/gateway-rust-migration`.
+const PROXY_VARIABLES: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+/// The longest proxy setting passed on; a longer one is dropped rather than truncated.
+const MAX_PROXY_SETTING: usize = 4096;
 
 /// A user or group name.
 pub(crate) static NAME: LazyLock<Regex> =
@@ -238,29 +251,25 @@ pub trait System {
     ///
     /// A message when the command cannot start.
     fn exec(&self, seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
-        use std::io::Write as _;
-        let mut child = Command::new(TIMEOUT)
-            .arg(seconds.to_string())
-            .args(argv)
-            .env_clear()
-            .env("PATH", CLEAN_PATH)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| error.to_string())?;
-        if let Some(mut input) = child.stdin.take() {
-            // A command that exits before it reads its input is judged by its exit, not by the broken pipe.
-            let _ = input.write_all(stdin.unwrap_or_default());
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|error| error.to_string())?;
-        Ok(Exit {
-            code: output.status.code(),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
+        exec_command(seconds, argv, stdin, &[])
+    }
+
+    /// Runs an outbound network command (such as a `curl` download) as [`System::exec`] does, while keeping the service
+    /// environment's proxy settings (`HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy`, `NO_PROXY`, `no_proxy`)
+    /// alongside the fixed `PATH`. Every other variable stays cleared so no secret, `HOME`, or `CURL_HOME` reaches the
+    /// child.
+    ///
+    /// # Errors
+    ///
+    /// A message when the command cannot start.
+    fn exec_outbound(
+        &self,
+        seconds: u32,
+        argv: &[String],
+        stdin: Option<&[u8]>,
+    ) -> Result<Exit, String> {
+        let proxy = proxy_env(|name| std::env::var(name).ok());
+        exec_command(seconds, argv, stdin, &proxy)
     }
 
     /// The owner a Conn Server binary and every folder above it must have: root on a Node.
@@ -415,6 +424,55 @@ pub trait System {
     fn path(&self, value: &str) -> PathBuf {
         self.root().join(value.trim_start_matches('/'))
     }
+}
+
+/// The proxy variables `lookup` holds, non-empty and within [`MAX_PROXY_SETTING`], in proxy-variable order.
+pub fn proxy_env(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    PROXY_VARIABLES
+        .iter()
+        .filter_map(|name| {
+            lookup(name)
+                .filter(|value| !value.is_empty() && value.len() <= MAX_PROXY_SETTING)
+                .map(|value| (*name, value))
+        })
+        .collect()
+}
+
+/// Runs `argv` under `timeout` with a cleared environment holding `CLEAN_PATH` plus `extra_env`.
+fn exec_command(
+    seconds: u32,
+    argv: &[String],
+    stdin: Option<&[u8]>,
+    extra_env: &[(&str, String)],
+) -> Result<Exit, String> {
+    use std::io::Write as _;
+    let mut command = Command::new(TIMEOUT);
+    command
+        .arg(seconds.to_string())
+        .args(argv)
+        .env_clear()
+        .env("PATH", CLEAN_PATH);
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    if let Some(mut input) = child.stdin.take() {
+        // A command that exits before it reads its input is judged by its exit, not by the broken pipe.
+        let _ = input.write_all(stdin.unwrap_or_default());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    Ok(Exit {
+        code: output.status.code(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 /// Clears a command's environment but for the fixed `PATH`.

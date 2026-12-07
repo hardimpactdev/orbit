@@ -174,41 +174,7 @@ impl System for Fake {
         let stdin = stdin
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .unwrap_or_default();
-        self.stdins.borrow_mut().push(stdin.clone());
-        let ok = |stdout: String| {
-            Ok(Exit {
-                code: Some(0),
-                stdout: stdout.into_bytes(),
-                stderr: Vec::new(),
-            })
-        };
-        if argv[0] == "/usr/bin/curl" {
-            let output = stdin
-                .lines()
-                .find_map(|l| l.strip_prefix("output = \""))
-                .and_then(|l| l.strip_suffix('"'))
-                .unwrap();
-            if output.ends_with("release.tar.gz") {
-                let Some(bytes) = self.tarball.borrow().clone() else {
-                    return Ok(Exit {
-                        code: Some(22),
-                        stdout: Vec::new(),
-                        stderr: b"404".to_vec(),
-                    });
-                };
-                std::fs::write(output, bytes).unwrap();
-                return ok(String::new());
-            }
-            let Some(bytes) = self.key.borrow().clone() else {
-                return Ok(Exit {
-                    code: Some(22),
-                    stdout: Vec::new(),
-                    stderr: b"404".to_vec(),
-                });
-            };
-            std::fs::write(output, bytes).unwrap();
-            return ok(String::new());
-        }
+        self.stdins.borrow_mut().push(stdin);
         if argv[0] == "/usr/bin/systemctl" {
             let code = if *self.unit_fails.borrow() { 3 } else { 0 };
             return Ok(Exit {
@@ -236,6 +202,49 @@ impl System for Fake {
             });
         }
         Err(format!("unexpected exec {argv:?}"))
+    }
+
+    fn exec_outbound(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        self.calls.borrow_mut().push(argv.to_vec());
+        let stdin = stdin
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .unwrap_or_default();
+        self.stdins.borrow_mut().push(stdin.clone());
+        let ok = |stdout: String| {
+            Ok(Exit {
+                code: Some(0),
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
+            })
+        };
+        if argv == ["/usr/bin/curl", "-q", "--config", "-"] {
+            let output = stdin
+                .lines()
+                .find_map(|l| l.strip_prefix("output = \""))
+                .and_then(|l| l.strip_suffix('"'))
+                .unwrap();
+            if output.ends_with("release.tar.gz") {
+                let Some(bytes) = self.tarball.borrow().clone() else {
+                    return Ok(Exit {
+                        code: Some(22),
+                        stdout: Vec::new(),
+                        stderr: b"404".to_vec(),
+                    });
+                };
+                std::fs::write(output, bytes).unwrap();
+                return ok(String::new());
+            }
+            let Some(bytes) = self.key.borrow().clone() else {
+                return Ok(Exit {
+                    code: Some(22),
+                    stdout: Vec::new(),
+                    stderr: b"404".to_vec(),
+                });
+            };
+            std::fs::write(output, bytes).unwrap();
+            return ok(String::new());
+        }
+        Err(format!("unexpected exec_outbound {argv:?}"))
     }
 }
 
