@@ -1,20 +1,30 @@
 ---
 title: "project:schedule:destroy"
 sidebarTitle: "project:schedule:destroy"
+openapi: "/openapi.json DELETE /api/v1/projects/{project}/schedules/{schedule}"
 description: "Delete a Project schedule."
 ---
-
-`DELETE /api/v1/projects/{project}/schedules/{schedule}`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Deletes the record and answers it. Schedules already recorded from it stay on their Instances, with `project_schedule_id` set to `null`.
+- **Execution**: Deletes the Project schedule record from the Gateway database and returns `200 OK` with the deleted record (including `spec.command`). Makes no node contact and starts no Operation. Schedules already recorded from it stay on their Instances with `project_schedule_id` set to `null`.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar`, and `timeout_seconds`.
+
+## Flow
+
+<div className="flow-at" data-chart="project-schedule/destroy"></div>
+
+<Accordion title="Changes from Orbit">
+- Renamed Orbit's `schedule-definitions` path and `project:schedule-definition:destroy` command to `project:schedule:destroy` (`DELETE /api/v1/projects/{project}/schedules/{schedule}`).
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Project has this slug, or no Project schedule has this name. |
+| `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
 | `500` | `internal` | Internal database error. |

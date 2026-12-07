@@ -1,0 +1,36 @@
+sequenceDiagram
+  %% command: project:schedule:update
+  %% kind: project.schedule.update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: project:schedule:update<br/>PUT /api/v1/projects/{project}/schedules/{schedule}
+  %%> Request:
+  %%> - `PUT /api/v1/projects/{project}/schedules/{schedule}` with a bearer token
+  %%> - body: `name`, `environments`, and `spec` (`command`, `calendar`, `timeout_seconds`)
+  %%> - MCP: `tools/call project-schedule-update`
+  Note over G: Authenticate and validate body<br/>token · name · environments · spec
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - rejects unknown JSON fields and validates `name`, `environments`, and `spec` (`422 validation_failed`)
+  G->>D: Load Project and existing record<br/>projects · project_schedules
+  %%> What it does:
+  %%> - looks up the Project by `slug` and the Project schedule by `schedule` name (`404 not_found`) in one transaction
+  %%> - if `name` changed, checks the new name is free in the Project (`409 project_schedule.name_taken`)
+  alt valid and name free
+    G->>D: Replace Project schedule<br/>project_schedules (spec encrypted)
+    %%> What it does:
+    %%> - keeps the existing UUID and replaces `name`, `environments`, and encrypted `spec`
+    %%> Not included:
+    %%> - no node contact, no Operation; existing Instance Schedules keep their values
+    D-->>G: Updated Project schedule
+    G-->>C: 200 OK<br/>data (includes spec.command)
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 project_schedule.name_taken`, `422 validation_failed`, or `500 internal`
+  end

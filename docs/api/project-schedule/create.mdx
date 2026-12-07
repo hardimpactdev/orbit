@@ -1,21 +1,30 @@
 ---
 title: "project:schedule:create"
 sidebarTitle: "project:schedule:create"
+openapi: "/openapi.json POST /api/v1/projects/{project}/schedules"
 description: "Add a Schedule every new development Instance of a Project gets."
 ---
-
-`POST /api/v1/projects/{project}/schedules`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Records the Project schedule and answers `201 Created`. No node contact. Each later [`instance:create`](/api/instance/create) records one Schedule per Project schedule that names `development`, with its timer `disabled`, and installs them in the container. Enable one with [`schedule:activate`](/api/schedule/activate).
-- **Validation** (all members required, unknown members refused):
-  - `name`: the Schedule name rule, 1 to 63 lowercase letters or digits in hyphen-joined parts, unique in the Project.
-  - `environments`: one or two of `production` and `development`, no repeats. An Instance gets a Schedule only from Project schedules that name `development`.
-  - `spec.command`, `spec.calendar`, `spec.timeout_seconds`: the rules of [`schedule:create`](/api/schedule/create). A failed rule answers `validation_failed` with a message that starts with `spec:`.
-- **Secrets**: The spec is stored encrypted with `APP_KEY`.
-- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar` and `timeout_seconds`.
+- **Execution**: Records the Project schedule in the Gateway database and returns `201 Created` with no node contact and no Operation. Each later [`instance:create`](/api/instance/create) records one Schedule per Project schedule that names `development`, with its timer `disabled`, and installs them in the container. Turn one on with [`schedule:activate`](/api/schedule/activate).
+- **Validation** (all fields required; unknown JSON fields are refused with `422 validation_failed`):
+  - `name`: 1 to 63 lowercase ASCII letters or digits in hyphen-joined parts (`^[a-z0-9]+(-[a-z0-9]+)*$`), unique within the Project.
+  - `environments`: list of 1 or 2 unique values from `production` and `development`. An Instance receives a Schedule only from Project schedules that name `development`.
+  - `spec.command`, `spec.calendar`, `spec.timeout_seconds`: must satisfy the [`schedule:create`](/api/schedule/create) rules (systemd calendar with no cron syntax, single-line command 1 to 4,096 bytes, timeout `1` to `86400`). A failed spec rule answers `422 validation_failed` with a message starting with `spec:`.
+- **Secrets**: `spec` is stored encrypted at rest with `APP_KEY`.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar`, and `timeout_seconds`.
+
+## Flow
+
+<div className="flow-at" data-chart="project-schedule/create"></div>
+
+<Accordion title="Changes from Orbit">
+- Renamed Orbit's `schedule-definitions` path and `project:schedule-definition:create` command to `project:schedule:create` (`POST /api/v1/projects/{project}/schedules`).
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Accepts `development` in `environments` alongside `production`, refuses cron expressions in `spec.calendar`, and encrypts `spec` at rest.
+</Accordion>
 
 ## Error codes
 
@@ -23,6 +32,6 @@ description: "Add a Schedule every new development Instance of a Project gets."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
-| `409` | `project_schedule.name_taken` | The Project has a Project schedule of this name. |
-| `422` | `validation_failed` | A member is missing, invalid or unknown. |
+| `409` | `project_schedule.name_taken` | Another Project schedule on this Project already uses this name. |
+| `422` | `validation_failed` | A field is missing, invalid, or unknown. |
 | `500` | `internal` | Internal database error. |

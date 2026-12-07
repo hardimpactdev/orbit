@@ -1,28 +1,37 @@
 ---
 title: "project:schedule:update"
 sidebarTitle: "project:schedule:update"
+openapi: "/openapi.json PUT /api/v1/projects/{project}/schedules/{schedule}"
 description: "Replace a Project schedule."
 ---
-
-`PUT /api/v1/projects/{project}/schedules/{schedule}`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Replaces the name, environments and spec. Schedules already recorded from it keep their values; only Instances created afterwards get the new ones.
-- **Validation** (all members required, unknown members refused):
-  - `name`: the Schedule name rule, 1 to 63 lowercase letters or digits in hyphen-joined parts, unique in the Project.
-  - `environments`: one or two of `production` and `development`, no repeats. An Instance gets a Schedule only from Project schedules that name `development`.
-  - `spec.command`, `spec.calendar`, `spec.timeout_seconds`: the rules of [`schedule:create`](/api/schedule/create). A failed rule answers `validation_failed` with a message that starts with `spec:`.
-- **Secrets**: The spec is stored encrypted with `APP_KEY`.
-- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar` and `timeout_seconds`.
+- **Execution**: Replaces `name`, `environments`, and `spec` while keeping the record's UUID, and returns `200 OK` with no node contact and no Operation. Schedules already recorded from it keep their values; only Instances created afterwards receive the new specification.
+- **Validation** (all fields required; unknown JSON fields are refused with `422 validation_failed`):
+  - `name`: 1 to 63 lowercase ASCII letters or digits in hyphen-joined parts (`^[a-z0-9]+(-[a-z0-9]+)*$`), unique within the Project.
+  - `environments`: list of 1 or 2 unique values from `production` and `development`. An Instance receives a Schedule only from Project schedules that name `development`.
+  - `spec.command`, `spec.calendar`, `spec.timeout_seconds`: must satisfy the [`schedule:create`](/api/schedule/create) rules. A failed spec rule answers `422 validation_failed` with a message starting with `spec:`.
+- **Secrets**: `spec` is stored encrypted at rest with `APP_KEY`.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar`, and `timeout_seconds`.
+
+## Flow
+
+<div className="flow-at" data-chart="project-schedule/update"></div>
+
+<Accordion title="Changes from Orbit">
+- Renamed Orbit's `schedule-definitions` path and `project:schedule-definition:update` command to `project:schedule:update` (`PUT /api/v1/projects/{project}/schedules/{schedule}`).
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Accepts `development` in `environments` alongside `production`, refuses cron expressions in `spec.calendar`, and encrypts `spec` at rest.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Project has this slug, or no Project schedule has this name. |
-| `409` | `project_schedule.name_taken` | Another Project schedule uses the new name. |
-| `422` | `validation_failed` | A member is missing, invalid or unknown. |
+| `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
+| `409` | `project_schedule.name_taken` | Another Project schedule on this Project already uses the new name. |
+| `422` | `validation_failed` | A field is missing, invalid, or unknown. |
 | `500` | `internal` | Internal database error. |

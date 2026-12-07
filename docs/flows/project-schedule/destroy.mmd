@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% command: project:schedule:destroy
+  %% kind: project.schedule.destroy
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: project:schedule:destroy<br/>DELETE /api/v1/projects/{project}/schedules/{schedule}
+  %%> Request:
+  %%> - `DELETE /api/v1/projects/{project}/schedules/{schedule}` with a bearer token
+  %%> - path parameters: `project` (slug), `schedule` (name)
+  %%> - MCP: `tools/call project-schedule-destroy`
+  Note over G: Authenticate<br/>bearer token
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  G->>D: Load Project and Project schedule<br/>projects · project_schedules
+  %%> What it does:
+  %%> - looks up the Project by `slug` and the Project schedule by `name` (`404 not_found` if either is absent)
+  alt found
+    G->>D: Delete Project schedule<br/>project_schedules
+    %%> What it does:
+    %%> - deletes the Project schedule row; existing Instance Schedules stay with `project_schedule_id` set to `null`
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    D-->>G: Deleted
+    G-->>C: 200 OK<br/>data (deleted record)
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+  end

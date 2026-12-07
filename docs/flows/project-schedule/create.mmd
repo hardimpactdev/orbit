@@ -1,0 +1,35 @@
+sequenceDiagram
+  %% command: project:schedule:create
+  %% kind: project.schedule.create
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: project:schedule:create<br/>POST /api/v1/projects/{project}/schedules
+  %%> Request:
+  %%> - `POST /api/v1/projects/{project}/schedules` with a bearer token
+  %%> - body: `name`, `environments` (`production`, `development`), and `spec` (`command`, `calendar`, `timeout_seconds`)
+  %%> - MCP: `tools/call project-schedule-create`
+  Note over G: Authenticate and validate body<br/>token · name · environments · spec
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - rejects unknown JSON fields and validates `name`, `environments` (1 or 2 unique values), and `spec` (Schedule rules, no cron expressions) (`422 validation_failed`)
+  G->>D: Load Project and check name<br/>projects · project_schedules
+  %%> What it does:
+  %%> - looks up the Project by `slug` (`404 not_found`) and checks `name` is free in the Project (`409 project_schedule.name_taken`) in one transaction
+  alt valid and name free
+    G->>D: Insert Project schedule<br/>project_schedules (spec encrypted)
+    %%> What it does:
+    %%> - generates a UUID, encrypts `spec` at rest with `APP_KEY`, and inserts the row
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order; `instance:create` installs matching `development` Project schedules with timers disabled
+    D-->>G: Saved Project schedule
+    G-->>C: 201 Created<br/>data (includes spec.command)
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 project_schedule.name_taken`, `422 validation_failed`, or `500 internal`
+  end

@@ -1,0 +1,33 @@
+sequenceDiagram
+  %% command: project:schedule:list
+  %% kind: project.schedule.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: project:schedule:list<br/>GET /api/v1/projects/{project}/schedules
+  %%> Request:
+  %%> - `GET /api/v1/projects/{project}/schedules` with a bearer token
+  %%> - optional query: `limit` (`1` to `200`, default `50`), `cursor`
+  %%> - MCP: `tools/call project-schedule-list`
+  Note over G: Authenticate and validate query<br/>bearer token · limit · cursor
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - validates `limit` and `cursor` and rejects unknown query parameters (`422 validation_failed`)
+  G->>D: Load Project and Project schedules<br/>projects · project_schedules
+  %%> What it does:
+  %%> - looks up the Project by `slug` (`404 not_found` if absent)
+  %%> - lists the Project's schedules ordered by `name`, omitting `spec.command`
+  %%> Not included:
+  %%> - no node contact, no Operation, no JetStream order
+  alt allowed
+    D-->>G: Project schedule rows
+    G-->>C: 200 OK<br/>data[] · meta.next_cursor
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `422 validation_failed`, or `500 internal`
+  end

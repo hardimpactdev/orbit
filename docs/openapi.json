@@ -6843,6 +6843,346 @@
           }
         }
       }
+    },
+    "/api/v1/projects/{project}/schedules": {
+      "get": {
+        "operationId": "project-schedule-list",
+        "summary": "List Project schedules",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Lists a Project's schedules ordered by name, omitting `spec.command`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated Project schedules without commands.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProjectScheduleListItem"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "project-schedule-create",
+        "summary": "Create a Project schedule",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Creates a Project schedule template for new development Instances.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "environments",
+                  "spec"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                    "description": "Project schedule name, unique within the Project.",
+                    "example": "scheduler"
+                  },
+                  "environments": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "production",
+                        "development"
+                      ]
+                    },
+                    "example": [
+                      "development"
+                    ]
+                  },
+                  "spec": {
+                    "$ref": "#/components/schemas/ProjectScheduleSpec"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created Project schedule including `spec.command`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectSchedule"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Project schedule on this Project already uses this name (`project_schedule.name_taken`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/schedules/{schedule}": {
+      "get": {
+        "operationId": "project-schedule-show",
+        "summary": "Show a Project schedule",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Returns one Project schedule, including `spec.command`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectScheduleName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Project schedule including `spec.command`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectSchedule"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "put": {
+        "operationId": "project-schedule-update",
+        "summary": "Replace a Project schedule",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Replaces a Project schedule's name, environments, and spec.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectScheduleName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "environments",
+                  "spec"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                    "description": "Project schedule name, unique within the Project.",
+                    "example": "scheduler"
+                  },
+                  "environments": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "production",
+                        "development"
+                      ]
+                    },
+                    "example": [
+                      "development"
+                    ]
+                  },
+                  "spec": {
+                    "$ref": "#/components/schemas/ProjectScheduleSpec"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated Project schedule including `spec.command`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectSchedule"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Project schedule on this Project already uses the new name (`project_schedule.name_taken`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "project-schedule-destroy",
+        "summary": "Delete a Project schedule",
+        "tags": [
+          "Project schedules"
+        ],
+        "description": "Deletes a Project schedule and returns the deleted record.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectScheduleName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted Project schedule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectSchedule"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7110,6 +7450,19 @@
           "type": "string",
           "format": "uuid",
           "example": "7f3c9a2e-41d0-4b8a-9c11-2f6e0d5b7a10"
+        }
+      },
+      "ProjectScheduleName": {
+        "name": "schedule",
+        "in": "path",
+        "required": true,
+        "description": "Project schedule name.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "example": "scheduler"
         }
       }
     },
@@ -10044,6 +10397,157 @@
           "output": {
             "type": "string",
             "description": "Newest journal entries, newest first, with Instance `.env` secrets and the Schedule command redacted."
+          }
+        }
+      },
+      "ProjectScheduleListSpec": {
+        "type": "object",
+        "required": [
+          "calendar",
+          "timeout_seconds"
+        ],
+        "properties": {
+          "calendar": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "systemd calendar expression.",
+            "example": "minutely"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400,
+            "description": "Execution timeout in seconds.",
+            "example": 60
+          }
+        }
+      },
+      "ProjectScheduleSpec": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command",
+          "calendar",
+          "timeout_seconds"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Single-line shell command without NUL, CR, or LF.",
+            "example": "php artisan schedule:run"
+          },
+          "calendar": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "systemd calendar expression (cron syntax is refused).",
+            "example": "minutely"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400,
+            "description": "Execution timeout in seconds (1 to 86400).",
+            "example": 60
+          }
+        }
+      },
+      "ProjectScheduleListItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "name",
+          "environments",
+          "spec"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project schedule UUID."
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "Numeric Project ID."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+            "description": "Project schedule name, unique within the Project.",
+            "example": "scheduler"
+          },
+          "environments": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "production",
+                "development"
+              ]
+            },
+            "example": [
+              "development"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/ProjectScheduleListSpec"
+          }
+        }
+      },
+      "ProjectSchedule": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "name",
+          "environments",
+          "spec"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project schedule UUID."
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "Numeric Project ID."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+            "description": "Project schedule name, unique within the Project.",
+            "example": "scheduler"
+          },
+          "environments": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "production",
+                "development"
+              ]
+            },
+            "example": [
+              "development"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/ProjectScheduleSpec"
           }
         }
       }

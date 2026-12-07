@@ -1,16 +1,28 @@
 ---
 title: "project:schedule:list"
 sidebarTitle: "project:schedule:list"
+openapi: "/openapi.json GET /api/v1/projects/{project}/schedules"
 description: "List a Project's schedules, without their commands."
 ---
-
-`GET /api/v1/projects/{project}/schedules`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the Gateway database, ordered by name, with `limit` and `cursor` paging. Each `spec` leaves the command out.
-- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar` and `timeout_seconds`.
+- **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. Project schedules are ordered by `name`. Each item's `spec` leaves `command` out; use [`project:schedule:show`](/api/project-schedule/show) to read the command.
+- **Query parameters** (unknown parameters are refused with `422 validation_failed`):
+  - `limit`: optional integer from `1` to `200` (default `50`).
+  - `cursor`: optional opaque cursor from the previous page's `meta.next_cursor`.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `calendar` and `timeout_seconds` (`command` is omitted).
+
+## Flow
+
+<div className="flow-at" data-chart="project-schedule/list"></div>
+
+<Accordion title="Changes from Orbit">
+- Renamed Orbit's `schedule-definitions` path and `project:schedule-definition:list` command to `project:schedule:list` (`GET /api/v1/projects/{project}/schedules`).
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the PHP/Rust proxy contrast from the chart notes; list items omit `spec.command` and paginate with `limit` and `cursor`.
+</Accordion>
 
 ## Error codes
 
@@ -18,5 +30,5 @@ description: "List a Project's schedules, without their commands."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
-| `422` | `validation_failed` | A query parameter is invalid or unknown. |
+| `422` | `validation_failed` | `limit` or `cursor` is invalid, or an unknown query parameter was sent. |
 | `500` | `internal` | Internal database error. |
