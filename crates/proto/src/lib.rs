@@ -281,6 +281,17 @@ pub mod subject {
         format!("_INBOX.{node}")
     }
 
+    /// `<prefix>.events.<type>`: one record event, such as `omega.events.instance.updated`. Only the Gateway publishes
+    /// here; API clients subscribe to [`events_all`].
+    pub fn events(prefix: &str, event_type: &str) -> String {
+        format!("{prefix}.events.{event_type}")
+    }
+
+    /// Wildcard that matches every record event.
+    pub fn events_all(prefix: &str) -> String {
+        format!("{prefix}.events.>")
+    }
+
     /// Wildcard that matches every node's heartbeat.
     pub fn heartbeat_all(prefix: &str) -> String {
         format!("{prefix}.agent.*.heartbeat")

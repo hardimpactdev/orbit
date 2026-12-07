@@ -1,5 +1,7 @@
 //! HTTP API. Each resource family lives in its own module and adds its routes in `routes`.
 
+mod activity;
+mod audit;
 mod converge;
 pub(crate) mod databases;
 pub(crate) mod extensions;
@@ -7,10 +9,11 @@ mod firewall_rules;
 mod gateway;
 pub(crate) mod instances;
 mod node_settings;
-mod nodes;
-mod operations;
-mod processes;
+pub(crate) mod nodes;
+pub(crate) mod operations;
+pub(crate) mod processes;
 pub(crate) mod projects;
+mod realtime;
 pub(crate) mod routes;
 pub(crate) mod schedules;
 mod tools;
@@ -41,8 +44,11 @@ pub fn routes(route: &mut Router) {
     route.get("/health", async || Json(json!({"status": "ok"})));
     route
         .prefix("/api/v1")
+        .middleware(audit::record_activity)
         .middleware(require_token)
         .group(|route| {
+            activity::routes(route);
+            realtime::routes(route);
             gateway::routes(route);
             nodes::routes(route);
             node_settings::routes(route);
@@ -83,7 +89,7 @@ async fn require_token(
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -232,6 +238,10 @@ impl ApiError {
     /// The error as one line, `<code>: <message>`, for an Operation that stores it.
     pub fn text(&self) -> String {
         format!("{}: {}", self.code, self.message)
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.status == StatusCode::NOT_FOUND
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {

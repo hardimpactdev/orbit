@@ -456,9 +456,14 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
 }
 
 async fn show(Path(id): Path<String>) -> ApiResult {
-    let i = find(&id).await?;
+    Ok(data(record(&id).await?))
+}
+
+/// The Instance as instance:show shows it, also for a record event.
+pub(crate) async fn record(id: &str) -> ApiResult<Value> {
+    let i = find(id).await?;
     let p = project_of(&i).await?;
-    Ok(data(view(i, &p)))
+    Ok(view(i, &p))
 }
 
 // ---- destroy ----

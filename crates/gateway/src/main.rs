@@ -13,6 +13,7 @@ mod import;
 mod mcp;
 mod nats_auth;
 mod operations;
+mod realtime;
 mod redact;
 mod schedule_runs;
 mod secret;
@@ -35,6 +36,9 @@ pub struct Config {
     pub bootstrap: bootstrap::Settings,
     /// `ORBIT_NATS_SEED`: the Gateway's NATS keys come from it.
     pub nats_seed: String,
+    /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
+    /// `wss://gateway.omega:4223`. None when unset.
+    pub realtime_url: Option<String>,
 }
 
 /// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
@@ -70,6 +74,9 @@ impl Config {
                 .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
             domain_suffix: var("ORBIT_DOMAIN_SUFFIX", "orbit"),
             nats_seed: nats_seed()?,
+            realtime_url: std::env::var("ORBIT_REALTIME_URL")
+                .ok()
+                .filter(|u| !u.is_empty()),
         })
     }
 
@@ -87,6 +94,15 @@ impl Config {
             orbit_proto::is_name_prefix(&self.bootstrap.prefix),
             "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
         );
+        if let Some(url) = &self.realtime_url {
+            anyhow::ensure!(
+                ["nats://", "tls://", "ws://", "wss://"]
+                    .iter()
+                    .any(|scheme| url.starts_with(scheme))
+                    && !url.contains(|c: char| c.is_whitespace() || c.is_control()),
+                "ORBIT_REALTIME_URL must be a nats, tls, ws or wss URL"
+            );
+        }
         let url = &self.bootstrap.agent_nats_url;
         anyhow::ensure!(
             ["nats://", "tls://", "ws://", "wss://"]
@@ -127,6 +143,8 @@ pub struct AppState {
     pub nats_keys: Arc<nats_auth::Keys>,
     /// The newest heartbeat each node sent.
     pub agents: heartbeats::Agents,
+    /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
+    pub realtime_url: Option<Arc<str>>,
 }
 
 impl AppState {
@@ -155,6 +173,7 @@ impl AppState {
             node_locks: converge::NodeLocks::default(),
             bootstrap: Arc::new(ssh),
             agents: heartbeats::Agents::default(),
+            realtime_url: config.realtime_url.as_deref().map(Into::into),
         })
     }
 }
@@ -188,6 +207,7 @@ impl AppState {
                     .expect("a valid test seed"),
             ),
             agents: heartbeats::Agents::default(),
+            realtime_url: None,
         }
     }
 }

@@ -145,8 +145,61 @@ async fn create_validates_the_body_and_target(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call(&s, Method::GET, P, None).await;
+    // A target takes both parts, and `node` only filters the fleet list.
+    let (status, _) = call(&s, Method::GET, &format!("{P}?target_type=node"), None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = call(
+        &s,
+        Method::GET,
+        &format!("{P}?target_type=node&target_id=n1&node=n1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_fleet_list_filters_by_node_and_show_returns_one(app: Application) {
+    let s = with_node(&app).await;
+    db::insert_node("n2", "h", &[], Utc::now()).await.unwrap();
+    for node in ["n1", "n2"] {
+        let mut b = body();
+        b["target_id"] = json!(node);
+        let (status, res) = call(&s, Method::POST, P, Some(b)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    }
+    let (status, all) = call(&s, Method::GET, P, None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["data"].as_array().unwrap().len(), 2);
+    let (_, page) = call(&s, Method::GET, &format!("{P}?limit=1"), None).await;
+    let cursor = page["meta"]["next_cursor"].as_str().unwrap();
+    let (_, rest) = call(
+        &s,
+        Method::GET,
+        &format!("{P}?limit=1&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(rest["data"][0]["node"], "n2");
+    let (_, n2) = call(&s, Method::GET, &format!("{P}?node=n2"), None).await;
+    let rows = n2["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["node"], "n2");
+
+    let id = rows[0]["id"].as_i64().unwrap();
+    let (status, one) = call(&s, Method::GET, &format!("{P}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["data"]["id"], id);
+    assert_eq!(
+        one["data"]["runtime_config"]["environment"]["API_KEY"],
+        "[REDACTED]"
+    );
+    assert!(!one.to_string().contains("hunter2"));
+    for missing in ["999", "x"] {
+        let (status, _) = call(&s, Method::GET, &format!("{P}/{missing}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]

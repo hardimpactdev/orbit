@@ -71,6 +71,7 @@ pub fn routes(route: &mut Router) {
     route.post("/processes/{process}/start", start);
     route.post("/processes/{process}/stop", stop);
     route.post("/processes/{process}/restart", restart);
+    route.get("/processes/{process}", show);
     route.get("/processes/{process}/logs", logs);
 }
 
@@ -109,6 +110,18 @@ async fn find(id: i64) -> ApiResult<Process> {
     pdb::get_process(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("process {id} not found")))
+}
+
+async fn show(Path(id): Path<String>) -> ApiResult {
+    Ok(data(record(&id).await?))
+}
+
+/// The Process as process:show shows it, also for a record event.
+pub(crate) async fn record(id: &str) -> ApiResult<Value> {
+    let id = id
+        .parse::<i64>()
+        .map_err(|_| ApiError::not_found(format!("process {id} not found")))?;
+    Ok(view(find(id).await?))
 }
 
 fn busy() -> ApiError {
@@ -165,13 +178,40 @@ fn parse_owner(
 struct ListQuery {
     target_type: Option<String>,
     target_id: Option<String>,
+    node: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
 
+/// One owner's Processes with `target_type` and `target_id`; else every Process, on `node` when given.
 async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
+    let after = |cursor: Option<&str>| -> ApiResult<Option<i64>> {
+        cursor
+            .map(|c| {
+                decode_cursor(c)?
+                    .parse::<i64>()
+                    .map_err(|_| ApiError::validation("invalid cursor"))
+            })
+            .transpose()
+    };
+    if q.target_type.is_none() && q.target_id.is_none() {
+        let mut rows =
+            pdb::list_all(q.node.as_deref(), after(q.cursor.as_deref())?, limit + 1).await?;
+        let next = if rows.len() > limit {
+            rows.truncate(limit);
+            rows.last().map(|p| encode_cursor(&p.id.to_string()))
+        } else {
+            None
+        };
+        return Ok(page(rows.into_iter().map(view).collect::<Vec<_>>(), next));
+    }
+    if q.node.is_some() {
+        return Err(ApiError::validation(
+            "node filters every Process; leave out target_type and target_id",
+        ));
+    }
     let mut e = Errors::default();
     let target_id = q.target_id.map(|t| match t.parse::<i64>() {
         Ok(n) if q.target_type.as_deref() == Some("instance") => json!(n),

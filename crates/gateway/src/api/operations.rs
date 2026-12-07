@@ -72,14 +72,15 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
 }
 
 async fn show(Path(id): Path<String>) -> ApiResult {
+    Ok(data(record(&id).await?))
+}
+
+/// The Operation as operation:show shows it, with its progress, also for a record event.
+pub(crate) async fn record(id: &str) -> ApiResult<Value> {
     let not_found = || ApiError::not_found(format!("operation {id} not found"));
     let uuid: Uuid = id.parse().map_err(|_| not_found())?;
-    match db::get_operation(uuid).await? {
-        Some(op) => {
-            let mut v = view(op);
-            v["progress"] = json!(crate::operations::progress::list(uuid).await?);
-            Ok(data(v))
-        }
-        None => Err(not_found()),
-    }
+    let op = db::get_operation(uuid).await?.ok_or_else(not_found)?;
+    let mut v = view(op);
+    v["progress"] = json!(crate::operations::progress::list(uuid).await?);
+    Ok(v)
 }

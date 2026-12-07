@@ -5,6 +5,10 @@
 //! that may touch only that node's subjects for an hour. Anonymous clients, unknown keys and
 //! removed nodes are refused.
 //!
+//! An API client (Orbit HUD, a panel) connects with the API's bearer token as its NATS token, over plain NATS or
+//! WebSocket, and may only subscribe to record events (`<prefix>.events.>`, see [`crate::realtime`]); it publishes
+//! nothing.
+//!
 //! Ported from Orbit's `NatsCredentials.php` (nkeys, JWTs in `nsc`'s format) and
 //! `NodeBusAccess.php` (the callout's answer and a node's permissions).
 
@@ -114,6 +118,18 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
     (publish, subscribe)
 }
 
+/// What an API client may do: receive record events, nothing else.
+pub fn client_permissions(prefix: &str) -> (Vec<String>, Vec<String>) {
+    (Vec::new(), vec![subject::events_all(prefix)])
+}
+
+/// Who a connection proved to be.
+#[derive(Debug, PartialEq)]
+enum Admitted {
+    Node(String),
+    Client,
+}
+
 /// The parts of an authorization request the callout reads.
 #[derive(Debug, PartialEq)]
 struct Request {
@@ -126,6 +142,10 @@ struct Request {
     nonce: Option<String>,
     /// `Client` over plain NATS is the only connection a node makes.
     plain_client: bool,
+    /// `Client` over WebSocket, which only an API client may use.
+    websocket_client: bool,
+    /// The token an API client sends.
+    token: Option<String>,
 }
 
 /// The claims of a JWT, unverified: only `nats-server` publishes on the request subject.
@@ -149,6 +169,8 @@ fn request(jwt: &[u8]) -> Option<Request> {
         sig: text(&opts["sig"]),
         nonce: text(&client["nonce"]),
         plain_client: client["kind"] == "Client" && client["type"] == "nats",
+        websocket_client: client["kind"] == "Client" && client["type"] == "websocket",
+        token: text(&opts["auth_token"]),
     })
 }
 
@@ -188,17 +210,26 @@ fn jwt(issuer: &KeyPair, mut claims: Value) -> String {
 }
 
 impl Keys {
-    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with `node`'s permissions.
-    fn user_jwt(&self, user_nkey: &str, prefix: &str, node: &str, now: i64) -> String {
-        let (publish, subscribe) = node_permissions(prefix, node);
+    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be.
+    fn user_jwt(&self, user_nkey: &str, prefix: &str, who: &Admitted, now: i64) -> String {
+        let (name, (publish, subscribe)) = match who {
+            Admitted::Node(node) => (format!("node-{node}"), node_permissions(prefix, node)),
+            Admitted::Client => ("api-client".to_owned(), client_permissions(prefix)),
+        };
+        // An empty allow list allows everything, so a user that publishes nothing is denied every subject.
+        let publish = if publish.is_empty() {
+            json!({"deny": [">"]})
+        } else {
+            json!({"allow": publish})
+        };
         jwt(
             &self.issuer,
             json!({
-                "iat": now, "exp": now + LIFETIME_SECS, "name": format!("node-{node}"),
+                "iat": now, "exp": now + LIFETIME_SECS, "name": name,
                 "sub": user_nkey, "aud": ACCOUNT,
                 "nats": {
                     "type": "user", "version": 2,
-                    "pub": {"allow": publish}, "sub": {"allow": subscribe},
+                    "pub": publish, "sub": {"allow": subscribe},
                     "subs": -1, "data": -1, "payload": -1,
                 },
             }),
@@ -225,13 +256,23 @@ impl Keys {
     }
 }
 
-/// The node a connection proves to be: it claims a node's nkey and signed the server's nonce with
-/// it. `node_for` looks up the node the Gateway issued a public key to.
-async fn identify<F, Fut>(req: &Request, node_for: F) -> Result<String, &'static str>
+/// Who a connection proves to be: an API client that sent the API's bearer token, or a node that claims a node's
+/// nkey and signed the server's nonce with it. `node_for` looks up the node the Gateway issued a public key to.
+async fn identify<F, Fut>(req: &Request, token: &str, node_for: F) -> Result<Admitted, &'static str>
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Option<String>>,
 {
+    if let Some(sent) = &req.token {
+        if !(req.plain_client || req.websocket_client) {
+            return Err("nats.connection_refused");
+        }
+        return if crate::api::constant_time_eq(sent.as_bytes(), token.as_bytes()) {
+            Ok(Admitted::Client)
+        } else {
+            Err("nats.token_invalid")
+        };
+    }
     if !req.plain_client {
         return Err("nats.connection_refused");
     }
@@ -241,7 +282,10 @@ where
     if !signed(nkey, sig, nonce) {
         return Err("nats.signature_invalid");
     }
-    node_for(nkey.clone()).await.ok_or("nats.node_unknown")
+    node_for(nkey.clone())
+        .await
+        .map(Admitted::Node)
+        .ok_or("nats.node_unknown")
 }
 
 /// The callout's answer to one authorization request, or None for a request it cannot read (the
@@ -249,6 +293,7 @@ where
 async fn authorize<F, Fut>(
     keys: &Keys,
     prefix: &str,
+    token: &str,
     payload: &[u8],
     now: i64,
     node_for: F,
@@ -258,10 +303,10 @@ where
     Fut: Future<Output = Option<String>>,
 {
     let req = request(payload)?;
-    let answer = match identify(&req, node_for).await {
-        Ok(node) => {
-            tracing::debug!(%node, "NATS connection admitted");
-            Ok(keys.user_jwt(&req.user_nkey, prefix, &node, now))
+    let answer = match identify(&req, token, node_for).await {
+        Ok(who) => {
+            tracing::debug!(?who, "NATS connection admitted");
+            Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now))
         }
         Err(error) => {
             tracing::warn!(error, "NATS connection refused");
@@ -287,6 +332,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         if let Some(answer) = authorize(
             &state.nats_keys,
             &state.subject_prefix,
+            &state.token,
             &msg.payload,
             now,
             node_for,
@@ -345,9 +391,14 @@ mod tests {
 
     async fn answer(payload: &[u8], node: &KeyPair) -> Value {
         let public = node.public_key();
-        let response = authorize(&keys(), "omega", payload, 1000, async |key: String| {
-            (key == public).then(|| "a".to_owned())
-        })
+        let response = authorize(
+            &keys(),
+            "omega",
+            "api-token",
+            payload,
+            1000,
+            async |key: String| (key == public).then(|| "a".to_owned()),
+        )
         .await
         .expect("a readable request is answered");
         verified(&keys().issuer, &response)
@@ -422,6 +473,10 @@ mod tests {
                 json!({"protocol": 1, "user": "a", "pass": "b"}),
                 "nats.credentials_required",
             ),
+            (
+                json!({"protocol": 1, "auth_token": "wrong"}),
+                "nats.token_invalid",
+            ),
             (signed_by(&stranger, "n0nce"), "nats.node_unknown"),
             (forged, "nats.signature_invalid"),
             (wrong_nonce, "nats.signature_invalid"),
@@ -443,9 +498,9 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_request_gets_no_answer() {
         assert!(
-            authorize(&keys(), "omega", b"not a jwt", 0, async |_| Some(
-                "a".to_owned()
-            ))
+            authorize(&keys(), "omega", "api-token", b"not a jwt", 0, async |_| {
+                Some("a".to_owned())
+            })
             .await
             .is_none()
         );
@@ -457,5 +512,26 @@ mod tests {
         assert!(public.starts_with('U'));
         assert!(seed.starts_with("SU"));
         assert_eq!(KeyPair::from_seed(&seed).unwrap().public_key(), public);
+    }
+
+    #[tokio::test]
+    async fn an_api_client_with_the_token_may_only_receive_record_events() {
+        let node = KeyPair::new_user();
+        for kind in ["nats", "websocket"] {
+            let mut request = String::from_utf8(auth_request(
+                json!({"protocol": 1, "auth_token": "api-token"}),
+                "n0nce",
+            ))
+            .unwrap();
+            let part = request.split('.').nth(1).unwrap().to_owned();
+            let mut c = claims(request.as_bytes()).unwrap();
+            c["nats"]["client_info"]["type"] = json!(kind);
+            request = request.replace(&part, &base64url_json(&c));
+            let response = answer(request.as_bytes(), &node).await;
+            let user = verified(&keys().issuer, response["nats"]["jwt"].as_str().unwrap());
+            assert_eq!(user["name"], "api-client");
+            assert_eq!(user["nats"]["pub"], json!({"deny": [">"]}));
+            assert_eq!(user["nats"]["sub"]["allow"], json!(["omega.events.>"]));
+        }
     }
 }

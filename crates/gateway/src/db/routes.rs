@@ -64,8 +64,16 @@ pub async fn get(id: i64) -> Result<Option<Route>> {
 }
 
 /// Newest first, starting below `before`.
-pub async fn list(before: Option<i64>, limit: usize) -> Result<Vec<Route>> {
-    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE ?1 IS NULL OR id < ?1 ORDER BY id DESC LIMIT ?2")?.bind(before).bind(limit as i64).select().await?.iter().map(row).collect()
+/// Newest first, on one node or for one Instance when given.
+pub async fn list(
+    node: Option<&str>,
+    instance: Option<i64>,
+    before: Option<i64>,
+    limit: usize,
+) -> Result<Vec<Route>> {
+    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes
+         WHERE (?1 IS NULL OR id < ?1) AND (?3 IS NULL OR node = ?3) AND (?4 IS NULL OR instance_id = ?4)
+         ORDER BY id DESC LIMIT ?2")?.bind(before).bind(limit as i64).bind(node).bind(instance).select().await?.iter().map(row).collect()
 }
 
 /// The Routes a node's Caddy serves: every Route on the node that is not being removed and
@@ -191,8 +199,8 @@ mod tests {
             .map(|r| r.domain)
             .collect();
         assert_eq!(served, ["a.orbit", "b.orbit"]);
-        assert_eq!(list(None, 10).await.unwrap()[0].id, c);
-        assert_eq!(list(Some(c), 10).await.unwrap()[0].id, b);
+        assert_eq!(list(None, None, None, 10).await.unwrap()[0].id, c);
+        assert_eq!(list(None, None, Some(c), 10).await.unwrap()[0].id, b);
         // A removed node takes its Routes along.
         db::delete_node("n1").await.unwrap();
         assert!(get(a).await.unwrap().is_none());

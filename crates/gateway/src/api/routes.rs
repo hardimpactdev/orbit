@@ -330,6 +330,8 @@ async fn create_job(state: AppState, node: String, id: i64) -> JobResult {
 
 #[derive(Deserialize)]
 struct ListQuery {
+    node: Option<String>,
+    instance: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
@@ -346,7 +348,15 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
                 .map_err(|_| ApiError::validation("invalid cursor"))
         })
         .transpose()?;
-    let mut routes = rdb::list(before, limit + 1).await?;
+    let instance = q
+        .instance
+        .as_deref()
+        .map(|i| {
+            i.parse::<i64>()
+                .map_err(|_| ApiError::validation("instance must be an Instance id"))
+        })
+        .transpose()?;
+    let mut routes = rdb::list(q.node.as_deref(), instance, before, limit + 1).await?;
     let next = if routes.len() > limit {
         routes.truncate(limit);
         routes.last().map(|r| encode_cursor(&r.id.to_string()))
@@ -357,7 +367,12 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
 }
 
 async fn show(Path(id): Path<String>) -> ApiResult {
-    Ok(data(view(find(&id).await?)))
+    Ok(data(record(&id).await?))
+}
+
+/// The Route as route:show shows it, also for a record event.
+pub(crate) async fn record(id: &str) -> ApiResult<Value> {
+    Ok(view(find(id).await?))
 }
 
 // ---- destroy ----
@@ -778,6 +793,46 @@ mod tests {
         assert_eq!(list["data"][0]["domain"], "a.orbit");
         let (status, _) = call(&s, Method::GET, "/api/v1/routes/nope", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn list_filters_by_node_and_instance(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", false).await;
+        db::insert_node("other", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        for (domain, node, instance) in [("a.orbit", "web", Some(7)), ("b.orbit", "other", None)] {
+            rdb::insert(
+                &NewRoute {
+                    domain: domain.into(),
+                    publication: "private".into(),
+                    node: node.into(),
+                    instance_id: instance,
+                    web_root: None,
+                    upstream: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+        let domains = |body: &Value| -> Vec<String> {
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["domain"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (_, all) = call(&s, Method::GET, "/api/v1/routes", None).await;
+        assert_eq!(domains(&all), ["b.orbit", "a.orbit"]);
+        let (_, web) = call(&s, Method::GET, "/api/v1/routes?node=web", None).await;
+        assert_eq!(domains(&web), ["a.orbit"]);
+        let (_, seven) = call(&s, Method::GET, "/api/v1/routes?instance=7", None).await;
+        assert_eq!(domains(&seven), ["a.orbit"]);
+        let (status, _) = call(&s, Method::GET, "/api/v1/routes?instance=x", None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[laravel::test(app = crate::app::testing)]

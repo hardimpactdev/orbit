@@ -222,6 +222,8 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                     tracing::error!(%err, "progress listener ended");
                 }
             });
+            // Record events only inform clients; a lost publisher loses no state.
+            laravel::task::spawn(crate::realtime::run((*state).clone()));
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         })

@@ -107,6 +107,17 @@ pub async fn list_processes(
          ORDER BY id LIMIT ?4")?.bind(node).bind(instance).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
 
+/// Every Process in id order, on one node when given, whatever owns it.
+pub async fn list_all(
+    node: Option<&str>,
+    after: Option<i64>,
+    limit: usize,
+) -> Result<Vec<Process>> {
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes
+         WHERE (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR id > ?2)
+         ORDER BY id LIMIT ?3")?.bind(node).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
+}
+
 /// Records a new Process as `creating`.
 pub async fn insert_process(p: &NewProcess, now: DateTime<Utc>) -> Result<Process> {
     let id = sql(

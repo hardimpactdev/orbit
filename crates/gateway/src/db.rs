@@ -8,6 +8,7 @@ use laravel::db::{AnyQuery, AnyRow};
 use serde::Serialize;
 use uuid::Uuid;
 
+pub mod activities;
 pub mod databases;
 pub mod extensions;
 pub mod firewall;

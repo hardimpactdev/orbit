@@ -36,5 +36,8 @@ orbit-ext-probe-dependent = { path = "../ext-probe-dependent" }
 # Reads the manifests in tests/extension_boundary.rs.
 toml = "0.8"
 
+[build-dependencies]
+serde_json.workspace = true
+
 # The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]

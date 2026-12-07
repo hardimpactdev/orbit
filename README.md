@@ -54,6 +54,7 @@ Configuration comes from environment variables:
 | `ORBIT_NAME_PREFIX` | Gateway, agent | `orbit` |
 | `ORBIT_AGENT_NATS_URL` | Gateway (written into each node's agent config) | `ORBIT_NATS_URL` |
 | `ORBIT_SSH_KEY_DIR` | Gateway | `/etc/<ORBIT_NAME_PREFIX>/ssh` |
+| `ORBIT_REALTIME_URL` | Gateway | none; the NATS URL API clients subscribe to record events on (`realtime:show`, see `dev/hud-api.md`) |
 | `ORBIT_NODE` | agent | required |
 | `ORBIT_NATS_CREDENTIALS` | agent | required; the file with the node's NATS nkey seed, owned by the agent's user, mode 0600 |
 | `ORBIT_AGENT_UNIT` | agent | `orbit-agent.service` |

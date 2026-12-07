@@ -2578,13 +2578,13 @@
         "tags": [
           "Processes"
         ],
-        "description": "Lists the Processes of an Instance or node ordered by ID, with desired state, last observed status, and redacted environment values.",
+        "description": "Lists Processes ordered by ID, with desired state, last observed status, and redacted environment values: one owner's Processes with `target_type` and `target_id`, or every Process (on one node with `node`).",
         "parameters": [
           {
             "name": "target_type",
             "in": "query",
-            "required": true,
-            "description": "Owner kind (`instance` or `node`).",
+            "required": false,
+            "description": "Owner kind (`instance` or `node`). Give both `target_type` and `target_id`, or neither.",
             "schema": {
               "type": "string",
               "enum": [
@@ -2597,12 +2597,22 @@
           {
             "name": "target_id",
             "in": "query",
-            "required": true,
-            "description": "The node name for `node`, or the numeric Instance ID for `instance`.",
+            "required": false,
+            "description": "The node name for `node`, or the numeric Instance ID for `instance`. Give both `target_type` and `target_id`, or neither.",
             "schema": {
               "type": "string"
             },
             "example": "node-1"
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "description": "Without a target: only Processes on this node, whatever owns them.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "app-dev"
           },
           {
             "name": "limit",
@@ -2628,7 +2638,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Processes owned by the target.",
+            "description": "Processes owned by the target, or every Process.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3097,6 +3107,45 @@
       }
     },
     "/api/v1/processes/{process}": {
+      "get": {
+        "operationId": "process-show",
+        "summary": "Show a Process",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Returns one Process with its desired state, last observed status and redacted environment values. Starts no Operation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProcessId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Process.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Process"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
       "delete": {
         "operationId": "process-destroy",
         "summary": "Remove a Process",
@@ -3176,6 +3225,26 @@
         ],
         "description": "Lists Routes across the fleet newest first with cursor pagination.",
         "parameters": [
+          {
+            "name": "node",
+            "in": "query",
+            "required": false,
+            "description": "Only Routes on this node.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "app-dev"
+          },
+          {
+            "name": "instance",
+            "in": "query",
+            "required": false,
+            "description": "Only Routes that target this Instance ID.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
           {
             "$ref": "#/components/parameters/Limit"
           },
@@ -4790,20 +4859,19 @@
             "name": "target_id",
             "in": "query",
             "required": false,
-            "description": "Narrow `target_type` to one entity by positive integer ID. Requires `target_type`.",
+            "description": "Narrow `target_type` to one entity: a numeric ID, a node name, or an Operation UUID. Requires `target_type`. With `target_type=node`, also matches rows whose target node is that node.",
             "schema": {
-              "type": "integer",
-              "minimum": 1
+              "type": "string",
+              "minLength": 1
             }
           },
           {
-            "name": "caller_node_id",
+            "name": "caller_node",
             "in": "query",
             "required": false,
-            "description": "Filter by calling node's positive integer ID.",
+            "description": "Filter by the name of the node that made the call. Calls made with the API token have no caller node.",
             "schema": {
-              "type": "integer",
-              "minimum": 1
+              "type": "string"
             }
           },
           {
@@ -8654,6 +8722,39 @@
           }
         }
       }
+    },
+    "/api/v1/realtime": {
+      "get": {
+        "operationId": "realtime-show",
+        "summary": "Show where to subscribe to record events",
+        "tags": [
+          "Realtime"
+        ],
+        "description": "Returns the NATS URL and subject a client subscribes to for record events, and the event types. The client connects with the API bearer token as its NATS token; it may only subscribe to `subject`. Each event is `{type, id, at, data}`, with `data` as the record's show answer (or a short snapshot for `*.deleted`). The answer holds no secret.",
+        "responses": {
+          "200": {
+            "description": "Where to subscribe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RealtimeInfo"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -10895,28 +10996,18 @@
       "TargetKind": {
         "type": "string",
         "enum": [
-          "cluster",
-          "conn_environment",
-          "conn_pairing",
-          "conn_pairing_node",
           "database_connection",
           "database_server",
           "firewall_rule",
-          "gateway_release",
           "instance",
-          "instance_schedules",
           "node",
-          "node_schedules",
           "operation",
           "process",
           "project",
           "route",
           "schedule",
-          "task",
-          "task_group",
           "tool",
-          "vault",
-          "websocket_revision"
+          "websocket_app"
         ],
         "description": "Target entity kind."
       },
@@ -10937,8 +11028,8 @@
           "status",
           "error_code",
           "message",
-          "caller_node_id",
-          "target_node_id",
+          "caller_node",
+          "target_node",
           "target_type",
           "target_id",
           "operation_id",
@@ -10971,19 +11062,19 @@
             ],
             "description": "Redacted error message on failure, or null."
           },
-          "caller_node_id": {
+          "caller_node": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "description": "Node ID that made the call, or null for system-recorded rows."
+            "description": "Name of the node that made the call, or null (calls made with the API token)."
           },
-          "target_node_id": {
+          "target_node": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "description": "Node ID where the action took effect, or null."
+            "description": "Name of the node where the action took effect, or null."
           },
           "target_type": {
             "oneOf": [
@@ -10998,10 +11089,10 @@
           },
           "target_id": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "description": "Target entity ID, or null."
+            "description": "Target entity ID (a numeric ID, a node name, or an Operation UUID), or null."
           },
           "operation_id": {
             "type": [
@@ -11034,9 +11125,9 @@
           "status",
           "error_code",
           "message",
-          "caller_node_id",
+          "caller_node",
           "caller_ip",
-          "target_node_id",
+          "target_node",
           "target_type",
           "target_id",
           "operation_id",
@@ -11076,12 +11167,12 @@
             ],
             "description": "Full redacted error message on failure, or null."
           },
-          "caller_node_id": {
+          "caller_node": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "description": "Node ID that made the call, or null for system-recorded rows."
+            "description": "Name of the node that made the call, or null (calls made with the API token)."
           },
           "caller_ip": {
             "type": [
@@ -11090,12 +11181,12 @@
             ],
             "description": "Recorded caller network address, or null for system rows."
           },
-          "target_node_id": {
+          "target_node": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "description": "Node ID where the action took effect, or null."
+            "description": "Name of the node where the action took effect, or null."
           },
           "target_type": {
             "oneOf": [
@@ -11110,10 +11201,10 @@
           },
           "target_id": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "description": "Target entity ID, or null."
+            "description": "Target entity ID (a numeric ID, a node name, or an Operation UUID), or null."
           },
           "operation_id": {
             "type": [
@@ -12520,6 +12611,73 @@
           "enabled": {
             "type": "boolean",
             "description": "Current switch state after the request."
+          }
+        }
+      },
+      "RealtimeInfo": {
+        "type": "object",
+        "required": [
+          "url",
+          "subject",
+          "events"
+        ],
+        "properties": {
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "NATS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.omega:4223`), or null when not configured."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Subject to subscribe to, `<prefix>.events.>`.",
+            "example": "omega.events.>"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Event types, such as `instance.updated`. The subject of each event is `<prefix>.events.<type>`."
+          }
+        }
+      },
+      "RecordEvent": {
+        "type": "object",
+        "required": [
+          "type",
+          "id",
+          "at",
+          "data"
+        ],
+        "description": "One record event on `<prefix>.events.<type>`.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "`<kind>.<change>`, such as `process.updated`.",
+            "example": "process.updated"
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "The record's ID: a number, a node name, or an Operation UUID."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the change was committed (UTC)."
+          },
+          "data": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "The record as its show (node: list) endpoint answers it; for `*.deleted` a short snapshot; for `activity.created` the lean Activity row."
           }
         }
       }

@@ -307,6 +307,13 @@ async fn list(
     Ok(page(views, next))
 }
 
+/// The node as node:list shows it, for a record event.
+pub(crate) async fn record(state: &AppState, name: &str) -> ApiResult<Value> {
+    let n = find_node(name).await?;
+    let tools = db::tools::list(&n.name).await?;
+    Ok(view(state, n, &tools, false))
+}
+
 async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
     let n = find_node(&node).await?;
     let tools = db::tools::list(&n.name).await?;
