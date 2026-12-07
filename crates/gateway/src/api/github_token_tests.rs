@@ -161,7 +161,15 @@ async fn a_source_token_is_minted_only_where_the_app_covers_the_repository(app: 
             client::sequence()
                 .push(json!({"id": 5}))
                 .push(client::response().status(404))
+                .push(client::response().status(404))
                 .push(client::response().status(500)),
+        )
+        // Asked without a token: first public, then private (GitHub answers 404).
+        .with(
+            "api.github.com/repos/acme/shop",
+            client::sequence()
+                .push(json!({"private": false}))
+                .push(client::response().status(404)),
         )
         .with(
             "api.github.com/app/installations/5/access_tokens",
@@ -179,6 +187,14 @@ async fn a_source_token_is_minted_only_where_the_app_covers_the_repository(app: 
             .await
             .unwrap()
             .is_none()
+    );
+    // Not installed on a private repository: the action fails with what to fix.
+    let err = source_token(api, &shop, Access::Write).await.unwrap_err();
+    assert!(
+        err.starts_with(
+            "source.github_app_denied: the GitHub App orbit-acme cannot read acme/shop"
+        ),
+        "{err}"
     );
     // GitHub failing fails the action, rather than a fetch that cannot read the repository.
     let err = source_token(api, &shop, Access::Write).await.unwrap_err();

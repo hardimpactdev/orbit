@@ -146,7 +146,9 @@ pub fn project_repository(p: &db::projects::Project) -> Option<Repository> {
 }
 
 /// The token a node needs for a Project's source: none for a Project the App does not cover (no github.com
-/// repository, no App, or no installation on it, which GitHub serves only when the repository is public).
+/// repository, or no App), and none for a repository the App is not installed on that GitHub confirms is public
+/// (Orbit's `InstanceGitHubReadTokens::mint`). A private repository the App does not cover is
+/// `source.github_app_denied`, so the action fails with what to fix instead of a fetch that cannot authenticate.
 pub async fn source_token(
     api: &str,
     p: &db::projects::Project,
@@ -155,11 +157,40 @@ pub async fn source_token(
     let Some(repository) = project_repository(p) else {
         return Ok(None);
     };
+    let unavailable = |e: GitHubError| format!("github.unavailable: {e}");
     match repository_token(api, &repository, access).await {
         Ok(token) => Ok(Some(token)),
-        Err(GitHubError::Missing | GitHubError::NotInstalled) => Ok(None),
-        Err(e) => Err(format!("github.unavailable: {e}")),
+        Err(GitHubError::Missing) => Ok(None),
+        Err(GitHubError::NotInstalled) => {
+            if public(api, &repository).await.map_err(unavailable)? {
+                return Ok(None);
+            }
+            let slug = db::github::app()
+                .await
+                .ok()
+                .flatten()
+                .map_or_else(String::new, |a| a.identity.slug);
+            Err(format!(
+                "source.github_app_denied: the GitHub App {slug} cannot read {}/{}: install it for that account or add the repository to its installation",
+                repository.owner, repository.name
+            ))
+        }
+        Err(e) => Err(unavailable(e)),
     }
+}
+
+/// Whether GitHub, asked without a token, says the repository is public. A private or missing one answers 404.
+async fn public(api: &str, repository: &Repository) -> Result<bool, GitHubError> {
+    let response = send(request(
+        client::reqwest::Method::GET,
+        api,
+        &repository.path(),
+    ))
+    .await?;
+    if response.status() == 404 {
+        return Ok(false);
+    }
+    Ok(ok_json(&response)?["private"] == false)
 }
 
 /// How often the refresher looks, and how much life a token in an Instance must still have to stay.

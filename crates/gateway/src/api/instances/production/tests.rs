@@ -604,3 +604,72 @@ async fn env_sync_of_a_production_instance_writes_live_and_keeps_its_values_secr
         assert_eq!(res["error"]["code"], "env.owner_unavailable", "{res}");
     }
 }
+
+/// The kinds and params of every order the fake agent took, in this test process.
+static ORDERS: std::sync::Mutex<Vec<(String, serde_json::Value)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// An agent that records every order and answers it.
+fn recording_agent() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            ORDERS
+                .lock()
+                .unwrap()
+                .push((kind.to_owned(), params.clone()));
+            Ok(json!({}))
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A rollback never fetches, so it never asks GitHub for a token: it works while GitHub is down.
+#[laravel::test(app = recording_agent)]
+async fn a_rollback_asks_github_for_no_token(app: Application) {
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key("prod", &agent.seal_key("prod"))
+        .await
+        .unwrap();
+    db::record_heartbeat("prod", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let identity = db::github::Identity {
+        app_id: 77,
+        slug: "orbit-acme".into(),
+        name: "Orbit Acme".into(),
+        owner: "acme".into(),
+        owner_type: db::github::OwnerType::Organization,
+        url: "https://github.com/apps/orbit-acme".into(),
+    };
+    db::github::insert_app(
+        &identity,
+        include_str!("../../../github/test_app_key.pem"),
+        None,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let http = laravel::http::client::fake().prevent_stray_requests();
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    settle(&s, &res["data"]).await;
+    let rollback = ORDERS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(kind, _)| kind == orbit_proto::action::INSTANCE_ROLLBACK)
+        .map(|(_, params)| params.clone())
+        .expect("the rollback order went out");
+    assert!(rollback.get("source_token").is_none(), "{rollback}");
+    http.assert_nothing_sent();
+}

@@ -93,6 +93,14 @@ Every check resolves to one of four states:
 
 Disqualifying runs from any App other than `github-actions` prevents another App with `checks: write` from marking a commit green. The green-commit walk for automatic deploys and repository tokens for Tasks and the coding factory are being built.
 
+## Source fetches
+
+When an Instance action fetches a `github_app` Project's github.com repository, the Gateway mints a token for it:
+
+- `instance:create`, the development deploy and a production deploy each mint a new token every time their Operation's job runs, so a resumed Operation sends a new one. No token is stored. A rollback fetches nothing and mints nothing, so it works while GitHub is down.
+- The token travels in the order's sealed params. The agent gives it to Git only through askpass answers in the process environment. It never goes into an argument, a remote URL on disk, a log or an error. The branch lookup (`ls-remote`) and the fetch use the same path, including the node's egress relay.
+- Without a stored App, the fetch goes without a token. If the App is not installed on the repository, the fetch goes without a token only when GitHub confirms that the repository is public. A private repository the App cannot read fails the action with `source.github_app_denied`, which names the App and the repository.
+
 ## Key storage and rotation
 
 - **Encrypted at rest:** The App's `private_key` and optional `webhook_secret` are encrypted with the Gateway's `APP_KEY` before writing to SQLite. They never appear in API responses, error messages, Activity records, or Gateway logs.
@@ -112,6 +120,7 @@ Disqualifying runs from any App other than `github-actions` prevents another App
 | `github.key_invalid` | `500` | The stored App private key cannot sign an RS256 JWT. |
 | `github.not_installed` | `409` | The App is not installed on the target repository. |
 | `github.unavailable` | `503` | GitHub could not be reached, rejected the App JWT, or returned a malformed or oversized response. |
+| `source.github_app_denied` | Operation error | An Instance action's repository is private and the App is not installed on it. |
 
 ## Why it works this way
 
