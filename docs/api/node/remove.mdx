@@ -16,6 +16,10 @@ description: "Stop an online node's agent and delete the node record."
   5. On success, the Operation `result` contains `contacted` (`true` or `false`) and `agent` (agent output or `null`).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="node/remove"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

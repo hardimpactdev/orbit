@@ -1,0 +1,79 @@
+sequenceDiagram
+  %% kind: node.add
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Node<br/>target host
+  Caller->>Gateway: POST /api/v1/nodes<br/>name · host · roles
+  %%> Request:
+  %%> - sends node `name`, `host`, and optional `roles` with a bearer token
+  %%> Validation:
+  %%> - checks `name` (1–63 ASCII letters, digits, `-`, `_`), trimmed `host` (1–255 characters, no whitespace), and valid role names (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`)
+  %%> - sorts and deduplicates `roles`; returns `422` on invalid input or `409 node.exists` if the name is already taken
+  Note over Gateway: Save node and start Operation<br/>roles: pending · status: running
+  %%> What it does:
+  %%> - inserts the node in SQLite with `version` and `last_seen` set to `null`, and records each requested role as `pending`
+  %%> - inserts a `node.add` Operation as `running` with a heartbeat deadline (default 600 seconds) and spawns the background job
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation record and `poll_after_seconds: 2`
+  %%> Async contract:
+  %%> - closing the HTTP connection does not cancel the Operation
+  loop poll every 1 s until first heartbeat or deadline
+    Agent->>NATS: Publish Heartbeat<br/>orbit.agent.{node}.heartbeat
+    %%> What it does:
+    %%> - once `orbit-agent` is installed and connected, its observer publishes a heartbeat every 5 seconds with node name and agent version
+    NATS->>Gateway: Deliver Heartbeat<br/>orbit.agent.*.heartbeat
+    %%> What it does:
+    %%> - verifies the payload node name matches the subject and saves `version` and `last_seen` in SQLite using the Gateway clock
+  end
+  alt first heartbeat arrives
+    loop each non-active role
+      Gateway->>NATS: Request role.add<br/>orbit.agent.{node}.action
+      %%> What it does:
+      %%> - checks the node is online (`last_seen` within 15 seconds) and sends `ActionRequest` (`role.add`, 30-minute timeout)
+      NATS->>Agent: Deliver role.add
+      %%> What it does:
+      %%> - delivers the `role.add` action to `orbit-agent` on the node
+      Agent->>Node: Install role software<br/>idempotent steps · role marker
+      %%> What it does:
+      %%> - runs the role's idempotent steps on a blocking worker thread (web proxy and runtime for `app-dev` and `app-prod`, database container for `database`, websocket service for `websocket`, no host steps for `gateway`)
+      %%> - writes the role marker file under `/var/lib/orbit/agent/roles/`
+      Node-->>Agent: Steps finished
+      %%> Returns:
+      %%> - reports each step's result and change count back to the agent
+      Agent-->>NATS: ActionResult reply<br/>installed · error
+      %%> Returns:
+      %%> - replies with `ActionResult` carrying `role`, `installed`, `changed`, and `steps`, or an error message
+      NATS-->>Gateway: Deliver ActionResult
+      %%> What it does:
+      %%> - returns the agent's reply or timeout to the Gateway
+      Note over Gateway: Update role status<br/>active on ok · failed on error
+      %%> Result:
+      %%> - marks the role `active` on success, or `failed` on error and stops applying further roles
+    end
+    Note over Gateway: Finish Operation<br/>status: succeeded · version · roles_added
+    %%> Result:
+    %%> - marks `node.add` as `succeeded` with `version` and `roles_added` once every pending role succeeds (or immediately when no roles were requested)
+  else timeout, node removed, or role fails
+    Note over Gateway: Record failure<br/>status: failed
+    %%> When:
+    %%> - no heartbeat arrives before the deadline, the node is removed while waiting, the node goes offline, or any `role.add` fails
+    %%> Result:
+    %%> - marks `node.add` as `failed` with the error message and `finished_at`
+  end
+  loop every 2 s until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` using `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> Returns:
+    %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+  end

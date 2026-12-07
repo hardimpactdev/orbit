@@ -11,8 +11,12 @@ description: "Remove a role from a node."
 - **Execution**:
   1. Checks that the node exists, holds the role, and that the role is not currently `pending` or `removing`. Both `active` and `failed` roles can be removed.
   2. Sets the role to `removing`, starts a `node.role_remove` Operation with `input: {"role": "<role>"}`, and returns HTTP `202 Accepted`.
-  3. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.remove` over NATS (`orbit.agent.<node>.action`, 30-second timeout). On success the role assignment is deleted. On failure (including when the node is offline) the role keeps its previous status.
+  3. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.remove` over NATS (`orbit.agent.<node>.action`, 30-minute timeout). On success the role assignment is deleted. On failure (including when the node is offline) the role keeps its previous status.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="node/role-remove"></div>
 
 ## Error codes
 

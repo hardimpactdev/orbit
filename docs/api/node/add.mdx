@@ -16,9 +16,13 @@ description: "Register a node, wait for its agent heartbeat, and apply its initi
   1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`.
   2. Starts a `node.add` Operation with `input` containing `name`, trimmed `host`, and sorted deduplicated `roles`, and returns HTTP `202 Accepted`.
   3. Polls every second for the node's first heartbeat on `orbit.agent.<node>.heartbeat` until the configured wait timeout (default 600 seconds). If the node is removed while waiting or no heartbeat arrives in time, the Operation fails.
-  4. Once the first heartbeat arrives, sends `role.add` over NATS (`orbit.agent.<node>.action`, 30-second timeout per role) for each non-active role. Each applied role becomes `active`; a failure marks the role `failed` and fails the Operation.
+  4. Once the first heartbeat arrives, sends `role.add` over NATS (`orbit.agent.<node>.action`, 30-minute timeout per role) for each non-active role. Each applied role becomes `active`; a failure marks the role `failed` and fails the Operation.
   5. On success, the Operation `result` contains `version` and `roles_added`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="node/add"></div>
 
 ## Error codes
 

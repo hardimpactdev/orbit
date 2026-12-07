@@ -1,0 +1,61 @@
+sequenceDiagram
+  %% kind: node.remove
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Node<br/>target host
+  Caller->>Gateway: DELETE /api/v1/nodes/{node}
+  %%> Request:
+  %%> - checks bearer authentication, confirms the node exists (`404 not_found`), and confirms no `node.remove` Operation is already `running` (`409 node.busy`)
+  Note over Gateway: Record Operation<br/>node.remove · status: running
+  %%> What it does:
+  %%> - inserts a `node.remove` Operation with `input: {}` and spawns the background job
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation record and `poll_after_seconds: 2`
+  opt node is online (last_seen within 15 s)
+    Gateway->>NATS: Request node.remove<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - sends `ActionRequest` (`node.remove`, 30-second timeout) when `last_seen` is within 15 seconds
+    %%> - an offline node skips contact and proceeds directly to record deletion
+    NATS->>Agent: Deliver node.remove
+    %%> What it does:
+    %%> - delivers `node.remove` to `orbit-agent` on the node
+    Agent-->>NATS: ActionResult reply<br/>unit · systemd · stopping
+    %%> Returns:
+    %%> - answers first with its unit name and systemd state, then flushes the NATS connection so the Gateway receives the reply before the agent stops
+    NATS-->>Gateway: Deliver ActionResult
+    %%> What it does:
+    %%> - delivers the agent reply to the Gateway
+    Agent->>Node: Stop and disable agent<br/>systemctl disable --now
+    %%> What it does:
+    %%> - when running under systemd, stops and disables its own agent unit after the reply is flushed
+  end
+  alt contact succeeded or node offline
+    Note over Gateway: Delete node and finish<br/>status: succeeded · contacted
+    %%> Result:
+    %%> - deletes the node and its role assignments from SQLite, and sets `node` to `null` on any generic Project referencing it
+    %%> - marks `node.remove` as `succeeded` with `contacted` (`true` or `false`) and `agent` output (or `null`)
+  else online agent fails or times out
+    NATS--xGateway: Action error or timeout
+    %%> When:
+    %%> - the online agent returns an error, has no responder, or does not answer within 30 seconds
+    Note over Gateway: Keep node and fail<br/>status: failed
+    %%> Result:
+    %%> - marks `node.remove` as `failed` and leaves the node record in SQLite
+  end
+  loop every 2 s until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` using `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> Returns:
+    %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+  end

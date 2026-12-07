@@ -12,8 +12,12 @@ description: "Assign a role to a node."
   1. Validates `role` (`gateway`, `app-dev`, `app-prod`, `database`, or `websocket`) and checks that the node exists.
   2. Checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`). A `failed` role can be retried.
   3. Sets the role to `pending`, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and returns HTTP `202 Accepted`.
-  4. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.add` over NATS (`orbit.agent.<node>.action`, 30-second timeout). On success the role becomes `active`. On failure (including when the node is offline) it becomes `failed`.
+  4. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.add` over NATS (`orbit.agent.<node>.action`, 30-minute timeout). On success the role becomes `active`. On failure (including when the node is offline) it becomes `failed`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="node/role-add"></div>
 
 ## Error codes
 
