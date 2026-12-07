@@ -230,11 +230,14 @@ pub fn render(site: &Site, hibernation: &str, certificates: &str, production: &s
     )
 }
 
-/// The streaming proxy to `upstream` every site uses, and a production release's `upstream.caddy` holds.
+/// The streaming proxy to `upstream` every site uses, and a production release's `upstream.caddy` holds. Upstreams are
+/// the node's own containers and ports or fleet addresses, never the internet, so the request never takes the egress
+/// proxy a node's environment may name (`network_proxy none`; Caddy otherwise follows `HTTP_PROXY`).
 pub fn proxy(upstream: &str) -> String {
     format!(
         "reverse_proxy {upstream} {{\n        flush_interval -1\n        \
-         transport http {{\n            read_timeout 1h\n            response_header_timeout 1h\n        }}\n    }}"
+         transport http {{\n            read_timeout 1h\n            response_header_timeout 1h\n            \
+         network_proxy none\n        }}\n    }}"
     )
 }
 
@@ -531,7 +534,7 @@ mod tests {
             "# Managed by Orbit: route 3. route.caddy_converge rewrites this file.\n\
              https://docs.orbit {\n    tls internal\n    reverse_proxy http://127.0.0.1:9000 {\n        \
              flush_interval -1\n        transport http {\n            read_timeout 1h\n            \
-             response_header_timeout 1h\n        }\n    }\n}\n"
+             response_header_timeout 1h\n            network_proxy none\n        }\n    }\n}\n"
         );
         let public = render(
             &Site {
@@ -574,7 +577,7 @@ mod tests {
              route {\n        forward_auth @orbit_asleep http://10.0.0.1:8080 {\n            \
              uri /api/v1/runtime-activations/app-instance/7\n            header_up Host gateway.orbit\n        }\n        \
              reverse_proxy http://10.0.3.7:8080 {\n            flush_interval -1\n            transport http {\n                \
-             read_timeout 1h\n                response_header_timeout 1h\n            }\n        }\n    }\n}\n"
+             read_timeout 1h\n                response_header_timeout 1h\n                network_proxy none\n            }\n        }\n    }\n}\n"
         );
         let parsed = parse(&json!({"sites": [{"id": 4, "domain": "shop.orbit", "publication": "private",
             "upstream": "http://10.0.3.7:8080",
@@ -606,7 +609,7 @@ mod tests {
              @orbit_direct not remote_ip 10.0.0.1 10.6.0.1\n    \
              handle @orbit_direct {\n        respond \"Orbit Route served by the Cluster Router\" 421\n    }\n    \
              reverse_proxy http://10.0.3.7:8080 {\n        flush_interval -1\n        transport http {\n            \
-             read_timeout 1h\n            response_header_timeout 1h\n        }\n    }\n}\n"
+             read_timeout 1h\n            response_header_timeout 1h\n            network_proxy none\n        }\n    }\n}\n"
         );
         // Unset: the same Route without them is served directly again, with Caddy's own certificate.
         let direct = parse(
