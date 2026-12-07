@@ -11,6 +11,8 @@ from pathlib import Path
 
 DOCS = Path(__file__).resolve().parent.parent
 FLOWS = DOCS / 'flows'
+# Review notes stay in the .mmd sources; the published data leaves them out.
+REVIEW_NOTE = re.compile(r'^\s*%%\s*(source|deviation|not built yet):.*\n?', re.M)
 PLACEMENT = re.compile(r'<div className="flow-at" data-chart="([a-z0-9-]+(?:/[a-z0-9-]+)*)"></div>')
 
 
@@ -19,7 +21,7 @@ def load_chart(name: str) -> dict[str, str]:
     src = path.read_text()
     match = re.search(r'^\s*%%\s*kind:\s*(\S+)', src, re.M)
     kind = match.group(1) if match else name.replace('/', '.')
-    return {'kind': kind, 'src': src}
+    return {'kind': kind, 'src': REVIEW_NOTE.sub('', src)}
 
 
 def collect_placed() -> dict[str, dict[str, str]]:
