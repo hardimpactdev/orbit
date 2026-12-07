@@ -1,38 +1,25 @@
 ---
 title: "Add a node"
-description: "Prepare a Linux machine over SSH, register it with the Gateway, follow its enrollment Operation, inspect health and drift, manage roles, and converge node state."
+description: "Register a node with the Gateway, prepare the Linux machine over SSH with its credentials, follow its enrollment Operation, inspect health and drift, manage roles, and converge node state."
 ---
 
-Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign roles and run workloads on it. `node:add` uses a short SSH bootstrap path to bring `orbit-agent` online, after which the agent takes over all ongoing management over NATS.
+Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign roles and run workloads on it. `node:add` registers the node and issues its NATS credentials, a short SSH bootstrap brings `orbit-agent` online with them, and after that the agent takes over all ongoing management over NATS.
 
 ## Before you start
 
 - A running Orbit Gateway reachable at a URL (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
 - A Linux machine reachable over SSH as `root` (or as `orbit` if already prepared).
+- `jq`, to save the node's NATS seed from the registration answer to a file.
 - The versioned runtime folder on the machine with `/opt/orbit-runtime/current/bin/orbit-agent` pointing to the active binary.
 
 <Steps>
-  <Step title="Prepare the machine over SSH" titleSize="h2">
-    <Note>
-      **Being built:** Running this short SSH bootstrap directly inside [`node:add`](/api/node/add) is being wired into the Gateway. Today, prepare the machine over SSH first so `orbit-agent` connects and publishes heartbeats, then call `node:add` in the next step.
-    </Note>
-
-    The short SSH bootstrap performs these idempotent steps once per machine:
-
-    1. **Create the `orbit` login user.** Create user `orbit` with a bash shell, install your SSH public key in `/home/orbit/.ssh/authorized_keys`, grant passwordless sudo in `/etc/sudoers.d/orbit-orbit` (mode `0440`, validated with `visudo -cf`), and confirm key login and `sudo -n true` work over a new SSH connection.
-    2. **Install `gnupg` and verify the runtime folder.** Install `gnupg` if missing (signed apt repositories need it) and verify `/opt/orbit-runtime/current/bin/orbit-agent` is present.
-    3. **Configure and start `orbit-agent`.** Write `/etc/orbit/agent.env` (mode `0600`) with `ORBIT_NATS_URL`, `ORBIT_NODE` (matching the node `name` you register next), and `ORBIT_SUBJECT_PREFIX=orbit`, then install, enable, and start `orbit-agent.service` running `/opt/orbit-runtime/current/bin/orbit-agent`.
-    4. **Disable root SSH login.** Once key login as `orbit` and the agent service check pass, disable root SSH login (`PermitRootLogin no`) and verify `orbit` can still connect by key.
-
-    Once `orbit-agent` is running, it publishes heartbeats every 5 seconds. The Gateway ignores heartbeats from unregistered nodes until you register the machine in the next step. After check-in, `orbit-agent` owns all ongoing node work.
-  </Step>
-
   <Step title="Register the node with initial roles" titleSize="h2">
-    Register the machine in the Gateway with [`node:add`](/api/node/add) (MCP tool: `node-add`). Pass the same node `name` configured in `ORBIT_NODE`, its `host`, and any initial `roles` you want applied.
+    Register the machine in the Gateway with [`node:add`](/api/node/add) (MCP tool: `node-add`). Pass the node `name` you will also set as `ORBIT_NODE`, its `host`, and any initial `roles` you want applied.
 
     Available roles are `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, and `vpn`. See [Nodes and roles](/concepts/nodes-and-roles#roles) for what each role provides.
 
     ```bash
+    umask 077
     curl -sS -X POST "https://gateway.orbit/api/v1/nodes" \
       -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
@@ -40,10 +27,11 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
         "name": "app-dev",
         "host": "10.0.0.2",
         "roles": ["app-dev"]
-      }'
+      }' > app-dev-node.json
+    jq -r .credentials.nats_seed app-dev-node.json > app-dev.nkey
     ```
 
-    The Gateway records the node with each requested role set to `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted`:
+    The Gateway records the node with each requested role set to `pending`, issues the node its own NATS nkey, starts a `node.add` Operation, and returns HTTP `202 Accepted`:
 
     ```json
     {
@@ -62,11 +50,28 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
         "created_at": "2026-12-07T09:00:00Z",
         "finished_at": null,
         "poll_after_seconds": 2
-      }
+      },
+      "credentials": { "nats_seed": "SU..." }
     }
     ```
 
-    Save `data.id`. While `node.add` runs, the Gateway waits for the node's first heartbeat (up to 600 seconds by default), then applies each initial role on the node.
+    Save `data.id`. `credentials.nats_seed` is the node's NATS nkey seed: the Gateway keeps only its public half and never shows the seed again, so keep `app-dev.nkey` private and use it in the next step. If you lose it, call [`node:credentials`](/api/node/credentials) for a new one. While `node.add` runs, the Gateway waits for the node's first heartbeat (up to 600 seconds by default), then applies each initial role on the node, so prepare the machine within that time.
+  </Step>
+
+  <Step title="Prepare the machine over SSH" titleSize="h2">
+    <Note>
+      **Being built:** Running this short SSH bootstrap directly inside [`node:add`](/api/node/add) is being wired into the Gateway. Today, register the node first (previous step), then prepare the machine over SSH with its seed so `orbit-agent` connects and publishes heartbeats.
+    </Note>
+
+    The short SSH bootstrap performs these idempotent steps once per machine:
+
+    1. **Create the `orbit` login user.** Create user `orbit` with a bash shell, install your SSH public key in `/home/orbit/.ssh/authorized_keys`, grant passwordless sudo in `/etc/sudoers.d/orbit-orbit` (mode `0440`, validated with `visudo -cf`), and confirm key login and `sudo -n true` work over a new SSH connection.
+    2. **Install `gnupg` and verify the runtime folder.** Install `gnupg` if missing (signed apt repositories need it) and verify `/opt/orbit-runtime/current/bin/orbit-agent` is present.
+    3. **Install the NATS credentials.** Copy the seed file from the previous step to `/etc/orbit/nats.nkey`, owned by `root` with mode `0600`. The agent refuses a seed file anyone else can read. With the `node-bootstrap` Swamp workflow, pass it as `nats_credentials_file`; Swamp records only its path and SHA-256.
+    4. **Configure and start `orbit-agent`.** Write `/etc/orbit/agent.env` (mode `0600`) with `ORBIT_NATS_URL`, `ORBIT_NATS_CREDENTIALS=/etc/orbit/nats.nkey`, `ORBIT_NODE` (matching the node `name` you registered), and `ORBIT_SUBJECT_PREFIX=orbit`, then install, enable, and start `orbit-agent.service` running `/opt/orbit-runtime/current/bin/orbit-agent`.
+    5. **Disable root SSH login.** Once key login as `orbit` and the agent service check pass, disable root SSH login (`PermitRootLogin no`) and verify `orbit` can still connect by key.
+
+    Once `orbit-agent` is running, it connects with its nkey, makes the node's seal key, and publishes heartbeats every 5 seconds. Its first heartbeat lets the `node.add` Operation go on. After check-in, `orbit-agent` owns all ongoing node work.
   </Step>
 
   <Step title="Follow the node.add Operation" titleSize="h2">

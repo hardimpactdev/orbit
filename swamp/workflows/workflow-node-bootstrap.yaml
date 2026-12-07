@@ -33,6 +33,11 @@ inputs:
       description: Node name, one NATS subject token (letters, digits, _ and -).
     nats_url:
       type: string
+    nats_credentials_file:
+      type: string
+      minLength: 1
+      description: File with the node's NATS nkey seed, on the machine that runs Swamp, as node add (or new credentials)
+        answered it. Installed as /etc/<name_prefix>/nats.nkey, root, mode 0600.
     name_prefix:
       type: string
       default: orbit
@@ -67,6 +72,7 @@ inputs:
   - ssh_identity_file
   - node
   - nats_url
+  - nats_credentials_file
   - public_key
   additionalProperties: false
 jobs:
@@ -83,6 +89,7 @@ jobs:
         && inputs.login_user != "root" && inputs.node.matches("^[A-Za-z0-9_-]+$")
         && inputs.name_prefix.matches("^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$") && inputs.subject_prefix.matches("^[A-Za-z0-9_-]+$")
         && inputs.nats_url.matches("^(nats|tls|ws|wss)://[^\\s\"'\\\\]+$")
+        && inputs.nats_credentials_file.matches("^[^\\s\"'\\\\]+$")
         && inputs.public_key.matches("^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+( [^\\n\\r]*)?$")
         && string(inputs.http_port).matches("^[0-9]{1,5}$") && inputs.http_port >= 1 && inputs.http_port <= 65535
         && string(inputs.https_port).matches("^[0-9]{1,5}$") && inputs.https_port >= 1 && inputs.https_port <= 65535
@@ -90,7 +97,7 @@ jobs:
       severity: high
       message: 'Invalid input. ssh_user and login_user: lowercase user names, login_user not root. node and subject_prefix:
         letters, digits, _ and -. name_prefix: up to 32 lowercase letters, digits and -, starting with a letter and not ending
-        with -. nats_url: nats, tls, ws or wss URL without spaces or quotes. public_key: one public key line. http_port and
+        with -. nats_url: nats, tls, ws or wss URL without spaces or quotes. nats_credentials_file: a path without spaces or quotes. public_key: one public key line. http_port and
         https_port: two different ports. harden_ssh: true or false.'
 
   # Orbit's node add: ansible.builtin.user with a bash shell and a home under /home. An existing user, such as the running
@@ -250,6 +257,20 @@ jobs:
           readlink -f "$bin"
       inputs: {}
 
+  # node add answers the node's NATS nkey seed once; the Gateway keeps only its public key. The agent refuses a seed file
+  # anyone but root can read. Swamp records only the file's path and SHA-256.
+  - name: Install the NATS credentials
+    dependsOn: [{step: Create the config folder, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/copy_file'
+      behaviorName: ${{ inputs.name_prefix + "-nats-credentials-" + inputs.node }}
+      methodName: apply
+      globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: '${{ inputs.ssh_user != "root" }}',
+        source: '${{ inputs.nats_credentials_file }}', path: '/etc/${{ inputs.name_prefix }}/nats.nkey', ensure: present,
+        owner: root, group: root, mode: '0600'}
+      inputs: {}
+
   - name: Write the agent environment
     dependsOn: [{step: Create the config folder, condition: {type: succeeded}}]
     task:
@@ -259,7 +280,8 @@ jobs:
       methodName: apply
       globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: '${{ inputs.ssh_user != "root" }}',
         path: '/etc/${{ inputs.name_prefix }}/agent.env', ensure: present, owner: root, group: root, mode: '0600',
-        content: '${{ "ORBIT_NATS_URL=" + inputs.nats_url + "\nORBIT_NODE=" + inputs.node + "\nORBIT_SUBJECT_PREFIX="
+        content: '${{ "ORBIT_NATS_URL=" + inputs.nats_url + "\nORBIT_NATS_CREDENTIALS=/etc/" + inputs.name_prefix
+          + "/nats.nkey\nORBIT_NODE=" + inputs.node + "\nORBIT_SUBJECT_PREFIX="
           + inputs.subject_prefix + "\nORBIT_AGENT_UNIT=" + inputs.name_prefix + "-agent.service\nORBIT_NAME_PREFIX="
           + inputs.name_prefix + "\nORBIT_HTTP_PORT="
           + string(inputs.http_port) + "\nORBIT_HTTPS_PORT=" + string(inputs.https_port) + "\n" }}'}
@@ -269,6 +291,7 @@ jobs:
   - name: Install and start the agent unit
     dependsOn:
     - {step: Find the agent in the runtime folder, condition: {type: succeeded}}
+    - {step: Install the NATS credentials, condition: {type: succeeded}}
     - {step: Write the agent environment, condition: {type: succeeded}}
     task:
       type: behavior
@@ -304,12 +327,12 @@ jobs:
           WantedBy=multi-user.target
       inputs: {}
 
-  # apply starts a stopped unit but does not restart a running one, so restart when its env file or unit changed. A new
+  # apply starts a stopped unit but does not restart a running one, so restart when its credentials, env file or unit changed. A new
   # binary arrives by a flip of the runtime folder's `current` link, and whoever flips it restarts the agent.
   - name: Restart the agent
     dependsOn: [{step: Install and start the agent unit, condition: {type: succeeded}}]
     guard: |-
-      ${{ !(["Write the agent environment", "Install and start the agent unit"].exists(s,
+      ${{ !(["Install the NATS credentials", "Write the agent environment", "Install and start the agent unit"].exists(s,
         steps[s].status == "succeeded" && "outputs" in steps[s] && "status" in steps[s].outputs && steps[s].outputs.status == "applied")) }}
     task:
       type: behavior

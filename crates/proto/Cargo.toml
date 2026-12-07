@@ -9,6 +9,9 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+base64 = "0.22"
+crypto_box = { version = "0.9", features = ["seal"] }
+curve25519-dalek = "4"
 
 # The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]

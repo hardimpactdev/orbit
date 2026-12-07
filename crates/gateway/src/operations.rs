@@ -378,12 +378,25 @@ pub(crate) async fn require_online(node: &str) -> Result<(), String> {
 /// Sends one action to a node over NATS and returns its output.
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
     let timeout = action_timeout(kind);
-    let order = Order {
-        id: next_order_id(),
-        kind: kind.into(),
-        params,
-        expires_at: Utc::now() + timeout,
+    // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
+    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
+        None => return Err(format!("node {node} not found")),
+        Some(None) => {
+            return Err(format!(
+                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+            ));
+        }
+        Some(Some(key)) => key,
     };
+    let order = Order::sealed(
+        next_order_id(),
+        kind.into(),
+        node,
+        &params,
+        Utc::now() + timeout,
+        &recipient,
+    )
+    .map_err(|err| format!("seal the order for node {node}: {err}"))?;
     let res = state.bus.send(node, &order, timeout).await?;
     if res.ok {
         Ok(res.output)

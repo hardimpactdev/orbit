@@ -659,9 +659,7 @@ mod tests {
             .await
             .unwrap();
         if online {
-            db::record_heartbeat("db", "0.1.0", Utc::now())
-                .await
-                .unwrap();
+            db::test_heartbeat("db", Utc::now()).await.unwrap();
         }
     }
 
@@ -702,9 +700,7 @@ mod tests {
         )
         .await;
         assert_eq!(res["error"]["code"], "database.node_offline");
-        db::record_heartbeat("db", "0.1.0", Utc::now())
-            .await
-            .unwrap();
+        db::test_heartbeat("db", Utc::now()).await.unwrap();
         let (status, res) = call(
             &s,
             Method::POST,

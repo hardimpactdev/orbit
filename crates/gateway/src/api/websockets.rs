@@ -344,9 +344,7 @@ mod tests {
         db::set_role("ws", "websocket", "active", Utc::now())
             .await
             .unwrap();
-        db::record_heartbeat("ws", "0.1.0", Utc::now())
-            .await
-            .unwrap();
+        db::test_heartbeat("ws", Utc::now()).await.unwrap();
     }
 
     #[laravel::test(app = crate::app::testing)]

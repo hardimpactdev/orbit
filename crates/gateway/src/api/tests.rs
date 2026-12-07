@@ -79,9 +79,7 @@ pub(crate) async fn call(
 }
 
 async fn heartbeat(node: &str) {
-    db::record_heartbeat(node, "0.1.0", Utc::now())
-        .await
-        .unwrap();
+    db::test_heartbeat(node, Utc::now()).await.unwrap();
 }
 
 /// Polls operation:show until the Operation leaves `running`.
@@ -653,4 +651,105 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
     )
     .await;
     assert_eq!(adds["data"][0]["status"], "running");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_issues_a_nats_key_once_and_keeps_only_its_public_half(app: Application) {
+    let state = state(&app).await;
+    let (status, body) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "a", "host": "10.0.0.2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["data"]["kind"], "node.add");
+    let seed = body["credentials"]["nats_seed"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let public = nkeys::KeyPair::from_seed(&seed).unwrap().public_key();
+
+    let (_, node) = call(&state, Method::GET, "/api/v1/nodes/a", None).await;
+    assert_eq!(node["data"]["nats_key"], public);
+    assert_eq!(node["data"]["seal_key"], Value::Null);
+    assert!(!node.to_string().contains(&seed));
+    assert_eq!(
+        db::node_by_nats_key(&public).await.unwrap().as_deref(),
+        Some("a")
+    );
+    // The seed is stored nowhere: not on the node, not in an Operation.
+    let rows = db::sql("SELECT * FROM nodes")
+        .unwrap()
+        .select()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    for column in 0..rows[0].len() {
+        let value: Option<String> = rows[0].try_get(column).unwrap_or(None);
+        assert!(!value.unwrap_or_default().contains(&seed[2..]));
+    }
+    assert_operations_hold_none_of(&[&seed, &seed[2..]]).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn new_credentials_replace_the_nats_key_and_forget_the_seal_key(app: Application) {
+    let state = state(&app).await;
+    let (_, added) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "a", "host": "10.0.0.2"})),
+    )
+    .await;
+    let first = added["credentials"]["nats_seed"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first = nkeys::KeyPair::from_seed(&first).unwrap().public_key();
+    heartbeat("a").await;
+    assert!(db::node_seal_key("a").await.unwrap().unwrap().is_some());
+
+    let (status, body) = call(&state, Method::POST, "/api/v1/nodes/a/credentials", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seed = body["credentials"]["nats_seed"].as_str().unwrap();
+    let public = nkeys::KeyPair::from_seed(seed).unwrap().public_key();
+    assert_ne!(public, first);
+    assert_eq!(body["data"]["nats_key"], public);
+    assert_eq!(body["data"]["seal_key"], Value::Null);
+    assert_eq!(db::node_by_nats_key(&first).await.unwrap(), None);
+    assert_eq!(
+        db::node_by_nats_key(&public).await.unwrap().as_deref(),
+        Some("a")
+    );
+
+    let (status, _) = call(&state, Method::POST, "/api/v1/nodes/nope/credentials", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_first_seal_key_stays(app: Application) {
+    let _ = app;
+    use db::SealKeyRecord::{Different, Recorded, Same, Unknown};
+    db::insert_node("a", "h", &[], Utc::now()).await.unwrap();
+    assert_eq!(db::node_seal_key("a").await.unwrap(), Some(None));
+    assert_eq!(db::record_seal_key("a", "k1").await.unwrap(), Recorded);
+    assert_eq!(db::record_seal_key("a", "k1").await.unwrap(), Same);
+    assert_eq!(db::record_seal_key("a", "k2").await.unwrap(), Different);
+    assert_eq!(
+        db::node_seal_key("a").await.unwrap(),
+        Some(Some("k1".into()))
+    );
+    assert_eq!(db::record_seal_key("nope", "k1").await.unwrap(), Unknown);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_order_to_a_node_without_a_seal_key_is_not_sent(app: Application) {
+    let state = state(&app).await;
+    db::insert_node("a", "h", &[], Utc::now()).await.unwrap();
+    let err = crate::operations::send_action(&state, "a", "ping", json!({}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("has no seal key"), "{err}");
 }

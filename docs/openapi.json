@@ -106,7 +106,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Registers a node with its initial roles and starts a `node.add` Operation that waits for the agent's first heartbeat.",
+        "description": "Registers a node with its initial roles, issues the node its own NATS credentials, and starts a `node.add` Operation that waits for the agent's first heartbeat.",
         "requestBody": {
           "required": true,
           "content": {
@@ -150,11 +150,23 @@
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the running `node.add` Operation.",
+            "description": "Accepted. Returns the running `node.add` Operation and the node's NATS credentials, shown only here.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OperationEnvelope"
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "credentials"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Operation"
+                    },
+                    "credentials": {
+                      "$ref": "#/components/schemas/NodeCredentials"
+                    }
+                  }
                 }
               }
             }
@@ -256,6 +268,51 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/credentials": {
+      "post": {
+        "operationId": "node-credentials",
+        "summary": "Issue new node credentials",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Issues the node a new NATS nkey and forgets its seal key. The previous nkey is refused at its next authorization, within an hour. The node's next heartbeat records the seal key its agent holds.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node record and its new NATS credentials, shown only here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "credentials"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Node"
+                    },
+                    "credentials": {
+                      "$ref": "#/components/schemas/NodeCredentials"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -5063,7 +5120,9 @@
           "last_seen",
           "version",
           "created_at",
-          "health"
+          "health",
+          "nats_key",
+          "seal_key"
         ],
         "properties": {
           "name": {
@@ -5173,6 +5232,20 @@
                 }
               }
             }
+          },
+          "nats_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public half of the NATS nkey the Gateway issued the node. The Gateway never stores the seed."
+          },
+          "seal_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public X25519 seal key (base64) the node's first heartbeat reported, or null before it. Every order's params are sealed to this key."
           }
         }
       },
@@ -7281,6 +7354,18 @@
             "minimum": 1,
             "maximum": 540,
             "description": "New timeout in seconds for the referenced step."
+          }
+        }
+      },
+      "NodeCredentials": {
+        "type": "object",
+        "required": [
+          "nats_seed"
+        ],
+        "properties": {
+          "nats_seed": {
+            "type": "string",
+            "description": "The node's NATS nkey seed (`SU...`). Shown only in this response; install it on the node as the file `ORBIT_NATS_CREDENTIALS` names (root, mode 0600)."
           }
         }
       }

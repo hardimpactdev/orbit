@@ -84,6 +84,10 @@ pub struct Node {
     pub last_seen: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub roles: Vec<Role>,
+    /// The public half of the nkey node add issued the node.
+    pub nats_key: Option<String>,
+    /// The public seal key the node's first heartbeat reported.
+    pub seal_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -146,11 +150,13 @@ fn node_row(r: &AnyRow) -> Result<Node> {
         last_seen: opt_time(r, 3)?,
         created_at: time(r, 4)?,
         roles: Vec::new(),
+        nats_key: r.try_get(5)?,
+        seal_key: r.try_get(6)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, last_seen, created_at FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -167,7 +173,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, last_seen, created_at FROM nodes
+        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -198,6 +204,73 @@ pub async fn delete_node(name: &str) -> Result<bool> {
         .delete()
         .await?
         > 0)
+}
+
+/// Gives the node a new NATS key (the public half of the nkey just issued) and forgets its seal
+/// key, so its next heartbeat records the key its agent holds now. Returns false for an unknown
+/// node.
+pub async fn set_nats_key(name: &str, nats_key: &str) -> Result<bool> {
+    let n = sql("UPDATE nodes SET nats_key = ?2, seal_key = NULL WHERE name = ?1")?
+        .bind(name)
+        .bind(nats_key)
+        .update()
+        .await?;
+    Ok(n > 0)
+}
+
+/// The node the Gateway issued `nats_key` to.
+pub async fn node_by_nats_key(nats_key: &str) -> Result<Option<String>> {
+    sql("SELECT name FROM nodes WHERE nats_key = ?1")?
+        .bind(nats_key)
+        .scalar::<String>()
+        .await
+}
+
+/// What [`record_seal_key`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SealKeyRecord {
+    /// The node had none; this one is its key now.
+    Recorded,
+    /// The node already has this key.
+    Same,
+    /// The node has another key, which stays.
+    Different,
+    /// No such node.
+    Unknown,
+}
+
+/// Records the node's seal key once: the first heartbeat after node add (or after new credentials)
+/// sets it, and a later heartbeat never changes it.
+pub async fn record_seal_key(name: &str, seal_key: &str) -> Result<SealKeyRecord> {
+    let set = sql("UPDATE nodes SET seal_key = ?2 WHERE name = ?1 AND seal_key IS NULL")?
+        .bind(name)
+        .bind(seal_key)
+        .update()
+        .await?;
+    if set > 0 {
+        return Ok(SealKeyRecord::Recorded);
+    }
+    Ok(match node_seal_key(name).await? {
+        Some(Some(key)) if key == seal_key => SealKeyRecord::Same,
+        Some(_) => SealKeyRecord::Different,
+        None => SealKeyRecord::Unknown,
+    })
+}
+
+/// The node's seal key: None for an unknown node, Some(None) before its first heartbeat.
+pub async fn node_seal_key(name: &str) -> Result<Option<Option<String>>> {
+    let row = sql("SELECT seal_key FROM nodes WHERE name = ?1")?
+        .bind(name)
+        .select_one()
+        .await?;
+    row.map(|r| r.try_get::<Option<String>>(0)).transpose()
+}
+
+/// What a node's heartbeat stores, for tests: its seal key (once) and its last contact.
+#[cfg(test)]
+pub async fn test_heartbeat(name: &str, seen: DateTime<Utc>) -> Result<bool> {
+    record_seal_key(name, &orbit_proto::seal::SealKey::generate().public()).await?;
+    record_heartbeat(name, "0.1.0", seen).await
 }
 
 // ---- roles ----

@@ -6,6 +6,7 @@ mod bus;
 mod converge;
 mod db;
 mod heartbeats;
+mod nats_auth;
 mod operations;
 mod redact;
 mod secret;
@@ -24,6 +25,15 @@ pub struct Config {
     pub token: String,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
+    /// `ORBIT_NATS_SEED`: the Gateway's NATS keys come from it.
+    pub nats_seed: String,
+}
+
+/// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
+fn nats_seed() -> anyhow::Result<String> {
+    let seed = std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?;
+    nats_auth::Keys::from_seed(&seed)?;
+    Ok(seed)
 }
 
 impl Config {
@@ -42,6 +52,7 @@ impl Config {
                 .parse()
                 .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
             domain_suffix: var("ORBIT_DOMAIN_SUFFIX", "orbit"),
+            nats_seed: nats_seed()?,
         })
     }
 
@@ -77,15 +88,21 @@ pub struct AppState {
     pub node_states: converge::NodeStates,
     /// Nodes a converge or role change holds.
     pub node_locks: converge::NodeLocks,
+    /// The Gateway's NATS user and the auth callout's issuer.
+    pub nats_keys: Arc<nats_auth::Keys>,
 }
 
 impl AppState {
-    /// Connects to NATS.
+    /// Connects to NATS as the Gateway's own nkey user.
     pub async fn connect(config: &Config) -> anyhow::Result<Self> {
-        let nats = async_nats::connect(&config.nats_url)
+        let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?;
+        let nats = async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed())
+            .name("orbit-gateway")
+            .connect(&config.nats_url)
             .await
             .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
         Ok(Self {
+            nats_keys: Arc::new(nats_keys),
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
             nats,
             subject_prefix: config.subject_prefix.as_str().into(),
@@ -122,11 +139,28 @@ impl AppState {
             domain_suffix: "orbit".into(),
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
+            nats_keys: Arc::new(
+                nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+                    .expect("a valid test seed"),
+            ),
         }
     }
 }
 
 fn main() -> ExitCode {
+    // `orbit-gateway nats-config` prints the authorization part of `nats.conf` (public keys only).
+    if std::env::args().nth(1).as_deref() == Some("nats-config") {
+        return match nats_seed().and_then(|seed| nats_auth::Keys::from_seed(&seed)) {
+            Ok(keys) => {
+                print!("{}", keys.server_config());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match Config::from_env().and_then(|c| c.validate().map(|()| c)) {
         Ok(config) => config,
         Err(err) => {

@@ -31,6 +31,7 @@ INPUTS = {
     "ssh_identity_file": "/tmp/id_ed25519",
     "node": "app-dev",
     "nats_url": "nats://10.0.0.1:4222",
+    "nats_credentials_file": "/tmp/nats.nkey",
     "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA orbit@test",
 }
 HARDEN = "Harden SSH"
@@ -87,7 +88,8 @@ class DefaultPrefix(unittest.TestCase):
         env = global_args(self.steps, "Write the agent environment")
         self.assertEqual(env["path"], f"/etc/{self.prefix}/agent.env")
         self.assertEqual(env["mode"], "0600")
-        self.assertEqual(env["content"], "ORBIT_NATS_URL=nats://10.0.0.1:4222\nORBIT_NODE=app-dev\n"
+        self.assertEqual(env["content"], "ORBIT_NATS_URL=nats://10.0.0.1:4222\n"
+                         f"ORBIT_NATS_CREDENTIALS=/etc/{self.prefix}/nats.nkey\nORBIT_NODE=app-dev\n"
                          f"ORBIT_SUBJECT_PREFIX={self.subject_prefix}\nORBIT_AGENT_UNIT={self.prefix}-agent.service\n"
                          f"ORBIT_NAME_PREFIX={self.prefix}\nORBIT_HTTP_PORT=80\nORBIT_HTTPS_PORT=443\n")
 
@@ -148,7 +150,19 @@ class DefaultPrefix(unittest.TestCase):
         unit = global_args(self.steps, "Install and start the agent unit")["unitFile"]
         self.assertIn(f"ExecStart={binary}\n", unit)
         for name, step in self.steps.items():
-            self.assertNotIn(step["task"].get("behaviorType"), ("@swamp/cfgmgmt/fetch", "@swamp/cfgmgmt/copy_file"), name)
+            if name != "Install the NATS credentials":
+                self.assertNotIn(step["task"].get("modelType"), ("@swamp/cfgmgmt/fetch", "@swamp/cfgmgmt/copy_file"), name)
+
+    def test_installs_the_nats_credentials_root_only_before_the_agent_starts(self):
+        step = self.steps["Install the NATS credentials"]
+        self.assertEqual(step["task"]["modelType"], "@swamp/cfgmgmt/copy_file")
+        args = step["task"]["globalArgs"]
+        self.assertEqual((args["source"], args["path"], args["owner"], args["group"], args["mode"], args["ensure"]),
+                         ("/tmp/nats.nkey", f"/etc/{self.prefix}/nats.nkey", "root", "root", "0600", "present"))
+        unit_deps = {d["step"] for d in self.steps["Install and start the agent unit"]["dependsOn"]}
+        self.assertIn("Install the NATS credentials", unit_deps)
+        self.assertIn('["Install the NATS credentials", "Write the agent environment", "Install and start the agent unit"]',
+                      (ROOT / "workflows/workflow-node-bootstrap.yaml").read_text())
 
     def test_installs_gnupg_by_package_state(self):
         command = global_args(self.steps, "Install gnupg")["command"]
@@ -161,7 +175,8 @@ class DefaultPrefix(unittest.TestCase):
                  {"nats_url": "nats://x\nORBIT_NODE=evil"}, {"public_key": INPUTS["public_key"] + "\nssh-ed25519 AAAAB evil"},
                  {"name_prefix": "../etc"}, {"name_prefix": "Orbit"}, {"name_prefix": "orbit-"},
                  {"name_prefix": "orbit x"}, {"name_prefix": "o" * 33}, {"subject_prefix": "a.b"},
-                 {"http_port": 0}, {"https_port": 65536}, {"http_port": 443})
+                 {"http_port": 0}, {"https_port": 65536}, {"http_port": 443},
+                 {"nats_credentials_file": "/tmp/a b"}, {"nats_credentials_file": "/tmp/x'y"})
         for bad in cases:
             with self.subTest(bad=bad):
                 code, steps = run_workflow({**INPUTS, **self.overrides, "host": "192.0.2.1", **bad}, timeout=120)
@@ -310,6 +325,9 @@ class FreshNode(unittest.TestCase):
         agent.chmod(0o755)
         (runtime / "current").symlink_to("v1")
         runtime.chmod(0o755)
+        self.credentials = self.tmp / "nats.nkey"
+        self.credentials.write_text("SUTESTSEED\n")
+        self.credentials.chmod(0o600)
         (self.tmp / "systemctl").write_text(SYSTEMCTL)
         self.name = f"orbit-bootstrap-test-{uuid.uuid4().hex[:8]}"
         boot = ("set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null;"
@@ -333,7 +351,7 @@ class FreshNode(unittest.TestCase):
 
     def inputs(self, **extra):
         return {**INPUTS, **self.overrides, "host": self.host, "ssh_identity_file": str(self.key),
-                "public_key": self.public_key, **extra}
+                "nats_credentials_file": str(self.credentials), "public_key": self.public_key, **extra}
 
     def ssh(self, user):
         return subprocess.run(["ssh", "-i", str(self.key), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
@@ -351,6 +369,7 @@ class FreshNode(unittest.TestCase):
         self.assertEqual(self.in_container("getent", "passwd", "orbit").split(":")[5:], ["/home/orbit", "/bin/bash\n"])
         unit = self.in_container("cat", f"/etc/systemd/system/{self.prefix}-agent.service")
         self.assertIn(f"ExecStart=/opt/{self.prefix}-runtime/current/bin/orbit-agent\n", unit)
+        self.assertEqual(self.in_container("stat", "-c", "%a %U", f"/etc/{self.prefix}/nats.nkey"), "600 root\n")
         self.assertEqual(self.in_container("sshd", "-T", "-C", "user=root,host=h,addr=127.0.0.1").count("permitrootlogin no"), 1)
         self.assertEqual(self.ssh("root"), 255, "root login still works")
         self.assertEqual(self.ssh("orbit"), 0, "orbit cannot log in and sudo")

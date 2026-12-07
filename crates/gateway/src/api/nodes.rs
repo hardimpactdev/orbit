@@ -4,7 +4,8 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
-    response::Response,
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use laravel::{container::Inject, routing::Router};
@@ -16,6 +17,7 @@ use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, p
 use crate::{
     AppState, converge,
     db::{self, OperationFilter, Status},
+    nats_auth,
     operations::{self, is_online, kind},
 };
 
@@ -28,6 +30,7 @@ pub fn routes(route: &mut Router) {
     route.post("/nodes/{node}/roles", role_add);
     route.delete("/nodes/{node}/roles/{role}", role_remove);
     route.post("/nodes/{node}/actions", run_action);
+    route.post("/nodes/{node}/credentials", credentials);
 }
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
@@ -49,6 +52,8 @@ fn view(state: &AppState, n: db::Node, detail: bool) -> Value {
         "last_seen": n.last_seen,
         "version": n.version,
         "created_at": n.created_at,
+        "nats_key": n.nats_key,
+        "seal_key": n.seal_key,
     });
     if detail {
         out["drift"] = json!({
@@ -58,6 +63,17 @@ fn view(state: &AppState, n: db::Node, detail: bool) -> Value {
         });
     }
     out
+}
+
+/// The answer that carries a node's new NATS credentials: the nkey seed, shown this once. The
+/// Gateway keeps only the public key; the operator installs the seed on the node as the file
+/// `ORBIT_NATS_CREDENTIALS` names (root, mode 0600).
+fn with_credentials(status: StatusCode, data: Value, seed: &str) -> Response {
+    (
+        status,
+        Json(json!({"data": data, "credentials": {"nats_seed": seed}})),
+    )
+        .into_response()
 }
 
 async fn find_node(name: &str) -> ApiResult<db::Node> {
@@ -116,13 +132,18 @@ async fn add(
     body.roles.dedup();
 
     let now = Utc::now();
-    let added = db::insert_node(&body.name, host, &body.roles, now).await?;
-    if !added {
-        return Err(ApiError::conflict(
-            "node.exists",
-            format!("node {} already exists", body.name),
-        ));
-    }
+    let (nats_key, nats_seed) = nats_auth::issue_node_key();
+    super::transaction(async || {
+        if !db::insert_node(&body.name, host, &body.roles, now).await? {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {} already exists", body.name),
+            ));
+        }
+        db::set_nats_key(&body.name, &nats_key).await?;
+        Ok(())
+    })
+    .await?;
     let deadline = now + state.node_add_timeout;
     let input = json!({"name": body.name, "host": host, "roles": body.roles});
     let name = body.name.clone();
@@ -130,7 +151,26 @@ async fn add(
         operations::node_add(s, name, deadline)
     })
     .await?;
-    Ok(accepted(op))
+    Ok(with_credentials(
+        StatusCode::ACCEPTED,
+        super::operations::view(op),
+        &nats_seed,
+    ))
+}
+
+/// Issues the node a new nkey; its previous key stops working at its next authorization (within
+/// an hour). Also forgets the node's seal key, so its next heartbeat records the key its agent
+/// holds now: the way to give an existing node credentials or to recover a lost key.
+async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
+    find_node(&node).await?;
+    let (nats_key, nats_seed) = nats_auth::issue_node_key();
+    db::set_nats_key(&node, &nats_key).await?;
+    let node = find_node(&node).await?;
+    Ok(with_credentials(
+        StatusCode::OK,
+        view(&state, node, false),
+        &nats_seed,
+    ))
 }
 
 #[derive(Deserialize)]

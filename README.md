@@ -18,13 +18,25 @@ The stage plan lives in the Orbit Omega panel (hardimpactdev/orbit-omega-panel).
 
 ## Run it locally
 
-Put a `nats-server` binary (any recent release) in the git-ignored `.local/` folder. Start it and the Gateway:
+Put a `nats-server` binary (any recent release) in the git-ignored `.local/` folder. NATS admits no anonymous client: the Gateway connects with a key derived from `ORBIT_NATS_SEED`, and every agent with the nkey node add issued it. Make the Gateway's keys, render the server's authorization from them, then start NATS and the Gateway:
 
 ```sh
-.local/nats-server -js -sd .local/nats -a 127.0.0.1 -p 4222 &
 cargo build
-APP_KEY=base64:$(head -c 32 /dev/urandom | base64) ORBIT_TOKEN=devtoken ORBIT_DB=.local/orbit.db ORBIT_LISTEN=127.0.0.1:8080 ./target/debug/orbit-gateway &
+umask 077
+cat > .local/gateway.env <<EOF
+APP_KEY=base64:$(head -c 32 /dev/urandom | base64)
+ORBIT_NATS_SEED=base64:$(head -c 32 /dev/urandom | base64)
+ORBIT_TOKEN=devtoken
+ORBIT_DB=.local/orbit.db
+ORBIT_LISTEN=127.0.0.1:8080
+EOF
+set -a; . .local/gateway.env; set +a
+{ echo 'listen: 127.0.0.1:4222'; echo 'jetstream { store_dir: .local/nats }'; ./target/debug/orbit-gateway nats-config; } > .local/nats.conf
+.local/nats-server -c .local/nats.conf &
+./target/debug/orbit-gateway &
 ```
+
+`orbit-gateway nats-config` prints the `accounts` and `authorization` blocks of `nats.conf`: the Gateway's public user key and the auth callout's issuer. It holds no secret.
 
 Configuration comes from environment variables:
 
@@ -33,23 +45,25 @@ Configuration comes from environment variables:
 | `ORBIT_NATS_URL` | Gateway, agent | `nats://127.0.0.1:4222` |
 | `ORBIT_SUBJECT_PREFIX` | Gateway, agent (must match) | `orbit` |
 | `ORBIT_TOKEN` | Gateway | required |
+| `ORBIT_NATS_SEED` | Gateway | required; `base64:` and 32 random bytes. The Gateway's NATS user and the auth callout's issuer come from it (see "NATS authentication and sealed orders") |
 | `APP_KEY` | Gateway | required; encrypts every stored secret (see "Gateway database") |
 | `APP_PREVIOUS_KEYS` | Gateway | none; old keys during a rotation, comma-separated |
 | `ORBIT_DB` | Gateway | `orbit.db` |
 | `ORBIT_LISTEN` | Gateway | `127.0.0.1:8080` |
 | `ORBIT_NODE_ADD_TIMEOUT_SECS` | Gateway | `600` |
 | `ORBIT_NODE` | agent | required |
+| `ORBIT_NATS_CREDENTIALS` | agent | required; the file with the node's NATS nkey seed, owned by the agent's user, mode 0600 |
 | `ORBIT_AGENT_UNIT` | agent | `orbit-agent.service` |
 | `ORBIT_AGENT_JOURNAL` | agent | `/var/lib/<ORBIT_NAME_PREFIX>/agent/journal` |
 
 Agents publish heartbeats on `<prefix>.agent.<node>.heartbeat` and their node state on `<prefix>.agent.<node>.state` (see `dev/converge-contract.md`). Actions travel over NATS JetStream (start `nats-server` with `-js`): the Gateway publishes one order per action on `<prefix>.agent.<node>.orders` and the agent answers with a receipt on `<prefix>.agent.<node>.receipts`. The agent keeps a results journal (`ORBIT_AGENT_JOURNAL`, default `journal` in its state folder), so a resent order never runs twice.
 
-Add the node first. The Gateway ignores heartbeats from node names it does not know. Then start its agent:
+Add the node first. Its answer carries the node's NATS nkey seed, once; the agent connects with it. The agent makes its seal key in its state folder on first start:
 
 ```sh
 A='Authorization: Bearer devtoken'; J='Content-Type: application/json'; B=localhost:8080/api/v1
-curl -H "$A" -H "$J" -d '{"name":"local","host":"127.0.0.1","roles":["app-dev"]}' $B/nodes
-ORBIT_NODE=local ./target/debug/orbit-agent &
+curl -s -H "$A" -H "$J" -d '{"name":"local","host":"127.0.0.1","roles":["app-dev"]}' $B/nodes | jq -r .credentials.nats_seed > .local/local.nkey
+ORBIT_NODE=local ORBIT_NATS_CREDENTIALS=.local/local.nkey ./target/debug/orbit-agent &
 ```
 
 Calls that start work answer 202 with an Operation. Poll it with `GET $B/operations/<id>` until `poll_after_seconds` is null. `node.add` succeeds on the node's first heartbeat (every 5 s). Then:
@@ -65,6 +79,7 @@ curl -H "$A" $B/operations                 # ?node=&kind=&status=&limit=&cursor=
 curl -X POST -H "$A" $B/nodes/local/converge                     # only what differs; {"full":true} runs all
 curl -X POST -H "$A" $B/fleet/converge                           # every node at once
 curl -H "$A" -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
+curl -X POST -H "$A" $B/nodes/local/credentials   # a new nkey seed; forgets the seal key
 curl -X DELETE -H "$A" $B/nodes/local
 ```
 
@@ -117,6 +132,15 @@ SHA-256 hash. Operations never hold a secret: their input, result and error leav
   when there are several), then restart the Gateway. Values the old key encrypted still read, and at start the Gateway
   encrypts each of them again with the new key (it logs how many). After that start the old key can leave
   `APP_PREVIOUS_KEYS`; keep it with the backups made before the rotation.
+
+## NATS authentication and sealed orders
+
+Ported from Orbit's ADR 0271 auth callout, with per-node nkeys in place of the WireGuard address:
+
+- **Admission.** `nats.conf` lists only the Gateway's nkey user and hands every other connection to the Gateway's auth callout (`crates/gateway/src/nats_auth.rs`). The callout admits a plain NATS client only when it signs the server's nonce with the nkey node add issued to a node that still exists, and answers with a user JWT valid for one hour. Anonymous clients, unknown keys, WebSocket and leaf connections are refused. Node add (and `POST /nodes/{node}/credentials`) answers the seed once and stores only the public key (`nodes.nats_key`).
+- **Permissions.** A node's user may publish only `$JS.API.CONSUMER.INFO` and `MSG.NEXT` of its own `node-<node>` consumer, `$JS.ACK` of that consumer (acks and progress), and its own `receipts`, `heartbeat`, `state`, `progress`, `websocket_runtime` and `logs.<node>.>` subjects. It may subscribe only to its own inbox `_INBOX.<node>.>` (the agent sets that inbox prefix). Only the Gateway publishes orders.
+- **Sealed orders.** An order carries `id`, `kind`, `expires_at` and `sealed`: its params as a libsodium sealed box to the node's X25519 seal key, bound to the id, kind, node and expiry (`crates/proto/src/seal.rs`). The agent makes the key on first start (`<state>/seal.key`, mode 0600) and sends the public half in every heartbeat; the Gateway records the first one and never changes it (`nodes.seal_key`). New credentials clear it, so the next heartbeat records the node's current key. An order whose box does not open is refused and never runs.
+- **Not covered yet.** The agent's object store use (Instance transfers, database imports) has no permission yet; the Gateway sends none of those actions today. Receipts are not sealed.
 
 ## Running next to the current Orbit
 

@@ -47,10 +47,17 @@ pub struct Facts {
     state: PathBuf,
     runtime_version: Option<String>,
     sha256: Option<String>,
+    /// The public half of the node's seal key.
+    seal_key: String,
 }
 
 impl Facts {
-    pub fn read(node: &str, started_at: DateTime<Utc>, settings: &roles::Settings) -> Self {
+    pub fn read(
+        node: &str,
+        started_at: DateTime<Utc>,
+        settings: &roles::Settings,
+        seal_key: String,
+    ) -> Self {
         let exe = Path::new(&settings.agent.path);
         let root = PathBuf::from(roles::runtime::root(settings, Flavor::Development));
         Self {
@@ -59,6 +66,7 @@ impl Facts {
             state: PathBuf::from(&settings.state),
             runtime_version: runtime::version_of(&root, exe),
             sha256: runtime::sha256_file(exe).ok(),
+            seal_key,
         }
     }
 
@@ -71,6 +79,7 @@ impl Facts {
             runtime_version: self.runtime_version.clone(),
             sha256: self.sha256.clone(),
             install: install_record(&self.state),
+            seal_key: self.seal_key.clone(),
         }
     }
 }

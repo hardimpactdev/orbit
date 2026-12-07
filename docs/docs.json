@@ -112,6 +112,7 @@
               "api/node/list",
               "api/node/add",
               "api/node/show",
+              "api/node/credentials",
               "api/node/remove",
               "api/node/converge",
               "api/fleet/converge",

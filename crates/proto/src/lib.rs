@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod seal;
 pub mod state;
 
 /// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Gateway and every agent
@@ -226,6 +227,12 @@ pub mod subject {
         format!("{prefix}.agent.{node}.heartbeat")
     }
 
+    /// `_INBOX.<node>`: the inbox prefix of the node's agent. Its replies (JetStream acks, pulled
+    /// orders) arrive under it, and its NATS user may subscribe to nothing else.
+    pub fn inbox(node: &str) -> String {
+        format!("_INBOX.{node}")
+    }
+
     /// Wildcard that matches every node's heartbeat.
     pub fn heartbeat_all(prefix: &str) -> String {
         format!("{prefix}.agent.*.heartbeat")
@@ -340,12 +347,16 @@ pub mod stream {
 /// order's identity everywhere: the JetStream message id, the agent's journal key and the receipt's
 /// `order`. The same Operation step always has the same id, so a resent order is answered from the
 /// agent's journal and never runs twice.
+///
+/// The params are never in the clear: `sealed` is a box only the node's seal key opens, bound to
+/// the id, kind, node and expiry ([`Order::sealed`], [`Order::open`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Order {
     pub id: String,
     pub kind: String,
-    #[serde(default)]
-    pub params: serde_json::Value,
+    /// The params, sealed to the node's public seal key (base64).
+    pub sealed: String,
     /// The agent refuses the order after this time: the Gateway no longer waits for it.
     pub expires_at: DateTime<Utc>,
 }
@@ -395,6 +406,9 @@ pub struct Heartbeat {
     /// The last swap of the agent Tool on this node.
     #[serde(default)]
     pub install: Option<InstallRecord>,
+    /// The public half of the node's seal key (base64 X25519). The Gateway records the first one it
+    /// gets and seals every order's params to it.
+    pub seal_key: String,
 }
 
 /// How the last swap of the agent Tool went. The swap writes it; every heartbeat carries it.
@@ -513,6 +527,7 @@ mod tests {
             "omega.logs.beast.3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"
         );
         assert_eq!(subject::transfer_bucket("omega"), "omega-transfers");
+        assert_eq!(subject::inbox("beast"), "_INBOX.beast");
     }
 
     #[test]
@@ -579,6 +594,7 @@ mod tests {
                 error: Some("agent.health_check_failed: no heartbeat".into()),
                 at: Utc::now(),
             }),
+            seal_key: seal::SealKey::generate().public(),
         };
         let back: Heartbeat = serde_json::from_slice(&serde_json::to_vec(&hb).unwrap()).unwrap();
         assert_eq!(hb, back);
@@ -587,15 +603,26 @@ mod tests {
     }
 
     #[test]
-    fn a_heartbeat_from_an_agent_before_the_agent_tool_fields_still_reads() {
-        // During a rollout older agents keep sending the first four fields only.
-        let hb: Heartbeat = serde_json::from_value(json!({
+    fn a_heartbeat_without_a_seal_key_is_refused() {
+        let hb = json!({
             "node": "local", "version": "0.1.0",
             "started_at": "2026-12-07T10:00:00Z", "sent_at": "2026-12-07T10:00:05Z"
-        }))
-        .unwrap();
+        });
+        assert!(serde_json::from_value::<Heartbeat>(hb.clone()).is_err());
+        let mut with_key = hb;
+        with_key["seal_key"] = json!("k");
+        let hb: Heartbeat = serde_json::from_value(with_key).unwrap();
         assert_eq!(hb.runtime_version, None);
         assert_eq!(hb.install, None);
+    }
+
+    #[test]
+    fn an_order_with_params_in_the_clear_is_refused() {
+        let clear = json!({
+            "id": "op.0", "kind": "ping", "params": {"password": "x"}, "sealed": "AA==",
+            "expires_at": "2026-12-07T10:00:00Z"
+        });
+        assert!(serde_json::from_value::<Order>(clear).is_err());
     }
 
     #[test]

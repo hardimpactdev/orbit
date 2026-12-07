@@ -119,8 +119,8 @@ INFO orbit_gateway: orbit-gateway started listen=10.44.0.7:8452 db=/home/nckrtl/
 Sabre (`10.44.0.10`) and Shark (`10.44.0.11`) were enrolled at 12:06 to 12:12 UTC, got app-dev and passed the Instance proof
 below. Their agents were then stopped and disabled (`systemctl disable --now orbit-omega-agent.service`), because Omega's NATS
 must require per-node credentials before they join (Recall `orbit-omega-nats-auth`, move step 4). The Gateway still has both
-node records with app-dev `active`; they show offline. Start the agents again only once NATS auth is live (see "When NATS auth
-lands" below).
+node records with app-dev `active`; they show offline. Start the agents again only once NATS auth is live (see "Move to NATS
+authentication and sealed orders" below).
 
 - Bootstrapped with `swamp workflow run node-bootstrap` from `swamp/` on Beast: `ssh_user` and `login_user` `nckrtl` (the
   running Orbit's login user there), `ssh_identity_file` Beast's `~/.ssh/id_ed25519`, `name_prefix` `orbit-omega`,
@@ -140,20 +140,75 @@ call role add app-dev again: it builds a new app-dev version carrying the new ag
 with PHP. Until it does, Instances see no PHP in the runtime folder. Open: let the agent update path build the full version
 itself, so there is no such gap.
 
-### When NATS auth lands
+### Move to NATS authentication and sealed orders
 
-1. The agent reads a credentials file (for example `ORBIT_NATS_CREDENTIALS=/etc/<p>/nats.creds`) and connects with it. Its
-   subscriptions and publishes must fit its permissions: `omega.<node>` orders in, its own receipts, acks and heartbeats out.
-2. node-bootstrap gets an input naming the credentials file on the machine that runs Swamp, a `@swamp/cfgmgmt/copy_file` step
-   that installs it as `/etc/<p>/nats.creds` (root, 0600; Swamp records only its path and SHA-256), the
-   `ORBIT_NATS_CREDENTIALS` line in agent.env, and the file in the restart condition.
-3. The order: the Gateway issues the node's credentials at node add, and node add waits up to `ORBIT_NODE_ADD_TIMEOUT_SECS`
-   (600) for the first heartbeat, so the operator must get the file in that window (or the issue moves before the wait).
-   Sabre and Shark already have Gateway records without credentials: remove and add them again, or give an existing node
-   its credentials.
-4. Stage the new main, run `~/omega-standing/bin/update`, copy the new agent to both nodes (the "To roll a new agent out" steps above, without
-   the restart), run node-bootstrap with the credentials file, then call role add app-dev again on both so `current` gets a
-   PHP version carrying the new agent. Check `GET /api/v1/nodes` (online, app-dev active) and repeat the Instance proof.
+Not done yet: the standing Gateway still runs `0d83c11` with an open NATS. These steps move it to the version with NATS
+authentication and sealed orders (README "NATS authentication and sealed orders"). They start a fresh `gateway.db` and a fresh
+JetStream store, so Sabre and Shark are added again. Run them on Beast as `nckrtl`, in one sitting: steps 6 and 7 must fit in
+node add's 600-second wait. `cd ~/omega-standing` first. Never print `etc/*.seed`, `app.key`, the token or a `*.nkey`.
+
+1. **Stage the build.** `V=$(bin/stage)`, then `ls runtime/$V/bin` shows `orbit-gateway`, `orbit-agent` and `nats-server`.
+2. **Stop the Gateway and set the old state aside.**
+   ```
+   orbit process:stop 2973
+   B=backups/$(date -u +%Y%m%dT%H%M%SZ)-$(readlink runtime/current)-to-$V-nats-auth; mkdir -p "$B"
+   mv data/gateway.db data/gateway.db-wal data/gateway.db-shm "$B"/ 2>/dev/null; cp -p etc/app.key etc/nats.conf "$B"/
+   ```
+   The new Gateway builds a fresh `gateway.db` from its migrations. `APP_KEY` stays (`etc/app.key`, already in `gateway.env`).
+3. **Make the Gateway's NATS key.** It sits next to the token and `APP_KEY`, root of every NATS identity the Gateway has:
+   ```
+   (umask 077; echo "base64:$(head -c 32 /dev/urandom | base64)" > etc/nats.seed)
+   (umask 077; printf 'ORBIT_NATS_SEED=%s\n' "$(cat etc/nats.seed)" >> etc/gateway.env)
+   cp -p etc/nats.seed "$B"/
+   ```
+   Add `etc/nats.seed` to the files `bin/update` copies into each backup, next to `app.key`: without it a restored database
+   still works, but every node needs new credentials.
+4. **Turn on authentication in Process 2972.** Render the authorization part (public keys only) and include it:
+   ```
+   (set -a; . etc/gateway.env; set +a; runtime/$V/bin/orbit-gateway nats-config) > etc/nats-auth.conf
+   chmod 600 etc/nats-auth.conf
+   printf 'include nats-auth.conf\n' >> etc/nats.conf
+   mv data/nats "$B"/nats-store && mkdir -m 0700 data/nats
+   orbit process:restart 2972
+   ```
+   The streams now live in the `ORBIT` account, so the old store (account `$G`) is set aside rather than reused. Check that an
+   anonymous client is refused:
+   ```
+   timeout 3 bash -c 'exec 3<>/dev/tcp/10.44.0.7/4252; head -1 <&3 >/dev/null; printf "CONNECT {}\r\nPING\r\n" >&3; head -1 <&3'
+   # -ERR 'Authorization Violation'
+   ```
+5. **Start the new Gateway.** `bin/update` cannot run here, because it backs up a database that no longer exists. Flip and start
+   by hand:
+   ```
+   ln -sfn "$V" runtime/current.new && mv -T runtime/current.new runtime/current
+   orbit process:start 2973
+   curl -s http://10.44.0.7:8452/health
+   curl -s -H "Authorization: Bearer $(cat etc/gateway.token)" http://10.44.0.7:8452/api/v1/gateway/status   # nats_connected: true, nodes 0
+   ```
+   `orbit process:logs 2973` shows `connected successfully` and no `NATS connection refused` for the Gateway itself.
+6. **Put the new agent on Sabre and Shark.** The "To roll a new agent out" steps above, without the restart: copy
+   `runtime/$V/bin/orbit-agent` to `/opt/orbit-omega-runtime/$V/bin/` on each node and flip `current` to it. The agents stay
+   stopped and disabled.
+7. **Add each node and install its credentials.** For each of Sabre (`10.44.0.10`) and Shark (`10.44.0.11`), with `<node>`
+   its Gateway name:
+   ```
+   (umask 077; curl -s -H "Authorization: Bearer $(cat etc/gateway.token)" -H 'Content-Type: application/json' \
+     -d '{"name":"<node>","host":"<address>","roles":["app-dev"]}' http://10.44.0.7:8452/api/v1/nodes \
+     | jq -r .credentials.nats_seed > etc/<node>.nkey)
+   ```
+   At once run `swamp workflow run node-bootstrap` from `src/orbit-omega/swamp` with the inputs of the first enrollment (listed under "Sabre and Shark" above)
+   plus `"nats_credentials_file": "/home/nckrtl/omega-standing/etc/<node>.nkey"`. It installs the seed as
+   `/etc/orbit-omega/nats.nkey` (root, 0600), adds `ORBIT_NATS_CREDENTIALS` to `agent.env`, and enables and starts
+   `orbit-omega-agent.service` again (the unit is managed with `enabled: true`). Then remove `etc/<node>.nkey`: the node holds
+   the only copy it needs, and `POST /api/v1/nodes/<node>/credentials` issues a new one.
+   The agent makes `/var/lib/orbit-omega/agent/seal.key` on its first start and its first heartbeat lets `node.add` go on: it
+   records the seal key and runs `role.add app-dev`, which builds an app-dev version carrying the new agent and flips `current`.
+8. **Check.** `GET /api/v1/nodes` shows both nodes online with app-dev `active` and a `nats_key` and `seal_key` each. Repeat the
+   Instance proof below. `orbit process:logs 2973` shows `seal key recorded` once per node.
+
+To roll back: stop 2973, take `include nats-auth.conf` out of `etc/nats.conf`, put `$B/nats-store` back as `data/nats` and
+`$B/gateway.db*` back into `data/`, restart 2972, flip `current` to the previous version and start 2973. The nodes then need the
+previous agent (flip `current` back on each and restart it); the new agent does not start without `ORBIT_NATS_CREDENTIALS`.
 
 ## Changes from the laravel-rust move (`dev/laravel-rust-move.md`)
 
@@ -171,5 +226,6 @@ Update past `ed9bcf9` with these in mind:
    enables JetStream (`data/nats`). Update the Gateway and every agent (Sabre, Shark) together: an agent older than
    `d752368` answers no order, and a newer agent finds no consumer until the newer Gateway made it. Each agent keeps a
    results journal in `/var/lib/<prefix>/agent/journal` (root only).
-4. **NATS authentication (decided, not landed yet).** See "When NATS auth lands" above. Until it lands the standing
-   `nats.conf` still admits anonymous clients, so Sabre and Shark stay stopped.
+4. **NATS authentication and sealed orders.** NATS refuses anonymous clients; the Gateway needs `ORBIT_NATS_SEED` and every
+   agent `ORBIT_NATS_CREDENTIALS`. Orders carry their params sealed to each node's key, so a Gateway and agents from before this
+   change cannot talk to each other. See "Move to NATS authentication and sealed orders" above.

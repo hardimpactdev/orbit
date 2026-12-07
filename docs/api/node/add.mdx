@@ -2,7 +2,7 @@
 title: "node:add"
 sidebarTitle: "node:add"
 openapi: "/openapi.json POST /api/v1/nodes"
-description: "Register a node, wait for its agent heartbeat, and apply its initial roles."
+description: "Register a node, issue its NATS credentials, wait for its agent heartbeat, and apply its initial roles."
 ---
 
 ## Behavior
@@ -13,12 +13,13 @@ description: "Register a node, wait for its agent heartbeat, and apply its initi
   - `host`: trimmed hostname or address, 1 to 255 characters, with no whitespace.
   - `roles`: optional list of role names (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`). Roles are sorted and deduplicated before saving.
 - **Execution**:
-  1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`.
-  2. Starts a `node.add` Operation with `input` containing `name`, trimmed `host`, and sorted deduplicated `roles`, and returns HTTP `202 Accepted`.
-  3. Polls every second for the node's first heartbeat on `orbit.agent.<node>.heartbeat` until the configured wait timeout (default 600 seconds). If the node is removed while waiting or no heartbeat arrives in time, the Operation fails.
+  1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`, and issues the node its own NATS nkey. The Gateway stores only the public half (`nats_key`).
+  2. Starts a `node.add` Operation with `input` containing `name`, trimmed `host`, and sorted deduplicated `roles`, and returns HTTP `202 Accepted` with the Operation in `data` and the nkey seed in `credentials.nats_seed`. This answer is the only place the seed appears: it is not stored, not in the Operation, and not shown again. Install it on the node as `/etc/orbit/nats.nkey` (root, mode 0600), for example with the `node-bootstrap` workflow's `nats_credentials_file` input. If it is lost, call [`node:credentials`](/api/node/credentials).
+  3. Polls every second for the node's first heartbeat on `orbit.agent.<node>.heartbeat` until the configured wait timeout (default 600 seconds). The first heartbeat also records the node's public seal key (`seal_key`), which every later order's params are sealed to. If the node is removed while waiting or no heartbeat arrives in time, the Operation fails.
   4. Once the first heartbeat arrives, applies each non-active role in order by publishing a `role.add` order to NATS JetStream (`orbit.agent.<node>.orders`) and waiting up to 30 minutes per role for its receipt (`orbit.agent.<node>.receipts`). The agent installs each role's software in idempotent steps (see [`node:role:add`](/api/node/role-add) for what each role provides) and journals each order result so retries do not repeat completed work. Each applied role becomes `active`.
   5. If a role fails or times out, Orbit marks that role `failed`, stops applying later roles, and fails the Operation. Finished changes stay on the node with no rollback; fix the cause and retry the failed role with [`node:role:add`](/api/node/role-add).
   6. On success, the Operation `result` contains `version` and `roles_added`.
+- **NATS access**: the node's agent can connect only with its issued nkey. It may pull and acknowledge only its own orders and publish only its own receipts, heartbeats and observations. See [Nodes and roles](/concepts/nodes-and-roles#nats-access-and-sealed-orders).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow

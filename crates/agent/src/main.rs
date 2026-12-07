@@ -1,5 +1,6 @@
 //! The Orbit node agent: one binary. `observer` reports node state and events; `executor` carries out actions.
 
+mod credentials;
 mod executor;
 mod observer;
 
@@ -24,6 +25,8 @@ fn is_name_prefix(prefix: &str) -> bool {
 
 pub struct Config {
     pub nats_url: String,
+    /// `ORBIT_NATS_CREDENTIALS`: the file with the node's NATS nkey seed.
+    pub nats_credentials: std::path::PathBuf,
     pub node: String,
     pub subject_prefix: String,
     pub agent_unit: String,
@@ -60,6 +63,11 @@ impl Config {
                 prefix,
             },
             nats_url: var("ORBIT_NATS_URL", "nats://127.0.0.1:4222"),
+            nats_credentials: std::env::var_os("ORBIT_NATS_CREDENTIALS")
+                .context(
+                    "ORBIT_NATS_CREDENTIALS is required: the file with the node's NATS nkey seed",
+                )?
+                .into(),
             node: std::env::var("ORBIT_NODE").context("ORBIT_NODE is required")?,
             subject_prefix: var("ORBIT_SUBJECT_PREFIX", DEFAULT_SUBJECT_PREFIX),
             agent_unit: var("ORBIT_AGENT_UNIT", DEFAULT_AGENT_UNIT),
@@ -111,9 +119,17 @@ async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     config.validate()?;
     let started_at: DateTime<Utc> = Utc::now();
-    let client = async_nats::connect(&config.nats_url)
-        .await
-        .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
+    let seal = std::sync::Arc::new(credentials::seal_key(&credentials::seal_key_path(
+        &config.roles.state,
+    ))?);
+    // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
+    let client =
+        async_nats::ConnectOptions::with_nkey(credentials::nats_seed(&config.nats_credentials)?)
+            .custom_inbox_prefix(subject::inbox(&config.node))
+            .name(format!("orbit-agent {}", config.node))
+            .connect(&config.nats_url)
+            .await
+            .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
     tracing::info!(
         node = %config.node,
         nats = %config.nats_url,
@@ -126,7 +142,7 @@ async fn serve() -> anyhow::Result<()> {
     let observer = tokio::spawn(observer::run(
         client.clone(),
         subject::heartbeat(&config.subject_prefix, &config.node),
-        observer::Facts::read(&config.node, started_at, &config.roles),
+        observer::Facts::read(&config.node, started_at, &config.roles, seal.public()),
     ));
     let logs = {
         let (prefix, node) = (config.subject_prefix.clone(), config.node.clone());
@@ -196,6 +212,7 @@ async fn serve() -> anyhow::Result<()> {
             journal,
             changed,
             running: executor::bus::Running::default(),
+            seal,
         },
         ctx,
     ));

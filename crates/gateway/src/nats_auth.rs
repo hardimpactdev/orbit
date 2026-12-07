@@ -1,0 +1,459 @@
+//! NATS authentication (Orbit's ADR 0271 auth callout, with per-node nkeys instead of the
+//! WireGuard address). `nats-server` admits only the Gateway's own nkey user directly and hands
+//! every other connection to the Gateway's auth callout. The callout admits a connection only when
+//! it signs the server's nonce with the nkey node add issued to a node, and answers with a user JWT
+//! that may touch only that node's subjects for an hour. Anonymous clients, unknown keys and
+//! removed nodes are refused.
+//!
+//! Ported from Orbit's `NatsCredentials.php` (nkeys, JWTs in `nsc`'s format) and
+//! `NodeBusAccess.php` (the callout's answer and a node's permissions).
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use futures::StreamExt as _;
+use hmac::{Hmac, Mac};
+use nkeys::{KeyPair, KeyPairType};
+use orbit_proto::{stream, subject};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{AppState, db};
+
+/// The account the Gateway and every node user join: the one that holds the streams.
+pub const ACCOUNT: &str = "ORBIT";
+
+/// The subject `nats-server` sends authorization requests on.
+const AUTH_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
+
+/// How long a node's user JWT lasts. The server then disconnects it and its reconnect asks the
+/// callout again, so a removed node or a rotated key loses the bus within this time.
+pub const LIFETIME_SECS: i64 = 3600;
+
+/// The Gateway's NATS keys, all derived from `ORBIT_NATS_SEED`: the callout issuer (an account
+/// key) and the Gateway's own user. `nats.conf` holds only their public keys.
+pub struct Keys {
+    issuer: KeyPair,
+    gateway: KeyPair,
+}
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Keys")
+            .field("issuer", &self.issuer.public_key())
+            .field("gateway", &self.gateway.public_key())
+            .finish()
+    }
+}
+
+impl Keys {
+    /// The keys from `ORBIT_NATS_SEED`: `base64:` and 32 random bytes, made like `APP_KEY`.
+    pub fn from_seed(seed: &str) -> anyhow::Result<Self> {
+        let raw = seed
+            .strip_prefix("base64:")
+            .and_then(|b| STANDARD.decode(b).ok())
+            .filter(|b| b.len() == 32)
+            .ok_or_else(|| anyhow::anyhow!("ORBIT_NATS_SEED must be base64: and 32 bytes"))?;
+        let derive = |label: &str, kind: KeyPairType| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(&raw).expect("HMAC takes any key length");
+            mac.update(label.as_bytes());
+            KeyPair::new_from_raw(kind, mac.finalize().into_bytes().into())
+                .map_err(|e| anyhow::anyhow!("derive a NATS key: {e}"))
+        };
+        Ok(Self {
+            issuer: derive("orbit-nats-account:issuer", KeyPairType::Account)?,
+            gateway: derive("orbit-nats-user:gateway", KeyPairType::User)?,
+        })
+    }
+
+    /// The Gateway's own nkey seed, to connect with.
+    pub fn gateway_seed(&self) -> String {
+        self.gateway.seed().expect("a derived key has its seed")
+    }
+
+    /// The authorization part of `nats.conf`: public keys only.
+    pub fn server_config(&self) -> String {
+        let (issuer, gateway) = (self.issuer.public_key(), self.gateway.public_key());
+        format!(
+            "# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed\n\
+             # stays in the Gateway's environment (ORBIT_NATS_SEED).\n\
+             accounts {{\n  {ACCOUNT} {{ jetstream: enabled, users: [ {{ nkey: {gateway}, allowed_connection_types: [ STANDARD ] }} ] }}\n}}\n\
+             # Every other connection asks the Gateway, which admits only the nkey node add issued to a node.\n\
+             authorization {{ auth_callout {{ issuer: {issuer}, account: {ACCOUNT}, auth_users: [ {gateway} ] }} }}\n"
+        )
+    }
+}
+
+/// A new nkey user for a node: (public key, seed). The Gateway keeps only the public key.
+pub fn issue_node_key() -> (String, String) {
+    let key = KeyPair::new_user();
+    (
+        key.public_key(),
+        key.seed().expect("a new key has its seed"),
+    )
+}
+
+/// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
+/// own orders, publish its own receipts, heartbeats and observations, and receive replies on its
+/// own inbox. Nothing else: no other node's orders, no order publish, no stream changes.
+pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) {
+    let orders = stream::orders(prefix);
+    let consumer = stream::node_consumer(node);
+    let publish = vec![
+        format!("$JS.API.CONSUMER.INFO.{orders}.{consumer}"),
+        format!("$JS.API.CONSUMER.MSG.NEXT.{orders}.{consumer}"),
+        format!("$JS.ACK.{orders}.{consumer}.>"),
+        subject::receipts(prefix, node),
+        subject::heartbeat(prefix, node),
+        subject::state(prefix, node),
+        subject::progress(prefix, node),
+        subject::websocket_runtime(prefix, node),
+        subject::log_stream(prefix, node, ">"),
+    ];
+    let subscribe = vec![format!("{}.>", subject::inbox(node))];
+    (publish, subscribe)
+}
+
+/// The parts of an authorization request the callout reads.
+#[derive(Debug, PartialEq)]
+struct Request {
+    /// The key the server made for this connection; the answer is about it.
+    user_nkey: String,
+    server: String,
+    /// The nkey the client claims, its signature of the nonce, and the nonce.
+    nkey: Option<String>,
+    sig: Option<String>,
+    nonce: Option<String>,
+    /// `Client` over plain NATS is the only connection a node makes.
+    plain_client: bool,
+}
+
+/// The claims of a JWT, unverified: only `nats-server` publishes on the request subject.
+fn claims(jwt: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(jwt).ok()?;
+    let mut parts = text.split('.');
+    let (_, body, _) = (parts.next()?, parts.next()?, parts.next()?);
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?).ok()
+}
+
+fn request(jwt: &[u8]) -> Option<Request> {
+    let claims = claims(jwt)?;
+    let nats = &claims["nats"];
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let client = &nats["client_info"];
+    let opts = &nats["connect_opts"];
+    Some(Request {
+        user_nkey: text(&nats["user_nkey"])?,
+        server: text(&nats["server_id"]["id"])?,
+        nkey: text(&opts["nkey"]),
+        sig: text(&opts["sig"]),
+        nonce: text(&client["nonce"]),
+        plain_client: client["kind"] == "Client" && client["type"] == "nats",
+    })
+}
+
+/// Whether `sig` is `nkey`'s signature of `nonce`, as a client sends it (base64url).
+fn signed(nkey: &str, sig: &str, nonce: &str) -> bool {
+    let Ok(key) = KeyPair::from_public_key(nkey) else {
+        return false;
+    };
+    let Ok(sig) = URL_SAFE_NO_PAD
+        .decode(sig.trim_end_matches('='))
+        .or_else(|_| STANDARD.decode(sig))
+    else {
+        return false;
+    };
+    key.key_pair_type() == KeyPairType::User && key.verify(nonce.as_bytes(), &sig).is_ok()
+}
+
+fn base64url_json(value: &Value) -> String {
+    URL_SAFE_NO_PAD.encode(value.to_string())
+}
+
+/// A JWT in `nsc`'s format (`ed25519-nkey`, claims version 2), signed by `issuer`.
+fn jwt(issuer: &KeyPair, mut claims: Value) -> String {
+    claims["iss"] = json!(issuer.public_key());
+    claims["jti"] = json!("");
+    let digest = Sha256::digest(claims.to_string().as_bytes());
+    claims["jti"] = json!(data_encoding::BASE32_NOPAD.encode(&digest));
+    let signing = format!(
+        "{}.{}",
+        base64url_json(&json!({"typ": "JWT", "alg": "ed25519-nkey"})),
+        base64url_json(&claims)
+    );
+    let sig = issuer
+        .sign(signing.as_bytes())
+        .expect("an issuer made from a seed signs");
+    format!("{signing}.{}", URL_SAFE_NO_PAD.encode(sig))
+}
+
+impl Keys {
+    /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with `node`'s permissions.
+    fn user_jwt(&self, user_nkey: &str, prefix: &str, node: &str, now: i64) -> String {
+        let (publish, subscribe) = node_permissions(prefix, node);
+        jwt(
+            &self.issuer,
+            json!({
+                "iat": now, "exp": now + LIFETIME_SECS, "name": format!("node-{node}"),
+                "sub": user_nkey, "aud": ACCOUNT,
+                "nats": {
+                    "type": "user", "version": 2,
+                    "pub": {"allow": publish}, "sub": {"allow": subscribe},
+                    "subs": -1, "data": -1, "payload": -1,
+                },
+            }),
+        )
+    }
+
+    /// The signed answer to server `server` about `user_nkey`: a user JWT or a refusal.
+    fn response(
+        &self,
+        user_nkey: &str,
+        server: &str,
+        now: i64,
+        answer: Result<String, &str>,
+    ) -> String {
+        let mut nats = json!({"type": "authorization_response", "version": 2});
+        match answer {
+            Ok(user) => nats["jwt"] = json!(user),
+            Err(error) => nats["error"] = json!(error),
+        }
+        jwt(
+            &self.issuer,
+            json!({"iat": now, "sub": user_nkey, "aud": server, "nats": nats}),
+        )
+    }
+}
+
+/// The node a connection proves to be: it claims a node's nkey and signed the server's nonce with
+/// it. `node_for` looks up the node the Gateway issued a public key to.
+async fn identify<F, Fut>(req: &Request, node_for: F) -> Result<String, &'static str>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    if !req.plain_client {
+        return Err("nats.connection_refused");
+    }
+    let (Some(nkey), Some(sig), Some(nonce)) = (&req.nkey, &req.sig, &req.nonce) else {
+        return Err("nats.credentials_required");
+    };
+    if !signed(nkey, sig, nonce) {
+        return Err("nats.signature_invalid");
+    }
+    node_for(nkey.clone()).await.ok_or("nats.node_unknown")
+}
+
+/// The callout's answer to one authorization request, or None for a request it cannot read (the
+/// server then times out and refuses the connection).
+async fn authorize<F, Fut>(
+    keys: &Keys,
+    prefix: &str,
+    payload: &[u8],
+    now: i64,
+    node_for: F,
+) -> Option<String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    let req = request(payload)?;
+    let answer = match identify(&req, node_for).await {
+        Ok(node) => {
+            tracing::debug!(%node, "NATS connection admitted");
+            Ok(keys.user_jwt(&req.user_nkey, prefix, &node, now))
+        }
+        Err(error) => {
+            tracing::warn!(error, "NATS connection refused");
+            Err(error)
+        }
+    };
+    Some(keys.response(&req.user_nkey, &req.server, now, answer))
+}
+
+/// Answers `nats-server`'s authorization requests until the subscription ends.
+pub async fn run(state: AppState) -> anyhow::Result<()> {
+    let mut requests = state.nats.subscribe(AUTH_SUBJECT).await?;
+    while let Some(msg) = requests.next().await {
+        let Some(reply) = msg.reply else { continue };
+        let now = chrono::Utc::now().timestamp();
+        let node_for = async |key: String| match db::node_by_nats_key(&key).await {
+            Ok(node) => node,
+            Err(err) => {
+                tracing::error!(%err, "look up a NATS key");
+                None
+            }
+        };
+        if let Some(answer) = authorize(
+            &state.nats_keys,
+            &state.subject_prefix,
+            &msg.payload,
+            now,
+            node_for,
+        )
+        .await
+            && let Err(err) = state.nats.publish(reply, answer.into()).await
+        {
+            tracing::warn!(%err, "answer an authorization request");
+        }
+    }
+    anyhow::bail!("authorization subscription ended")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn keys() -> Keys {
+        Keys::from_seed(SEED).unwrap()
+    }
+
+    /// An authorization request as `nats-server` sends it.
+    fn auth_request(opts: Value, nonce: &str) -> Vec<u8> {
+        let server = KeyPair::new_server();
+        jwt(
+            &server,
+            json!({"nats": {
+                "server_id": {"name": "s", "host": "h", "id": "NSERVER"},
+                "user_nkey": "UCONNECTION",
+                "client_info": {"host": "10.0.0.2", "id": 7, "kind": "Client", "type": "nats", "nonce": nonce},
+                "connect_opts": opts,
+            }}),
+        )
+        .into_bytes()
+    }
+
+    fn signed_by(key: &KeyPair, nonce: &str) -> Value {
+        json!({
+            "protocol": 1,
+            "nkey": key.public_key(),
+            "sig": URL_SAFE_NO_PAD.encode(key.sign(nonce.as_bytes()).unwrap()),
+        })
+    }
+
+    /// The verified claims of a JWT `issuer` signed.
+    fn verified(issuer: &KeyPair, token: &str) -> Value {
+        let (signing, sig) = token.rsplit_once('.').unwrap();
+        KeyPair::from_public_key(&issuer.public_key())
+            .unwrap()
+            .verify(signing.as_bytes(), &URL_SAFE_NO_PAD.decode(sig).unwrap())
+            .expect("signed by the issuer");
+        claims(token.as_bytes()).unwrap()
+    }
+
+    async fn answer(payload: &[u8], node: &KeyPair) -> Value {
+        let public = node.public_key();
+        let response = authorize(&keys(), "omega", payload, 1000, async |key: String| {
+            (key == public).then(|| "a".to_owned())
+        })
+        .await
+        .expect("a readable request is answered");
+        verified(&keys().issuer, &response)
+    }
+
+    #[test]
+    fn the_seed_gives_fixed_keys_and_a_config_with_public_keys_only() {
+        let (a, b) = (keys(), keys());
+        assert_eq!(a.issuer.public_key(), b.issuer.public_key());
+        assert!(a.issuer.public_key().starts_with('A'));
+        assert!(a.gateway.public_key().starts_with('U'));
+        let conf = a.server_config();
+        assert!(conf.contains(&a.issuer.public_key()));
+        assert!(conf.contains(&a.gateway.public_key()));
+        assert!(!conf.contains(&a.gateway_seed()));
+        assert!(!conf.contains(SEED.trim_start_matches("base64:")));
+        assert!(Keys::from_seed("base64:AAAA").is_err());
+        assert!(Keys::from_seed("plain").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_node_that_signs_with_its_key_gets_only_its_own_subjects() {
+        let node = KeyPair::new_user();
+        let response = answer(&auth_request(signed_by(&node, "n0nce"), "n0nce"), &node).await;
+        assert_eq!(response["aud"], "NSERVER");
+        assert_eq!(response["sub"], "UCONNECTION");
+        assert_eq!(response["nats"]["type"], "authorization_response");
+        let user = verified(&keys().issuer, response["nats"]["jwt"].as_str().unwrap());
+        assert_eq!(user["aud"], ACCOUNT);
+        assert_eq!(user["sub"], "UCONNECTION");
+        assert_eq!(user["exp"], 1000 + LIFETIME_SECS);
+        let publish = user["nats"]["pub"]["allow"].as_array().unwrap();
+        let subscribe = user["nats"]["sub"]["allow"].as_array().unwrap();
+        assert!(publish.contains(&json!("$JS.API.CONSUMER.MSG.NEXT.OMEGA_ORDERS.node-a")));
+        assert!(publish.contains(&json!("omega.agent.a.receipts")));
+        assert!(publish.contains(&json!("omega.agent.a.heartbeat")));
+        assert!(publish.contains(&json!("omega.agent.a.state")));
+        assert!(publish.contains(&json!("omega.agent.a.progress")));
+        assert_eq!(subscribe, &vec![json!("_INBOX.a.>")]);
+    }
+
+    #[test]
+    fn a_node_may_not_publish_orders_or_touch_another_node() {
+        let (publish, subscribe) = node_permissions("omega", "a");
+        for subject in publish.iter().chain(&subscribe) {
+            assert!(!subject.contains(".b."), "{subject}");
+            assert!(!subject.contains("node-b"), "{subject}");
+            assert!(!subject.contains("orders"), "{subject}");
+            assert!(!subject.contains('*'), "{subject}");
+            assert!(!subject.starts_with("$JS.API.STREAM"), "{subject}");
+        }
+        assert!(
+            publish
+                .iter()
+                .all(|s| s.starts_with("$JS.") || s.starts_with("omega.")),
+            "{publish:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_unknown_and_forged_connections_are_refused() {
+        let node = KeyPair::new_user();
+        let stranger = KeyPair::new_user();
+        let mut forged = signed_by(&stranger, "n0nce");
+        forged["nkey"] = json!(node.public_key());
+        let mut wrong_nonce = signed_by(&node, "other");
+        wrong_nonce["nkey"] = json!(node.public_key());
+        for (opts, error) in [
+            (json!({"protocol": 1}), "nats.credentials_required"),
+            (
+                json!({"protocol": 1, "user": "a", "pass": "b"}),
+                "nats.credentials_required",
+            ),
+            (signed_by(&stranger, "n0nce"), "nats.node_unknown"),
+            (forged, "nats.signature_invalid"),
+            (wrong_nonce, "nats.signature_invalid"),
+        ] {
+            let response = answer(&auth_request(opts, "n0nce"), &node).await;
+            assert_eq!(response["nats"]["error"], error);
+            assert!(response["nats"].get("jwt").is_none());
+        }
+        // A WebSocket or leaf connection is never a node.
+        let mut ws = String::from_utf8(auth_request(signed_by(&node, "n0nce"), "n0nce")).unwrap();
+        let claims_part = ws.split('.').nth(1).unwrap().to_owned();
+        let mut c = claims(ws.as_bytes()).unwrap();
+        c["nats"]["client_info"]["type"] = json!("websocket");
+        ws = ws.replace(&claims_part, &base64url_json(&c));
+        let response = answer(ws.as_bytes(), &node).await;
+        assert_eq!(response["nats"]["error"], "nats.connection_refused");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_request_gets_no_answer() {
+        assert!(
+            authorize(&keys(), "omega", b"not a jwt", 0, async |_| Some(
+                "a".to_owned()
+            ))
+            .await
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn issued_node_keys_are_user_keys() {
+        let (public, seed) = issue_node_key();
+        assert!(public.starts_with('U'));
+        assert!(seed.starts_with("SU"));
+        assert_eq!(KeyPair::from_seed(&seed).unwrap().public_key(), public);
+    }
+}

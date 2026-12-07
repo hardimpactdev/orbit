@@ -2,9 +2,12 @@
 
 use chrono::Utc;
 use futures::StreamExt;
-use orbit_proto::{Heartbeat, subject};
+use orbit_proto::{Heartbeat, seal, subject};
 
-use crate::{AppState, db};
+use crate::{
+    AppState,
+    db::{self, SealKeyRecord},
+};
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
     let mut sub = state
@@ -23,6 +26,21 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         if msg.subject.as_str() != subject::heartbeat(&state.subject_prefix, &hb.node) {
             tracing::warn!(subject = %msg.subject, node = %hb.node, "heartbeat node does not match subject");
             continue;
+        }
+        // The seal key goes first: node add counts the node as joined at its first heartbeat, and
+        // its first order must find the key.
+        if !seal::contributory(&hb.seal_key) {
+            tracing::warn!(node = %hb.node, "heartbeat with an unusable seal key ignored");
+            continue;
+        }
+        match db::record_seal_key(&hb.node, &hb.seal_key).await {
+            Ok(SealKeyRecord::Recorded) => tracing::info!(node = %hb.node, "seal key recorded"),
+            Ok(SealKeyRecord::Different) => tracing::warn!(
+                node = %hb.node,
+                "heartbeat carries another seal key than the one recorded; orders stay sealed to the recorded key (issue new credentials to change it)"
+            ),
+            Ok(SealKeyRecord::Same | SealKeyRecord::Unknown) => {}
+            Err(err) => tracing::error!(%err, node = %hb.node, "store seal key"),
         }
         // last_seen uses the Gateway's clock so node clock skew cannot mark a node online.
         // Nodes join through node:add only; a heartbeat from an unknown name is ignored.

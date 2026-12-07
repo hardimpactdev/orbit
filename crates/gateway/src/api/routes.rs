@@ -636,9 +636,7 @@ mod tests {
             .await
             .unwrap();
         if online {
-            db::record_heartbeat("web", "0.1.0", Utc::now())
-                .await
-                .unwrap();
+            db::test_heartbeat("web", Utc::now()).await.unwrap();
         }
     }
 

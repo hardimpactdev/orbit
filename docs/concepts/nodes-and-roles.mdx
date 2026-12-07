@@ -25,21 +25,23 @@ A **node** is a Linux machine enrolled in your fleet. Each node record reports:
 | `last_seen` | Timestamp of the last heartbeat recorded using the Gateway's clock, or `null` before first check-in. |
 | `version` | Version reported by `orbit-agent`, or `null` before first check-in. |
 | `created_at` | When the node was registered. |
+| `nats_key` | Public half of the NATS nkey the Gateway issued the node. |
+| `seal_key` | Public seal key the node's first heartbeat reported, or `null` before it. |
 | `drift` | Returned by [`node:show`](/api/node/show): per-item comparison of each role and Tool against the node's newest state report. |
 
 ### Enrollment and liveness
 
-Enrolling a new machine uses a short SSH bootstrap path to bring `orbit-agent` online, after which the agent takes over all ongoing management:
+Enrolling a new machine registers it first, then uses a short SSH bootstrap path to bring `orbit-agent` online with the credentials the Gateway issued. After that the agent takes over all ongoing management:
 
-1. **Bootstrap over SSH.** Give Orbit a new Linux machine with SSH access and `/opt/orbit-runtime/current/bin/orbit-agent` in place. The bootstrap creates the `orbit` login user with passwordless sudo, verifies key login and sudo, installs `gnupg` if missing, writes `/etc/orbit/agent.env`, starts `orbit-agent`, and disables root SSH login as the final step once `orbit` login is verified.
-2. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, and optional initial `roles`. The Gateway records each requested role as `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted`.
-3. **First check-in.** Once `orbit-agent` connects and sends its first heartbeat, the Gateway applies each pending role on the node and marks the Operation `succeeded`.
+1. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, and optional initial `roles`. The Gateway records each requested role as `pending`, issues the node its own NATS nkey, starts a `node.add` Operation, and returns HTTP `202 Accepted` with the nkey seed. The seed appears only in this answer, so save it to a file only you can read.
+2. **Bootstrap over SSH.** Give Orbit a new Linux machine with SSH access and `/opt/orbit-runtime/current/bin/orbit-agent` in place. The bootstrap creates the `orbit` login user with passwordless sudo, verifies key login and sudo, installs `gnupg` if missing, installs the seed as `/etc/orbit/nats.nkey` (root, mode `0600`), writes `/etc/orbit/agent.env`, starts `orbit-agent`, and disables root SSH login as the final step once `orbit` login is verified.
+3. **First check-in.** Once `orbit-agent` connects with its nkey and sends its first heartbeat, the Gateway records the node's seal key, applies each pending role on the node, and marks the Operation `succeeded`.
 
 <Note>
-  **Being built:** Running the short SSH bootstrap directly inside `node:add` is being wired into the Gateway. Today, prepare the machine over SSH so `orbit-agent` connects and call `node:add` to register the node and apply its initial roles. See [Add a node](/guides/add-a-node).
+  **Being built:** Running the short SSH bootstrap directly inside `node:add` is being wired into the Gateway. Today, call `node:add` first, then prepare the machine over SSH with the issued seed so `orbit-agent` connects. See [Add a node](/guides/add-a-node).
 </Note>
 
-If no heartbeat arrives within the enrollment timeout (600 seconds by default), the `node.add` Operation ends as `failed`. Heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
+If no heartbeat arrives within the enrollment timeout (600 seconds by default), the `node.add` Operation ends as `failed`. A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
 A node counts as `online` while its last heartbeat is less than 15 seconds old. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online.
 
@@ -55,14 +57,20 @@ A node counts as `online` while its last heartbeat is less than 15 seconds old. 
 
 Every managed Linux node runs one daemon, `orbit-agent`, as `root` from `/opt/orbit-runtime/current/bin/orbit-agent`. It is itself a core [Tool](/concepts/tools) that updates itself with automatic rollback and cannot be removed.
 
-- **Observer.** Publishes a heartbeat every 5 seconds and a state report after every action, within 5 seconds of a role file or package change, and at least every 30 seconds.
+- **Observer.** Publishes a heartbeat every 5 seconds (carrying the node's public seal key) and a state report after every action, within 5 seconds of a role file or package change, and at least every 30 seconds.
 - **Executor.** Pulls durable whole-action orders from the Gateway, runs each action locally, writes the outcome to a results journal so resent orders never run twice, and returns a receipt.
 
 The Gateway decides **what** should happen across the fleet; each node agent owns **how** to carry out that work on its own machine. Agents never start Operations.
 
-<Note>
-  **Being built:** NATS authentication (isolating each agent to its own subjects) and per-node sealed credentials are under active development.
-</Note>
+### NATS access and sealed orders
+
+The Gateway and every agent meet on one NATS server, which admits no anonymous client. The Gateway connects with its own key; every other connection must sign in with the nkey that [`node:add`](/api/node/add) or [`node:credentials`](/api/node/credentials) issued to a registered node. The Gateway then gives that connection one hour of access to the node's own subjects only:
+
+- Only the Gateway publishes orders. A node cannot publish an order, not even to itself.
+- A node pulls and acknowledges only its own orders, and publishes only its own receipts, heartbeats and observations. It cannot read another node's orders or speak for another node.
+- A removed node, or a node whose credentials were replaced, is refused when its session ends, within an hour.
+
+Each order's params travel sealed to the node's seal key: an X25519 key pair the agent makes the first time it starts (`/var/lib/orbit/agent/seal.key`, root only). Its first heartbeat reports the public half and the Gateway records it once. Database passwords, websocket app secrets and every other param are never plain text on NATS, and a sealed order opens only for the node, kind, order and expiry it was made for. To replace a lost seal key, call [`node:credentials`](/api/node/credentials); the node's next heartbeat records its new key.
 
 ## Roles
 

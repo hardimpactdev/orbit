@@ -13,9 +13,10 @@ Every step is idempotent. Below, `<p>` is the `name_prefix` input (default `orbi
 5. Proves the login user: it opens a new SSH connection as `<u>` with `ssh_identity_file` and runs `sudo -n true`.
 6. Installs `gnupg` when dpkg does not list it as installed (held counts as installed). Signed apt repositories need it, and the stock Ubuntu 26.04 image lacks it.
 7. Requires `/opt/<p>-runtime/current/bin/orbit-agent` (see below). It never downloads or copies the binary.
-8. Writes `/etc/<p>/agent.env` (mode 0600) with `ORBIT_NATS_URL`, `ORBIT_NODE`, `ORBIT_SUBJECT_PREFIX`, `ORBIT_AGENT_UNIT=<p>-agent.service`, `ORBIT_NAME_PREFIX=<p>` (the agent names its units, roles, folders and firewall table with it), `ORBIT_HTTP_PORT` and `ORBIT_HTTPS_PORT`.
-9. Installs, enables and starts `<p>-agent.service`: root, `ExecStart=/opt/<p>-runtime/current/bin/orbit-agent`, `Restart=always`. It restarts the unit when the env file or unit changed, then checks it stays active for 4 seconds.
-10. Disables root SSH login, as the last step and only after step 5 passed. Skipped when `harden_ssh` is `false`. It installs `/etc/ssh/sshd_config.d/01-<p>.conf` (`PermitRootLogin no`) only when `sshd -t` passes, `sshd -T` shows root login off, and `<u>` can still log in by key alone. Otherwise it restores the old state and fails. It reloads sshd only when the file changed.
+8. Installs `nats_credentials_file`, the node's NATS nkey seed from node add, as `/etc/<p>/nats.nkey` (root, mode 0600) with `@swamp/cfgmgmt/copy_file`. Swamp records only the file's path and SHA-256. The agent refuses a seed file anyone but root can read.
+9. Writes `/etc/<p>/agent.env` (mode 0600) with `ORBIT_NATS_URL`, `ORBIT_NATS_CREDENTIALS=/etc/<p>/nats.nkey`, `ORBIT_NODE`, `ORBIT_SUBJECT_PREFIX`, `ORBIT_AGENT_UNIT=<p>-agent.service`, `ORBIT_NAME_PREFIX=<p>` (the agent names its units, roles, folders and firewall table with it), `ORBIT_HTTP_PORT` and `ORBIT_HTTPS_PORT`.
+10. Installs, enables and starts `<p>-agent.service`: root, `ExecStart=/opt/<p>-runtime/current/bin/orbit-agent`, `Restart=always`. It restarts the unit when the credentials, the env file or the unit changed, then checks it stays active for 4 seconds.
+11. Disables root SSH login, as the last step and only after step 5 passed. Skipped when `harden_ssh` is `false`. It installs `/etc/ssh/sshd_config.d/01-<p>.conf` (`PermitRootLogin no`) only when `sshd -t` passes, `sshd -T` shows root login off, and `<u>` can still log in by key alone. Otherwise it restores the old state and fails. It reloads sshd only when the file changed.
 
 Later runs connect as `<u>` (`"ssh_user": "orbit"`). Every step uses the official `@swamp/cfgmgmt` extension, pinned in `extensions/models/upstream_extensions.json`.
 
@@ -43,7 +44,7 @@ From `hardimpactdev/orbit` (the `main` checkout at `588b50cf5c3e`):
 
 Where Orbit has no way of its own:
 
-- Orbit never disables root SSH login. Step 9 and its lockout checks are this workflow's own. It sets only `PermitRootLogin no`; like Orbit, it leaves password login as the node has it.
+- Orbit never disables root SSH login. Step 11 and its lockout checks are this workflow's own. It sets only `PermitRootLogin no`; like Orbit, it leaves password login as the node has it.
 - Orbit installs its node agent at `/usr/local/bin/orbit-agent` with `get_url`. Here the agent runs from the runtime folder instead, as the tools in Orbit's Instance containers do.
 - Orbit's unit also sets sandboxing options (`ProtectSystem=strict` and others) tied to its own paths. This unit leaves them out until the agent's paths are known.
 
@@ -59,11 +60,12 @@ Where Orbit has no way of its own:
 | `login_user` | no | Default `orbit`. Never `root`. |
 | `node` | yes | Node name, one NATS subject token: letters, digits, `_` and `-`. |
 | `nats_url` | yes | `nats://`, `tls://`, `ws://` or `wss://` URL. |
+| `nats_credentials_file` | yes | File with the node's NATS nkey seed, on the machine that runs Swamp: `credentials.nats_seed` from node add (`POST /api/v1/nodes`) or new credentials (`POST /api/v1/nodes/<node>/credentials`). No spaces or quotes in the path. |
 | `name_prefix` | no | Default `orbit`. Names `/opt/<p>-runtime`, `/etc/<p>`, the unit, the sudo rule and the sshd drop-in. Up to 32 lowercase letters, digits and `-`; starts with a letter, does not end with `-`. |
 | `subject_prefix` | no | Default `orbit`. NATS subject prefix (`ORBIT_SUBJECT_PREFIX`). Must match the Gateway. |
 | `http_port` | no | Default 80. Port the node's Caddy serves HTTP on (`ORBIT_HTTP_PORT`). |
 | `https_port` | no | Default 443. Port the node's Caddy serves HTTPS on (`ORBIT_HTTPS_PORT`). Not the same as `http_port`. |
-| `harden_ssh` | no | Default `true`. `false` skips step 10, so root login stays as the node has it. |
+| `harden_ssh` | no | Default `true`. `false` skips step 11, so root login stays as the node has it. |
 
 The first connection accepts the node's host key (`StrictHostKeyChecking=accept-new`).
 
@@ -86,7 +88,8 @@ cat > /tmp/app-dev.json <<'EOF'
   "ssh_identity_file": "/home/me/.ssh/id_ed25519",
   "public_key": "ssh-ed25519 AAAA... orbit",
   "node": "app-dev",
-  "nats_url": "nats://10.20.0.1:4222"
+  "nats_url": "nats://10.20.0.1:4222",
+  "nats_credentials_file": "/home/me/app-dev.nkey"
 }
 EOF
 swamp workflow run node-bootstrap --stdin < /tmp/app-dev.json
@@ -109,6 +112,6 @@ The tests render the workflow with the default prefix and with the shared-node p
 With `ORBIT_TEST_DOCKER=1` they also use throwaway Ubuntu 24.04 containers:
 
 - The SSH hardening step alone: it applies once, then stays unchanged. It rolls back when key login would break or an earlier drop-in wins.
-- The whole workflow through Swamp, against a container that runs sshd, accepts root by key and mounts a runtime folder read-only. A `systemctl` stand-in replaces systemd. A first run as root ends with root login refused and `orbit` able to log in and run sudo. A second run as `orbit` succeeds and does not reload sshd. When `orbit` cannot log in, or the runtime folder lacks the agent, the run stops before step 10 and root login still works. The first run installs `gnupg`; the second, with `gnupg` held and `apt-get` failing, leaves it as it is.
+- The whole workflow through Swamp, against a container that runs sshd, accepts root by key and mounts a runtime folder read-only. A `systemctl` stand-in replaces systemd. A first run as root ends with root login refused and `orbit` able to log in and run sudo. A second run as `orbit` succeeds and does not reload sshd. When `orbit` cannot log in, or the runtime folder lacks the agent, the run stops before step 11 and root login still works. The first run installs `gnupg`; the second, with `gnupg` held and `apt-get` failing, leaves it as it is.
 
 Set `SWAMP=/path/to/swamp` to use a binary that is not on `PATH`.

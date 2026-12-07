@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_nats::jetstream::{self, AckKind};
 use chrono::Utc;
 use futures::StreamExt as _;
+use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionRequest, ActionResult, Order, Progress, Receipt, action, stream, subject};
 use uuid::Uuid;
 
@@ -38,6 +39,8 @@ pub struct Bus {
     pub changed: Arc<tokio::sync::Notify>,
     /// The orders running now, by id.
     pub running: Running,
+    /// Opens each order's sealed params.
+    pub seal: Arc<SealKey>,
 }
 
 /// The ids of the orders this agent runs now.
@@ -134,16 +137,30 @@ async fn handle(
         tracing::info!(id = %order.id, kind = %order.kind, "order already running");
         return;
     } else {
-        tracing::info!(id = %order.id, kind = %order.kind, "order");
-        let (result, swap) = execute(bus, ctx, &message, &order).await;
-        let stored = bus.journal.put(&order.id, &result);
-        bus.running.release(&order.id);
-        if let Err(err) = stored {
-            // Without the journal a resend would run the action again; leave the order unacknowledged.
-            tracing::error!(%err, id = %order.id, "journal write failed");
-            return;
+        match order.open(&bus.node, &bus.seal) {
+            Err(err) => {
+                bus.running.release(&order.id);
+                // Sealed to another key, or lifted from another order: nothing runs.
+                tracing::warn!(id = %order.id, kind = %order.kind, %err, "order refused: its params do not open");
+                let refused = ActionResult::failure(
+                    Uuid::nil(),
+                    format!("{err}: the order's params do not open with this node's seal key"),
+                );
+                (refused, false, None)
+            }
+            Ok(params) => {
+                tracing::info!(id = %order.id, kind = %order.kind, "order");
+                let (result, swap) = execute(bus, ctx, &message, &order, params).await;
+                let stored = bus.journal.put(&order.id, &result);
+                bus.running.release(&order.id);
+                if let Err(err) = stored {
+                    // Without the journal a resend would run the action again; leave the order unacknowledged.
+                    tracing::error!(%err, id = %order.id, "journal write failed");
+                    return;
+                }
+                (result, true, swap)
+            }
         }
-        (result, true, swap)
     };
     let receipt = Receipt {
         order: order.id.clone(),
@@ -186,11 +203,12 @@ async fn execute(
     ctx: &Arc<Context>,
     message: &jetstream::Message,
     order: &Order,
+    params: serde_json::Value,
 ) -> (ActionResult, Option<agent_install::swap::Plan>) {
     let req = ActionRequest {
         id: Uuid::new_v4(),
         kind: order.kind.clone(),
-        params: order.params.clone(),
+        params,
     };
     let ctx = Arc::clone(ctx);
     let (phases_tx, mut phases) = tokio::sync::mpsc::unbounded_channel::<Progress>();

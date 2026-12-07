@@ -149,6 +149,14 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 );
             }
             let state = app.resolve::<AppState>().await?;
+            let callout = (*state).clone();
+            laravel::task::spawn(async move {
+                // Without the callout no agent can connect; systemd restarts the Gateway.
+                if let Err(err) = crate::nats_auth::run(callout).await {
+                    tracing::error!(%err, "NATS auth callout ended");
+                }
+                std::process::exit(1);
+            });
             let receipts = state
                 .bus
                 .setup()

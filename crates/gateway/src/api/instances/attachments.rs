@@ -453,9 +453,7 @@ mod tests {
                 db::set_role(node, "database", "active", Utc::now())
                     .await
                     .unwrap();
-                db::record_heartbeat(node, "0.1.0", Utc::now())
-                    .await
-                    .unwrap();
+                db::test_heartbeat(node, Utc::now()).await.unwrap();
             }
             for (server, node, port, slug) in [
                 ("pg", "dev", 5433, "shop-dev"),
@@ -594,7 +592,7 @@ mod tests {
     async fn an_offline_node_refuses_the_change(app: Application) {
         let s = state(&app).await;
         let id = fleet().await;
-        db::record_heartbeat("dev", "0.1.0", Utc::now() - chrono::Duration::minutes(5))
+        db::test_heartbeat("dev", Utc::now() - chrono::Duration::minutes(5))
             .await
             .unwrap();
         let (status, res) = call(
