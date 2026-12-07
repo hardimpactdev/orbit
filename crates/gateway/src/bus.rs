@@ -148,10 +148,11 @@ impl Bus {
         let deadline = tokio::time::Instant::now() + wait;
         let rx = self.wait_for(node, &order.id);
         let _forget = Forget(self, &order.id);
+        let msg_id = send_msg_id(&order.id);
         // While the Gateway cannot reach NATS the order is not stored yet; it keeps trying until
         // the action's deadline, as a request waited for its answer.
         loop {
-            match self.store(node, order).await {
+            match self.store(node, order, &msg_id).await {
                 Ok(()) => break,
                 Err(err) if tokio::time::Instant::now() + STORE_RETRY < deadline => {
                     tracing::debug!(%err, %node, order = %order.id, "order not stored yet");
@@ -170,9 +171,9 @@ impl Bus {
         }
     }
 
-    /// Stores the order on the orders stream. Its id is the message id, so a second store of the
-    /// same order within two minutes is dropped as a duplicate.
-    async fn store(&self, node: &str, order: &Order) -> Result<(), String> {
+    /// Stores the order on the orders stream under `msg_id`, so a retry of this store whose first
+    /// try JetStream did take is dropped as a duplicate.
+    async fn store(&self, node: &str, order: &Order, msg_id: &str) -> Result<(), String> {
         #[cfg(test)]
         if let Some(agent) = &self.agent {
             if let Some(result) = agent.take(node, order) {
@@ -189,7 +190,7 @@ impl Bus {
         self.ensure_node(node).await?;
         let body = serde_json::to_vec(order).map_err(|e| format!("encode order: {e}"))?;
         let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Msg-Id", order.id.as_str());
+        headers.insert("Nats-Msg-Id", msg_id);
         self.js
             .publish_with_headers(subject::orders(&self.prefix, node), headers, body.into())
             .await
@@ -271,6 +272,15 @@ impl Bus {
         }
         anyhow::bail!("receipt consumer ended")
     }
+}
+
+/// The message id of one [`Bus::send`]: the order id and a nonce. A retry of the store within one
+/// send keeps it, so JetStream stores the order once. A later send of the same order, as when a
+/// resumed job sends its step again after a restart, gets a new one: with the order id alone
+/// JetStream would drop that send as a duplicate of the order the agent already took and
+/// acknowledged, and the agent's journal would never answer it.
+fn send_msg_id(order: &str) -> String {
+    format!("{order}-{}", uuid::Uuid::new_v4().simple())
 }
 
 enum Delivery {
@@ -423,5 +433,170 @@ mod tests {
             bus.deliver("a", receipt("op.0")),
             Delivery::Unclaimed
         ));
+    }
+
+    /// A `nats-server -js` on a free port for one test, stopped when dropped. `None` when no
+    /// `nats-server` is found (`NATS_SERVER`, else the `PATH`).
+    struct Nats {
+        child: std::process::Child,
+        url: String,
+        _store: tempfile::TempDir,
+    }
+
+    impl Nats {
+        async fn start() -> Option<Self> {
+            let bin = std::env::var("NATS_SERVER").unwrap_or_else(|_| "nats-server".into());
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let store = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(bin)
+                .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
+                .arg(store.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let nats = Self {
+                child,
+                url: format!("nats://127.0.0.1:{port}"),
+                _store: store,
+            };
+            for _ in 0..100 {
+                if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .is_ok()
+                {
+                    return Some(nats);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("nats-server did not listen on {port}");
+        }
+
+        async fn connect(&self) -> async_nats::Client {
+            async_nats::connect(&self.url).await.unwrap()
+        }
+    }
+
+    impl Drop for Nats {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// The agent's order loop on a real JetStream, cut to what dedup touches: a results journal,
+    /// a first receipt with the order id as its message id, an answer from the journal without
+    /// one, and the order acknowledged after its receipt is stored.
+    async fn journal_agent(
+        client: async_nats::Client,
+        prefix: &str,
+        node: &str,
+        runs: std::sync::Arc<Mutex<Vec<String>>>,
+        resent: std::sync::Arc<Mutex<Vec<String>>>,
+    ) {
+        let js = jetstream::new(client);
+        let consumer: jetstream::consumer::PullConsumer = js
+            .get_consumer_from_stream(stream::node_consumer(node), stream::orders(prefix))
+            .await
+            .unwrap();
+        let mut messages = consumer.messages().await.unwrap();
+        let mut journal = HashMap::new();
+        while let Some(Ok(message)) = messages.next().await {
+            let order: Order = serde_json::from_slice(&message.payload).unwrap();
+            let fresh = !journal.contains_key(&order.id);
+            if fresh {
+                runs.lock().unwrap().push(order.id.clone());
+                let done = ActionResult::success(uuid::Uuid::nil(), json!({"ran": order.id}));
+                journal.insert(order.id.clone(), done);
+            } else {
+                resent.lock().unwrap().push(order.id.clone());
+            }
+            let receipt = Receipt {
+                order: order.id.clone(),
+                result: journal[&order.id].clone(),
+            };
+            let body = serde_json::to_vec(&receipt).unwrap();
+            let subject = subject::receipts(prefix, node);
+            let published = if fresh {
+                let mut headers = async_nats::HeaderMap::new();
+                headers.insert("Nats-Msg-Id", order.id.as_str());
+                js.publish_with_headers(subject, headers, body.into()).await
+            } else {
+                js.publish(subject, body.into()).await
+            };
+            published.unwrap().await.unwrap();
+            message.double_ack().await.unwrap();
+        }
+    }
+
+    /// A Gateway process: its bus on a new connection, with its receipts router running.
+    async fn gateway(
+        nats: &Nats,
+        prefix: &str,
+    ) -> (std::sync::Arc<Bus>, tokio::task::JoinHandle<()>) {
+        let bus = std::sync::Arc::new(Bus::new(nats.connect().await, prefix));
+        let receipts = bus.setup().await.unwrap();
+        let router = std::sync::Arc::clone(&bus);
+        let routing = tokio::spawn(async move {
+            let _ = router.route_receipts(receipts, |_| async { true }).await;
+        });
+        (bus, routing)
+    }
+
+    #[tokio::test]
+    async fn a_step_sent_again_after_a_quick_restart_is_answered_from_the_journal() {
+        let Some(nats) = Nats::start().await else {
+            eprintln!("skipped: no nats-server (set NATS_SERVER or put it on the PATH)");
+            return;
+        };
+        let (prefix, node) = ("orbit", "n1");
+        let key = orbit_proto::seal::SealKey::generate();
+        let order = Order::sealed(
+            "op-1.0".into(),
+            "instance.deploy".into(),
+            node,
+            &json!({}),
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+            &key.public(),
+        )
+        .unwrap();
+
+        let (first, routing) = gateway(&nats, prefix).await;
+        first.ensure_node(node).await.unwrap();
+        let runs = std::sync::Arc::default();
+        let resent = std::sync::Arc::default();
+        tokio::spawn(journal_agent(
+            nats.connect().await,
+            prefix,
+            node,
+            std::sync::Arc::clone(&runs),
+            std::sync::Arc::clone(&resent),
+        ));
+        let done = first
+            .send(node, &order, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(done.output, json!({"ran": "op-1.0"}));
+
+        // The Gateway restarts well within the duplicate window; the resumed job sends its step
+        // again under the same order id.
+        routing.abort();
+        drop(first);
+        let (second, _routing) = gateway(&nats, prefix).await;
+        let again = second
+            .send(node, &order, Duration::from_secs(10))
+            .await
+            .expect("the resent order reaches the agent");
+        assert_eq!(again.output, json!({"ran": "op-1.0"}));
+        assert_eq!(*runs.lock().unwrap(), ["op-1.0"], "the action ran once");
+        assert_eq!(
+            *resent.lock().unwrap(),
+            ["op-1.0"],
+            "the journal answered the resend"
+        );
     }
 }
