@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
-use super::{Result, sql, time, ts};
+use super::{Encrypted, Result, encrypt, sql, time, ts};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -94,11 +94,15 @@ pub async fn environment(id: i64) -> Result<Map<String, Value>> {
             .select()
             .await?;
     rows.iter()
-        .map(|r| Ok((r.try_get::<String>(0)?, Value::String(r.try_get(1)?))))
+        .map(|r| {
+            let value = r.try_get::<Encrypted<String>>(1)?.into_inner();
+            Ok((r.try_get::<String>(0)?, Value::String(value)))
+        })
         .collect()
 }
 
-/// Stores one `.env` value. A value that is not a string is stored as its JSON text.
+/// Stores one `.env` value, encrypted with `APP_KEY`. A value that is not a string is stored as its
+/// JSON text.
 async fn put_environment(id: i64, key: &str, value: &Value) -> Result<()> {
     let value = value
         .as_str()
@@ -109,7 +113,7 @@ async fn put_environment(id: i64, key: &str, value: &Value) -> Result<()> {
     )?
     .bind(id)
     .bind(key)
-    .bind(value)
+    .bind(&encrypt(value).await?)
     .statement()
     .await?;
     Ok(())

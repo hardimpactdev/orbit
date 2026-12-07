@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
-use super::{Result, json, sql, time, ts};
+use super::{Result, encrypt, json, secret_map, sql, time, ts};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -222,7 +222,7 @@ fn process_row(r: &AnyRow) -> Result<ProjectProcess> {
         project_id: r.try_get(1)?,
         name: r.try_get(2)?,
         environments: json(r, 3)?,
-        spec: json(r, 4)?,
+        spec: secret_map(r, 4)?,
     })
 }
 
@@ -255,7 +255,7 @@ pub async fn save_project_process(d: &ProjectProcess, now: DateTime<Utc>) -> Res
     sql("INSERT INTO project_processes (id, project_id, name, environments, spec, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, environments = excluded.environments,
-             spec = excluded.spec, updated_at = excluded.updated_at")?.bind(&d.id).bind(d.project_id).bind(&d.name).bind(serde_json::to_string(&d.environments).expect("list of strings")).bind(Value::Object(d.spec.clone()).to_string()).bind(ts(now)).update().await?;
+             spec = excluded.spec, updated_at = excluded.updated_at")?.bind(&d.id).bind(d.project_id).bind(&d.name).bind(serde_json::to_string(&d.environments).expect("list of strings")).bind(&encrypt(Value::Object(d.spec.clone())).await?).bind(ts(now)).update().await?;
     Ok(())
 }
 

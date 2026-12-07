@@ -2,6 +2,8 @@
 //! connection. Every function joins the caller's `laravel::db::transaction` when there is one.
 
 use chrono::{DateTime, Utc};
+use laravel::crypt::Encryptable;
+pub use laravel::crypt::Encrypted;
 use laravel::db::{AnyQuery, AnyRow};
 use serde::Serialize;
 use uuid::Uuid;
@@ -11,6 +13,7 @@ pub mod instances;
 pub mod processes;
 pub mod projects;
 pub mod routes;
+pub mod secrets;
 pub mod websockets;
 
 pub type Result<T> = laravel::Result<T>;
@@ -46,6 +49,24 @@ fn parse_time(s: &str) -> Result<DateTime<Utc>> {
 pub(crate) fn json<T: serde::de::DeserializeOwned>(r: &AnyRow, i: usize) -> Result<T> {
     serde_json::from_str(&r.try_get::<String>(i)?)
         .map_err(|e| laravel::Error::msg(format!("stored JSON in column {i}: {e}")))
+}
+
+/// Encrypts a secret with `APP_KEY` the way an [`Encrypted`] column stores it.
+pub async fn encrypt<T: Encryptable>(plain: T) -> Result<Encrypted<T>> {
+    laravel::model::FillValue::<Encrypted<T>>::fill(plain).await
+}
+
+/// An encrypted JSON object column, such as a Process spec with its environment values.
+pub(crate) fn secret_map(
+    r: &AnyRow,
+    i: usize,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    match r.try_get::<Encrypted<serde_json::Value>>(i)?.into_inner() {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err(laravel::Error::msg(format!(
+            "column {i} holds no JSON object"
+        ))),
+    }
 }
 
 pub async fn ping() -> Result<()> {

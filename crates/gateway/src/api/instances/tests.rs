@@ -130,6 +130,7 @@ async fn create_admits_the_default_and_keeps_its_env_secret(app: Application) {
     assert_eq!(i.environment["APP_ENV"], "development");
     let key = i.environment["APP_KEY"].as_str().unwrap();
     assert!(key.starts_with("base64:") && key.len() == 51, "{key}");
+    crate::api::tests::assert_operations_hold_none_of(&[key]).await;
     // No node answered, so the create failed and the Instance is failed.
     assert_eq!(i.status, status::FAILED);
 

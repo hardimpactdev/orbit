@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
-use super::{Result, sql, time, ts};
+use super::{Encrypted, Result, encrypt, sql, time, ts};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -108,8 +108,9 @@ pub struct Database {
     pub database: String,
     pub locale: Option<String>,
     pub username: String,
+    /// Encrypted with `APP_KEY`; never shown.
     #[serde(skip)]
-    pub password: String,
+    pub password: Encrypted<String>,
     /// `pending`, `active`, `removing` or `failed`.
     pub status: String,
     pub created_at: DateTime<Utc>,
@@ -126,7 +127,7 @@ fn database_row(r: &AnyRow) -> Result<Database> {
         database: r.try_get(5)?,
         locale: r.try_get(6)?,
         username: r.try_get(7)?,
-        password: r.try_get(8)?,
+        password: r.try_get::<Encrypted<String>>(8)?,
         status: r.try_get(9)?,
         created_at: time(r, 10)?,
         updated_at: time(r, 11)?,
@@ -166,7 +167,7 @@ pub async fn insert_database(
             return Ok(Err(DatabaseTaken::Name));
         }
         let id = sql("INSERT INTO database_connections (slug, driver, server_id, database, locale, username, password, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8) RETURNING id")?.bind(d.slug).bind(d.driver).bind(d.server_id).bind(d.database).bind(d.locale).bind(d.username).bind(d.password).bind(ts(now)).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8) RETURNING id")?.bind(d.slug).bind(d.driver).bind(d.server_id).bind(d.database).bind(d.locale).bind(d.username).bind(&encrypt(d.password.to_owned()).await?).bind(ts(now)).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
         Ok(Ok(id))
     })
     .await
@@ -288,8 +289,9 @@ pub async fn delete_database(id: i64) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct User {
     pub username: String,
+    /// Encrypted with `APP_KEY`; never shown.
     #[serde(skip)]
-    pub password: String,
+    pub password: Encrypted<String>,
     pub read_only: bool,
     pub replication: bool,
     pub created_at: DateTime<Utc>,
@@ -307,7 +309,7 @@ pub async fn list_users(connection_id: i64) -> Result<Vec<User>> {
     .map(|r| {
         Ok(User {
             username: r.try_get(0)?,
-            password: r.try_get(1)?,
+            password: r.try_get::<Encrypted<String>>(1)?,
             read_only: r.try_get(2)?,
             replication: r.try_get(3)?,
             created_at: time(r, 4)?,
@@ -404,7 +406,7 @@ mod tests {
         );
         let user = User {
             username: "reader".into(),
-            password: "p".into(),
+            password: crate::db::encrypt("p".to_owned()).await.unwrap(),
             read_only: true,
             replication: false,
             created_at: now,

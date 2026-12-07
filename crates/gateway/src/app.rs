@@ -37,7 +37,7 @@ pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
 
 /// `ORBIT_DB` in WAL mode. One connection: the Gateway's writes stay serial, as they were behind
 /// one rusqlite connection, and a transaction never waits on another writer.
-fn sqlite(path: &str) -> ConnectionConfig {
+pub(crate) fn sqlite(path: &str) -> ConnectionConfig {
     ConnectionConfig::sqlite(
         SqliteConnectOptions::new()
             .filename(path)
@@ -95,8 +95,16 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         })
 }
 
+/// The Gateway needs `APP_KEY` to read and write every stored secret, so it does not start without
+/// a valid one.
+pub(crate) fn check_key() -> laravel::Result<()> {
+    laravel::crypt::encrypt_string("")
+        .map(|_| ())
+        .map_err(|err| laravel::Error::msg(format!("APP_KEY: {err}")))
+}
+
 /// Runs the migrations the database has not seen, as the Gateway does when it starts.
-async fn migrate() -> laravel::Result<()> {
+pub(crate) async fn migrate() -> laravel::Result<()> {
     let migrations = migrations();
     let migrator = laravel_database::db::migrations::Migrator {
         connection: laravel::db::default_connection()?,
@@ -131,7 +139,15 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             });
         })
         .booted(async |app| {
+            check_key()?;
             migrate().await?;
+            let rotated = crate::db::secrets::reencrypt().await?;
+            if rotated > 0 {
+                tracing::info!(
+                    values = rotated,
+                    "encrypted secrets again with the current APP_KEY"
+                );
+            }
             let state = app.resolve::<AppState>().await?;
             operations::resume(&state).await?;
             let heartbeats = (*state).clone();
@@ -184,6 +200,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_gateway_needs_a_valid_app_key() {
+        let app = |env: Vec<(&str, &str)>| {
+            configure(
+                "127.0.0.1:8080",
+                Env::from_iter(env),
+                ConnectionConfig::new("sqlite::memory:"),
+            )
+            .create()
+        };
+        let checked = |app: Application| laravel::testing::__run(app.scope(async || check_key()));
+        assert!(checked(app(vec![])).is_err());
+        assert!(checked(app(vec![("APP_KEY", "base64:dG9vIHNob3J0")])).is_err());
+        let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+        assert!(checked(app(vec![("APP_KEY", &key)])).is_ok());
+    }
+
+    #[test]
     fn the_gateway_database_is_wal_and_migrates_once() {
         let dir = std::env::temp_dir().join(format!("orbit-gateway-wal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -206,7 +239,12 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(ran, 1);
+            // Each migration file ran once.
+            let files =
+                std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/database/migrations"))
+                    .unwrap()
+                    .count();
+            assert_eq!(ran, files as i64);
             crate::db::ping().await.unwrap();
         }));
         // SQLite header bytes 18 and 19 are 2 in WAL mode.

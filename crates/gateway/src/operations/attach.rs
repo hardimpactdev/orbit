@@ -92,7 +92,7 @@ pub fn database_values(prefix: &str, d: &Database, server: &Server) -> Map<Strin
         ("PORT", server.port.to_string()),
         ("DATABASE", d.database.clone()),
         ("USERNAME", d.username.clone()),
-        ("PASSWORD", d.password.clone()),
+        ("PASSWORD", d.password.as_str().to_owned()),
     ];
     values
         .into_iter()
@@ -112,7 +112,7 @@ pub fn reverb_values(app: &App, suffix: &str) -> Map<String, Value> {
         ("BROADCAST_CONNECTION", "reverb".to_owned()),
         ("REVERB_APP_ID", app.app_id.clone()),
         ("REVERB_APP_KEY", app.key.clone()),
-        ("REVERB_APP_SECRET", app.secret.clone()),
+        ("REVERB_APP_SECRET", app.secret.as_str().to_owned()),
         ("REVERB_HOST", format!("reverb.{suffix}")),
         ("REVERB_PORT", REVERB_PORT.to_string()),
         ("REVERB_SCHEME", "https".to_owned()),
@@ -248,7 +248,7 @@ pub async fn ports_in_use(instance_id: i64) -> crate::db::Result<BTreeMap<String
 mod tests {
     use super::*;
 
-    fn database() -> (Database, Server) {
+    async fn database() -> (Database, Server) {
         let now = Utc::now();
         (
             Database {
@@ -260,7 +260,7 @@ mod tests {
                 database: "shop_dev".into(),
                 locale: None,
                 username: "shop_dev".into(),
-                password: "pw".into(),
+                password: crate::db::encrypt("pw".to_owned()).await.unwrap(),
                 status: "active".into(),
                 created_at: now,
                 updated_at: now,
@@ -301,9 +301,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn database_keys_reach_the_server_through_the_container_proxy() {
-        let (d, s) = database();
+    #[laravel::test(app = crate::app::testing)]
+    async fn database_keys_reach_the_server_through_the_container_proxy() {
+        let (d, s) = database().await;
         let v = database_values("REPORTING", &d, &s);
         assert_eq!(
             Value::Object(v.clone()),
@@ -320,14 +320,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reverb_keys_point_at_the_private_listener() {
+    #[laravel::test(app = crate::app::testing)]
+    async fn reverb_keys_point_at_the_private_listener() {
         let app = App {
             id: 1,
             name: "shop".into(),
             app_id: "id".into(),
             key: "key".into(),
-            secret: "sec".into(),
+            secret: crate::db::encrypt("sec".to_owned()).await.unwrap(),
             credential_generation: 1,
             created_at: Utc::now(),
         };

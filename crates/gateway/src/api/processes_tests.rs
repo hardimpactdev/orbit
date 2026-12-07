@@ -50,6 +50,7 @@ async fn create_records_the_process_without_secrets_in_the_operation(app: Applic
     assert_eq!(op["kind"], "process.create");
     assert_eq!(op["node"], "n1");
     assert!(!op.to_string().contains("hunter2"));
+    crate::api::tests::assert_operations_hold_none_of(&["hunter2"]).await;
     let id = op["input"]["process"].as_i64().unwrap();
 
     // The node never sent a heartbeat, so the create fails and the Process is failed.

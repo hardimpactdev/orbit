@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
-use super::{Result, sql, time, ts};
+use super::{Encrypted, Result, encrypt, sql, time, ts};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -17,8 +17,9 @@ pub struct App {
     pub name: String,
     pub app_id: String,
     pub key: String,
+    /// Encrypted with `APP_KEY`; never shown.
     #[serde(skip)]
-    pub secret: String,
+    pub secret: Encrypted<String>,
     pub credential_generation: i64,
     pub created_at: DateTime<Utc>,
 }
@@ -29,7 +30,7 @@ fn row(r: &AnyRow) -> Result<App> {
         name: r.try_get(1)?,
         app_id: r.try_get(2)?,
         key: r.try_get(3)?,
-        secret: r.try_get(4)?,
+        secret: r.try_get::<Encrypted<String>>(4)?,
         credential_generation: r.try_get(5)?,
         created_at: time(r, 6)?,
     })
@@ -80,7 +81,7 @@ pub async fn create(
             return Ok(Err(CreateRefused::Limit));
         }
         sql("INSERT INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5)")?.bind(name).bind(app_id).bind(key).bind(secret).bind(ts(now)).update().await?;
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)")?.bind(name).bind(app_id).bind(key).bind(&encrypt(secret.to_owned()).await?).bind(ts(now)).update().await?;
         let v = advance().await?;
         Ok(Ok(v))
     })
@@ -183,7 +184,7 @@ pub async fn snapshot() -> Result<Value> {
             .map(|a| {
                 row(a).map(|a| {
                     json!({
-                        "app_id": a.app_id, "key": a.key, "secret": a.secret,
+                        "app_id": a.app_id, "key": a.key, "secret": a.secret.as_str(),
                         "credential_generation": a.credential_generation,
                         "allowed_origins": ["*"], "ping_interval": 60, "activity_timeout": 30,
                         "max_message_size": 10000, "max_connections": null,

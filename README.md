@@ -22,7 +22,7 @@ Put a `nats-server` binary (any recent release) in the git-ignored `.local/` fol
 ```sh
 .local/nats-server -a 127.0.0.1 -p 4222 &
 cargo build
-ORBIT_TOKEN=devtoken ORBIT_DB=.local/orbit.db ORBIT_LISTEN=127.0.0.1:8080 ./target/debug/orbit-gateway &
+APP_KEY=base64:$(head -c 32 /dev/urandom | base64) ORBIT_TOKEN=devtoken ORBIT_DB=.local/orbit.db ORBIT_LISTEN=127.0.0.1:8080 ./target/debug/orbit-gateway &
 ```
 
 Configuration comes from environment variables:
@@ -32,6 +32,8 @@ Configuration comes from environment variables:
 | `ORBIT_NATS_URL` | Gateway, agent | `nats://127.0.0.1:4222` |
 | `ORBIT_SUBJECT_PREFIX` | Gateway, agent (must match) | `orbit` |
 | `ORBIT_TOKEN` | Gateway | required |
+| `APP_KEY` | Gateway | required; encrypts every stored secret (see "Gateway database") |
+| `APP_PREVIOUS_KEYS` | Gateway | none; old keys during a rotation, comma-separated |
 | `ORBIT_DB` | Gateway | `orbit.db` |
 | `ORBIT_LISTEN` | Gateway | `127.0.0.1:8080` |
 | `ORBIT_NODE_ADD_TIMEOUT_SECS` | Gateway | `600` |
@@ -87,6 +89,26 @@ records them in the `migrations` table.
 Migrations only add: new tables, new columns, new indexes. A migration never drops or renames a table or column in place.
 Then a rollback to the previous Gateway binary still runs on the current database file. The baseline migration replaced
 the earlier rusqlite migrations once, before any real data existed.
+
+### Secrets and APP_KEY
+
+The Gateway never stores a password or other secret as plain text. Database passwords, database user passwords,
+WebSocket app secrets, Instance `.env` values and Process and Project process specs (they hold environment values) are
+laravel-rust `Encrypted<T>` columns: AES-256-CBC with a MAC, encrypted with `APP_KEY`, in Laravel's format. A token the
+Gateway only checks is not stored at all (`ORBIT_TOKEN` lives in the environment); a stored token would be kept as a
+SHA-256 hash. Operations never hold a secret: their input, result and error leave passwords and `.env` values out.
+
+- **Where it lives.** `APP_KEY` is `base64:` followed by 32 random bytes, generated once
+  (`echo "base64:$(head -c 32 /dev/urandom | base64)"`). It sits in the Gateway's environment file next to `ORBIT_TOKEN`
+  (`/etc/orbit/gateway.env`, root, mode 0600), with a protected copy wherever the Gateway's other keys are kept. Never
+  print it or put it in a command line.
+- **Losing it loses every secret.** Without the key no stored password, app secret or `.env` value can be read again, and
+  the Gateway fails on the first query that reads one. The key travels with the database: every backup, copy or move of
+  the SQLite file (with its `-wal` and `-shm`) takes `APP_KEY` along, or the copy is useless.
+- **Rotation.** Generate a new key. Put it in `APP_KEY` and move the old one to `APP_PREVIOUS_KEYS` (comma-separated
+  when there are several), then restart the Gateway. Values the old key encrypted still read, and at start the Gateway
+  encrypts each of them again with the new key (it logs how many). After that start the old key can leave
+  `APP_PREVIOUS_KEYS`; keep it with the backups made before the rotation.
 
 ## Running next to the current Orbit
 

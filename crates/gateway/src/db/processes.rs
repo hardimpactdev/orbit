@@ -3,10 +3,11 @@
 use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
-use super::{Result, json, sql, time, ts};
+use super::{Result, encrypt, secret_map, sql, time, ts};
 use serde_json::{Map, Value};
 
-/// A Process record. `spec` holds environment values, which are secrets: never log it.
+/// A Process record. `spec` holds environment values, which are secrets: never log it. The column is
+/// encrypted with `APP_KEY`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Process {
     pub id: i64,
@@ -49,7 +50,7 @@ fn row(r: &AnyRow) -> Result<Process> {
         project_process_id: r.try_get(3)?,
         name: r.try_get(4)?,
         runtime: r.try_get(5)?,
-        spec: json(r, 6)?,
+        spec: secret_map(r, 6)?,
         desired_state: r.try_get(7)?,
         status: r.try_get(8)?,
         runtime_status: r.try_get(9)?,
@@ -118,7 +119,7 @@ pub async fn insert_process(p: &NewProcess, now: DateTime<Utc>) -> Result<Proces
     .bind(&p.project_process_id)
     .bind(&p.name)
     .bind(&p.runtime)
-    .bind(Value::Object(p.spec.clone()).to_string())
+    .bind(&encrypt(Value::Object(p.spec.clone())).await?)
     .bind(&p.desired_state)
     .bind(ts(now))
     .insert_returning_id()

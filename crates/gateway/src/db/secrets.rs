@@ -1,0 +1,360 @@
+//! Every column that holds a secret, encrypted with `APP_KEY` (laravel-rust's `Encrypted<T>`), and
+//! the re-encryption a key rotation needs.
+//!
+//! A rotation sets a new `APP_KEY` and moves the old one to `APP_PREVIOUS_KEYS`. Values encrypted
+//! with the old key still read. When the Gateway starts, [`reencrypt`] writes each of them again
+//! under the current key; after that start the old key can leave `APP_PREVIOUS_KEYS`.
+
+use laravel::crypt::Encryptable;
+use serde_json::Value;
+
+use super::{Encrypted, Result, encrypt, sql};
+
+/// One encrypted column: the query that reads `(rowid, value)` and the one that writes a value
+/// back by rowid.
+struct Column {
+    name: &'static str,
+    select: &'static str,
+    update: &'static str,
+}
+
+/// The text columns: database passwords, WebSocket app secrets and Instance `.env` values.
+const TEXT: [Column; 4] = [
+    Column {
+        name: "database_connections.password",
+        select: "SELECT rowid, password FROM database_connections",
+        update: "UPDATE database_connections SET password = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "database_users.password",
+        select: "SELECT rowid, password FROM database_users",
+        update: "UPDATE database_users SET password = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "websocket_apps.secret",
+        select: "SELECT rowid, secret FROM websocket_apps",
+        update: "UPDATE websocket_apps SET secret = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "instance_environment.value",
+        select: "SELECT rowid, value FROM instance_environment",
+        update: "UPDATE instance_environment SET value = ?2 WHERE rowid = ?1",
+    },
+];
+
+/// The JSON columns: Process and Project process specs, which hold environment values.
+const JSON: [Column; 2] = [
+    Column {
+        name: "processes.spec",
+        select: "SELECT rowid, spec FROM processes",
+        update: "UPDATE processes SET spec = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "project_processes.spec",
+        select: "SELECT rowid, spec FROM project_processes",
+        update: "UPDATE project_processes SET spec = ?2 WHERE rowid = ?1",
+    },
+];
+
+/// Encrypts again, with the current key, every value a key in `APP_PREVIOUS_KEYS` encrypted.
+/// Answers how many values it wrote. A value no key decrypts fails the whole run.
+pub async fn reencrypt() -> Result<usize> {
+    laravel::db::transaction(async |_| {
+        let mut written = 0;
+        for column in &TEXT {
+            written += column.reencrypt::<String>().await?;
+        }
+        for column in &JSON {
+            written += column.reencrypt::<Value>().await?;
+        }
+        Ok(written)
+    })
+    .await
+}
+
+impl Column {
+    async fn reencrypt<T: Encryptable>(&self) -> Result<usize> {
+        let mut written = 0;
+        for row in sql(self.select)?.select().await? {
+            let rowid: i64 = row.try_get(0)?;
+            let value: Encrypted<T> = row
+                .try_get(1)
+                .map_err(|err| err.context(format!("decrypt {}", self.name)))?;
+            if value.uses_previous_key() {
+                sql(self.update)?
+                    .bind(rowid)
+                    .bind(&encrypt(value.into_inner()).await?)
+                    .update()
+                    .await?;
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
+}
+
+/// The encrypt-secrets migration, which a test runs by hand on plain rows.
+#[cfg(test)]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "migrations! embeds the file too; the test runs it by hand on plain rows"
+)]
+#[path = "../../database/migrations/2026_12_07_000001_encrypt_secrets.rs"]
+mod encrypt_migration;
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use laravel::Application;
+    use laravel::config::Env;
+    use laravel::crypt::{Cipher, Encrypter};
+    use serde_json::{Map, json};
+
+    use super::*;
+    use crate::db::{self, databases as ddb, instances as idb, processes as pdb, projects};
+
+    use super::encrypt_migration;
+
+    /// Each secret column with a distinct plain value, written through the Gateway's own code.
+    const PLAIN: [&str; 6] = [
+        "db-password-plain",
+        "user-password-plain",
+        "ws-secret-plain",
+        "env-app-key-plain",
+        "process-env-plain",
+        "project-env-plain",
+    ];
+
+    /// Writes one row per secret column through the Gateway's code. Answers the database slug.
+    async fn write_secrets() {
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        let server = ddb::upsert_server("pg", "pgsql", "n1", "17", 5433, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let connection = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "shop",
+                driver: "pgsql",
+                server_id: server,
+                database: "shop",
+                locale: None,
+                username: "shop",
+                password: PLAIN[0],
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let user = ddb::User {
+            username: "reader".into(),
+            password: db::encrypt(PLAIN[1].to_owned()).await.unwrap(),
+            read_only: true,
+            replication: false,
+            created_at: Utc::now(),
+        };
+        ddb::upsert_user(connection, &user).await.unwrap();
+        db::websockets::create("chat", "app-id", "app-key", PLAIN[2], Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let project = projects::insert_project(
+            &projects::ProjectFields {
+                name: "Shop".into(),
+                slug: "shop".into(),
+                code: "SHP".into(),
+                kind: "laravel-app".into(),
+                repository_url: Some("https://github.com/a/shop".into()),
+                repository_identity: Some("github.com/a/shop".into()),
+                source_access: "github_app".into(),
+                default_branch: Some("main".into()),
+                root: Some("public".into()),
+                node: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let instance = idb::insert(
+            &idb::NewInstance {
+                project_id: project.id,
+                node: "n1".into(),
+                name: idb::DEFAULT.into(),
+                branch: None,
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: Map::from_iter([("APP_KEY".into(), json!(PLAIN[3]))]),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let spec = |value: &str| {
+            json!({"command": ["x"], "environment": {"API_KEY": value}})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        pdb::insert_process(
+            &pdb::NewProcess {
+                node: "n1".into(),
+                instance_id: Some(instance.id),
+                project_process_id: None,
+                name: "web".into(),
+                runtime: "systemd".into(),
+                spec: spec(PLAIN[4]),
+                desired_state: "running".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        projects::save_project_process(
+            &projects::ProjectProcess {
+                id: "pp1".into(),
+                project_id: project.id,
+                name: "worker".into(),
+                environments: vec!["development".into()],
+                spec: spec(PLAIN[5]),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Every stored secret value, as the raw text the database file holds.
+    async fn stored() -> Vec<String> {
+        let mut out = Vec::new();
+        for column in TEXT.iter().chain(&JSON) {
+            for row in sql(column.select).unwrap().select().await.unwrap() {
+                out.push(row.try_get::<String>(1).unwrap());
+            }
+        }
+        out
+    }
+
+    /// The plain values, read back through the Gateway's code.
+    async fn read_back() -> Vec<String> {
+        let d = ddb::get_database("shop").await.unwrap().unwrap();
+        let user = ddb::list_users(d.id).await.unwrap().remove(0);
+        let app = db::websockets::get("chat").await.unwrap().unwrap();
+        let instance = idb::by_name(1, idb::DEFAULT).await.unwrap().unwrap();
+        let process = pdb::get_process(1).await.unwrap().unwrap();
+        let project_process = projects::get_project_process(1, "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        vec![
+            d.password.as_str().to_owned(),
+            user.password.as_str().to_owned(),
+            app.secret.as_str().to_owned(),
+            instance.environment["APP_KEY"].as_str().unwrap().to_owned(),
+            process.spec["environment"]["API_KEY"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            project_process.spec["environment"]["API_KEY"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ]
+    }
+
+    fn assert_no_plaintext(stored: &[String]) {
+        assert_eq!(stored.len(), PLAIN.len());
+        for value in stored {
+            for plain in PLAIN {
+                assert!(!value.contains(plain), "{plain} is stored as plain text");
+            }
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn stored_rows_hold_no_plaintext_secret() {
+        write_secrets().await;
+        assert_no_plaintext(&stored().await);
+        assert_eq!(read_back().await, PLAIN);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn the_migration_encrypts_plain_rows() {
+        write_secrets().await;
+        // Put the rows back to plain text, as the baseline stored them.
+        let plain = read_back().await;
+        for (i, column) in TEXT.iter().chain(&JSON).enumerate() {
+            let text = if i < TEXT.len() {
+                plain[i].clone()
+            } else {
+                json!({"command": ["x"], "environment": {"API_KEY": plain[i]}}).to_string()
+            };
+            sql(column.update)
+                .unwrap()
+                .bind(1_i64)
+                .bind(text)
+                .update()
+                .await
+                .unwrap();
+        }
+        assert!(stored().await.iter().any(|v| v.contains(PLAIN[0])));
+        laravel::db::transaction(async |tx| encrypt_migration::migrate(tx).await)
+            .await
+            .unwrap();
+        assert_no_plaintext(&stored().await);
+        assert_eq!(read_back().await, PLAIN);
+    }
+
+    /// A Gateway on a database file with these keys.
+    fn gateway(path: &std::path::Path, key: &str, previous: Option<&str>) -> Application {
+        let mut env = vec![("APP_KEY", key.to_owned())];
+        if let Some(previous) = previous {
+            env.push(("APP_PREVIOUS_KEYS", previous.to_owned()));
+        }
+        crate::app::configure(
+            "127.0.0.1:8080",
+            Env::from_iter(env),
+            crate::app::sqlite(path.to_str().unwrap()),
+        )
+        .create()
+    }
+
+    #[test]
+    fn a_rotated_key_still_reads_and_the_values_move_to_the_new_key() {
+        let dir = std::env::temp_dir().join(format!("orbit-gateway-rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            write_secrets().await;
+            assert_no_plaintext(&stored().await);
+        }));
+
+        // The new key alone cannot read what the old key wrote.
+        let without_old = gateway(&path, &new, None);
+        laravel::testing::__run(without_old.scope(async || {
+            assert!(ddb::get_database("shop").await.is_err());
+        }));
+
+        // With the old key in APP_PREVIOUS_KEYS every value reads, and start-up moves each one.
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert_eq!(read_back().await, PLAIN);
+            assert_eq!(reencrypt().await.unwrap(), PLAIN.len());
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+
+        // Now the new key alone reads everything.
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            assert_eq!(read_back().await, PLAIN);
+            assert_no_plaintext(&stored().await);
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

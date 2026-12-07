@@ -35,6 +35,27 @@ pub(crate) async fn state(app: &Application) -> TestState {
     }
 }
 
+/// Asserts that no stored Operation (its input, result or error) holds any of `secrets`.
+pub(crate) async fn assert_operations_hold_none_of(secrets: &[&str]) {
+    let rows = db::sql("SELECT params, coalesce(result, ''), coalesce(error, '') FROM operations")
+        .unwrap()
+        .select()
+        .await
+        .unwrap();
+    assert!(!rows.is_empty(), "no Operation was recorded");
+    for row in rows {
+        for column in 0..3 {
+            let text: String = row.try_get(column).unwrap();
+            for secret in secrets {
+                assert!(
+                    !text.contains(secret),
+                    "an Operation holds a secret: {text}"
+                );
+            }
+        }
+    }
+}
+
 /// A test application whose node.add gives up at once.
 fn zero_timeout() -> Application {
     crate::app::testing_with(|s| s.node_add_timeout = TimeDelta::zero())

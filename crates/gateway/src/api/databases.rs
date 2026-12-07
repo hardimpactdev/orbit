@@ -574,7 +574,7 @@ async fn user_create(
     });
     let user = User {
         username: body.username,
-        password: body.password,
+        password: crate::db::encrypt(body.password).await?,
         read_only: body.read_only,
         replication: body.replication,
         created_at: Utc::now(),
@@ -792,7 +792,8 @@ mod tests {
             .unwrap()
             .password;
         assert_eq!(password.len(), 40);
-        assert!(!res.to_string().contains(&password));
+        assert!(!res.to_string().contains(password.as_str()));
+        crate::api::tests::assert_operations_hold_none_of(&[password.as_str()]).await;
 
         // Pending: no destroy and no users yet.
         let (status, res) = call(
@@ -882,5 +883,6 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(res["data"]["kind"], "database_user.create");
         assert!(!res.to_string().contains("secret-pw"));
+        crate::api::tests::assert_operations_hold_none_of(&["secret-pw"]).await;
     }
 }

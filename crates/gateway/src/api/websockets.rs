@@ -176,8 +176,7 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
         .await?
         .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))?;
     let input = json!({"name": name, "app_id": app.app_id, "revision": version.revision});
-    let check =
-        json!({"app_id": app.app_id, "key": app.key, "secret": app.secret, "present": false});
+    let check = json!({"app_id": app.app_id, "key": app.key, "secret": app.secret.as_str(), "present": false});
     let first = nodes[0].clone();
     let op = operations::start(&state, &first, kind::APP_DESTROY, input, move |s| {
         apply(s, nodes, check)
@@ -306,8 +305,9 @@ mod tests {
         let (_, listed) = call(&s, Method::GET, "/api/v1/websocket-apps", None).await;
         assert_eq!(listed["data"][0]["name"], "chat");
         for body in [&res, &shown, &listed] {
-            assert!(!body.to_string().contains(&secret));
+            assert!(!body.to_string().contains(secret.as_str()));
         }
+        crate::api::tests::assert_operations_hold_none_of(&[secret.as_str()]).await;
         let (status, _) = call(
             &s,
             Method::POST,
