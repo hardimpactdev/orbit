@@ -1,0 +1,39 @@
+---
+title: "activity:list"
+sidebarTitle: "activity:list"
+openapi: "/openapi.json GET /api/v1/activities"
+description: "List Activity records newest first with filters and cursor pagination."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads Activity rows newest first from the Gateway database. Makes no node contact and starts no Operation.
+- **Defaults**: Returns up to 25 rows of changes and failures by default. Successful read requests (`GET` and `HEAD`) are omitted unless `include_reads=true`. Failed or running reads remain in the list regardless of `include_reads`.
+- **Filtering**:
+  - `since`: returns rows created at or after this time (`created_at >= since`). Accepts timestamps with an explicit offset or `Z`, or a local date/timestamp interpreted in the Gateway timezone.
+  - `target_type` and `target_id`: filter by target entity kind and optional positive integer ID (`target_id` requires `target_type`). When `target_type=node` and `target_id` is set, matches rows whose target is that node or that acted on that node.
+  - `caller_node_id`: positive integer node ID that made the call. System-recorded rows have a `null` caller and do not match.
+  - `command`: exact command name (1 to 255 characters), such as `route:create`.
+  - `status`: `running`, `succeeded`, or `failed`.
+  - `request_id`: exact API or MCP request UUID. Several rows may share one request ID.
+  - `include_reads`: boolean (`false` by default). Set `true` to include successful `GET` and `HEAD` rows.
+- **Pagination**: Pass `limit` (1 to 200, default 25) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
+- **Row shape**: Returns lean rows (`id`, `command`, `status`, `error_code`, `message`, `caller_node_id`, `target_node_id`, `target_type`, `target_id`, `operation_id`, `duration_ms`, `created_at`). Open one row with [`activity:show`](/api/activity/show) for full redacted `properties`, `request_id`, `caller_ip`, and `exit_code`.
+- **Audit**: A successful `activity:list` call writes no Activity row; only failed calls record an Activity row.
+
+## Flow
+
+<div className="flow-at" data-chart="activity/list"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `422` | `validation_failed` | A query parameter is invalid (`limit`, `cursor`, `since`, `target_type`, `target_id` without `target_type`, `caller_node_id`, `status`, or `request_id`). |
+| `500` | `internal` | Internal database error. |

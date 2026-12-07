@@ -1,0 +1,47 @@
+sequenceDiagram
+  %% command: activity:show
+  %% kind: activity.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: activity:show<br/>GET /api/v1/activities/{activity}
+  %%> Request:
+  %%> - `GET /api/v1/activities/{activity}` with the positive integer ID from `activity:list`
+  %%> - MCP: `tools/call` with name `activity-show` and `{"activity": ID}`
+  %%> Input:
+  %%> - `activity` is required and must be a positive integer
+  Note over G: Check bearer token<br/>Authorization header
+  %%> Why:
+  %%> - verifies the bearer token before any lookup so unauthenticated callers get `401 unauthorized` and cannot probe IDs
+  Note over G: Parse the ID<br/>positive integer
+  %%> What it does:
+  %%> - over HTTP, a path that is not a positive integer returns `404 not_found`, matching an unknown ID
+  %%> - over MCP, a missing or non-integer `activity` argument returns `422 validation_failed` before any lookup
+  alt row exists
+    G->>D: Select the row<br/>by primary key
+    %%> What it does:
+    %%> - selects the row by ID and maps `target_type` to its entity kind
+    %%> - redacts secrets from `properties` and ensures `properties` is always a JSON object (`{}` when empty)
+    %%> Not included:
+    %%> - no node contact, no NATS action, and no Operation started
+    D-->>G: Activity record
+    %%> Returns:
+    %%> - the stored row with redacted `properties`
+    G-->>C: 200 Record<br/>data
+    %%> Result:
+    %%> - every field of an `activity:list` row plus `request_id`, `caller_ip`, `exit_code`, and `properties`
+    %%> - `message` holds the full redacted error message on failed rows
+    %%> - a successful show call writes no Activity row
+  else refused, unknown, or failed
+    G->>D: Record the failed call<br/>one Activity row
+    %%> Why:
+    %%> - records a self-audit row only on failure, matching `activity:list`
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    %%> Result:
+    %%> - returns the standard error envelope (`unauthorized`, `not_found`, `validation_failed`, or `internal`)
+    %%> - MCP returns `isError: true` with the same envelope and HTTP status
+  end

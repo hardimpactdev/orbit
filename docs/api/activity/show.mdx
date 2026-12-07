@@ -1,0 +1,31 @@
+---
+title: "activity:show"
+sidebarTitle: "activity:show"
+openapi: "/openapi.json GET /api/v1/activities/{activity}"
+description: "Show one Activity record in full, including redacted properties."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header. Authentication is checked before looking up the row so unauthenticated callers cannot probe IDs.
+- **Execution**: Reads one Activity row by its positive integer ID from the Gateway database and returns every [`activity:list`](/api/activity/list) field plus `request_id`, `caller_ip`, `exit_code`, and `properties`. Makes no node contact and starts no Operation.
+- **ID parsing**: Over HTTP, a malformed or unknown ID returns `404` (`not_found`). Over MCP, a missing or non-integer `activity` argument returns `422` (`validation_failed`).
+- **Redaction**: `properties` is always a JSON object (`{}` when empty) with secrets and credentials redacted. On failed rows, `message` carries the full redacted error message.
+- **Audit**: A successful `activity:show` call writes no Activity row; only failed calls record an Activity row.
+
+## Flow
+
+<div className="flow-at" data-chart="activity/show"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Activity row has this ID, or the HTTP path ID is not a positive integer. |
+| `422` | `validation_failed` | Over MCP, the `activity` argument is missing or not a positive integer. |
+| `500` | `internal` | Internal database error. |
