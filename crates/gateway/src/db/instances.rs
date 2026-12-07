@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
-use super::{Encrypted, Result, encrypt, sql, time, ts};
+use super::{Encrypted, Result, encrypt, opt_time, sql, time, ts};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -77,6 +77,46 @@ pub struct Instance {
     pub auto_deploy: AutoDeploy,
     /// `awake`, or `asleep` after instance:sleep until a wake.
     pub power: String,
+    /// Per-Instance override for idle sleep (`None` follows [`default_never_sleep`]).
+    pub never_sleep: Option<bool>,
+    /// Last wake that counts as activity (HTTP wake, manual wake, deploy/rollback); schedule wakes preserve it.
+    pub last_woken_at: Option<DateTime<Utc>>,
+    /// When the Instance entered `asleep`, if currently asleep.
+    pub slept_at: Option<DateTime<Utc>>,
+}
+
+/// A node service attached to an Instance (such as PowerSync).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedNodeService {
+    pub kind: String,
+}
+
+/// Default `never_sleep` value for an Instance given its attached node services:
+/// `true` when any attached service is a PowerSync node service (ADR 0265).
+pub fn default_never_sleep(services: &[AttachedNodeService]) -> bool {
+    services
+        .iter()
+        .any(|s| s.kind.eq_ignore_ascii_case("powersync"))
+}
+
+/// Effective `never_sleep` value: an explicit per-Instance choice wins; otherwise [`default_never_sleep`].
+pub fn effective_never_sleep(explicit: Option<bool>, services: &[AttachedNodeService]) -> bool {
+    explicit.unwrap_or_else(|| default_never_sleep(services))
+}
+
+/// Node services attached to Instance `instance_id`.
+/// Returns an empty list until the `prod-data` workstream adds the node-service attachment table.
+pub async fn attached_node_services(_instance_id: i64) -> Result<Vec<AttachedNodeService>> {
+    Ok(Vec::new())
+}
+
+/// Whether a wake counts as visitor/lifecycle activity for the idle sleep window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeActivity {
+    /// Advance `last_woken_at` (HTTP wake, manual `instance:wake`, deploy/rollback).
+    Count,
+    /// Leave `last_woken_at` unchanged (due Schedule wake, so idle sleep resumes on the next sweep).
+    Preserve,
 }
 
 /// Automatic deployment of a production Instance: on or off, the check run that gates a commit, the deployment history
@@ -110,7 +150,8 @@ macro_rules! columns {
         "id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, \
          source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
          release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
-         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power"
+         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power, never_sleep, \
+         last_woken_at, slept_at"
     };
 }
 
@@ -156,6 +197,9 @@ fn row(r: &AnyRow) -> Result<Instance> {
                 .map_err(|e| laravel::Error::msg(format!("stored auto_deploy_state: {e}")))?,
         },
         power: r.try_get(27)?,
+        never_sleep: r.try_get::<Option<i64>>(28)?.map(|v| v != 0),
+        last_woken_at: opt_time(r, 29)?,
+        slept_at: opt_time(r, 30)?,
     })
 }
 
@@ -482,13 +526,93 @@ pub async fn set_environment(
 }
 
 pub async fn set_power(id: i64, power: &str, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE instances SET power = ?2, updated_at = ?3 WHERE id = ?1")?
+    set_power_state(id, power, now, WakeActivity::Count).await
+}
+
+/// Updates an Instance's power state (`awake` or `asleep`) and its sleep/wake timestamps.
+pub async fn set_power_state(
+    id: i64,
+    next_power: &str,
+    now: DateTime<Utc>,
+    activity: WakeActivity,
+) -> Result<()> {
+    let ts_now = ts(now);
+    if next_power == power::ASLEEP {
+        sql("UPDATE instances SET power = ?2, slept_at = ?3, updated_at = ?3 WHERE id = ?1")?
+            .bind(id)
+            .bind(next_power)
+            .bind(&ts_now)
+            .update()
+            .await?;
+    } else if activity == WakeActivity::Count {
+        sql(
+            "UPDATE instances SET power = ?2, last_woken_at = ?3, slept_at = NULL, updated_at = ?3 WHERE id = ?1",
+        )?
         .bind(id)
-        .bind(power)
+        .bind(next_power)
+        .bind(&ts_now)
+        .update()
+        .await?;
+    } else {
+        sql("UPDATE instances SET power = ?2, slept_at = NULL, updated_at = ?3 WHERE id = ?1")?
+            .bind(id)
+            .bind(next_power)
+            .bind(&ts_now)
+            .update()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Sets or clears an Instance's `never_sleep` override (`None` restores the service-based default).
+pub async fn set_never_sleep(
+    id: i64,
+    never_sleep: Option<bool>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE instances SET never_sleep = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(never_sleep.map(i64::from))
         .bind(ts(now))
         .update()
         .await?;
     Ok(())
+}
+
+/// Active Instances considered by the idle sleep sweep, in id order.
+pub async fn list_active_for_sweep() -> Result<Vec<Instance>> {
+    let rows = sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM instances WHERE status = ?1 ORDER BY id"
+    ))?
+    .bind(status::ACTIVE)
+    .select()
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(row(r)?);
+    }
+    Ok(out)
+}
+
+/// Active asleep production Instances with a live release, in id order (for due-Schedule wake checks).
+pub async fn list_asleep_production() -> Result<Vec<Instance>> {
+    let rows = sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM instances WHERE kind = ?1 AND status = ?2 AND power = ?3 AND release_live IS NOT NULL ORDER BY id"
+    ))?
+    .bind(kind::PRODUCTION)
+    .bind(status::ACTIVE)
+    .bind(power::ASLEEP)
+    .select()
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(row(r)?);
+    }
+    Ok(out)
 }
 
 /// Records a transfer's move: the Instance, its Processes and its Routes now live on `node` in `container` at `address`,
@@ -766,5 +890,61 @@ pub(crate) mod tests {
         }
         crate::db::projects::delete_project(p).await.unwrap();
         assert!(setup_steps(p).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn never_sleep_defaults_on_for_powersync_and_respects_explicit_override() {
+        let none: Vec<AttachedNodeService> = Vec::new();
+        let ps = vec![AttachedNodeService {
+            kind: "powersync".into(),
+        }];
+        let other = vec![AttachedNodeService {
+            kind: "redis".into(),
+        }];
+        assert!(!default_never_sleep(&none));
+        assert!(!default_never_sleep(&other));
+        assert!(default_never_sleep(&ps));
+
+        assert!(effective_never_sleep(None, &ps));
+        assert!(!effective_never_sleep(None, &none));
+        assert!(!effective_never_sleep(Some(false), &ps));
+        assert!(effective_never_sleep(Some(true), &none));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn power_state_and_never_sleep_persist_and_preserve_activity_on_schedule_wake() {
+        let id = instance("sleepdb").await;
+        let t1 = Utc::now() - chrono::TimeDelta::hours(2);
+        let t2 = Utc::now() - chrono::TimeDelta::hours(1);
+        let t3 = Utc::now();
+
+        set_never_sleep(id, Some(true), t1).await.unwrap();
+        assert_eq!(get(id).await.unwrap().unwrap().never_sleep, Some(true));
+        set_never_sleep(id, None, t1).await.unwrap();
+        assert_eq!(get(id).await.unwrap().unwrap().never_sleep, None);
+
+        set_power_state(id, power::AWAKE, t1, WakeActivity::Count)
+            .await
+            .unwrap();
+        let after_count = get(id).await.unwrap().unwrap();
+        assert_eq!(after_count.power, power::AWAKE);
+        assert!(after_count.last_woken_at.is_some());
+
+        set_power_state(id, power::ASLEEP, t2, WakeActivity::Preserve)
+            .await
+            .unwrap();
+        let asleep = get(id).await.unwrap().unwrap();
+        assert_eq!(asleep.power, power::ASLEEP);
+        assert!(asleep.slept_at.is_some());
+        assert_eq!(asleep.last_woken_at, after_count.last_woken_at);
+
+        // Schedule wake preserves last_woken_at so the HTTP idle window is not reset.
+        set_power_state(id, power::AWAKE, t3, WakeActivity::Preserve)
+            .await
+            .unwrap();
+        let preserved = get(id).await.unwrap().unwrap();
+        assert_eq!(preserved.power, power::AWAKE);
+        assert!(preserved.slept_at.is_none());
+        assert_eq!(preserved.last_woken_at, after_count.last_woken_at);
     }
 }

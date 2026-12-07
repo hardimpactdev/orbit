@@ -67,6 +67,22 @@ impl Bus {
         self.agent.as_ref()
     }
 
+    /// Tests: delivers a held fake-agent receipt for `order` on `node`.
+    #[cfg(test)]
+    pub fn release(&self, node: &str, order: &str) {
+        if let Some(agent) = &self.agent
+            && let Some(result) = agent.result_of(order)
+        {
+            self.deliver(
+                node,
+                Receipt {
+                    order: order.to_owned(),
+                    result,
+                },
+            );
+        }
+    }
+
     /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
         let work_queue = |name: String, subjects: String| js_stream::Config {
@@ -366,6 +382,11 @@ pub mod fake {
         /// The orders that came again and were answered from the journal.
         pub fn resent(&self) -> Vec<String> {
             self.resent.lock().unwrap().clone()
+        }
+
+        /// The journaled result of `order`, if already recorded.
+        pub(super) fn result_of(&self, order: &str) -> Option<ActionResult> {
+            self.journal.lock().unwrap().get(order).cloned()
         }
 
         /// Takes one order; answers its result unless the agent holds receipts.

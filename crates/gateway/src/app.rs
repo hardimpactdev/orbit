@@ -236,6 +236,16 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             });
             // Websocket nodes that missed a registry change take it once they are online.
             laravel::task::spawn(crate::api::websockets::catch_up((*state).clone()));
+            let sweep = (*state).clone();
+            laravel::task::spawn(async move {
+                // Idle container sleep sweep (development and production live releases).
+                operations::hibernation::run_sweep(sweep).await;
+            });
+            let schedule_wake = (*state).clone();
+            laravel::task::spawn(async move {
+                // Wakes sleeping production live releases when an enabled Schedule is due.
+                operations::hibernation::run_schedule_wake(schedule_wake).await;
+            });
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         })

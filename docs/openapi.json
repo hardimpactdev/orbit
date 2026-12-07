@@ -1937,11 +1937,11 @@
       },
       "patch": {
         "operationId": "instance-update",
-        "summary": "Change a production Instance's deployment branch or shared paths",
+        "summary": "Update an Instance (deployment settings or never_sleep)",
         "tags": [
           "Instances"
         ],
-        "description": "Stores the deployment branch override and the shared paths (`null` restores the Project type's default) for the next deploy. Touches no node.",
+        "description": "Stores a production Instance\u2019s deployment branch override and shared paths (`null` restores the Project type\u2019s default), and/or sets `never_sleep` (`true`, `false`, or `null` to follow the service-based default) on any active Instance. Touches no node.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -2005,6 +2005,13 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "never_sleep": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Keep the Instance awake during idle sweeps (`true`), allow idle sleep (`false`), or reset to the service-based default (`null`)."
                   }
                 }
               }
@@ -10992,11 +10999,11 @@
     "/api/v1/instances/{instance}/sleep": {
       "post": {
         "operationId": "instance-sleep",
-        "summary": "Put a development Instance to sleep",
+        "summary": "Put an Instance to sleep",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.sleep` Operation. The node freezes the container, or stops it when its memory does not fit in swap. The Instance's Routes then send the next visit to the runtime activation endpoint, which wakes it.",
+        "description": "Starts an `instance.sleep` Operation on an active development Instance or an active production Instance with a live release. Freezes the container into swap while keeping its Route behind the wake handler. On swap full, a development container stops; a production live container stays running and fails with `swap_full`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
@@ -11035,11 +11042,11 @@
     "/api/v1/instances/{instance}/wake": {
       "post": {
         "operationId": "instance-wake",
-        "summary": "Wake a sleeping development Instance",
+        "summary": "Wake a sleeping Instance",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.wake` Operation. The node resumes or boots the container and waits up to 30 s until the web answers.",
+        "description": "Starts an `instance.wake` Operation on an active development Instance or an active production Instance with a live release. Resumes or boots the container, waits until the web server answers, removes the asleep marker, and clears any failed-wake retry cooldown.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
@@ -13012,7 +13019,8 @@
           "candidate_instance_id",
           "release",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "never_sleep"
         ],
         "properties": {
           "id": {
@@ -13214,7 +13222,7 @@
               "awake",
               "asleep"
             ],
-            "description": "Whether the development Instance's container runs (`awake`) or sleeps after `instance:sleep` (`asleep`). A wake, a visit to its Route or a transfer makes it `awake`."
+            "description": "Whether the Instance container runs (`awake`) or sleeps after `instance:sleep` (`asleep`). A wake, a visit to its Route, a due Schedule (production), a deploy/rollback (production), or a transfer makes it `awake`."
           },
           "deployment_branch": {
             "type": [
@@ -13262,6 +13270,10 @@
               },
               "last": {}
             }
+          },
+          "never_sleep": {
+            "type": "boolean",
+            "description": "Effective idle-sleep override. When true, the idle sleep sweep keeps the Instance awake. Defaults to true when a PowerSync node service is attached."
           }
         }
       },

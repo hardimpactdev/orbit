@@ -851,12 +851,16 @@ pub fn site(
     target: Option<&rdb::InstanceTarget>,
     activation_origin: &str,
 ) -> Result<Option<Value>, String> {
-    // A production Instance's site imports its upstream file, which serves 503 until the first release switches it.
+    // A production Instance's site imports its upstream file, wrapped by the wake handler (ADR 0265).
     if let (None, Some(t)) = (&r.upstream, target)
         && t.production
     {
         return Ok(Some(json!({
-            "id": r.id, "domain": r.domain, "publication": r.publication, "release": t.id,
+            "id": r.id,
+            "domain": r.domain,
+            "publication": r.publication,
+            "release": t.id,
+            "wake": {"instance_id": t.id, "activation_origin": activation_origin},
         })));
     }
     let upstream = match (&r.upstream, r.instance_id) {
@@ -1494,13 +1498,19 @@ mod tests {
             app["wake"],
             json!({"instance_id": 1, "activation_origin": "http://10.0.0.1:8080"})
         );
-        // A production Instance's site imports its upstream file, also before its first release has an address.
+        // A production Instance's site imports its upstream file wrapped by the wake handler, also before its first release has an address.
         let mut prod = t.clone();
         prod.production = true;
         prod.address = None;
         assert_eq!(
             site(&r, Some(&prod), origin).unwrap(),
-            Some(json!({"id": 4, "domain": "a.orbit", "publication": "private", "release": 1}))
+            Some(json!({
+                "id": 4,
+                "domain": "a.orbit",
+                "publication": "private",
+                "release": 1,
+                "wake": {"instance_id": 1, "activation_origin": "http://10.0.0.1:8080"}
+            }))
         );
         // Not served before the container exists; refused when the Instance is gone or serves no web.
         t.address = None;

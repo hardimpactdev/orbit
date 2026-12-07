@@ -414,7 +414,10 @@ async fn logs(
                 m,
             )
         })?;
-    let params = json!({"instance_id": i.id, "schedule_id": s.id, "lines": lines});
+    let mut params = json!({"instance_id": i.id, "schedule_id": s.id, "lines": lines});
+    if i.is_production() {
+        params["flavor"] = json!("production");
+    }
     let out = operations::send_action(&state, &i.node, action::SCHEDULE_LOGS, params)
         .await
         .map_err(|m| {

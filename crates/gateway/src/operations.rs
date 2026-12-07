@@ -3,11 +3,13 @@
 
 pub mod attach;
 pub mod auto_deploy;
+pub mod calendar;
 pub mod conn;
 pub mod converge;
 pub mod deployments;
 pub mod environment;
 pub mod firewall;
+pub mod hibernation;
 pub mod ingress_watch;
 pub mod instances;
 pub mod power;

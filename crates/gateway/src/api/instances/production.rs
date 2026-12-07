@@ -84,6 +84,8 @@ struct UpdateBody {
     branch: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     shared_paths: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    never_sleep: Option<Value>,
 }
 
 /// A member that may be `null`: absent stays `None`, `null` becomes `Some(Value::Null)`.
@@ -146,14 +148,17 @@ fn check_shared_paths(paths: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// `instance:update`: a production Instance's deployment branch and shared paths, for the next deploy. Touches no node.
+/// `instance:update`: updates a production Instance's deployment branch and shared paths, and/or any active
+/// Instance's `never_sleep` setting (`true`, `false`, or `null` to follow the service-based default). Touches no node.
 async fn update(
     Path(id): Path<String>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
     let Json(b) = body?;
-    if b.branch.is_none() && b.shared_paths.is_none() {
-        return Err(ApiError::validation("body: provide branch or shared_paths"));
+    if b.branch.is_none() && b.shared_paths.is_none() && b.never_sleep.is_none() {
+        return Err(ApiError::validation(
+            "body: provide branch, shared_paths, or never_sleep",
+        ));
     }
     let branch = match &b.branch {
         None => None,
@@ -175,16 +180,37 @@ async fn update(
             Some(Some(list))
         }
     };
+    let never_sleep = match &b.never_sleep {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Bool(v)) => Some(Some(*v)),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "never_sleep: must be a boolean or null",
+            ));
+        }
+    };
     crate::api::transaction(async move || {
         let i = find(&id).await?;
-        super::deploy_steps::deployable(&i)?;
-        let branch = branch.or_else(|| i.deployment_branch.clone());
-        let shared = shared.unwrap_or_else(|| i.shared_paths.clone());
-        idb::set_deployment(i.id, branch.as_deref(), shared.as_deref(), Utc::now()).await?;
+        let now = Utc::now();
+        if branch.is_some() || shared.is_some() {
+            super::deploy_steps::deployable(&i)?;
+            let branch = branch.or_else(|| i.deployment_branch.clone());
+            let shared = shared.unwrap_or_else(|| i.shared_paths.clone());
+            idb::set_deployment(i.id, branch.as_deref(), shared.as_deref(), now).await?;
+        }
+        if let Some(ns) = never_sleep {
+            if i.status != status::ACTIVE {
+                return Err(ApiError::conflict(
+                    "instance.lifecycle_conflict",
+                    format!("instance {} is {}, not active", i.id, i.status),
+                ));
+            }
+            idb::set_never_sleep(i.id, ns, now).await?;
+        }
         let i = idb::get(i.id).await?.expect("the Instance exists");
         let p = project_of(&i).await?;
-        let conn = crate::db::conn::get(i.id).await?;
-        Ok(super::data(super::view(i, &p, conn)))
+        Ok(super::data(super::view(i, &p).await?))
     })
     .await
 }

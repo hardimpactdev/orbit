@@ -22,13 +22,15 @@ use super::instances::{
     self as ops, application, load, publish_routes, render_env, secs, web_root, withdraw_routes,
 };
 use super::processes as jobs;
+use super::schedules as sched;
 use super::{JobResult, current_operation, db_err, require_online, send_action};
 use crate::{
     AppState,
     db::{
-        instances::{self as idb, Instance, status},
+        instances::{self as idb, Instance, WakeActivity, status},
         projects::Project,
         routes as rdb,
+        schedules::Schedule,
     },
 };
 
@@ -136,6 +138,7 @@ async fn plan(
     p: &Project,
     commit: &str,
     prepared: &jobs::Prepared,
+    schedules: &[Value],
 ) -> Result<Value, String> {
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
@@ -188,6 +191,7 @@ async fn plan(
         "steps": before.into_iter().map(step).collect::<Vec<_>>(),
         "after_steps": after.into_iter().map(step).collect::<Vec<_>>(),
         "processes": jobs::instance_params(&prepared.records),
+        "schedules": schedules,
         "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
     }))
 }
@@ -258,9 +262,19 @@ pub async fn deploy(
     capacity(&figures)?;
     let capacity_secs = secs(t);
     let prepared = jobs::prepare_instance_processes(&target(i, p)).await?;
-    let params = plan(state, i, p, &commit, &prepared).await?;
+    let (schedule_records, schedule_defs) = sched::prepare_production_schedules(i, p).await?;
+    let params = plan(state, i, p, &commit, &prepared, &schedule_defs).await?;
     let res = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await;
-    finish(state, i, &prepared, res, started, Some(capacity_secs)).await
+    finish(
+        state,
+        i,
+        &prepared,
+        &schedule_records,
+        res,
+        started,
+        Some(capacity_secs),
+    )
+    .await
 }
 
 /// instance.rollback: the retained `old` serves again. Its history row pauses automatic deployment and blocks the
@@ -287,12 +301,13 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
         .clone()
         .ok_or("rollback.release_not_retained: the Instance has no retained release")?;
     let prepared = jobs::prepare_instance_processes(&target(&i, &p)).await?;
-    let mut params = plan(state, &i, &p, &old, &prepared).await?;
+    let (schedule_records, schedule_defs) = sched::prepare_production_schedules(&i, &p).await?;
+    let mut params = plan(state, &i, &p, &old, &prepared, &schedule_defs).await?;
     // A rollback runs no deploy steps.
     params["steps"] = json!([]);
     params["after_steps"] = json!([]);
     let res = send_action(state, &i.node, action::INSTANCE_ROLLBACK, params).await;
-    finish(state, &i, &prepared, res, started, None).await
+    finish(state, &i, &prepared, &schedule_records, res, started, None).await
 }
 
 /// env.sync of a production Instance (Orbit's production `env:sync`): the live release gets the `.env` the Gateway
@@ -337,11 +352,12 @@ pub async fn sync_environment(state: AppState, id: i64) -> JobResult {
     }))
 }
 
-/// Records the readback (after success and failure alike) and the Processes.
+/// Records the readback (after success and failure alike), power state, Processes, and Schedules.
 async fn finish(
     state: &AppState,
     i: &Instance,
     prepared: &jobs::Prepared,
+    schedules: &[Schedule],
     res: JobResult,
     started: Instant,
     capacity_secs: Option<f64>,
@@ -354,6 +370,7 @@ async fn finish(
     )
     .await;
     if let Ok(r) = &read {
+        let now = Utc::now();
         let container = r["live"]
             .as_str()
             .map(|sha| format!("instance-{}-{}", i.id, &sha[..sha.len().min(12)]));
@@ -366,10 +383,25 @@ async fn finish(
                 old: r["old"].as_str(),
                 artifact: r["artifact"].as_str(),
             },
-            Utc::now(),
+            now,
         )
         .await
         .map_err(db_err)?;
+        if res.is_ok() {
+            // A verified deploy or rollback leaves the new live awake with a fresh idle window.
+            idb::set_power_state(i.id, idb::power::AWAKE, now, WakeActivity::Count)
+                .await
+                .map_err(db_err)?;
+            state.wakes.clear_failure(i.id);
+            state.hibernation.clear_swap_full(i.id);
+        } else if let Some(p) = r["power"]
+            .as_str()
+            .filter(|p| matches!(*p, idb::power::AWAKE | idb::power::ASLEEP))
+        {
+            idb::set_power_state(i.id, p, now, WakeActivity::Preserve)
+                .await
+                .map_err(db_err)?;
+        }
     }
     let out = match res {
         Ok(out) => out,
@@ -385,6 +417,7 @@ async fn finish(
     };
     let read = read.map_err(|e| format!("deployment.selection_unconfirmed: {e}"))?;
     jobs::record_installed(&prepared.records, Some(&out["started"])).await?;
+    sched::mark_production_installed(schedules).await?;
     let removed = jobs::finish_removed(&prepared.removing).await?;
     let mut phases = out["phases"].clone();
     if let Some(s) = capacity_secs {
@@ -414,7 +447,7 @@ fn held(v: &Value) -> Result<(u64, u64, u64), String> {
     }
     let resident = v["held"].as_u64().unwrap_or(0);
     let swap = v["swap"].as_u64().unwrap_or(0);
-    if resident == 0 {
+    if resident + swap == 0 {
         return Err(
             "deployment.node_capacity: a running release's memory could not be measured".into(),
         );
@@ -514,6 +547,10 @@ mod tests {
                 .unwrap_err()
                 .contains("could not be measured")
         );
+        // A frozen live swapped out to disk has held=0, swap>0; it reserves RAM to thaw (2*8 + 8 + 1 = 25 GiB).
+        let frozen = json!({"status": "Frozen", "held": 0, "swap": 512 << 20, "limit": "8GiB"});
+        capacity(&figures(frozen.clone(), 25)).unwrap();
+        assert!(capacity(&figures(frozen, 24)).is_err());
     }
 
     #[test]

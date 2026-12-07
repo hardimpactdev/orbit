@@ -49,6 +49,8 @@ pub struct Config {
     pub gateway_url: String,
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
+    /// Idle sleep and schedule-wake configuration (`ORBIT_HIBERNATION_*`).
+    pub hibernation: operations::hibernation::HibernationConfig,
 }
 
 /// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
@@ -104,6 +106,39 @@ impl Config {
                 .filter(|u| !u.is_empty()),
             gateway_url: var("ORBIT_GATEWAY_URL", &format!("http://{listen}")),
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
+            hibernation: operations::hibernation::HibernationConfig {
+                enabled: operations::hibernation::HibernationConfig::parse_enabled(&var(
+                    "ORBIT_HIBERNATION_CONTAINER_SLEEP",
+                    "true",
+                ))
+                .map_err(anyhow::Error::msg)?,
+                idle_seconds: var(
+                    "ORBIT_HIBERNATION_IDLE_SECONDS",
+                    &operations::hibernation::DEFAULT_IDLE_SECONDS.to_string(),
+                )
+                .parse()
+                .ok()
+                .filter(|s: &i64| *s > 0)
+                .context("ORBIT_HIBERNATION_IDLE_SECONDS must be a positive number of seconds")?,
+                sweep_seconds: var(
+                    "ORBIT_HIBERNATION_SWEEP_SECONDS",
+                    &operations::hibernation::DEFAULT_SWEEP_SECONDS.to_string(),
+                )
+                .parse()
+                .ok()
+                .filter(|s: &u64| *s > 0)
+                .context("ORBIT_HIBERNATION_SWEEP_SECONDS must be a positive number of seconds")?,
+                schedule_tick_seconds: var(
+                    "ORBIT_HIBERNATION_SCHEDULE_TICK_SECONDS",
+                    &operations::hibernation::DEFAULT_SCHEDULE_TICK_SECONDS.to_string(),
+                )
+                .parse()
+                .ok()
+                .filter(|s: &u64| *s > 0)
+                .context(
+                    "ORBIT_HIBERNATION_SCHEDULE_TICK_SECONDS must be a positive number of seconds",
+                )?,
+            },
         })
     }
 
@@ -193,6 +228,10 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    /// Deduplicates concurrent wakes and enforces production's 10 s hold / 30 s failed-wake cooldown.
+    pub wakes: operations::power::WakeTracker,
+    /// Idle sleep configuration and per-Instance swap-full cooldowns.
+    pub hibernation: operations::hibernation::HibernationState,
 }
 
 impl AppState {
@@ -226,6 +265,8 @@ impl AppState {
             gateway_url: config.gateway_url.trim_end_matches('/').into(),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            wakes: operations::power::WakeTracker::default(),
+            hibernation: operations::hibernation::HibernationState::new(config.hibernation.clone()),
         })
     }
 }
@@ -267,6 +308,10 @@ impl AppState {
             gateway_url: "http://10.0.0.1:8080".into(),
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
+            wakes: operations::power::WakeTracker::default(),
+            hibernation: operations::hibernation::HibernationState::new(
+                operations::hibernation::HibernationConfig::default(),
+            ),
         }
     }
 }

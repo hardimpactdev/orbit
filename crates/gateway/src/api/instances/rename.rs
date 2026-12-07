@@ -98,8 +98,7 @@ async fn rename(
         None => {
             let i = idb::get(i.id).await?.expect("the Instance exists");
             let p = project_of(&i).await?;
-            let conn = crate::db::conn::get(i.id).await?;
-            data(view(i, &p, conn)).into_response()
+            data(view(i, &p).await?).into_response()
         }
     })
 }

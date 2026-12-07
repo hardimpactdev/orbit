@@ -72,14 +72,17 @@ pub fn routes(route: &mut Router) {
 }
 
 /// The Instance as the API shows it, with its Conn Server's environment id and URL. Its `.env` values never show.
-fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
+async fn view(i: Instance, p: &Project) -> ApiResult<Value> {
+    let conn = cdb::get(i.id).await?;
+    let services = idb::attached_node_services(i.id).await?;
+    let never_sleep = idb::effective_never_sleep(i.never_sleep, &services);
     let effective_root = i.root.clone().or_else(|| p.root.clone());
     let url = i.domain.as_ref().map(|d| format!("https://{d}"));
     let seed = i
         .seed_snapshot
         .as_ref()
         .map(|s| json!({"snapshot": s, "commit": i.seed_commit}));
-    json!({
+    Ok(json!({
         "id": i.id,
         "project": p.slug,
         "project_id": i.project_id,
@@ -110,9 +113,10 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "auto_deploy": i.is_production().then(|| auto_deploy::view(&i)),
         "power": i.power,
         "conn": conn.map(|c| json!({"environment_id": c.environment_id, "url": c.url})),
+        "never_sleep": never_sleep,
         "created_at": i.created_at,
         "updated_at": i.updated_at,
-    })
+    }))
 }
 
 async fn project_of(i: &Instance) -> ApiResult<Project> {
@@ -564,8 +568,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let mut items = Vec::with_capacity(rows.len());
     for i in rows {
         let p = project_of(&i).await?;
-        let conn = cdb::get(i.id).await?;
-        items.push(view(i, &p, conn));
+        items.push(view(i, &p).await?);
     }
     Ok(page(items, next))
 }
@@ -578,8 +581,7 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 pub(crate) async fn record(id: &str) -> ApiResult<Value> {
     let i = find(id).await?;
     let p = project_of(&i).await?;
-    let conn = cdb::get(i.id).await?;
-    Ok(view(i, &p, conn))
+    view(i, &p).await
 }
 
 // ---- destroy ----
@@ -690,3 +692,6 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod prod_sleep_tests;

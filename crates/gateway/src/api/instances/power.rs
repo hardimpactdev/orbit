@@ -1,22 +1,28 @@
 //! instance:sleep, instance:wake and the runtime activation a sleeping Instance's Route calls (Orbit's
-//! `InstancePowerController` and `RuntimeActivationsController`).
+//! `InstancePowerController` and `RuntimeActivationsController`, ADR 0261, ADR 0265).
 
 use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, Path},
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use laravel::{container::Inject, routing::Router};
 use serde_json::json;
 
-use super::{find, settled};
+use super::find;
 use crate::{
     AppState,
-    api::{ApiResult, accepted},
-    db::{self, instances::status},
-    operations::{self, power},
+    api::{ApiError, ApiResult, accepted},
+    db::{
+        self,
+        instances::{self as idb, Instance, status},
+    },
+    operations::{
+        self, instances as instance_ops,
+        power::{self, ActivateOutcome, PROD_RETRY_AFTER_SECS},
+    },
 };
 
 pub fn routes(route: &mut Router) {
@@ -32,9 +38,33 @@ pub fn activation_routes(route: &mut Router) {
     );
 }
 
+/// Admits `instance:sleep` or `instance:wake` on an active development Instance or an active production Instance
+/// with a live release, provided no other lifecycle Operation holds it.
+async fn settled_for_power(id: &str) -> ApiResult<Instance> {
+    let i = find(id).await?;
+    if idb::busy(i.id, &instance_ops::holding_kinds()).await? {
+        return Err(ApiError::conflict(
+            "instance.lifecycle_busy",
+            "The Instance is busy with another lifecycle operation.",
+        ));
+    }
+    if i.status != status::ACTIVE {
+        return Err(ApiError::conflict(
+            "instance.lifecycle_conflict",
+            format!("instance {} is {}, not active", i.id, i.status),
+        ));
+    }
+    if i.is_production() && i.release_live.is_none() {
+        return Err(ApiError::conflict(
+            "instance.no_live_release",
+            format!("instance {} has no live release yet", i.id),
+        ));
+    }
+    Ok(i)
+}
+
 async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<Response> {
-    let i =
-        crate::api::transaction(async || settled(id, "instance.lifecycle_conflict").await).await?;
+    let i = crate::api::transaction(async || settled_for_power(id).await).await?;
     let id = i.id;
     let op = operations::start(
         state,
@@ -53,7 +83,8 @@ async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<Resp
     Ok(accepted(op))
 }
 
-/// Starts instance.sleep: the agent freezes the container, or stops it when its memory does not fit in swap.
+/// Starts instance.sleep: the agent freezes the container (or stops a dev container when swap is full;
+/// a production live container stays running on swap full).
 async fn sleep(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     start(&state, &id, power::SLEEP).await
 }
@@ -63,41 +94,60 @@ async fn wake(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Resp
     start(&state, &id, power::WAKE).await
 }
 
-/// Caddy's `forward_auth` for a visit to a sleeping Instance. The visit waits while the Instance wakes; 204 lets Caddy
-/// proxy it. Any failure answers a plain 503 with a short text, which Caddy returns to the visitor as it is.
+/// Caddy's `forward_auth` for a visit to a sleeping Instance.
+/// - 204 lets Caddy immediately proxy the visitor's request to the awake Instance.
+/// - For production Instances, waits up to 10 s, then answers 503 with `Retry-After: 30` while the wake continues
+///   in the background. A failed wake answers 503 with `Retry-After: 30` and retries at most once every 30 s.
 async fn activate(
     state: Inject<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
 ) -> Response {
-    match activation(&state, peer.ip(), &id).await {
-        Ok(()) => (
+    let refused = || failed("The Instance's own node must ask for its wake.", None);
+    let Ok(i) = find(&id).await else {
+        return refused();
+    };
+    let node = match db::get_node(&i.node).await {
+        Ok(Some(n)) => n,
+        Ok(None) => return refused(),
+        Err(_) => return failed("The Gateway could not read the Instance.", None),
+    };
+    if !node_addresses(&node.host).await.contains(&peer.ip()) {
+        return refused();
+    }
+    if i.status != status::ACTIVE {
+        return failed(
+            &format!("The Instance is {}, not active.", i.status),
+            i.is_production().then_some(PROD_RETRY_AFTER_SECS),
+        );
+    }
+    match power::activate(&state, &i).await {
+        ActivateOutcome::Ready => (
             StatusCode::NO_CONTENT,
             [(header::CACHE_CONTROL, "no-store")],
         )
             .into_response(),
-        Err(message) => failed(&message),
+        ActivateOutcome::TimedOut => failed(
+            &format!(
+                "Instance {} is still waking up. Retry in {} seconds.",
+                i.name, PROD_RETRY_AFTER_SECS
+            ),
+            Some(PROD_RETRY_AFTER_SECS),
+        ),
+        ActivateOutcome::Failed {
+            error,
+            retry_after_secs,
+        } => {
+            tracing::warn!(instance = i.id, error = %error, "runtime activation failed");
+            let code = error
+                .split_once(':')
+                .map_or("instance.wake_failed", |(c, _)| c);
+            failed(
+                &format!("The wake failed ({code}). Reload the page to try again."),
+                retry_after_secs,
+            )
+        }
     }
-}
-
-async fn activation(state: &AppState, caller: IpAddr, id: &str) -> Result<(), String> {
-    let refused = || "The Instance's own node must ask for its wake.".to_owned();
-    let i = find(id).await.map_err(|_| refused())?;
-    let node = db::get_node(&i.node)
-        .await
-        .map_err(|_| "The Gateway could not read the Instance.".to_owned())?
-        .ok_or_else(refused)?;
-    if !node_addresses(&node.host).await.contains(&caller) {
-        return Err(refused());
-    }
-    if i.status != status::ACTIVE {
-        return Err(format!("The Instance is {}, not active.", i.status));
-    }
-    power::activate(state, &i).await.map_err(|e| {
-        tracing::warn!(instance = i.id, error = %e, "runtime activation failed");
-        let code = e.split_once(':').map_or("instance.wake_failed", |(c, _)| c);
-        format!("The wake failed ({code}). Reload the page to try again.")
-    })
 }
 
 /// The addresses a node's `host` names: the address itself, or what the name resolves to.
@@ -111,17 +161,28 @@ async fn node_addresses(host: &str) -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
-fn failed(message: &str) -> Response {
+fn failed(message: &str, retry_after_secs: Option<u64>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=UTF-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, private"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+    if let Some(secs) = retry_after_secs
+        && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+    {
+        headers.insert(header::RETRY_AFTER, val);
+    }
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        [
-            (header::CONTENT_TYPE, "text/plain; charset=UTF-8"),
-            (header::CACHE_CONTROL, "no-store, private"),
-            (
-                header::HeaderName::from_static("x-robots-tag"),
-                "noindex, nofollow",
-            ),
-        ],
+        headers,
         format!("{}\n", message.trim()),
     )
         .into_response()

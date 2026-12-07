@@ -14,7 +14,7 @@ use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
-use super::{Job, JobResult, db_err, require_online, send_action};
+use super::{Job, JobResult, db_err, power, require_online, send_action};
 use crate::{
     AppState,
     db::{
@@ -31,8 +31,25 @@ pub const DISABLE: &str = "schedule.disable";
 pub const RUN: &str = "schedule.run";
 pub const DESTROY: &str = "schedule.destroy";
 
-/// The environment of the Instances Omega creates: a Project schedule reaches an Instance when it names it.
+/// The environment of development Instances: a Project schedule reaches a dev Instance when it names it.
 pub const DEVELOPMENT: &str = "development";
+/// The environment of production Instances: a Project schedule reaches a prod Instance when it names it.
+pub const PRODUCTION: &str = "production";
+
+fn with_flavor(mut params: Value, i: &Instance) -> Value {
+    if i.is_production() {
+        params["flavor"] = json!("production");
+    }
+    params
+}
+
+/// Wakes a sleeping production live release without advancing `last_woken_at` before a Schedule action runs on it.
+async fn wake_if_asleep(state: &AppState, i: &Instance) -> Result<(), String> {
+    if i.is_production() && i.release_live.is_some() && i.power == idb::power::ASLEEP {
+        power::wake_for_schedule(state, i).await?;
+    }
+    Ok(())
+}
 
 /// Where a Schedule's command runs (Orbit's rule): the application folder for a Laravel source, else the workspace.
 pub fn working_directory(i: &Instance, p: &Project) -> String {
@@ -103,8 +120,10 @@ pub async fn create(state: AppState, id: String) -> JobResult {
     let res = async {
         let (s, i, p) = load(&id).await?;
         require_online(&state, &i.node).await?;
+        wake_if_asleep(&state, &i).await?;
         let mut params = definition(&s, &working_directory(&i, &p));
         params["instance_id"] = json!(i.id);
+        let params = with_flavor(params, &i);
         send_action(&state, &i.node, action::SCHEDULE_CREATE, params).await
     }
     .await;
@@ -156,13 +175,9 @@ pub async fn run(state: AppState, id: String) -> JobResult {
 async fn control(state: &AppState, id: &str, kind: &str) -> JobResult {
     let (s, i, _) = load(id).await?;
     require_online(state, &i.node).await?;
-    send_action(
-        state,
-        &i.node,
-        kind,
-        json!({"instance_id": i.id, "schedule_id": s.id}),
-    )
-    .await
+    wake_if_asleep(state, &i).await?;
+    let params = with_flavor(json!({"instance_id": i.id, "schedule_id": s.id}), &i);
+    send_action(state, &i.node, kind, params).await
 }
 
 /// schedule.destroy: the node removes the Schedule's files, then the record goes. A run still active refuses
@@ -171,7 +186,11 @@ pub async fn destroy(state: AppState, id: String) -> JobResult {
     let res = async {
         let (s, i, _) = load(&id).await?;
         require_online(&state, &i.node).await?;
-        let params = json!({"instance_id": i.id, "schedule_id": s.id, "cascade": false});
+        wake_if_asleep(&state, &i).await?;
+        let params = with_flavor(
+            json!({"instance_id": i.id, "schedule_id": s.id, "cascade": false}),
+            &i,
+        );
         send_action(&state, &i.node, action::SCHEDULE_DESTROY, params).await
     }
     .await;
@@ -186,16 +205,20 @@ pub async fn destroy(state: AppState, id: String) -> JobResult {
     res.map(|out| json!({"schedule_id": id, "removed": out["removed"]}))
 }
 
-/// Records the Instance's Schedules from the Project schedules that name `development`, each with its timer
-/// `disabled` (Orbit's `captureSchedule`), and adopts the ones an earlier try of the same create recorded. A name the
-/// Instance already holds for something else refuses `schedule.retry_conflict`.
-pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedule>, String> {
+/// Records the Instance's Schedules from the Project schedules that name `environment`, each with its timer
+/// `disabled` (Orbit's `captureSchedule`), and adopts the ones an earlier try recorded. A name the Instance already
+/// holds for something else refuses `schedule.retry_conflict`.
+pub async fn record_for_environment(
+    i: &Instance,
+    p: &Project,
+    environment: &str,
+) -> Result<Vec<Schedule>, String> {
     let definitions = sdb::list_project_schedules(p.id, None, 10_000)
         .await
         .map_err(db_err)?;
     for d in definitions
         .into_iter()
-        .filter(|d| d.environments.iter().any(|e| e == DEVELOPMENT))
+        .filter(|d| d.environments.iter().any(|e| e == environment))
     {
         let now = Utc::now();
         let s = match sdb::by_name(i.id, &d.name).await.map_err(db_err)? {
@@ -232,6 +255,39 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
         sdb::save(&s).await.map_err(db_err)?;
     }
     sdb::for_instance(i.id).await.map_err(db_err)
+}
+
+/// Records the development Instance's Schedules from the Project schedules that name `development`.
+pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedule>, String> {
+    record_for_environment(i, p, DEVELOPMENT).await
+}
+
+/// Captures `production` Project schedules and prepares all active/provisioning Schedules of `i` for a release plan.
+pub async fn prepare_production_schedules(
+    i: &Instance,
+    p: &Project,
+) -> Result<(Vec<Schedule>, Vec<Value>), String> {
+    let all = record_for_environment(i, p, PRODUCTION).await?;
+    let active: Vec<Schedule> = all
+        .into_iter()
+        .filter(|s| s.status != status::REMOVING)
+        .collect();
+    let dir = working_directory(i, p);
+    let defs = active.iter().map(|s| definition(s, &dir)).collect();
+    Ok((active, defs))
+}
+
+/// Marks a production Instance's Schedules `active` once a deploy or rollback succeeds.
+pub async fn mark_production_installed(records: &[Schedule]) -> Result<(), String> {
+    let now = Utc::now();
+    for s in records {
+        if s.status != status::ACTIVE {
+            sdb::set_state(&s.id, status::ACTIVE, None, now)
+                .await
+                .map_err(db_err)?;
+        }
+    }
+    Ok(())
 }
 
 /// The `instance.create` hook: records the Instance's Schedules, then sends `schedule.install_instance_definitions` with
