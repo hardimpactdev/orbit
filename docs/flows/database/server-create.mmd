@@ -51,9 +51,9 @@ sequenceDiagram
       %%> Status:
       %%> - being built: pulling Valkey, applying ACL via `ACL LOAD`, and verifying `NOAUTH` and admin `PING`
     else PostgreSQL (built; MySQL being built)
-      A->>PG: Pull image, server volume, scrub<br/>postgres:{tag} · <prefix>-<slug>-data
+      A->>PG: Pull image, server volume, scrub<br/>postgres:{tag} · orbit-<slug>-data
       %%> What it does:
-      %%> - pulls `postgres:{tag}`, makes the server's own volume `<prefix>-<slug>-data` when missing, and removes a container that still carries `POSTGRES_PASSWORD`, `POSTGRES_PASSWORD_FILE` or `POSTGRES_INITDB_ARGS`
+      %%> - pulls `postgres:{tag}`, makes the server's own volume `orbit-<slug>-data` when missing, and removes a container that still carries `POSTGRES_PASSWORD`, `POSTGRES_PASSWORD_FILE` or `POSTGRES_INITDB_ARGS`
       A->>PG: First start on an empty volume<br/>tmpfs password · admin login · remove
       %%> What it does:
       %%> - only when the volume holds no cluster: starts with the admin password in a tmpfs file, checks the admin login, and removes that container again, also when the start or check fails
