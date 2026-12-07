@@ -10,7 +10,7 @@ description: "Show one Operation by UUID with its input, status, result, and err
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads one Operation record from SQLite by UUID. A malformed UUID returns `404` (`not_found`). Makes no node contact and starts no Operation.
 - **Polling**: While `status` is `running`, `poll_after_seconds` is `2` and `finished_at` is `null`. Once `status` is `succeeded` or `failed`, `finished_at` is set and `poll_after_seconds` is `null`.
-- **Interruption**: If `orbit-gateway` stops while an Operation is `running`, `node.add` resumes waiting against its original deadline when the Gateway starts again; other running Operations are marked `failed`.
+- **Interruption**: Agent actions run as NATS JetStream orders with deterministic order IDs (`<operation-id>.<step>`). If `orbit-gateway` stops while an Operation is `running`, resumable kinds (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.destroy`, `process.create`, `process.start`, `process.stop`, `process.restart`, and `process.destroy`) resume when the Gateway starts again, answering completed steps from the agent's results journal without running them twice. Other running Operations are marked `failed` as interrupted.
 
 ## Flow
 

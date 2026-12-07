@@ -3910,7 +3910,7 @@
             "name": "node",
             "in": "query",
             "required": false,
-            "description": "Filter by node name.",
+            "description": "Filter by node name (or `*` for fleet-wide Operations).",
             "schema": {
               "type": "string"
             }
@@ -3919,7 +3919,7 @@
             "name": "kind",
             "in": "query",
             "required": false,
-            "description": "Filter by Operation kind, such as `node.add` or `node.role_add`.",
+            "description": "Filter by Operation kind, such as `node.add`, `node.converge`, `fleet.converge`, `node.role_add`, or `node.action`.",
             "schema": {
               "type": "string"
             }
@@ -5017,11 +5017,11 @@
           },
           "node": {
             "type": "string",
-            "description": "Target node name."
+            "description": "Target node name, or `*` for fleet-wide Operations such as `fleet.converge`."
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `conn.session_hold`, or `conn.pairing_revoke`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `fleet.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
             "type": "object",
