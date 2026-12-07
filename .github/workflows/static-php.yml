@@ -199,7 +199,13 @@ jobs:
           port=8088
           for laravel in 11 12; do
             app="$RUNNER_TEMP/laravel-$laravel"
-            "$STATIC/php" "$RUNNER_TEMP/composer.phar" create-project --no-interaction --prefer-dist "laravel/laravel:^${laravel}.0" "$app"
+            composer=("$STATIC/php" "$RUNNER_TEMP/composer.phar" --no-interaction --working-dir "$app")
+            "$STATIC/php" "$RUNNER_TEMP/composer.phar" create-project --no-interaction --prefer-dist --no-install "laravel/laravel:^${laravel}.0" "$app"
+            # Composer blocks every Laravel 11 framework release for advisories. This throwaway app only proves the PHP build.
+            "${composer[@]}" config audit.block-insecure false
+            "${composer[@]}" install --prefer-dist
+            "${composer[@]}" run-script post-root-package-install
+            "${composer[@]}" run-script post-create-project-cmd
             "$STATIC/php" "$app/artisan" --version
             "$STATIC/frankenphp" php-server --root "$app/public" --listen "127.0.0.1:$port" > "$RUNNER_TEMP/frankenphp-$laravel.log" 2>&1 &
             server=$!
