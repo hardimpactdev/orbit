@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: none (no prior chart in hardimpactdev/orbit or panel-old; illustrates the JetStream Operation lifecycle from ADR 0271 and docs/architecture.md)
   %% kind: architecture.operation
   autonumber
   %% lane Caller icon=terminal pill=caller tone=gray
@@ -6,6 +7,7 @@ sequenceDiagram
   %% lane DB icon=database pill=store tone=purple
   %% lane NATS icon=workflow pill=bus tone=green
   %% lane Agent icon=server pill=executes tone=amber
+  %% deviation: HTTP / MCP caller, SQLite fleet store, and whole-action NATS JetStream orders/receipts replace CLI, PostgreSQL/Swamp, and ADR 0271 one-primitive-per-resource rule — recorded architecture decisions
   participant Caller as Caller<br/>HTTP API · MCP
   participant Gateway as Gateway<br/>orbit-gateway
   participant DB as SQLite<br/>fleet state
@@ -29,7 +31,7 @@ sequenceDiagram
   %%> - closing the HTTP connection never cancels the Operation; the Gateway finishes the work in the background
   Gateway->>NATS: Publish Order<br/>orbit.agent.{node}.orders
   %%> What it does:
-  %%> - publishes one whole-action `Order` (`id: <operation>.<n>`, `kind`, `params`, `expires_at`) to the `ORBIT_ORDERS` work-queue stream with `Nats-Msg-Id` set to the order ID
+  %%> - publishes one whole-action `Order` (`id: <operation>.<n>`, `kind`, `params`, `expires_at`) to the `ORBIT_ORDERS` work-queue stream with `Nats-Msg-Id` set to `<operation>.<n>` plus a per-send nonce
   %%> - retries publishing until the action deadline if NATS is briefly unreachable; waits if the node is down until the agent returns or the order expires
   NATS->>Agent: Pull Order<br/>durable consumer node-{node}
   %%> What it does:
