@@ -2,22 +2,24 @@
 title: "database:server:list"
 sidebarTitle: "database:server:list"
 openapi: "/openapi.json GET /api/v1/database-servers"
-description: "List registered database servers and their status."
+description: "List registered database servers ordered by slug with cursor pagination."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads database server records from SQLite ordered by `slug`. Makes no node contact and starts no Operation.
-- **Response**: Returns each server's `id`, `slug`, `driver`, `node_id`, `process_id`, `tag`, `port`, `status`, `default_open`, and `databases_count`. Admin passwords are never returned.
+- **Execution**: Reads database server records from SQLite ordered by `slug` and counts hosted databases for each server. Makes no node contact and starts no Operation.
+- **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
+- **Response**: Returns each server's `id`, `slug`, `driver`, `node`, `tag`, `port`, `status`, `databases_count`, `created_at`, and `updated_at`.
+
+## Flow
+
+<div className="flow-at" data-chart="database/server-list"></div>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
+| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
 | `500` | `internal` | Internal database error. |

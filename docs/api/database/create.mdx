@@ -2,27 +2,28 @@
 title: "database:create"
 sidebarTitle: "database:create"
 openapi: "/openapi.json POST /api/v1/database-connections"
-description: "Create a managed database on a database server or register an external connection."
+description: "Create a managed PostgreSQL database and scoped owner login on an active database server."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Modes**:
-  - **Managed database (`server` supplied)**: Creates a logical database and scoped owner login (or a scoped ACL user on a `redis` server) on an active database server. Generates credentials privately in the Gateway, starts a `database.create` Operation, and returns HTTP `202 Accepted`.
-    - `slug`: required unique connection slug (1 to 63 lowercase letters, digits, or inner hyphens).
-    - `server`: required database server slug. Cannot be combined with external registration fields (`driver`, `node_id`, `host`, `port`, `username`, `password`, `path`).
-    - For `mysql` and `pgsql` servers: optional `instance_id` (attaches the database under `DB`, records Instance ownership, and creates test databases), `test_processes` (`1` to `32`, default `8`, requires `instance_id`), and `locale` (`C.UTF-8` or `C` on `pgsql`).
-    - For `redis` servers: required `patterns` (key prefix patterns) and `allow` (permitted command rules), plus optional `database` index (`0` to `999`).
-  - **External registration (`server` omitted)**: Records an existing `mysql`, `pgsql`, `sqlite`, or `redis` connection in SQLite with its password encrypted, returning HTTP `201 Created` synchronously without starting an Operation.
-    - `mysql` and `pgsql` require `host`, `database`, `username`, and `password` (`node_id` and `port` optional).
-    - `sqlite` requires `path` (`node_id`, `username`, and `password` optional).
-    - `redis` requires `host` (`node_id`, `port`, `database`, `username`, and `password` optional).
-- **Tracking**: For HTTP `202` responses, poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`. Passwords are never returned.
+- **Request body**:
+  - `slug`: required unique database slug (1 to 63 lowercase letters or digits joined by single hyphens).
+  - `server`: required slug of an active database server.
+  - `locale`: optional PostgreSQL builtin locale: `C` or `C.UTF-8`.
+  - `instance_id`: optional numeric Instance ID.
+  - `test_processes`: optional integer; requires `instance_id`.
+  - Unknown fields are rejected.
+- **Execution**:
+  1. Validates the request and verifies the server exists and is `active`, and its node exists, holds an active `database` role, and is online.
+  2. Derives the PostgreSQL `database` name (up to 63 characters) and owner `username` (up to 32 characters) from `slug`, refusing reserved system logins (`postgres`, `public`, `pg_*`, and related roles).
+  3. Generates a 40-character owner password privately in the Gateway, verifies `slug`, `database`, and `username` are free on the server, and inserts a `pending` row in `database_connections`.
+  4. Starts a `database.create` Operation with `slug`, `server`, `database`, `username`, and `locale` in `input` (never the password) and returns HTTP `202 Accepted`.
+  5. Sends `database.create` over NATS (`orbit.agent.<node>.action`, 30-second timeout) to `orbit-agent`, which computes a SCRAM-SHA-256 verifier, creates the unprivileged owner and database in one `psql` batch over the socket (revoking `PUBLIC` access and granting schema `public` to the owner), and verifies the owner login over TCP.
+  6. Marks the database `active` on success or `failed` on failure.
+- **Redaction**: Passwords are never returned by any endpoint or written to Operation inputs.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -34,11 +35,12 @@ description: "Create a managed database on a database server or register an exte
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `database.server_missing` | No database server has the requested `server` slug. |
-| `409` | `database.slug_conflict` | Another database connection already uses this slug. |
+| `404` | `not_found` | The target node or requested Instance does not exist. |
+| `409` | `database.server_inactive` | The target database server is not `active`. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
+| `409` | `database.slug_conflict` | Another database already uses this slug. |
 | `409` | `database.name_conflict` | The server already has a database or login with the derived name. |
-| `409` | `database.server_inactive` | The target database server is not active yet. |
-| `409` | `database.server_in_use` | Another removal Operation currently holds the database server. |
-| `422` | `validation_failed` | One or more body fields are missing, unsupported for the chosen driver, or invalid. |
-| `422` | `database.driver_unsupported` | An option such as `instance_id` or `locale` is not supported by the server's driver. |
-| `422` | `database.user_reserved` | The derived username matches a reserved system role. |
-| `500` | `internal` | Internal database error. |
+| `422` | `validation_failed` | One or more body fields are missing, invalid, or unknown. |
+| `422` | `database.user_reserved` | The derived owner login matches a reserved system role. |
+| `500` | `internal` | Internal database or password generation error. |

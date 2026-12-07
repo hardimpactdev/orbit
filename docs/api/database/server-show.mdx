@@ -5,15 +5,15 @@ openapi: "/openapi.json GET /api/v1/database-servers/{database_server}"
 description: "Show one database server and the databases hosted on it."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads one database server from SQLite by `slug`, along with its hosted `databases`. Makes no node contact and starts no Operation.
-- **Redaction**: Admin and database passwords are never returned.
+- **Execution**: Reads one database server from SQLite by `slug`, along with `databases_count` and its hosted `databases` ordered by `slug`. Makes no node contact and starts no Operation.
+- **Redaction**: Database passwords are never returned.
+
+## Flow
+
+<div className="flow-at" data-chart="database/server-show"></div>
 
 ## Error codes
 

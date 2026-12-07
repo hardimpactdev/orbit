@@ -2,21 +2,22 @@
 title: "database:destroy"
 sidebarTitle: "database:destroy"
 openapi: "/openapi.json DELETE /api/v1/database-connections/{database_connection}"
-description: "Drop a managed database or unregister an external database connection."
+description: "Drop a managed PostgreSQL database and its logins from its database server."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Attachment guard**: Refuses deletion with HTTP `409` (`database.connection_attached`) while any Instance still attaches the connection. Detach it with [`instance:database:remove`](/api/instance/database-remove) first.
+- **Guards**:
+  - Refuses deletion with HTTP `409` (`database.connection_attached`) while any Instance attaches or owns the database. Detach it with [`instance:database:remove`](/api/instance/database-remove) first.
+  - Refuses deletion with HTTP `409` (`operation.target_busy`) while the database status is `pending` or `removing`.
+  - Requires the hosting node to be online with an active `database` role.
 - **Execution**:
-  - **Managed database (backed by a database server)**: Starts a `database.destroy` Operation and returns HTTP `202 Accepted`. Verifies that no active sessions or blocking dependencies exist before dropping the database, its test databases, and its scoped owner user on the server, then deletes the Gateway record.
-  - **External connection**: Deletes the Gateway record synchronously and returns HTTP `200 OK` with the deleted record. The external database itself is left untouched.
-- **Tracking**: For HTTP `202` responses, poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+  1. Collects all recorded extra user logins plus the owner login, marks the database `removing` (saving its previous status for rollback on failure), starts a `database.destroy` Operation, and returns HTTP `202 Accepted`.
+  2. Sends `database.destroy` over NATS (`orbit.agent.<node>.action`, 30-second timeout) to `orbit-agent`.
+  3. On the node, `orbit-agent` checks whether the database exists and refuses with `database.in_use` if any active sessions, replication slots, or prepared transactions use it. Otherwise it disables new connections (`ALLOW_CONNECTIONS false`), runs `DROP OWNED BY` for each listed login, drops the database, and drops each login (restoring `ALLOW_CONNECTIONS true` if the drop fails).
+  4. On success, deletes the `database_connections` row (cascading `database_users`) and marks the Operation `succeeded`. On failure, restores the previous status and marks the Operation `failed`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -27,8 +28,9 @@ description: "Drop a managed database or unregister an external database connect
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No database connection has this slug. |
-| `409` | `database.connection_attached` | One or more Instances still attach this database connection. |
-| `409` | `database.in_use` | Active sessions or dependencies block dropping the managed database. |
-| `409` | `operation.target_busy` | Another Operation already holds this database or server. |
+| `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
+| `409` | `database.connection_attached` | One or more Instances still attach or own this database. |
+| `409` | `operation.target_busy` | The database is `pending` or `removing`. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
 | `500` | `internal` | Internal database error. |

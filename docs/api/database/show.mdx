@@ -5,15 +5,15 @@ openapi: "/openapi.json GET /api/v1/database-connections/{database_connection}"
 description: "Show one database connection without exposing credentials."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads one database connection from SQLite by `slug`, including `users_count`, `server`, `owner_instance_id`, and `has_password`. Makes no node contact and starts no Operation.
-- **Redaction**: Stored passwords are never returned.
+- **Execution**: Reads one database connection from SQLite by `slug`, including `server`, `node`, `port`, `owner_instance_id`, `has_password`, `users`, and `users_count`. Makes no node contact and starts no Operation.
+- **Redaction**: Stored database and user passwords are never returned.
+
+## Flow
+
+<div className="flow-at" data-chart="database/show"></div>
 
 ## Error codes
 

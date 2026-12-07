@@ -1,55 +1,76 @@
 sequenceDiagram
+  %% command: database:user:create
   %% kind: database_user.create
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=database pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Database node<br/>managed server
-  Caller->>Gateway: POST /api/v1/database-connections/{slug}/users<br/>username · password · read_only · replication
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane A icon=server pill=executes tone=green
+  %% lane PG icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Server node<br/>orbit-agent
+  participant PG as PostgreSQL<br/>database role
+  C->>G: database:user:create<br/>POST /api/v1/database-connections/{database}/users
   %%> Request:
-  %%> - checks bearer authentication and validates `username`, `password`, `read_only`, and optional PostgreSQL `replication`
-  %%> Guards:
-  %%> - confirms the connection exists (`404`), belongs to a managed `mysql` or `pgsql` server (`422 database.server_required`, `database.driver_unsupported`), `username` is not reserved (`422 database.user_reserved`) or owned elsewhere (`409 database.name_conflict`), and no removal or user Operation holds the server (`409`)
-  Note over Gateway: Store password encrypted and start<br/>database_user.create · status: running
+  %%> - `POST /api/v1/database-connections/{database}/users` with a bearer token in `Authorization`
+  %%> Input:
+  %%> - `username`: 1 to 32 ASCII letters, digits, or `_`, not starting with a digit
+  %%> - `password`: 1 to 1024 characters without NUL or line breaks
+  %%> - optional `read_only` (default `false`) and `replication` (default `false`)
+  Note over G: Authenticate, validate and check conflicts<br/>active database · unique login
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid `username` and `password` with no unknown fields (`422 validation_failed`); reserved roles (`postgres`, `public`, `pg_*`, etc.) are refused (`422 database.user_reserved`)
+  %%> - database exists (`404 not_found`) and is `active` (`409 operation.target_busy`); server node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
+  %%> - `username` is not the owner of any database on this server or a user of another database on this server (`409 database.name_conflict`)
+  %%> - checks whether `username` is already recorded on this database (`known_user`) so reruns update password and privileges
+  Note over G: Start Operation<br/>database_user.create · password omitted
   %%> What it does:
-  %%> - stores the password encrypted in SQLite (never returned by any endpoint) and records a `database_user.create` Operation as `running`
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> - starts a `database_user.create` Operation as `running` with `database`, `username`, `read_only`, and `replication` in `input` (never `password`)
+  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
   %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
-  Gateway->>NATS: Send user create actions<br/>orbit.agent.{node}.action
+  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+  %%> Next:
+  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+  G->>A: database_user.create<br/>orbit.agent.{node}.action
   %%> What it does:
-  %%> - dispatches login and grant actions over NATS to `orbit-agent` on the database server's node
-  NATS->>Agent: Deliver user create actions
-  %%> What it does:
-  %%> - delivers the actions to `orbit-agent`
-  Agent->>Node: Create or update login and grants<br/>scoped privileges
-  %%> What it does:
-  %%> - creates or updates the database login, password, and scoped grants (read-write, `read_only`, or PostgreSQL `replication`) without superuser rights
-  Node-->>Agent: User updated
-  %%> Returns:
-  %%> - confirms the login and privileges were applied on the database server
-  alt user create succeeds
-    Agent-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>Gateway: Deliver ActionResult
-    Note over Gateway: Save user and finish<br/>status: succeeded
-    %%> Result:
-    %%> - saves the user record in SQLite and marks `database_user.create` as `succeeded`
-  else user create fails or times out
-    Agent--xNATS: ActionResult error or timeout
-    NATS--xGateway: Deliver failure
-    Note over Gateway: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `database_user.create` as `failed` with the error message
+  %%> - sends `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` over NATS with a 30 s timeout
+  opt replication enabled
+    A->>PG: Check logical WAL level<br/>SHOW wal_level
+    %%> What it does:
+    %%> - checks `wal_level` is `logical`; refuses with `database.wal_level` otherwise without changing server configuration
   end
-  loop until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
+  A->>PG: Set role, verifier and exact grants<br/>SCRAM-SHA-256 · schema public
+  %%> What it does:
+  %%> - computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
+  %%> - when `known_user` is `false`, refuses an unmanaged existing role with a different verifier (`database.name_conflict`)
+  %%> - creates or updates the unprivileged `LOGIN` role (`REPLICATION` or `NOREPLICATION`), revokes prior grants, and grants `CONNECT`, `USAGE` on `public`, and exact `read_only` (`SELECT`) or read-write table, sequence, and default privileges for `owner`
+  A->>PG: Verify login and grants over TCP<br/>current_user · CONNECT · USAGE
+  %%> What it does:
+  %%> - connects over `127.0.0.1` as the user with the password on stdin and checks `current_user`, database `CONNECT`, and `public` `USAGE`
+  alt login and grants verified
+    PG-->>A: Login and grants verified
+    %%> Returns:
+    %%> - PostgreSQL accepted the login and confirmed its database and schema privileges
+    A-->>G: ActionResult reply<br/>login_checked: true
+    %%> Returns:
+    %%> - `database`, `username`, `read_only`, `replication`, and `login_checked: true`
+    Note over G: Upsert user and finish<br/>database_users · succeeded
+    %%> Result:
+    %%> - inserts or updates the user in `database_users` and marks `database_user.create` as `succeeded`
+  else conflict, WAL check, or login failed
+    A--xG: ActionResult error or timeout
+    %%> When:
+    %%> - an unmanaged role collides (`database.name_conflict`), `wal_level` is not `logical` (`database.wal_level`), the login check fails, or the 30 s action times out
+    Note over G: Leave users unchanged and fail<br/>status: failed
+    %%> Result:
+    %%> - leaves `database_users` unchanged and marks `database_user.create` as `failed`
+  end
+  loop every 2 s until terminal
+    C->>G: operation:show<br/>GET /api/v1/operations/{id}
     %%> What it does:
     %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    G-->>C: 200 OK<br/>running · succeeded · failed
+    %%> Returns:
+    %%> - the Operation status and final `result` or `error`
   end

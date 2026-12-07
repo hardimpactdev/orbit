@@ -1,0 +1,37 @@
+sequenceDiagram
+  %% command: database:show
+  %% kind: database.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: database:show<br/>GET /api/v1/database-connections/{database}
+  %%> Request:
+  %%> - `GET /api/v1/database-connections/{database}` with a bearer token in `Authorization`
+  Note over G: Check bearer token
+  %%> Authentication:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  G->>D: Find database by slug<br/>database_connections
+  %%> What it does:
+  %%> - looks up the database row by unique `slug`; makes no node contact and starts no Operation
+  alt database found
+    G->>D: Load server and users<br/>database_servers · database_users
+    %%> What it does:
+    %%> - loads the hosting server's `slug`, `node`, and `port`, plus all recorded extra users
+    D-->>G: Database view<br/>has_password · users · users_count
+    %%> Returns:
+    %%> - connection metadata, `server`, `node`, `port`, `has_password`, `users`, and `users_count`; passwords are omitted
+    G-->>C: 200 OK<br/>data
+    %%> Returns:
+    %%> - HTTP `200 OK` with the database connection record and no stored passwords
+  else database not found
+    D-->>G: Not found
+    %%> Result:
+    %%> - no database connection has this slug
+    G--xC: 404 not_found
+    %%> Result:
+    %%> - HTTP `404 Not Found` (`not_found`)
+  end

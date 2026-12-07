@@ -2,22 +2,28 @@
 title: "database:list"
 sidebarTitle: "database:list"
 openapi: "/openapi.json GET /api/v1/database-connections"
-description: "List managed and registered database connections ordered by slug."
+description: "List managed database connections ordered by slug with optional server filter and cursor pagination."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads database connection records from SQLite ordered by `slug`. Makes no node contact and starts no Operation.
-- **Redaction**: Returns connection metadata and `has_password`. Stored passwords are never returned.
+- **Query parameters**:
+  - `server`: optional database server slug to filter by.
+  - `limit`: optional page size (1 to 200, default 50).
+  - `cursor`: optional opaque pagination cursor from `meta.next_cursor`.
+- **Execution**: Reads database connection records from SQLite ordered by `slug`, along with each row's hosting `server`, `node`, `port`, recorded `users`, `users_count`, and `has_password`. Makes no node contact and starts no Operation.
+- **Redaction**: Stored database and user passwords are never returned.
+
+## Flow
+
+<div className="flow-at" data-chart="database/list"></div>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The requested `server` filter slug does not exist. |
+| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
 | `500` | `internal` | Internal database error. |

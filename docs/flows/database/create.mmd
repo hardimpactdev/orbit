@@ -1,62 +1,73 @@
 sequenceDiagram
+  %% command: database:create
   %% kind: database.create
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=database pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Database node<br/>managed server
-  Caller->>Gateway: POST /api/v1/database-connections<br/>slug · server or external fields
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  %% lane PG icon=database pill=target tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Target node<br/>orbit-agent
+  participant PG as PostgreSQL<br/>database role
+  C->>G: database:create<br/>POST /api/v1/database-connections
   %%> Request:
-  %%> - checks bearer authentication and validates either managed database fields (`server` supplied) or external registration fields (`server` omitted)
-  %%> Guards:
-  %%> - for managed databases, confirms the server exists (`404 database.server_missing`) and is active (`409 database.server_inactive`), no removal holds it (`409 database.server_in_use`), the slug and derived name are free (`409`), and driver options are valid (`422`)
-  alt external registration (server omitted)
-    Note over Gateway: Save connection encrypted<br/>no Operation started
-    %%> What it does:
-    %%> - stores the external `mysql`, `pgsql`, `sqlite`, or `redis` connection in SQLite with its password encrypted
-    Gateway-->>Caller: 201 Created<br/>connection record
+  %%> - `POST /api/v1/database-connections` with a bearer token in `Authorization`
+  %%> Input:
+  %%> - `slug`: 1 to 63 lowercase letters or digits joined by single hyphens
+  %%> - `server`: slug of an active PostgreSQL database server
+  %%> - optional `locale` (`C` or `C.UTF-8`), `instance_id`, and `test_processes` (requires `instance_id`)
+  Note over G: Authenticate, validate and check server<br/>active server · online node
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid `slug`, `locale`, and `test_processes` with no unknown fields (`422 validation_failed`)
+  %%> - `server` exists (`404 database.server_missing`) and has `status: active` (`409 database.server_inactive`)
+  %%> - the server's node exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and is online (`409 database.node_offline`)
+  Note over G: Derive names, reserve row and start Operation<br/>database.create · status: pending
+  %%> What it does:
+  %%> - derives the PostgreSQL database name (up to 63 chars) and owner login (up to 32 chars) from `slug`
+  %%> - refuses reserved system logins such as `postgres`, `public`, or `pg_*` (`422 database.user_reserved`)
+  %%> - generates a 40-character owner password privately; never returned or written to Operation `input`
+  %%> - checks `slug` is free (`409 database.slug_conflict`) and the derived database and login names are free on the server (`409 database.name_conflict`)
+  %%> - inserts a `pending` row in `database_connections` and starts a `database.create` Operation
+  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+  %%> Next:
+  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+  G->>A: database.create<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - sends `database`, `username`, `password`, and `locale` over NATS to `orbit-agent` with a 30 s timeout
+  A->>PG: Create owner and database<br/>SCRAM-SHA-256 · PUBLIC revoked
+  %%> What it does:
+  %%> - computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
+  %%> - runs one `psql` batch as `postgres` over the container's socket: refuses a foreign database or privileged existing role (`database.name_conflict`), creates or updates the unprivileged `LOGIN` owner, creates the database (with builtin `locale` on `template0` when set), revokes `PUBLIC` access on the database and schema `public`, and grants schema `public` to the owner
+  A->>PG: Verify owner login over TCP<br/>SELECT current_user
+  %%> What it does:
+  %%> - connects over `127.0.0.1` as the new owner with the password on stdin and checks `SELECT current_user;`
+  alt owner login verified
+    PG-->>A: Owner login succeeded
     %%> Returns:
-    %%> - HTTP `201 Created` synchronously without contacting any node
-  else managed database (server supplied)
-    Note over Gateway: Generate credentials and start<br/>database.create · status: running
-    %%> What it does:
-    %%> - generates credentials privately in the Gateway and records a `database.create` Operation as `running`
-    Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> - PostgreSQL accepted the owner password on the new database
+    A-->>G: ActionResult reply<br/>login_checked: true
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation ID and poll hint; passwords are never returned
-    Gateway->>NATS: Send database create actions<br/>orbit.agent.{node}.action
+    %%> - `database`, `username`, and `login_checked: true`
+    Note over G: Mark database active and finish<br/>status: active · succeeded
+    %%> Result:
+    %%> - marks the `database_connections` row `active` and marks `database.create` as `succeeded`
+  else conflict, SQL error, or login failed
+    A--xG: ActionResult error or timeout
+    %%> When:
+    %%> - a foreign name collides (`database.name_conflict`), SQL fails, the login check fails, or the 30 s action times out
+    Note over G: Mark database failed<br/>status: failed
+    %%> Result:
+    %%> - marks the `database_connections` row `failed` and marks `database.create` as `failed`
+  end
+  loop every 2 s until terminal
+    C->>G: operation:show<br/>GET /api/v1/operations/{id}
     %%> What it does:
-    %%> - sends database provisioning actions over NATS to `orbit-agent` on the database server's node
-    NATS->>Agent: Deliver database create actions
-    %%> What it does:
-    %%> - delivers the actions to `orbit-agent`
-    Agent->>Node: Create database and scoped owner<br/>test databases · ACL user on redis
-    %%> What it does:
-    %%> - creates the logical database and scoped owner login (plus test databases when `instance_id` is supplied) on `mysql`/`pgsql`, or a scoped ACL user on `redis`
-    Node-->>Agent: Database created
-    alt create succeeds
-      Agent-->>NATS: ActionResult reply<br/>status: ok
-      NATS-->>Gateway: Deliver ActionResult
-      Note over Gateway: Save connection and finish<br/>status: succeeded
-      %%> Result:
-      %%> - saves the managed connection (and attaches it under `DB` when `instance_id` was supplied) and marks `database.create` as `succeeded`
-    else create fails or times out
-      Agent--xNATS: ActionResult error or timeout
-      NATS--xGateway: Deliver failure
-      Note over Gateway: Record failure<br/>status: failed
-      %%> Result:
-      %%> - marks `database.create` as `failed` with the error message
-    end
-    loop until finished
-      Caller->>Gateway: GET /api/v1/operations/{id}
-      %%> What it does:
-      %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
-    end
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    G-->>C: 200 OK<br/>running · succeeded · failed
+    %%> Returns:
+    %%> - the Operation status and final `result` or `error`
   end

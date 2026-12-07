@@ -2,26 +2,25 @@
 title: "database:user:create"
 sidebarTitle: "database:user:create"
 openapi: "/openapi.json POST /api/v1/database-connections/{database_connection}/users"
-description: "Create or update a scoped user login on a managed database."
+description: "Create or update a scoped user login on a managed PostgreSQL database."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**:
-  - `username`: required database login identifier (1 to 32 characters). System accounts (such as `root`, `postgres`, or `pg_*`) and the server's admin login are refused.
-  - `password`: required password string. Stored encrypted in the Gateway and never returned by any endpoint.
-  - `read_only`: optional boolean (default `false`). Grants read-only access when `true`; otherwise grants scoped database read-write privileges without superuser rights.
-  - `replication`: optional boolean (default `false`, PostgreSQL only). Grants logical replication access along with read-only table grants.
+  - `username`: required database login identifier (1 to 32 ASCII letters, digits, or `_`, not starting with a digit). Reserved system accounts (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, and `pg_*`) are refused.
+  - `password`: required password string (1 to 1024 characters without NUL or line breaks). Stored in SQLite and never returned by any endpoint or written to Operation inputs.
+  - `read_only`: optional boolean (default `false`). Grants `SELECT` on tables and sequences when `true`; otherwise grants read-write table and sequence privileges without superuser rights.
+  - `replication`: optional boolean (default `false`). Grants PostgreSQL `REPLICATION` when the server has `wal_level=logical`.
+  - Unknown fields are rejected.
 - **Execution**:
-  1. Validates that the connection belongs to a managed `mysql` or `pgsql` database server and that `username` does not conflict with an existing account owned elsewhere.
-  2. Starts a `database_user.create` Operation and returns HTTP `202 Accepted`.
-  3. Sends actions over NATS to `orbit-agent` to create or update the login and its scoped grants on the database server. Calling again with an existing user recorded on this connection updates its password and privileges.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+  1. Validates the body, checks that the database exists and is `active`, verifies the server node is online with an active `database` role, and confirms `username` is neither an owner login on the server nor a user of another database on the server.
+  2. Starts a `database_user.create` Operation with `database`, `username`, `read_only`, and `replication` in `input` (never `password`) and returns HTTP `202 Accepted`.
+  3. Sends `database_user.create` over NATS (`orbit.agent.<node>.action`, 30-second timeout) to `orbit-agent`. If `replication` is `true`, the agent checks `SHOW wal_level;` first and fails with `database.wal_level` unless it is `logical`.
+  4. Computes a SCRAM-SHA-256 verifier, guards against an unmanaged role when the user is not yet recorded on this database (`database.name_conflict`), creates or updates the role and its exact grants on the database, schema `public`, existing objects, and default privileges for the database owner, then verifies the login and `CONNECT`/`USAGE` grants over TCP.
+  5. On success, upserts the user in `database_users` so calling again updates its password and privileges, and marks the Operation `succeeded`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -32,12 +31,11 @@ description: "Create or update a scoped user login on a managed database."
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No database connection has this slug. |
-| `409` | `database.name_conflict` | Another connection or unmanaged account on the server already uses this username. |
-| `409` | `database.server_in_use` | A database removal currently holds the server. |
-| `409` | `operation.target_busy` | Another user Operation already holds this server. |
-| `422` | `validation_failed` | One or more body fields are missing or invalid. |
-| `422` | `database.server_required` | External database connections do not support user creation. |
-| `422` | `database.driver_unsupported` | The server driver does not support SQL user creation or `replication`. |
-| `422` | `database.user_reserved` | The username is a reserved admin or system role. |
+| `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
+| `409` | `operation.target_busy` | The database is not `active`. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
+| `409` | `database.name_conflict` | This login belongs to another database or is this database's owner. |
+| `422` | `validation_failed` | One or more body fields are missing, invalid, or unknown. |
+| `422` | `database.user_reserved` | The username is a reserved system role. |
 | `500` | `internal` | Internal database error. |
