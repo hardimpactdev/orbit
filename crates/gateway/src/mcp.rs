@@ -7,27 +7,33 @@
 //!   an unknown tool is JSON-RPC error -32602. A result carries the API's JSON; an error result carries
 //!   `{"status", "error": {...}}`, the API's error envelope with its HTTP status.
 //! - A notification (no `id`) answers 202 with no body.
+//! - Every tool call records one Activity row, as Orbit runs each tool as an audited inner request: a core tool's row
+//!   is the one its HTTP route records (command, target, input rules, outcome, read sampling), with a new request id
+//!   and the caller's address. An extension tool, which has no route, records the tool name as its command
+//!   (`probe-ping` is `probe:ping`), as a read when the tool only reads.
 //!
 //! Every tool always registers, whatever the switches say; only the list and the call check them.
 
 use axum::{
     Json,
-    body::Bytes,
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use futures::future::BoxFuture;
-use laravel::routing::Router;
+use laravel::{http::Request, routing::Router};
 use orbit_extension::ToolCall;
 use serde_json::{Value, json};
 
 use crate::{
-    api::{ApiError, ApiResult, extensions as ext},
+    api::{ApiError, ApiResult, audit, extensions as ext},
     db,
     extensions::registry,
 };
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+
+/// The largest JSON-RPC request read, axum's default body limit.
+const LARGEST_REQUEST: usize = 2 * 1024 * 1024;
 
 pub fn routes(route: &mut Router) {
     route.post("/mcp", handle);
@@ -43,13 +49,21 @@ enum Call {
     Extension(ToolCall),
 }
 
-/// One tool in the catalogue, with the extension it belongs to (`None` for core).
+/// The HTTP route a core tool runs: its Activity row is the one this route records. Each `{name}` in `uri` takes the
+/// argument of that name; the other arguments are the query of a read and the input of a change.
+struct Route {
+    method: Method,
+    uri: &'static str,
+}
+
+/// One tool in the catalogue, with the extension it belongs to (`None` for core) and, for core, its route.
 struct Entry {
     name: &'static str,
     description: &'static str,
     input_schema: Value,
     read_only: bool,
     extension: Option<&'static str>,
+    route: Option<Route>,
     call: Call,
 }
 
@@ -77,6 +91,10 @@ fn catalogue() -> Vec<Entry> {
             input_schema: json!({"type": "object", "properties": {}}),
             read_only: true,
             extension: None,
+            route: Some(Route {
+                method: Method::GET,
+                uri: "/api/v1/extensions",
+            }),
             call: Call::Core(|_| Box::pin(ext::list())),
         },
         Entry {
@@ -85,6 +103,10 @@ fn catalogue() -> Vec<Entry> {
             input_schema: slug_schema(),
             read_only: false,
             extension: None,
+            route: Some(Route {
+                method: Method::POST,
+                uri: "/api/v1/extensions/{extension}/enable",
+            }),
             call: Call::Core(|arguments| {
                 Box::pin(async move { ext::enable(&slug_argument(&arguments)?).await })
             }),
@@ -95,6 +117,10 @@ fn catalogue() -> Vec<Entry> {
             input_schema: slug_schema(),
             read_only: false,
             extension: None,
+            route: Some(Route {
+                method: Method::POST,
+                uri: "/api/v1/extensions/{extension}/disable",
+            }),
             call: Call::Core(|arguments| {
                 Box::pin(async move { ext::disable(&slug_argument(&arguments)?).await })
             }),
@@ -105,6 +131,10 @@ fn catalogue() -> Vec<Entry> {
             input_schema: crate::api::activity::list_schema(),
             read_only: true,
             extension: None,
+            route: Some(Route {
+                method: Method::GET,
+                uri: "/api/v1/activities",
+            }),
             call: Call::CoreBody(|arguments| Box::pin(crate::api::activity::list_tool(arguments))),
         },
         Entry {
@@ -117,6 +147,10 @@ fn catalogue() -> Vec<Entry> {
             }),
             read_only: true,
             extension: None,
+            route: Some(Route {
+                method: Method::GET,
+                uri: "/api/v1/activities/{activity}",
+            }),
             call: Call::Core(|arguments| Box::pin(crate::api::activity::show_tool(arguments))),
         },
     ];
@@ -128,6 +162,7 @@ fn catalogue() -> Vec<Entry> {
             input_schema: tool.input_schema,
             read_only: tool.read_only,
             extension: Some(extension.slug()),
+            route: None,
             call: Call::Extension(tool.call),
         }));
     }
@@ -216,7 +251,11 @@ fn error_result(error: &ApiError) -> Value {
     tool_result(body.to_string(), true)
 }
 
-async fn handle(body: Bytes) -> Response {
+async fn handle(request: Request) -> Response {
+    let caller_ip = request.ip().to_string();
+    let body = axum::body::to_bytes(request.into_http().into_body(), LARGEST_REQUEST)
+        .await
+        .unwrap_or_default();
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return rpc_error(
             StatusCode::BAD_REQUEST,
@@ -249,7 +288,7 @@ async fn handle(body: Bytes) -> Response {
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
         },
-        "tools/call" => call(id, params).await,
+        "tools/call" => call(id, params, caller_ip).await,
         _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
     }
 }
@@ -274,7 +313,7 @@ async fn list() -> ApiResult<Vec<Value>> {
         .collect())
 }
 
-async fn call(id: &Value, params: &Value) -> Response {
+async fn call(id: &Value, params: &Value, caller_ip: String) -> Response {
     let name = params["name"].as_str().unwrap_or_default();
     let Some(entry) = catalogue().into_iter().find(|e| e.name == name) else {
         return rpc_error(
@@ -286,19 +325,18 @@ async fn call(id: &Value, params: &Value) -> Response {
             ),
         );
     };
-    if let Some(slug) = entry.extension {
-        match db::extensions::is_enabled(slug).await {
-            Ok(true) => {}
-            Ok(false) => return rpc_result(id, error_result(&ext::disabled(slug))),
-            Err(err) => return rpc_result(id, error_result(&ApiError::from(err))),
-        }
-    }
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-    let outcome = match entry.call {
-        Call::Core(call) => call(arguments).await.map(|data| json!({ "data": data })),
-        Call::CoreBody(call) => call(arguments).await,
-        Call::Extension(call) => call(arguments).await.map_err(ApiError::from),
+    let (activity, command, route_params) = inner_request(&entry, &arguments, caller_ip);
+    let outcome = run(&entry, arguments).await;
+    let (status, body) = match &outcome {
+        Ok(body) => (StatusCode::OK, body.clone()),
+        Err(err) => (err.status(), err.body()),
     };
+    let route = entry
+        .route
+        .as_ref()
+        .map(|r| (r.uri, route_params.as_slice()));
+    audit::record(&activity, &command, route, status, &body).await;
     rpc_result(
         id,
         match outcome {
@@ -306,4 +344,62 @@ async fn call(id: &Value, params: &Value) -> Response {
             Err(err) => error_result(&err),
         },
     )
+}
+
+/// Runs a tool: refused while its extension is off.
+async fn run(entry: &Entry, arguments: Value) -> ApiResult<Value> {
+    if let Some(slug) = entry.extension
+        && !db::extensions::is_enabled(slug).await?
+    {
+        return Err(ext::disabled(slug));
+    }
+    match &entry.call {
+        Call::Core(call) => call(arguments).await.map(|data| json!({ "data": data })),
+        Call::CoreBody(call) => call(arguments).await,
+        Call::Extension(call) => call(arguments).await.map_err(ApiError::from),
+    }
+}
+
+/// The inner request a tool call stands for: its Activity call, command and route parameters.
+fn inner_request(
+    entry: &Entry,
+    arguments: &Value,
+    caller_ip: String,
+) -> (audit::Call, String, Vec<(String, String)>) {
+    let Some(route) = &entry.route else {
+        let method = if entry.read_only {
+            Method::GET
+        } else {
+            Method::POST
+        };
+        let mut call = audit::Call::start(Some(caller_ip), method, "/mcp".to_owned());
+        call.input = arguments.clone();
+        return (call, entry.name.replace('-', ":"), Vec::new());
+    };
+    let mut rest = arguments.as_object().cloned().unwrap_or_default();
+    let mut path = route.uri.to_owned();
+    let mut params = Vec::new();
+    for name in route
+        .uri
+        .split('/')
+        .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+    {
+        let value = match rest.remove(name) {
+            Some(Value::String(s)) => s,
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        path = path.replace(&format!("{{{name}}}"), &value);
+        params.push((name.to_owned(), value));
+    }
+    let mut call = audit::Call::start(Some(caller_ip), route.method.clone(), path);
+    let rest = Value::Object(rest);
+    if route.method == Method::GET {
+        call.query = rest;
+    } else {
+        call.input = rest;
+    }
+    let command = audit::command(&route.method, route.uri)
+        .map_or_else(|| entry.name.replace('-', ":"), str::to_owned);
+    (call, command, params)
 }

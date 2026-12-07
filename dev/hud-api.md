@@ -19,6 +19,8 @@ Errors are `{"error": {"code", "message"}}`. The full schemas are in `docs/opena
 Node status: `online` is true while the newest heartbeat is younger than the online window; `health` adds drift.
 MCP (`POST /mcp`) has the tools `activity-list` (the same filters as arguments) and `activity-show` (`{"activity": <id>}`).
 Activity lists changes and failures; a successful read appears only with `include_reads=true`.
+Each MCP tool call records the same row as its HTTP call. The target is the most specific route parameter
+(`/nodes/{node}/firewall-rules/{firewall_rule}` is a `firewall_rule`).
 `target_type=node&target_id=<name>` also matches Activity whose target node is that node.
 
 ## Live: subscribe once
@@ -49,7 +51,7 @@ Each message is on `<prefix>.events.<type>`:
 | Type | `id` | `data` |
 | --- | --- | --- |
 | `node.created`, `node.updated` | node name | the node as `node:list` shows it |
-| `node.deleted` | node name | `{name}` |
+| `node.deleted` | node name | `{name}`; a rename sends it for the old name, then `node.updated` for the new name |
 | `instance.created`, `instance.updated` | Instance id | `instance:show` |
 | `instance.deleted` | Instance id | `{id, name, project_id, node}` |
 | `route.created`, `route.updated` | Route id | `route:show` |

@@ -479,4 +479,186 @@ mod tests {
         assert!(error);
         assert_eq!(body["error"]["code"], "validation_failed");
     }
+
+    /// The full Activity row of the request sent with `request_id`.
+    async fn row_of(s: &crate::api::tests::TestState, request_id: &str) -> Value {
+        let list = activities(s, &format!("?include_reads=true&request_id={request_id}")).await;
+        let id = list["data"][0]["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("no row: {list}"));
+        let (status, body) = call(s, Method::GET, &format!("/api/v1/activities/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["data"].clone()
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn sql_and_step_commands_are_not_stored(app: Application) {
+        let s = state(&app).await;
+        let sends = [
+            (
+                "/api/v1/database-connections/shop/query",
+                json!({"sql": "ALTER ROLE app WITH PASSWORD 'hunter2hunter2'"}),
+                "6f1c2a3b-4d5e-4f60-8a7b-1c2d3e4f5a01",
+            ),
+            (
+                "/api/v1/projects/shop/setup-steps",
+                json!({"name": "auth", "command": "composer config http-basic.repo user hunter2hunter2"}),
+                "6f1c2a3b-4d5e-4f60-8a7b-1c2d3e4f5a02",
+            ),
+            (
+                "/api/v1/projects/shop/schedules",
+                json!({"name": "nightly", "spec": {"command": "curl -u u:hunter2hunter2 x"}}),
+                "6f1c2a3b-4d5e-4f60-8a7b-1c2d3e4f5a03",
+            ),
+        ];
+        for (path, body, id) in sends {
+            s.app
+                .request(Method::POST, path)
+                .token("t")
+                .header("X-Orbit-Request-Id", id)
+                .json(body)
+                .await;
+            let row = row_of(&s, id).await;
+            assert!(!row.to_string().contains("hunter2"), "{path}: {row}");
+            assert!(row["properties"]["input"].get("command").is_none(), "{row}");
+        }
+        let query = row_of(&s, "6f1c2a3b-4d5e-4f60-8a7b-1c2d3e4f5a01").await;
+        assert_eq!(query["command"], "database:query");
+        assert_eq!(query["properties"]["input"], Value::Null);
+        let step = row_of(&s, "6f1c2a3b-4d5e-4f60-8a7b-1c2d3e4f5a02").await;
+        assert_eq!(step["properties"]["input"], json!({"name": "auth"}));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rows_stored_before_the_rule_lose_their_sql_and_commands(app: Application) {
+        let s = state(&app).await;
+        let insert = |command: &'static str, input: Value| async move {
+            crate::db::sql(
+                "INSERT INTO activities (request_id, command, method, path, status, properties, created_at)
+                 VALUES ('r', ?1, 'POST', '/', 'succeeded', ?2, '2026-12-07T00:00:00Z')",
+            )
+            .unwrap()
+            .bind(command)
+            .bind(json!({"method": "POST", "input": input}).to_string())
+            .statement()
+            .await
+            .unwrap();
+        };
+        insert("database:query", json!({"sql": "hunter2"})).await;
+        insert(
+            "instance:setup-step:create",
+            json!({"name": "a", "command": "hunter2"}),
+        )
+        .await;
+        insert(
+            "project:schedule:update",
+            json!({"name": "n", "spec": {"command": "hunter2"}}),
+        )
+        .await;
+        insert("node:update", json!({"platform": "macos"})).await;
+        crate::db::sql("DELETE FROM migrations WHERE migration LIKE '%activity_input_scrub%'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        crate::app::migrate().await.unwrap();
+
+        let rows = activities(&s, "?include_reads=true").await;
+        let text = rows.to_string();
+        assert!(!text.contains("hunter2"), "{text}");
+        for row in rows["data"].as_array().unwrap() {
+            let id = row["id"].as_i64().unwrap();
+            let (_, full) = call(&s, Method::GET, &format!("/api/v1/activities/{id}"), None).await;
+            let input = &full["data"]["properties"]["input"];
+            assert!(!full.to_string().contains("hunter2"), "{full}");
+            match row["command"].as_str().unwrap() {
+                "database:query" => assert!(input.is_null(), "{full}"),
+                "instance:setup-step:create" => assert_eq!(*input, json!({"name": "a"})),
+                "project:schedule:update" => assert_eq!(*input, json!({"name": "n"})),
+                "node:update" => assert_eq!(*input, json!({"platform": "macos"})),
+                other => panic!("unexpected {other}"),
+            }
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_firewall_rule_call_targets_the_rule(app: Application) {
+        let s = state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        call(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/n1/firewall-rules/999",
+            None,
+        )
+        .await;
+        let rows = activities(&s, "?target_type=firewall_rule&target_id=999").await;
+        let rows = rows["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["command"], "firewall-rule:destroy");
+    }
+
+    async fn tool(s: &crate::api::tests::TestState, name: &str, arguments: Value) -> Value {
+        let res = s
+            .app
+            .request(Method::POST, "/mcp")
+            .token("t")
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}))
+            .await;
+        serde_json::from_str(&res.text()).unwrap()
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn each_mcp_tool_call_records_the_row_its_http_call_does(app: Application) {
+        let s = state(&app).await;
+        tool(&s, "extension-enable", json!({"extension": "probe"})).await;
+        tool(&s, "extension-disable", json!({"extension": "nope"})).await;
+        tool(&s, "extension-disable", json!({"extension": "probe"})).await;
+        tool(&s, "probe-ping", json!({})).await;
+
+        let rows = activities(&s, "").await;
+        let rows = rows["data"].as_array().unwrap();
+        let seen: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["command"].as_str().unwrap(),
+                    r["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("probe:ping", "failed"),
+                ("extension:disable", "succeeded"),
+                ("extension:disable", "failed"),
+                ("extension:enable", "succeeded"),
+            ],
+            "{rows:?}"
+        );
+        assert_eq!(rows[0]["error_code"], "extension.disabled");
+        let (_, full) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/activities/{}", rows[3]["id"]),
+            None,
+        )
+        .await;
+        assert_eq!(
+            full["data"]["properties"]["path"],
+            "/api/v1/extensions/probe/enable"
+        );
+        assert_eq!(full["data"]["properties"]["method"], "POST");
+        // Each row is its own inner request.
+        assert_ne!(full["data"]["request_id"], Value::Null);
+
+        // The same call over HTTP records the same command.
+        call(&s, Method::POST, "/api/v1/extensions/probe/enable", None).await;
+        let http = activities(&s, "?limit=1").await;
+        assert_eq!(http["data"][0]["command"], rows[3]["command"]);
+    }
 }

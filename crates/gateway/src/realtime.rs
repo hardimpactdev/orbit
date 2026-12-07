@@ -427,6 +427,38 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn a_rename_deletes_the_old_name_before_updating_the_new_one(app: Application) {
+        let s = state(&app).await;
+        db::insert_node("mac", "10.0.0.9", &[], Utc::now())
+            .await
+            .unwrap();
+        drain(&s, |_, _| std::future::ready(true)).await.unwrap();
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/nodes/mac",
+            Some(json!({"name": "mac2"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let client = Client::default();
+        drain(&s, client.publish()).await.unwrap();
+        let nodes: Vec<(String, Value)> = client
+            .all()
+            .into_iter()
+            .filter(|(_, e)| e["type"].as_str().unwrap().starts_with("node."))
+            .map(|(_, e)| (e["type"].as_str().unwrap().to_owned(), e))
+            .collect();
+        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        assert_eq!(nodes[0].0, "node.deleted");
+        assert_eq!(nodes[0].1["id"], "mac");
+        assert_eq!(nodes[0].1["data"], json!({"name": "mac"}));
+        assert_eq!(nodes[1].0, "node.updated");
+        assert_eq!(nodes[1].1["id"], "mac2");
+        assert_eq!(nodes[1].1["data"]["name"], "mac2");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn a_node_going_offline_or_online_sends_node_updated(app: Application) {
         let s = state(&app).await;
         db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();

@@ -12,6 +12,7 @@ description: "Show one Activity record in full, including redacted properties."
 - **ID parsing**: Over HTTP, a malformed, non-positive, or unknown ID returns `404` (`not_found`). Over MCP, a missing or non-positive/non-integer `activity` argument returns `422` (`validation_failed`), and an unknown positive integer returns `404` (`not_found`).
 - **Identifiers**: `caller_node` and `target_node` are node names (or `null`; API bearer-token calls have `caller_node: null`). `target_id` is a string (a numeric ID, a node name, or an Operation UUID) or `null`.
 - **Redaction**: `properties` is always a JSON object (`{"method", "path", "query", "input"}`, or `{}` when empty). Secret keys (`password`, `secret`, `token`, `key`, `credential`, `env`, `seed`, `private`, `auth`, `value`, `cookie`) are replaced with `[REDACTED]` and all strings pass through secret redaction. On failed rows, `message` carries the full redacted error message.
+- **Commands and SQL**: `input` never holds SQL, commands, or schedule specs, since they can carry credentials. `database:query` and `env:update` keep no `input`. Step and schedule calls keep their input without `command` and `spec`. Every other call drops any `sql`, `command`, `spec`, or `script` field at any depth.
 - **Audit**: A successful `activity:show` HTTP call writes no Activity row; failed HTTP calls record an Activity row. Calls over `POST /mcp` write no Activity row.
 
 ## Flow

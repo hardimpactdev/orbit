@@ -93,7 +93,7 @@ Changes are queued in the same database transaction as the write, so rolled-back
 | --- | --- | --- | --- |
 | `node.created` | Node name | A node is registered. | `node:list` view |
 | `node.updated` | Node name | A node's metadata, keys, or roles change, or the node goes online or offline. | `node:list` view |
-| `node.deleted` | Node name | A node is removed. | `{ name }` |
+| `node.deleted` | Node name | A node is removed, or renamed (for the old name, before `node.updated` for the new one). | `{ name }` |
 | `instance.created` | Instance ID | An Instance is created. | `instance:show` view |
 | `instance.updated` | Instance ID | An Instance changes state or metadata. | `instance:show` view |
 | `instance.deleted` | Instance ID | An Instance is removed. | `{ id, name, project_id, node }` |
