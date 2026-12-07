@@ -404,6 +404,26 @@ impl NodeSystem {
         Ok(raw[split + 4..].to_vec())
     }
 
+    /// The volume copies still running in a project. Incus names no resource on a copy's operation, so every running copy
+    /// in the project counts.
+    pub(crate) fn copies(&self, project: &str) -> Result<Vec<String>, Failure> {
+        let path = format!("/1.0/operations?project={project}&recursion=1");
+        let (operations, _) = self
+            .get(&path)?
+            .ok_or_else(|| Failure::new(API_FAILED, "no operations list"))?;
+        let mut found = Vec::new();
+        for operation in operations["running"].as_array().into_iter().flatten() {
+            if operation["description"] == "Copying storage volume" {
+                let id = operation["id"]
+                    .as_str()
+                    .filter(|id| crate::NAME.is_match(id))
+                    .ok_or_else(|| Failure::new(API_FAILED, "an operation without an id"))?;
+                found.push(format!("/1.0/operations/{id}"));
+            }
+        }
+        Ok(found)
+    }
+
     /// [`NodeSystem::wait`], answering the finished operation's metadata.
     pub(crate) fn finished(&self, operation: &str) -> Result<Value, Failure> {
         loop {

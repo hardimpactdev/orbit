@@ -253,6 +253,8 @@ Built in slice 2 (`crates/agent/src/executor/instance/release/`, `crates/gateway
   - Preparation stops between deploys (Orbit's swapless path); freezing it into swap comes with the production power
     family in slice 6 (ADR 0265), so the capacity check demands no swap. The attach point is `park_preparation` in
     `release/node.rs` and the Route render's `Upstream::Release` arm in `route.rs`.
+  - The shared volume goes through `orbit-incus`'s `volume_ensure`, ported from `feat/gateway-rust-migration` with a new
+    empty-volume branch (the chart's `incus.volume.ensure` **(new: empty fs volume)**).
   - Release containers share the default unprivileged ID map, as Orbit's do, so every release mounts the one shared
     volume; the `<prefix>-releases` project admits `unprivileged` containers instead of only `isolated` ones.
   - The setup steps are the build steps (`before_activation`); after-activation steps, the SQL listeners and checks,

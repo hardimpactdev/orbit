@@ -177,12 +177,12 @@ fn cli(s: &Settings, secs: u64, args: &[&str]) -> Result<String, String> {
 
 /// Makes the Instance's custom volume on the releases pool, once. Answers its name.
 pub fn ensure_volume(s: &Settings, id: u64) -> Result<String, String> {
-    let pool = instances::pool(s, FLAVOR);
     let name = volume_name(id);
-    let shown = cli(s, 60, &["storage", "volume", "show", &pool, &name]);
-    if shown.is_err() {
-        cli(s, 120, &["storage", "volume", "create", &pool, &name])?;
-    }
+    orbit_incus::volume_ensure(&json!({
+        "project": project(s), "pool": instances::pool(s, FLAVOR), "name": name, "state": "present",
+        "timeout_ms": 120_000,
+    }))
+    .map_err(incus::incus_error)?;
     Ok(name)
 }
 
@@ -210,9 +210,11 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
     }
     let pool = instances::pool(s, FLAVOR);
     let volume = volume_name(id);
-    if cli(s, 60, &["storage", "volume", "show", &pool, &volume]).is_ok() {
-        cli(s, 300, &["storage", "volume", "delete", &pool, &volume])?;
-    }
+    // Its data goes with the Instance; no snapshot or backup of it is ever taken.
+    orbit_incus::volume_ensure(&json!({
+        "project": project(s), "pool": pool, "name": volume, "state": "absent", "timeout_ms": 300_000,
+    }))
+    .map_err(incus::incus_error)?;
     let paths = Paths::new(s, id);
     for dir in [paths.root, PathBuf::from(mirror(s, id))] {
         match fs::remove_dir_all(&dir) {

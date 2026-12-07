@@ -38,6 +38,8 @@ mod project;
 mod read;
 mod shift;
 mod snapshot;
+mod volume;
+mod volume_read;
 
 #[cfg(test)]
 mod read_tests;
@@ -67,6 +69,8 @@ pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use project::{project_ensure, project_read, ProjectRead};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
 pub use snapshot::snapshot_ensure;
+pub use volume::volume_ensure;
+pub use volume_read::{volume_read, VolumeRead};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
