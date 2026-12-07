@@ -1,3 +1,4 @@
+%% source: panel-old:target:charts/target/process/list.mmd
 sequenceDiagram
   %% command: process:list
   %% kind: process.list
@@ -6,12 +7,14 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label replaces Rust handler and PHP pass-through note
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: List Processes<br/>GET /api/v1/processes
   %%> Request:
   %%> - `GET /api/v1/processes`, optional `target_type` (`instance` or `node`) + `target_id` (one owner) or optional `node` (fleet list filtered by node), plus `limit` (1 to 200, default 50) and `cursor`
   %%> - MCP: `tools/call process-list`
+  %% deviation: bearer token auth (401 unauthorized) and query/pagination validation (422 validation_failed) replace WireGuard peer and node-access checks (403); target_type/target_id are optional for fleet listing
   Note over G: Check bearer token and query<br/>token · filters · limit · cursor
   %%> Guards:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
@@ -20,10 +23,11 @@ sequenceDiagram
     G->>D: Read the records<br/>processes
     %%> What it does:
     %%> - checks the requested Instance or node exists (`404 not_found`)
-    %%> - reads each Process ordered by ID with `desired_state`, lifecycle `status`, observed `runtime_status`, `runtime_config`, `created_at`, and `updated_at` (including units installed by `process.install_instance_definitions`)
+    %%> - reads each Process (`systemd` or `docker`) ordered by ID with `desired_state`, lifecycle `status`, observed `runtime_status`, `runtime_config`, `created_at`, and `updated_at` (including units installed by `process.install_instance_definitions`)
     %%> - redacts every value inside `runtime_config.environment` as `[REDACTED]`
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order
+    %% deviation: adds cursor pagination (meta.next_cursor) and omits live cpu and memory_bytes counters
     G-->>C: 200 Processes<br/>data[] · meta.next_cursor
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500

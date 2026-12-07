@@ -1,3 +1,4 @@
+%% source: hardimpactdev/orbit:main:docs/cli/process/stop.mmd
 sequenceDiagram
   %% command: process:stop
   %% kind: process.stop
@@ -6,14 +7,17 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard node-access checks
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · node
+  participant N as Target node<br/>node · Instance container
   C->>GW: process:stop<br/>POST /api/v1/processes/{process}/stop
   %%> Request:
   %%> - `POST /api/v1/processes/{process}/stop` with the numeric Process ID from `process:list`
   %%> - MCP: `tools/call process-stop`
+  %% deviation: Process status stays unchanged during admission instead of flipping to provisioning
+  %% not built yet: refusal when a node service endpoint depends on the Process, or when a Process is removing after its Project process was deleted
   Note over GW: Validate and record Operation<br/>process.stop · record unchanged
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and positive integer `process` (`422 validation_failed`)
@@ -30,20 +34,25 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
+    %% deviation: whole-action process.stop order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and Ansible
+    %% not built yet: NATS authentication for agent orders
     GW->>A: Publish process.stop order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - checks the node is online and publishes a `process.stop` order on NATS JetStream (with `instance_id` for an Instance Process)
+    %%> - checks the node is online and publishes a `process.stop` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
     %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication is being built
-    alt node Process
+    alt systemd on node
       A->>N: Disable and stop unit<br/>systemctl disable --now
       %%> Verifies the `X-Orbit-Process-ID` marker (`process.not_found` if missing, `process.name_collision` if unmarked), then stops and disables the unit.
-    else Instance Process
+    else docker on node
+      A->>N: Stop labeled container<br/>Docker Engine API · keep container
+      %%> Verifies `orbit.managed` and `orbit.process.id` labels, then stops the container while keeping it and its data.
+    else systemd in Instance container
       A->>N: Disable and stop in container<br/>Incus exec · systemctl disable --now
       %%> Verifies the container exists (`process.target_unavailable`) and the unit carries the marker, then stops and disables it inside the container.
     end
-    A->>N: Read unit state<br/>systemctl is-active
+    A->>N: Read runtime state<br/>systemctl is-active · Docker inspect
     alt stop succeeds
-      N-->>A: unit state (e.g. inactive)
+      N-->>A: inactive or exited
       Note over A: Record in results journal<br/>ack order after receipt stored
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Record result<br/>desired_state: stopped · succeeded
@@ -53,7 +62,7 @@ sequenceDiagram
     else node offline, stop fails, or timeout
       N--xA: Step failed
       %%> When:
-      %%> - container missing (`process.target_unavailable`), unit missing (`process.not_found`), unmarked unit (`process.name_collision`), or `systemctl` fails (`process.stop_failed`)
+      %%> - container missing (`process.target_unavailable`), unit/container missing (`process.not_found`), unmarked unit/container (`process.name_collision`), or stop fails (`process.stop_failed`)
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Mark Operation failed<br/>Process record unchanged
       %%> Result:

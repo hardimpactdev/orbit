@@ -1,16 +1,20 @@
+%% source: panel-old:target:charts/target/process/list.mmd
 sequenceDiagram
+  %% deviation: adapted from process/list target chart — Orbit's process:show inspected a Project process template (moved to project:process:show), whereas GET /api/v1/processes/{process} reads one Process record by numeric ID
   %% command: process:show
   %% kind: process.show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
-  participant C as HTTP<br/>API client
+  participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label replaces Rust handler and PHP pass-through note
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Show Process<br/>GET /api/v1/processes/{process}
   %%> Request:
   %%> - `GET /api/v1/processes/{process}` with the numeric Process ID
+  %% deviation: bearer token auth (401 unauthorized) replaces WireGuard peer and node-access checks (403); non-integer or missing ID returns 404 not_found
   Note over G: Check bearer token<br/>Authorization header
   %%> Guards:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
@@ -18,10 +22,11 @@ sequenceDiagram
   alt row exists
     G->>D: Read the record<br/>processes by ID
     %%> What it does:
-    %%> - reads the Process record with `desired_state`, lifecycle `status`, observed `runtime_status`, `runtime_config`, `created_at`, and `updated_at`
+    %%> - reads the Process record (`systemd` or `docker`) with `desired_state`, lifecycle `status`, observed `runtime_status`, `runtime_config`, `created_at`, and `updated_at`
     %%> - redacts every value inside `runtime_config.environment` as `[REDACTED]`
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order
+    %% deviation: single-record response returns data without meta
     G-->>C: 200 Process<br/>data
   else refused or missing
     G--xC: Error reply<br/>401 · 404 · 500

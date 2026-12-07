@@ -23,8 +23,9 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced direct SSH journal reads with a `process.logs` order over NATS JetStream (`orbit.agent.{node}.orders`) and receipt (`orbit.agent.{node}.receipts`); NATS authentication is being built. Replaced the `--follow` Reverb streaming and the log-stream endpoints with `follow=true` on this endpoint.
-- Aligned error responses (`401`, `404`, `422`, `502 process.logs_failed`, `503 node.unavailable`, `500`) and secret redaction with the built handler.
+- Replaced direct SSH journal reads with a `process.logs` order over NATS JetStream (`orbit.agent.{node}.orders`) and receipt (`orbit.agent.{node}.receipts`) for both `systemd` (node or Instance container) and `docker` (node); NATS authentication is being built.
+- Replaced Orbit's `--follow` Reverb viewer-lease flow and log-stream endpoints with direct HTTP NDJSON streaming via `follow=true` on this endpoint (for node `systemd` and `docker` Processes).
+- Kept `follow=true` for Instance container Processes in the chart as not built yet (currently refuses with `409 process.target_unsupported`).
 </Accordion>
 
 ## Error codes

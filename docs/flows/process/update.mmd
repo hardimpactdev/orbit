@@ -1,3 +1,4 @@
+%% source: hardimpactdev/orbit:main:docs/cli/process/update.mmd
 sequenceDiagram
   %% command: process:update
   %% kind: process.update
@@ -6,41 +7,102 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: Project process updates live on PUT /api/v1/projects/{project}/processes/{process} (project:process:update) instead of sharing process:update; HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard checks
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · Caddy
+  participant N as Target node<br/>node · Instance container
   C->>GW: process:update<br/>PATCH /api/v1/processes/{process}
-  Note over GW: Merge with the stored spec<br/>process:create's rules · same runtime
+  %%> Request:
+  %%> - `PATCH /api/v1/processes/{process}` with only the fields to change (`null` clears optional fields)
+  %%> - MCP: `tools/call process-update`
+  %%> Not handled here:
+  %%> - Project process template edits use `project:process:update`
+  %% deviation: runtime cannot change in place (422 process.target_unsupported; destroy and create instead), so Orbit's remove-retired-unit step is omitted; Gateway stores the merged spec before dispatch (with replaced environment values kept in retired_secrets for log redaction) and restores it only on docker rollback
+  %% not built yet: Route dependency check on Process update and live executor capability check (409 process.executor_unavailable)
+  Note over GW: Merge, validate, and record spec<br/>process:create rules · same runtime
   %%> Requirements:
-  %%> - no identity member or `start` (`422 validation_failed`), no runtime change (`422 process.target_unsupported`)
-  %%> - no other Operation holds the Process (`409 operation.target_busy`)
-  %%> - docker: a pinned image (`repository@sha256:<64 hex>`)
+  %%> - valid bearer token (`401 unauthorized`), non-empty strict JSON object without identity members (`target_type`, `target_id`, `name`) or `start` (`422 validation_failed`)
+  %%> - Process exists (`404 not_found`), `runtime` unchanged (`422 process.target_unsupported`), and no other Operation holds it (`409 operation.target_busy`)
+  %%> - `systemd`: optional `tool` updates the linked Tool (`null` clears); `docker`: pinned `image` (`repository@sha256:<64 hex>`)
+  %%> Result:
+  %%> - records the merged spec encrypted at rest (retaining replaced environment values for log redaction) and starts a `process.update` Operation
   alt refused
-    GW--xC: Error reply<br/>404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Failure:
+    %%> - records nothing and changes no node
   else admitted
-    Note over GW: Record the new spec<br/>keep replaced values for log redaction
-    GW-->>C: 202 Accepted<br/>process.update Operation
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once; Operation input lists changed field names only, never values
+    %%> Next:
+    %%> - follow the Operation with `operation:show`
+    %% deviation: whole-action NATS JetStream orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and the Rust-engine multi-step plan
+    %% not built yet: NATS authentication, sealed environment files, and pruning old digest-named env files
+    opt Vite dev Process (not built yet)
+      %% not built yet: Vite dev Process preset dev route publication
+      A->>N: Publish the dev route<br/>not built yet
+    end
     alt systemd
-      GW->>A: process.create<br/>the whole new spec · desired state
-      A->>N: Render the unit · restart when changed
-      A-->>GW: receipt
-      Note over GW: active, or failed
-    else docker
-      GW->>A: process.update<br/>image · environment · mounts · ports · health_check
-      A->>N: Pull · replace beside the current one · check
-      alt check passed
-        A-->>GW: applied or unchanged
-        Note over GW: active
-      else process.upgrade_rolled_back
-        A-->>GW: the previous container runs again
-        Note over GW: previous spec back · active · Operation failed
-      else rollback or pull failed
-        Note over GW: failed
+      %% deviation: systemd update reuses whole-action process.create with the merged spec and current desired_state; Gateway scheduler / Horizon release-container branch omitted
+      %% not built yet: explicit stat pre-check for required_mount_paths before cycling the unit
+      GW->>A: Publish process.create order<br/>orbit.agent.{node}.orders · merged spec
+      %%> What it does:
+      %%> - checks the node is online and sends the whole merged spec with the Process's current `desired_state` (and `instance_id` for an Instance)
+      Note over A: Check account and render unit<br/>orbit-process-{id}-{name}.service
+      opt environment provided
+        A->>N: Write root-only env file<br/>mode 0600
       end
+      A->>N: Stage and verify candidate<br/>systemd-analyze verify
+      A->>N: Publish, reload, converge state<br/>cycle if running · stop if stopped
+      %%> Backs up the previous unit, swaps the candidate into `/etc/systemd/system`, runs `systemctl daemon-reload`, cycles the unit when changed and running (or stops it when desired state is stopped), and restores the previous unit on failure.
+      A->>N: Read unit state<br/>systemctl is-active
+      alt unit converged
+        N-->>A: active or inactive
+        Note over A: Record in results journal<br/>ack order after receipt stored
+        A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+        Note over GW: Mark Process active<br/>succeeded
+      else node offline, order fails, or timeout
+        N--xA: Step failed
+        A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+        Note over GW: Mark Process failed<br/>accepted spec kept · rerun converges
+      end
+    else docker (node only)
+      %% deviation: agent parks the current container beside the new one instead of docker rm -f before docker run -d, so failed health checks roll back to the previous container (process.upgrade_rolled_back)
+      GW->>A: Publish process.update order<br/>orbit.agent.{node}.orders · pinned image
+      %%> What it does:
+      %%> - checks the node is online and sends `image`, `environment`, `mounts`, `ports`, `restart_policy`, `health_check`, and current `start` state
+      A->>N: Pull pinned image<br/>repository@sha256 digest
+      opt environment provided
+        A->>N: Write root-only env file<br/>mode 0600
+      end
+      A->>N: Park current container and create new<br/>swap · stop if desired state is stopped
+      A->>N: Check new container<br/>5 s stability · health_check
+      alt check passed
+        N-->>A: running or stopped
+        Note over A: Remove parked container · journal receipt<br/>ack order after receipt stored
+        A-->>GW: Publish receipt (ok)<br/>applied or unchanged
+        Note over GW: Mark Process active<br/>succeeded
+      else check failed and rolled back
+        A->>N: Switch back to previous container<br/>previous image, settings, writable layer
+        A--xGW: Publish receipt (process.upgrade_rolled_back)<br/>orbit.agent.{node}.receipts
+        Note over GW: Restore previous spec<br/>Process active · Operation failed
+      else pull, swap, or rollback failed
+        N--xA: Step failed
+        A--xGW: Publish receipt (error) or timeout<br/>process.rollback_failed · process.converge_failed
+        Note over GW: Mark Process failed<br/>Operation failed
+      end
+    end
+    opt Vite dev Process, running (not built yet)
+      %% not built yet: Vite listener check (ss) and awake marker file
+      A->>N: Check listener and mark awake<br/>not built yet
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
       GW-->>C: status + result
+      %%> Returns:
+      %%> - the current status, and the result once the Operation has ended
     end
   end

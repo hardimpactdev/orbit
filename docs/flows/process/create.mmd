@@ -1,3 +1,4 @@
+%% source: hardimpactdev/orbit:main:docs/cli/process/create.mmd
 sequenceDiagram
   %% command: process:create
   %% kind: process.create
@@ -6,22 +7,25 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP; bearer token auth (401) replaces WireGuard node-access check; Project process templates live under project:process:create
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · node
+  participant N as Target node<br/>node · Instance container
   C->>GW: process:create<br/>POST /api/v1/processes
   %%> Request:
-  %%> - `POST /api/v1/processes` with `target_type` (`instance` or `node`), `target_id`, `name`, `runtime` (`systemd`), and `command`
+  %%> - `POST /api/v1/processes` with `target_type` (`node` or `instance`), `target_id`, `name`, `runtime` (`systemd` or `docker`), and runtime fields
   %%> - MCP: `tools/call process-create`
   %%> Optional:
-  %%> - `start` defaults to `true`; `start: false` installs the unit stopped and disabled
-  %%> - `working_directory`, `environment`, `restart_policy`, `required_mount_paths`, and `user` (node only; an Instance runs as `www-data`)
+  %%> - `start` defaults to `true` (`false` installs stopped and disabled)
+  %%> - `systemd`: `command`, `working_directory`, `environment`, `restart_policy`, `required_mount_paths`, `user` (node only; an Instance runs as `www-data`), `tool`
+  %%> - `docker` (node only): pinned `image` (`repository@sha256:<64 hex>`), `environment`, `ports` (TCP), `volumes`, `restart_policy`, `health_check`
+  %% deviation: start defaults to true instead of Orbit's false; supports linking a systemd Process to a Tool; Docker requires pinned repository@sha256 digest and runs the image's own command
+  %% not built yet: Docker port guard for Instance dev band 5173-5199 (instance.dev_band_reserved) and production release directory validation
   Note over GW: Validate and record<br/>Process: creating · process.create
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and strict JSON body (`422 validation_failed`)
-  %%> - `runtime: "docker"` is refused (`422 process.target_unsupported`); `image`, `ports`, and `volumes` are refused for `systemd`
-  %%> - target node or Instance exists (`404 not_found`) and has no Process with this name (`409 process.name_taken`)
+  %%> - `docker` runs on a node only (refused for an Instance); target node or Instance exists (`404 not_found`) and `name` is free (`409 process.name_taken`)
   %%> Result:
   %%> - stores the spec encrypted at rest (no secrets in Operation input), defaults `working_directory` to the application folder for an Instance
   %%> - records the Process as `creating` and starts a `process.create` Operation as `running`
@@ -35,24 +39,48 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
+    %% deviation: one NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, and cfgmgmt steps
+    %% not built yet: NATS authentication and sealed credentials for process.create orders
     GW->>A: Publish process.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - checks the target node is online, then publishes one whole-action order on NATS JetStream (with `instance_id` for an Instance)
     %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication and sealed credentials are being built
-    Note over A: Check account and render unit<br/>orbit-process-{id}-{name}.service
-    %%> What it does:
-    %%> - verifies the Instance container exists when `instance_id` is set (`process.target_unavailable`)
-    %%> - checks the account exists (`process.invalid`) and renders the unit with `X-Orbit-Process-ID={id}` (in a container: `www-data`, umask `0007`, container `PATH`)
-    opt environment provided
-      A->>N: Write root-only env file<br/>mode 0600
-      %%> Writes values to `/etc/orbit/processes/{id}.env` (mode `0600`) on the node or inside the container, never in the unit file.
+    opt Vite dev Process (not built yet)
+      %% not built yet: Vite dev Process preset (--preset=vp-dev) dev route publication
+      A->>N: Publish the dev route<br/>not built yet
     end
-    A->>N: Stage and verify candidate<br/>systemd-analyze verify
-    %%> Checks unit ownership (`process.name_collision` if an unmarked unit exists) and validates the candidate (`process.candidate_invalid`).
-    A->>N: Publish, reload, set state<br/>enable --now or disable --now
-    %%> Backs up any previous unit, swaps the candidate into `/etc/systemd/system`, runs `systemctl daemon-reload`, and starts or stops the unit; restores the previous unit or removes the new one on failure.
-    A->>N: Read unit state<br/>systemctl is-active
-    alt unit installed and state read
+    alt systemd
+      %% deviation: dropped Gateway scheduler / Horizon release-container branch — Gateway is not managed as a release-container unit here
+      %% not built yet: explicit stat pre-check for required_mount_paths before unit start (currently rendered as RequiresMountsFor= in the unit)
+      Note over A: Check account and render unit<br/>orbit-process-{id}-{name}.service
+      %%> What it does:
+      %%> - verifies the Instance container exists when `instance_id` is set (`process.target_unavailable`)
+      %%> - checks the account exists (`process.invalid`) and renders the unit with `X-Orbit-Process-ID={id}` (in a container: `www-data`, umask `0007`, container `PATH`)
+      opt environment provided
+        A->>N: Write root-only env file<br/>mode 0600
+        %%> Writes values to `/etc/orbit/processes/{id}.env` (mode `0600`) on the node or inside the container, never in the unit file.
+      end
+      A->>N: Stage and verify candidate<br/>systemd-analyze verify
+      %%> Checks unit ownership (`process.name_collision` if an unmarked unit exists) and validates the candidate (`process.candidate_invalid`).
+      A->>N: Publish, reload, set state<br/>enable --now or disable --now
+      %%> Backs up any previous unit, swaps the candidate into `/etc/systemd/system`, runs `systemctl daemon-reload`, and starts or stops the unit; restores the previous unit or removes the new one on failure.
+      A->>N: Read unit state<br/>systemctl is-active
+    else docker (node only)
+      A->>N: Pull pinned image<br/>repository@sha256 digest
+      %%> Pulls the exact pinned image digest via Docker Engine.
+      opt environment provided
+        A->>N: Write root-only env file<br/>mode 0600
+      end
+      A->>N: Create and start container<br/>orbit-process-{id}-{name} · labels
+      %%> Creates the container with `orbit.managed`, `orbit.container.kind`, and `orbit.process.id` labels, mounts, TCP ports, and `restart_policy`. Starts it when `start` is `true`; leaves it stopped when `start` is `false`.
+      A->>N: Check container state and health<br/>5 s stability · health_check
+      %%> Verifies the container stays running and passes `health_check` and any Docker `HEALTHCHECK` when started.
+    end
+    opt Vite dev Process, running (not built yet)
+      %% not built yet: Vite listener check (ss) and awake marker file
+      A->>N: Check listener and mark awake<br/>not built yet
+    end
+    alt desired state reached
       N-->>A: active or inactive
       Note over A: Record in results journal<br/>ack order after receipt stored
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
@@ -63,7 +91,7 @@ sequenceDiagram
     else node offline, order fails, or timeout
       N--xA: Step failed
       %%> When:
-      %%> - container missing (`process.target_unavailable`), invalid account (`process.invalid`), candidate fails verify (`process.candidate_invalid`), unmarked unit (`process.name_collision`), or activation fails
+      %%> - container missing (`process.target_unavailable`), invalid account (`process.invalid`), candidate fails verify (`process.candidate_invalid`), unmarked unit/container (`process.name_collision`), or pull/start/health check fails
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Mark Process failed<br/>status: failed · operation failed
       %%> Result:

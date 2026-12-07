@@ -1,4 +1,6 @@
+%% source: hardimpactdev/orbit:main:docs/cli/schedule/install-instance-definitions.mmd
 sequenceDiagram
+  %% deviation: adapted from Orbit's schedule/install-instance-definitions.mmd (no dedicated process/install-instance-definitions.mmd existed in Orbit)
   %% kind: process.install_instance_definitions
   autonumber
   %% lane GW icon=gateway pill=intent tone=blue
@@ -7,12 +9,15 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
   participant N as Instance container<br/>systemd units
-  Note over GW: Prepare the Instance's Processes<br/>matching development Project processes
+  %% not built yet: installing Docker Project processes onto Instances (matching docker Project processes refuse with process.target_unsupported)
+  Note over GW: Prepare the Instance's Processes<br/>matching Project processes
   %%> When:
-  %%> - runs as the `processes` phase inside whole-action `instance.create` and `instance.deploy` (and is also available as the `process.install_instance_definitions` agent action)
+  %%> - runs as the `processes` phase inside whole-action `instance.create`, `instance.deploy`, and production release deploys (and is also available as the `process.install_instance_definitions` agent action)
   %%> Requirements:
-  %%> - selects Project processes whose environments include `development`, in name order; a Docker one refuses (`process.target_unsupported`) before anything changes
+  %%> - selects Project processes whose `environments` include the Instance's environment (`development` or `production`), in name order; a Docker one refuses (`process.target_unsupported`) before anything changes
   %%> - records one Process per matching Project process (`desired_state: "running"`, defaulting `working_directory` to the application folder), updates changed specs on reruns/deploys, keeps Instance-owned Processes, and marks stale Project-process records `removing` on deploy
+  %% deviation: whole-action NATS JetStream orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp and cfgmgmt steps
+  %% not built yet: NATS authentication and sealed credentials for agent orders
   GW->>A: Publish whole-action order<br/>orbit.agent.{node}.orders
   %%> Inputs:
   %%> - checks the node is online and publishes the order on NATS JetStream carrying `instance_id` and each prepared Process spec

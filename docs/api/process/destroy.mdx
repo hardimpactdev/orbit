@@ -21,9 +21,10 @@ description: "Stop and remove a Process and its unit."
 <div className="flow-at" data-chart="process/destroy"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced the separate Rust-worker and Swamp/Ansible/ssh branches with a whole-action `process.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication is being built.
-- Removed the Docker branch and the database-server ownership check, and aligned admission errors (`401`, `404`, `409 operation.target_busy`, `409 process.instance_mismatch`, `422 validation_failed`).
+- Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`), and moved Project process removal to [`project:process:destroy`](/api/project-process/destroy).
+- Replaced Orbit's separate Rust-worker signed-order branch and Swamp/Ansible/ssh/`cfgmgmt` branch with a whole-action `process.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`) covering `systemd` on nodes, `docker` on nodes (keeping named volumes), and `systemd` in Instance containers.
+- Kept the Process record's existing status until node removal succeeds instead of setting `removing` on admission.
+- Kept Orbit's dependency guards (`process.required_by_instance_node_service`, `process.has_routes`, database-server ownership, active development Project-process refusal, `process.executor_unavailable`), scratch env-file pruning (`process.env_entry_invalid`), `process.deleted` event emission, and NATS authentication in the chart as not built yet.
 </Accordion>
 
 ## Error codes

@@ -1,3 +1,4 @@
+%% source: hardimpactdev/orbit:main:docs/cli/process/start.mmd
 sequenceDiagram
   %% command: process:start
   %% kind: process.start
@@ -6,14 +7,17 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard node-access checks
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · node
+  participant N as Target node<br/>node · Instance container
   C->>GW: process:start<br/>POST /api/v1/processes/{process}/start
   %%> Request:
   %%> - `POST /api/v1/processes/{process}/start` with the numeric Process ID from `process:list`
   %%> - MCP: `tools/call process-start`
+  %% deviation: Process status stays unchanged during admission instead of flipping to provisioning
+  %% not built yet: refusal when a Process is removing after its Project process was deleted (process.removing), and production release directory guard
   Note over GW: Validate and record Operation<br/>process.start · record unchanged
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and positive integer `process` (`422 validation_failed`)
@@ -30,20 +34,33 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
+    %% deviation: whole-action process.start order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and Ansible
+    %% not built yet: NATS authentication for agent orders
     GW->>A: Publish process.start order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - checks the node is online and publishes a `process.start` order on NATS JetStream (with `instance_id` for an Instance Process)
+    %%> - checks the node is online and publishes a `process.start` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
     %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication is being built
-    alt node Process
+    opt Vite dev Process (not built yet)
+      %% not built yet: Vite dev Process preset dev route publication
+      A->>N: Publish the dev route<br/>not built yet
+    end
+    alt systemd on node
       A->>N: Enable and start unit<br/>systemctl enable --now
       %%> Verifies the `X-Orbit-Process-ID` marker (`process.not_found` if missing, `process.name_collision` if unmarked), then enables and starts the unit.
-    else Instance Process
+    else docker on node
+      A->>N: Start labeled container<br/>Docker Engine API
+      %%> Verifies `orbit.managed` and `orbit.process.id` labels, then starts the existing container with its data intact.
+    else systemd in Instance container
       A->>N: Enable and start in container<br/>Incus exec · systemctl enable --now
       %%> Verifies the container exists (`process.target_unavailable`) and the unit carries the marker, then enables and starts it inside the container.
     end
-    A->>N: Read unit state<br/>systemctl is-active
+    opt Vite dev Process (not built yet)
+      %% not built yet: Vite listener check (ss) and awake marker file
+      A->>N: Check listener and mark awake<br/>not built yet
+    end
+    A->>N: Read runtime state<br/>systemctl is-active · Docker inspect
     alt start succeeds
-      N-->>A: unit state (e.g. active)
+      N-->>A: active or running
       Note over A: Record in results journal<br/>ack order after receipt stored
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Record result<br/>desired_state: running · succeeded
@@ -53,7 +70,7 @@ sequenceDiagram
     else node offline, start fails, or timeout
       N--xA: Step failed
       %%> When:
-      %%> - container missing (`process.target_unavailable`), unit missing (`process.not_found`), unmarked unit (`process.name_collision`), or `systemctl` fails (`process.start_failed`)
+      %%> - container missing (`process.target_unavailable`), unit/container missing (`process.not_found`), unmarked unit/container (`process.name_collision`), or start fails (`process.start_failed`)
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Mark Operation failed<br/>Process record unchanged
       %%> Result:

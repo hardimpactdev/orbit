@@ -24,7 +24,7 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation_fai
 | `target_type` | yes | `node` or `instance`. |
 | `target_id` | yes | The node name, or the numeric Instance ID. |
 | `name` | yes | 1 to 63 lowercase letters, digits, or inner hyphens. Unique per owner. |
-| `runtime` | yes | `systemd`. Docker Processes are not built yet and answer `422 process.target_unsupported`. |
+| `runtime` | yes | `systemd` (on a node or in an Instance) or `docker` (on a node only; requires a pinned `image` and runs the image's own command). |
 | `command` | yes | 1 to 64 argument strings (at most 4096 characters each, without line breaks or NUL bytes), starting with an absolute path. For an Instance, the first argument may be a program name such as `php`, which resolves to the node's PHP build or the container's `PATH`. |
 | `working_directory` | no | Absolute path without `..` segments, line breaks, or NUL bytes (at most 4096 characters). Defaults to the home folder of the unit's account on a node, and to the application folder (such as `/srv/workspace`) in an Instance. |
 | `environment` | no | Up to 100 variables (valid identifier names; values at most 4096 characters without line breaks or NUL bytes). Orbit stores them encrypted at rest, writes them to a root-only file (mode `0600`) on the node or in the container, never puts them in the unit file, and redacts them in every answer and in logs. Sealed credentials over NATS and NATS authentication are being built. |
@@ -32,7 +32,7 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation_fai
 | `required_mount_paths` | no | Up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
 | `user` | no | Existing non-root account the unit runs as. Defaults to the agent's account on a node. Refused for an Instance, whose Processes run as `www-data`. |
 | `start` | no | `true` (default) starts and enables the unit. `false` installs it stopped and disabled. |
-| `tool` | no | The [Tool](/concepts/tools) this Process runs: its numeric ID, or its package name when the node has one Tool with that package. The Tool must be on the Process's node and cannot be the agent Tool. A write that changes the Tool restarts and checks this Process, and [`tool:remove`](/api/tool/remove) refuses the Tool while the Process names it. Only a systemd Process takes a Tool: a docker Process upgrades through its image. |
+| `tool` | no | The [Tool](/concepts/tools) this Process runs: its numeric ID, or its package name when the node has one Tool with that package. The Tool must be on the Process's node and cannot be the agent Tool. A write that changes the Tool cycles and checks this Process, and [`tool:remove`](/api/tool/remove) refuses the Tool while the Process names it. Only a systemd Process takes a Tool: a docker Process upgrades through its image. |
 
 `image`, `ports`, and `volumes` belong to Docker Processes and are refused for `systemd`.
 
@@ -57,9 +57,10 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 <div className="flow-at" data-chart="process/create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`), and moved Project process templates to [`project:process:create`](/api/project-process/create).
 - Replaced Swamp, ssh, and `cfgmgmt` steps with a whole-action `process.create` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
-- Removed the Docker execution branch (Docker Processes answer `422 process.target_unsupported` at admission), removed `preset` and `keep_alive` create fields, defaulted `start` to `true`, and aligned admission error codes (`401`, `404`, `409 process.name_taken`, `422`).
+- Defaulted `start` to `true` (Orbit defaulted to `false`), added `tool` linking for `systemd` Processes, required pinned `repository@sha256:<64 hex>` images for `docker` Processes on nodes, and dropped the Gateway scheduler / Horizon release-container branch.
+- Kept Orbit's Vite dev Process preset (`--preset=vp-dev`), Docker dev-band port guard (`instance.dev_band_reserved`), production release directory check, and explicit `required_mount_paths` `stat` pre-check in the chart as not built yet.
 </Accordion>
 
 ### process.install_instance_definitions
@@ -74,9 +75,9 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 <div className="flow-at" data-chart="process/install-instance-definitions"></div>
 
 <Accordion title="Changes from Orbit">
-- Adapted from Orbit's `schedule.install_instance_definitions` chart (no dedicated `process.install_instance_definitions` chart existed).
-- Replaced Swamp and `cfgmgmt` steps with whole-action NATS JetStream orders (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`).
-- Aligned with whole-action `instance.create` and `instance.deploy` (installing `development` Project processes into the Instance container, keeping Instance-owned Processes, and removing stale Project-process units on deploy; production Instances and Docker Processes are not built yet).
+- Adapted from Orbit's `schedule/install-instance-definitions.mmd` chart (no dedicated `process/install-instance-definitions.mmd` chart existed).
+- Replaced Swamp and `cfgmgmt` steps with whole-action NATS JetStream orders (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Runs inside whole-action `instance.create`, `instance.deploy`, and production release deploys (installing matching `systemd` Project processes, keeping Instance-owned Processes, and removing stale units on deploy); installing Docker Project processes onto Instances is not built yet (`process.target_unsupported`).
 </Accordion>
 
 ## Error codes

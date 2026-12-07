@@ -1,3 +1,4 @@
+%% source: hardimpactdev/orbit:main:docs/cli/process/logs.mmd
 sequenceDiagram
   %% command: process:logs
   %% kind: process.logs
@@ -6,13 +7,14 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard checks; direct SSH and Reverb viewer-lease lanes are replaced by orbit-agent over NATS JetStream and HTTP streaming
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · node
+  participant N as Target node<br/>node · Instance container
   C->>GW: process:logs<br/>GET /api/v1/processes/{process}/logs
   %%> Request:
-  %%> - `GET /api/v1/processes/{process}/logs` with optional query parameter `lines` (`1` to `1000`, default `100`)
+  %%> - `GET /api/v1/processes/{process}/logs` with optional query `lines` (`1` to `1000`, default `100`) and `follow=true`
   %%> - MCP: `tools/call process-logs`
   Note over GW: Authenticate, validate, check node<br/>token · process · lines · online
   %%> Guards:
@@ -24,22 +26,52 @@ sequenceDiagram
     GW--xC: Error reply<br/>401 · 404 · 422 · 503 · 500
     %%> Failure:
     %%> - contacts no node and starts no Operation
-  else node online
+  else bounded snapshot (node systemd or docker)
+    %% deviation: NATS JetStream process.logs order (30 s timeout) replaces Orbit's Gateway-local / SSH read; NATS authentication is being built
+    %% not built yet: NATS authentication for agent orders
     GW->>A: Publish process.logs order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a `process.logs` order on NATS JetStream (30 s timeout, with `instance_id` for an Instance Process); starts no Operation
-    %%> - NATS authentication is being built
-    A->>N: Read newest journal entries<br/>journalctl --reverse · 1 MiB cap
-    %%> Verifies the container exists (`process.target_unavailable`) and the unit carries `X-Orbit-Process-ID` (`process.not_found`), reads newest entries on the node or inside the container, cuts any entry at 256 KiB, and stops at 1 MiB.
+    %%> - publishes a `process.logs` order on NATS JetStream (30 s timeout, with `runtime: "docker"` for Docker); starts no Operation
+    A->>N: Read newest entries<br/>journalctl --reverse · Docker Engine API
+    %%> Verifies unit marker (`X-Orbit-Process-ID`) or container labels (`process.not_found` if absent), reads newest entries, cuts any line at 256 KiB, and stops at 1 MiB.
     alt log read succeeds
-      N-->>A: Journal entries
+      N-->>A: Log entries
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
-      Note over GW: Redact stored secrets<br/>environment values (8+ bytes)
+      Note over GW: Redact stored and retired secrets<br/>environment (8+ bytes) · shared patterns
       %%> Security:
-      %%> - replaces stored environment values of 8+ bytes with `[REDACTED]`, excluding common Laravel setting keys such as `APP_ENV`
+      %%> - replaces stored and retired environment values of 8+ bytes (excluding common Laravel setting keys) and shared secret patterns with `[REDACTED]`
       GW-->>C: 200 OK<br/>id · name · lines · logs
     else agent error or timeout
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
       GW--xC: 502 process.logs_failed<br/>agent error or timeout
+    end
+  else bounded snapshot (Instance container)
+    %% deviation: NATS JetStream process.logs order with instance_id replaces Orbit's direct SSH incus exec call
+    GW->>A: Publish process.logs order<br/>orbit.agent.{node}.orders · instance_id
+    A->>N: Read container journal<br/>Incus exec · journalctl --reverse
+    %%> Verifies the container exists (`process.target_unavailable`) and the unit carries `X-Orbit-Process-ID`, applies the same 256 KiB / 1 MiB bounds.
+    alt log read succeeds
+      N-->>A: Container journal entries
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Redact stored and retired secrets<br/>environment (8+ bytes) · shared patterns
+      GW-->>C: 200 OK<br/>id · name · lines · logs
+    else agent error or timeout
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      GW--xC: 502 process.logs_failed<br/>agent error or timeout
+    end
+  else follow=true (live stream)
+    %% deviation: direct HTTP NDJSON stream through Gateway replaces Orbit's Reverb viewer lease (open, subscribe, activate, log-streams.changed, 20 s renew, close)
+    %% not built yet: follow=true for Instance container Processes (currently returns 409 process.target_unsupported)
+    alt Instance Process (not built yet)
+      GW--xC: 409 process.target_unsupported<br/>follow on Instance container not built yet
+    else node systemd or docker
+      GW->>A: Open live log stream<br/>process or docker source · lines
+      loop new lines until client closes
+        A->>N: Follow journal or Docker logs
+        N-->>A: New entries
+        A-->>GW: Stream frames
+        Note over GW: Redact secrets<br/>keep loss markers
+        GW-->>C: NDJSON log frames
+      end
     end
   end

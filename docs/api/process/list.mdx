@@ -39,10 +39,10 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 <div className="flow-at" data-chart="process/list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`) and query validation (`404 not_found`, `422 validation_failed`, `500 internal`).
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`) and query validation (`404 not_found`, `422 validation_failed`, `500 internal`); made `target_type` and `target_id` optional so callers can list the whole fleet or filter by `node`.
 - Added cursor pagination (`limit`, `cursor`, `meta.next_cursor`) and omitted `cpu` and `memory_bytes` fields.
 - Removed the PHP and Rust handler contrast and used plain `orbit-gateway` naming.
-- Noted `[REDACTED]` environment secret redaction and inclusion of units installed by `process.install_instance_definitions`.
+- Noted `[REDACTED]` environment secret redaction, both `systemd` and `docker` runtimes, and inclusion of units installed by `process.install_instance_definitions`.
 </Accordion>
 
 ## Error codes

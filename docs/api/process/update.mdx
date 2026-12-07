@@ -16,13 +16,21 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/js
 ## Behavior
 
 - **Identity**: `target_type`, `target_id`, `name` and the runtime cannot change (`validation_failed`, or `process.target_unsupported` for a runtime). `start` is not accepted; [`process:start`](/api/process/start) and [`process:stop`](/api/process/stop) change the state, and an update keeps it.
-- **systemd**: the merged spec is checked with [`process:create`](/api/process/create)'s rules. The node renders the unit again and restarts it when it changed.
+- **systemd**: the merged spec is checked with [`process:create`](/api/process/create)'s rules. The node renders the unit again and cycles it when it changed.
 - **docker**: `image` must be pinned (`repository@sha256:<64 hex>`). The node pulls it, creates the new container beside the current one, swaps them, and checks the new one: it must keep running for 5 seconds and pass its `health_check`. When the check fails, the previous container runs again, the Process keeps its previous spec, and the Operation fails with `process.upgrade_rolled_back`.
 - **Tracking**: starts a `process.update` Operation and returns `202 Accepted`. Its input names the changed members, never their values.
 
 ## Flow
 
 <div className="flow-at" data-chart="process/update"></div>
+
+<Accordion title="Changes from Orbit">
+- Split Project process template edits onto [`project:process:update`](/api/project-process/update) instead of sharing `process:update`; replaced CLI / MCP and WireGuard checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- Refused in-place runtime changes (`422 process.target_unsupported`; destroy and create with the other runtime instead), so Orbit's remove-retired-unit step is omitted; added `tool` updates for `systemd` Processes.
+- Replaced Swamp, ssh, `cfgmgmt`, and multi-step engine plans with whole-action NATS JetStream orders (`process.create` for `systemd`, `process.update` for `docker`) on `orbit.agent.{node}.orders` and journaled receipts on `orbit.agent.{node}.receipts`.
+- Stored the merged spec before dispatch (keeping replaced environment values in `retired_secrets` for log redaction) and replaced Docker's `docker rm -f` + `docker run -d` with parking the current container beside the new one so failed checks roll back (`process.upgrade_rolled_back`) and restore the previous spec; omitted the Gateway scheduler / Horizon release-container branch.
+- Kept Orbit's Vite dev Process preset steps, Route dependency check, live executor capability check (`409 process.executor_unavailable`), explicit `required_mount_paths` `stat` pre-check, sealed environment files, old env-file pruning, and NATS authentication in the chart as not built yet.
+</Accordion>
 
 ## Error codes
 

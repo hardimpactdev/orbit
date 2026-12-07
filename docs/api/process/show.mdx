@@ -35,8 +35,8 @@ A non-integer or unknown `process` ID returns `404 not_found`.
 <div className="flow-at" data-chart="process/show"></div>
 
 <Accordion title="Changes from Orbit">
-- In Orbit, `process:show` displayed a Project process definition by name (`--project=ID`). Here, Project process definitions live under [`project:process:show`](/api/project-process/show), and `process:show` (`GET /api/v1/processes/{process}`) returns a single running Process record by numeric ID.
-- Adapted the chart from Orbit's `process/list` target chart: replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`), single-record lookup by ID (`404 not_found`), and `[REDACTED]` environment secret redaction.
+- In Orbit, `process:show` displayed a Project process template by name (`--project=ID`). Here, Project process templates live under [`project:process:show`](/api/project-process/show), and `process:show` (`GET /api/v1/processes/{process}`) returns a single Process record by numeric ID.
+- Adapted the chart from Orbit's `process/list` target chart: replaced WireGuard peer and node access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`), single-record lookup by ID (`404 not_found`), `{ data }` without `meta`, and `[REDACTED]` environment secret redaction.
 </Accordion>
 
 ## Error codes

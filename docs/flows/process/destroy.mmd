@@ -1,3 +1,4 @@
+%% source: hardimpactdev/orbit:main:docs/cli/process/destroy.mmd
 sequenceDiagram
   %% command: process:destroy
   %% kind: process.destroy
@@ -6,45 +7,54 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard node-access checks; Project process removal uses project:process:destroy
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · node
+  participant N as Target node<br/>node · Instance container
   C->>GW: process:destroy<br/>DELETE /api/v1/processes/{process}
   %%> Request:
   %%> - `DELETE /api/v1/processes/{process}` with optional `{"instance_id": n}` (required to confirm an Instance's Process; refused for a node's Process)
   %%> - MCP: `tools/call process-destroy`
-  Note over GW: Validate and record Operation<br/>process.destroy · record stays
+  %% not built yet: dependency guards before destroy — attached node service (409 process.required_by_instance_node_service), Route pointing to Process (409 process.has_routes), database-server ownership, active development Project-process ownership (operation.kind_unavailable), and live executor capability check (409 process.executor_unavailable)
+  Note over GW: Validate and check dependencies<br/>process.destroy · record stays
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), positive integer `process`, and valid body (`422 validation_failed`, including missing `instance_id` for an Instance Process)
   %%> - Process exists (`404 not_found`), `instance_id` matches owner (`409 process.instance_mismatch`), and no other Operation holds it (`409 operation.target_busy`)
   %%> Result:
   %%> - records a `process.destroy` Operation as `running`; the Process record stays unchanged until node removal succeeds
-  alt refused
+  alt refused or dependency blocks
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
+    %% deviation: Process record keeps its existing status until deletion instead of flipping to removing before node work
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
+    %% deviation: single NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Orbit's separate Rust-worker signed-order branch and Swamp/SSH/cfgmgmt branch
+    %% not built yet: NATS authentication and scratch environment-file pruning with process.env_entry_invalid
     GW->>A: Publish process.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - checks the node is online and publishes a `process.destroy` order on NATS JetStream (with `instance_id` for an Instance Process)
+    %%> - checks the node is online and publishes a `process.destroy` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
     %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication is being built
-    alt node Process
-      A->>N: Stop, disable, remove unit<br/>reload · remove env file
+    alt systemd on node
+      A->>N: Stop, disable, remove unit<br/>reload · reset-failed · remove env file
       %%> Verifies the `X-Orbit-Process-ID` marker (`process.name_collision` if unmarked), disables and stops the unit, deletes the unit file and `/etc/orbit/processes/{id}.env`, reloads systemd, and clears failed state. Already absent units succeed with `removed: false`.
-    else Instance Process
+    else docker on node
+      A->>N: Remove labeled container<br/>remove parked · remove env file · keep volumes
+      %%> Verifies `orbit.managed` and `orbit.process.id` labels, stops and removes the container and any parked rollback containers, removes the root-only env file, and keeps named volumes.
+    else systemd in Instance container
       A->>N: Remove unit in container<br/>Incus exec · remove env file
-      %%> Verifies the container exists (`process.target_unavailable`), then runs the same unit and `0600` environment file removal inside the container.
+      %%> Verifies the container exists (`process.target_unavailable`), then runs the same marked unit and `0600` environment file removal inside the container.
     end
     alt removal succeeds
-      N-->>A: unit and env file gone
+      N-->>A: runtime and env file gone
       Note over A: Record in results journal<br/>ack order after receipt stored
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      %% not built yet: emit process.deleted event after deletion
       Note over GW: Delete the record<br/>Process removed · succeeded
       %%> Result:
       %%> - deletes the Process record and its encrypted spec from the Gateway database
@@ -52,7 +62,7 @@ sequenceDiagram
     else node offline, removal fails, or timeout
       N--xA: Step failed
       %%> When:
-      %%> - container missing (`process.target_unavailable`), unmarked unit (`process.name_collision`), or removal fails (`process.remove_failed`)
+      %%> - container missing (`process.target_unavailable`), unmarked unit/container (`process.name_collision`), or removal fails (`process.remove_failed`)
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Keep the record<br/>Operation failed · repeat destroy
       %%> Result:
