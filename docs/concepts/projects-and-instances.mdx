@@ -25,6 +25,7 @@ A Project holds the shared identity and defaults that every Instance of a reposi
 | `default_branch` | Default Git branch (such as `main`). |
 | `root` | Normalized relative web root (such as `public` or `apps/web/public`, or `.` for package types). |
 | `node` | Optional node name for a `generic` project (at most one generic project per node). |
+| `instructions` | Optional Markdown guidance for agents working on the Project (1 to 32,768 bytes of UTF-8 text, or `null`). |
 
 A `generic` Project holds no repository, branch, or web root—it groups work tied to a machine rather than a Git repo. All other types require a repository URL and relative root.
 
@@ -39,6 +40,14 @@ A `generic` Project holds no repository, branch, or web root—it groups work ti
 | [`project:destroy`](/api/project/destroy) | Remove a Project and its process templates (`DELETE /api/v1/projects/{project}`). Refused while the Project still has Instances (`project.has_instances`). |
 
 A Project also owns shared [Project processes](/concepts/processes#project-processes) and Instance setup steps that apply across its Instances.
+
+### Instructions for agents
+
+A Project can carry optional Markdown guidance in its `instructions` field for every agent working on it, outside the Git repository. Because instructions belong to the Project in the Gateway rather than any branch or Instance, updates apply across branches without a commit and work for every Project type, including `generic`.
+
+- **Limits:** `1` to `32,768` bytes (`32 KiB`) of UTF-8 text with no control characters other than tabs (`\t`) and line ends (`\n`, `\r`). Empty strings are refused; send `null` on [`project:update`](/api/project/update) to clear them. Skills are not stored in `instructions`.
+- **Editing and importing:** Set `instructions` on [`project:create`](/api/project/create), update or clear it on [`project:update`](/api/project/update) (omitting `instructions` keeps the stored text), or copy instructions from another Orbit Gateway with [Import project instructions](/guides/import-project-instructions).
+- **How agents read them:** Agents and tools read `instructions` from the Project record returned by [`project:show`](/api/project/show) and [`project:list`](/api/project/list) (over the HTTP API or MCP), alongside any `AGENTS.md` in the repository itself. Automatic placement of Project instructions into a development container's `default` seed snapshot (under `/home/agent/.config/orbit/agent`, linked for Claude Code and Codex so clones inherit them) is being built.
 
 ## Instances
 
