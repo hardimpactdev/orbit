@@ -47,6 +47,8 @@ struct Input {
     #[serde(default)]
     profiles: Option<Vec<String>>,
     #[serde(default)]
+    inherit_snapshot_settings: bool,
+    #[serde(default)]
     force: bool,
     timeout_seconds: u64,
     /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
@@ -105,7 +107,8 @@ struct Found {
 
 /// Converges the instance to the order's state and answers the number of changes; a repeat answers 0.
 ///
-/// With `source`, a missing instance is first copied from that snapshot with the order's `profiles`, and an existing one
+/// With `source`, a missing instance is first copied from that snapshot with the order's `profiles` or its snapshot's
+/// profiles and isolation when `inherit_snapshot_settings` is requested. An existing one
 /// must record that same snapshot. `absent` deletes exactly the named instance in the named project; a running one only with
 /// `force`. Every background operation is awaited within `timeout_seconds`. With `unshift`, a stopped copy's root is
 /// shifted back by the source's recorded id map before it starts ([`unshift`]).
@@ -519,15 +522,19 @@ fn validate(input: &Input) -> Result<(), Failure> {
             ));
         }
     }
-    match (&input.source, &input.profiles) {
-        (None, None) => Ok(()),
-        (Some(_), _) if input.state == State::Absent => Err(invalid("source with absent")),
-        (Some(source), Some(profiles))
+    match (
+        &input.source,
+        &input.profiles,
+        input.inherit_snapshot_settings,
+    ) {
+        (None, None, false) => Ok(()),
+        (Some(_), _, _) if input.state == State::Absent => Err(invalid("source with absent")),
+        (Some(source), profiles, inherit)
             if NAME.is_match(&source.project)
                 && INSTANCE.is_match(&source.instance)
                 && NAME.is_match(&source.snapshot)
-                && !profiles.is_empty()
-                && profiles.iter().all(|profile| NAME.is_match(profile)) =>
+                && (inherit && profiles.is_none()
+                    || !inherit && profiles.as_deref().is_some_and(valid_profiles)) =>
         {
             Ok(())
         }
@@ -782,12 +789,51 @@ fn change(incus: &NodeSystem, input: &Input, change: Change) -> Result<(), Failu
         "/1.0/instances/{}/state?project={}",
         input.name, input.project
     );
-    let body = match change {
-        Change::Start => json!({"action": "start", "force": false}),
-        Change::Stop => json!({"action": "stop", "force": false, "timeout": incus.seconds_left()}),
-        Change::Kill => json!({"action": "stop", "force": true}),
+    if matches!(change, Change::Stop) {
+        let remaining = incus
+            .remaining()
+            .ok_or_else(|| Failure::new(TIMEOUT, &url))?;
+        // Keep part of the original order budget for the force request and final readback.
+        let grace = remaining
+            .saturating_sub((remaining / 2).min(Duration::from_secs(10)))
+            .min(Duration::from_secs(32));
+        let graceful = incus.until(Instant::now() + grace);
+        let body = json!({"action": "stop", "force": false, "timeout": grace.as_secs().saturating_sub(1).clamp(1, 30)});
+        if graceful
+            .request("PUT", &url, Some(&body))
+            .and_then(|answer| settle(&graceful, answer, &url))
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let instance_url = format!("/1.0/instances/{}?project={}", input.name, input.project);
+        match read(incus, &instance_url)? {
+            Some(instance) if instance.status == "Stopped" => return Ok(()),
+            Some(instance)
+                if !instance.ephemeral
+                    && matches!(instance.status.as_str(), "Running" | "Stopping") =>
+            {
+                return change_state(incus, &url, Change::Kill);
+            }
+            _ => {
+                return Err(Failure::new(
+                    API_FAILED,
+                    format!("{url}: graceful shutdown failed and force is unsafe"),
+                ))
+            }
+        }
+    }
+    change_state(incus, &url, change)
+}
+
+fn change_state(incus: &NodeSystem, url: &str, change: Change) -> Result<(), Failure> {
+    let (action, force) = match change {
+        Change::Start => ("start", false),
+        Change::Stop => ("stop", false),
+        Change::Kill => ("stop", true),
     };
-    settle(incus, incus.request("PUT", &url, Some(&body))?, &url)
+    let body = json!({"action": action, "force": force});
+    settle(incus, incus.request("PUT", url, Some(&body))?, url)
 }
 
 /// Copies the source snapshot into the named instance, with the source instance's type.
@@ -796,34 +842,61 @@ fn copy(incus: &NodeSystem, input: &Input, source: &Source) -> Result<(), Failur
         "/1.0/instances/{}/snapshots/{}?project={}",
         source.instance, source.snapshot, source.project
     );
-    match incus.request("GET", &snapshot, None)? {
-        Answer::Sync(_) => {}
+    let saved = match incus.request("GET", &snapshot, None)? {
+        Answer::Sync(metadata) => metadata,
         Answer::Error(404, _) => return Err(Failure::new("incus.source_missing", snapshot)),
         other => return Err(unexpected(&snapshot, &other)),
-    }
+    };
     let origin = format!(
         "/1.0/instances/{}?project={}",
         source.instance, source.project
     );
-    let kind = match incus.request("GET", &origin, None)? {
-        Answer::Sync(metadata) => metadata
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("container")
-            .to_owned(),
+    let metadata = match incus.request("GET", &origin, None)? {
+        Answer::Sync(metadata) => metadata,
         other => return Err(unexpected(&origin, &other)),
+    };
+    let kind = metadata
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("container");
+    let profiles = if input.inherit_snapshot_settings {
+        serde_json::from_value::<Vec<String>>(saved["profiles"].clone())
+            .ok()
+            .filter(|profiles| valid_profiles(profiles))
+            .ok_or_else(|| {
+                Failure::new(
+                    "incus.source_invalid",
+                    "the snapshot gave no valid profiles",
+                )
+            })?
+    } else {
+        input
+            .profiles
+            .clone()
+            .ok_or_else(|| invalid("source and profiles"))?
     };
     let url = format!("/1.0/instances?project={}", input.project);
     let mut config = input.config.clone().unwrap_or_default();
+    if input.inherit_snapshot_settings
+        && (saved["config"]["security.idmap.isolated"] == "true"
+            || saved["expanded_config"]["security.idmap.isolated"] == "true")
+    {
+        // Incus evaluates project restrictions before it merges the saved configuration into the copy.
+        config.insert("security.idmap.isolated".to_owned(), "true".to_owned());
+    }
     config.insert(SOURCE_KEY.to_owned(), source.marker());
     let body = json!({
         "name": input.name,
         "type": kind,
-        "profiles": input.profiles,
+        "profiles": profiles,
         "config": config,
         "source": {"type": "copy", "source": format!("{}/{}", source.instance, source.snapshot), "project": source.project},
     });
     settle(incus, incus.request("POST", &url, Some(&body))?, &url)
+}
+
+fn valid_profiles(profiles: &[String]) -> bool {
+    !profiles.is_empty() && profiles.iter().all(|profile| NAME.is_match(profile))
 }
 
 /// Waits for a background operation within the budget; a synchronous success is already settled.

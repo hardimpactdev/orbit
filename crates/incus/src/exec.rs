@@ -68,7 +68,7 @@ pub fn plain_path(path: &str) -> bool {
 }
 
 /// A project name as one percent-encoded query value: every byte but the unreserved ones is encoded.
-fn encoded(project: &str) -> String {
+pub(crate) fn encoded(project: &str) -> String {
     project.bytes().fold(String::new(), |mut text, byte| {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             text.push(char::from(byte));
@@ -79,7 +79,7 @@ fn encoded(project: &str) -> String {
     })
 }
 
-fn names(project: &str, name: &str) -> Result<(), Failure> {
+pub(crate) fn names(project: &str, name: &str) -> Result<(), Failure> {
     if (1..=PROJECT_MAX).contains(&project.len()) && !project.contains('\0') && NAME.is_match(name)
     {
         Ok(())

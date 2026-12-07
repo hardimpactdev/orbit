@@ -536,7 +536,7 @@ fn final_status(request: &Request, status: &[u8]) -> bool {
     let digits = status.len() == STATUS_DIGITS && status.iter().all(u8::is_ascii_digit);
     match request.status {
         Some(expected) => digits && status == expected.to_string().as_bytes(),
-        None => digits && status >= b"200" && status <= b"299",
+        None => digits && status >= &b"200"[..] && status <= &b"299"[..],
     }
 }
 

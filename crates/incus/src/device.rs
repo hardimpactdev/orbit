@@ -30,6 +30,26 @@ struct Input {
     timeout_ms: u64,
     #[serde(default)]
     config: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    grow_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindGuard {
+    uuid: String,
+    config: BTreeMap<String, String>,
+}
+
+/// Attach or release a temporary bind in the named incarnation under the
+/// same `ETag` used to compare its identity and current device.
+///
+/// # Errors
+///
+/// Refuses invalid device or bind inputs, a missing instance, a changed incarnation or device,
+/// or a failed Incus request or read-back.
+pub fn device_bind_guarded(raw: &Value, guard: &Value) -> Result<u32, Failure> {
+    ensure(&input(raw)?, Some(&input(guard)?))
 }
 
 /// Ensures one device of one instance.
@@ -42,7 +62,14 @@ struct Input {
 /// `incus.input_invalid`, `incus.instance_missing`, `incus.operation_timeout`, `incus.api_failed` or
 /// `incus.not_converged`.
 pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
-    let input: Input = input(raw)?;
+    ensure(&input(raw)?, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The device checks and conditional write share one Incus revision"
+)]
+fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
     let desired = match (input.state, &input.config) {
         (State::Present, Some(config))
             if config.get("type").is_some_and(|kind| !kind.is_empty()) =>
@@ -74,6 +101,37 @@ pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
             ));
         }
     }
+    if let Some(guard) = guard {
+        let config = &guard.config;
+        if guard.uuid.is_empty()
+            || config.len() != 4
+            || config.get("type").map(String::as_str) != Some("disk")
+            || config.get("readonly").map(String::as_str) != Some("true")
+            || !config
+                .get("source")
+                .is_some_and(|path| path.starts_with('/'))
+            || !config.get("path").is_some_and(|path| path.starts_with('/'))
+            || input
+                .config
+                .as_ref()
+                .is_some_and(|desired| desired != config)
+        {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "invalid temporary read-only bind",
+            ));
+        }
+    }
+    if input.grow_only
+        && !desired.as_ref().is_some_and(|device| {
+            device["type"] == "disk" && device["path"] == "/" && size(device).is_some()
+        })
+    {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "grow_only requires a root disk with a positive whole GiB size",
+        ));
+    }
     let client = connect(
         input.socket.as_deref(),
         input.timeout_ms,
@@ -91,8 +149,63 @@ pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
             )
         })
     };
+    let verify = |instance: &Value| -> Result<(), Failure> {
+        let Some(guard) = guard else { return Ok(()) };
+        let invalid = || {
+            Failure::new(
+                "incus.device_guard_changed",
+                "temporary bind instance or device changed",
+            )
+        };
+        if instance["config"]["volatile.uuid"].as_str() != Some(&guard.uuid)
+            || instance["name"].as_str() != Some(&input.instance)
+            || !instance["devices"].is_object()
+            || !instance["expanded_devices"].is_object()
+        {
+            return Err(invalid());
+        }
+        let expected = json!(guard.config);
+        let own = instance["devices"].get(&input.device);
+        let effective = instance["expanded_devices"].get(&input.device);
+        match (own, effective) {
+            (None, None) => Ok(()),
+            (Some(own), Some(effective)) if own == &expected && effective == &expected => Ok(()),
+            _ => Err(invalid()),
+        }
+    };
     let (instance, etag) = read()?;
-    if instance["devices"].get(&input.device) == desired.as_ref() {
+    verify(&instance)?;
+    if guard.is_some() && etag.is_none() {
+        return Err(Failure::new(
+            "incus.device_guard_changed",
+            "temporary bind instance has no ETag",
+        ));
+    }
+    let current = instance["devices"].get(&input.device);
+    let at_least = |current: Option<&Value>, desired: &Value| {
+        let current = current.ok_or_else(|| not_converged(&input.device))?;
+        let (Some(own), Some(want)) = (size(current), size(desired)) else {
+            return Err(not_converged(&input.device));
+        };
+        let mut comparable = current.clone();
+        comparable["size"] = desired["size"].clone();
+        if &comparable != desired {
+            return Err(not_converged(&input.device));
+        }
+        Ok(own >= want)
+    };
+    if input.grow_only {
+        let desired = desired.as_ref().expect("validated root disk");
+        if at_least(current, desired)? {
+            return Ok(0);
+        }
+        if etag.is_none() {
+            return Err(Failure::new(
+                "incus.api_failed",
+                "root growth requires an instance revision",
+            ));
+        }
+    } else if current == desired.as_ref() {
         return Ok(0);
     }
     // Incus removes a dependent disk's volume with the device, so its change cannot stay within this device key.
@@ -126,7 +239,14 @@ pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
     };
     client.change("PUT", &path, Some(&Value::Object(body)), etag.as_deref())?;
     let (instance, _) = read()?;
-    if instance["devices"].get(&input.device) == desired.as_ref() {
+    verify(&instance)?;
+    let current = instance["devices"].get(&input.device);
+    let converged = if input.grow_only {
+        at_least(current, desired.as_ref().expect("validated root disk"))?
+    } else {
+        current == desired.as_ref()
+    };
+    if converged {
         Ok(1)
     } else {
         Err(not_converged(&input.device))
@@ -136,4 +256,63 @@ pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
 /// Whether Incus reads a value as true.
 fn truthy(value: &str) -> bool {
     ["true", "1", "yes", "on"].contains(&value.to_ascii_lowercase().as_str())
+}
+
+fn size(device: &Value) -> Option<u64> {
+    let digits = device["size"].as_str()?.strip_suffix("GiB")?;
+    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::device_bind_guarded;
+    use crate::fake::Fake;
+
+    #[test]
+    fn released_bind_checks_the_incarnation_and_device_under_an_etag() {
+        let target = "/1.0/instances/copy?project=p1";
+        let fake = Fake::new();
+        let disk = json!({"type": "disk", "path": "/run/helper", "readonly": "true", "source": "/bin/helper"});
+        let mut instance = json!({"name": "copy", "config": {"volatile.uuid": "expected"},
+            "devices": {"helper": disk}, "expanded_devices": {"helper": disk}});
+        let guard = json!({"uuid": "expected", "config": disk});
+        let order = json!({"socket": fake.socket(), "project": "p1", "instance": "copy", "device": "helper", "state": "absent", "timeout_ms": 2000});
+        for rejected in [
+            json!({"name": "copy", "config": {"volatile.uuid": "replacement"}, "devices": {"helper": disk}, "expanded_devices": {"helper": disk}}),
+            json!({"name": "copy", "config": {"volatile.uuid": "expected"}, "devices": {}, "expanded_devices": {"helper": disk}}),
+        ] {
+            fake.insert(target, rejected);
+            assert_eq!(
+                device_bind_guarded(&order, &guard).unwrap_err().code,
+                "incus.device_guard_changed"
+            );
+        }
+        fake.insert(target, instance.clone());
+        fake.hide_etag(target);
+        assert_eq!(
+            device_bind_guarded(&order, &guard).unwrap_err().code,
+            "incus.device_guard_changed"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+
+        fake.insert(target, instance.clone());
+        instance["devices"] = json!({});
+        instance["expanded_devices"] = json!({});
+        fake.answer_after_write(target, instance);
+        assert_eq!(device_bind_guarded(&order, &guard), Ok(1));
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .find(|call| call.method == "PUT")
+                .unwrap()
+                .if_match
+                .as_deref(),
+            Some("\"t1\"")
+        );
+    }
 }

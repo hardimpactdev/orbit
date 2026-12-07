@@ -1,0 +1,406 @@
+//! [`Local`] against a fake Incus on a scratch unix socket: it answers the exec request, the operation read, the four
+//! websockets and the wait, and records every request line. Like Incus, it writes an exec's output to a log file under its
+//! log folder only when the request asks for `record-output`.
+
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tungstenite::protocol::Role;
+use tungstenite::{Message, WebSocket};
+
+use crate::api::{API_FAILED, TIMEOUT};
+use crate::local::{Local, LocalCommand};
+
+const OP: &str = "4f1e2b7c-1d6a-4c55-9a3e-0b2f6d8e9a10";
+
+#[derive(Clone, Copy)]
+enum Script {
+    /// Echo standard input to standard output, write `warn` to standard error, exit 3.
+    Echo,
+    /// Never end: the client's deadline must kill it.
+    Hang,
+    /// Write more output than any test allows.
+    Flood,
+}
+
+#[derive(Default)]
+struct Seen {
+    lines: Vec<String>,
+    exec_body: Option<Value>,
+    stdin: Vec<u8>,
+    control: Vec<String>,
+}
+
+struct Fake {
+    root: tempfile::TempDir,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl Fake {
+    fn new(script: Script) -> Self {
+        let root = tempfile::tempdir().expect("a root");
+        std::fs::create_dir_all(root.path().join("log")).expect("the log folder");
+        let listener = UnixListener::bind(root.path().join("unix.socket")).expect("a socket");
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let state = Arc::clone(&seen);
+        let logs = root.path().join("log");
+        thread::spawn(move || {
+            let stdout = Arc::new(Mutex::new(None::<WebSocket<UnixStream>>));
+            let stderr = Arc::new(Mutex::new(None::<WebSocket<UnixStream>>));
+            let finished = Arc::new(Mutex::new(None::<i64>));
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (state, logs, stdout, stderr, finished) = (
+                    Arc::clone(&state),
+                    logs.clone(),
+                    Arc::clone(&stdout),
+                    Arc::clone(&stderr),
+                    Arc::clone(&finished),
+                );
+                thread::spawn(move || {
+                    serve(stream, script, &state, &logs, &stdout, &stderr, &finished)
+                });
+            }
+        });
+        Self { root, seen }
+    }
+
+    fn local(&self) -> Local {
+        Local::at(
+            self.root
+                .path()
+                .join("unix.socket")
+                .to_str()
+                .expect("utf-8"),
+        )
+    }
+
+    fn logs(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.root.path().join("log"))
+            .expect("the log folder")
+            .map(|entry| entry.expect("an entry").path())
+            .collect()
+    }
+}
+
+type Slot = Arc<Mutex<Option<WebSocket<UnixStream>>>>;
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fake server routes every endpoint the exec uses"
+)]
+fn serve(
+    stream: UnixStream,
+    script: Script,
+    seen: &Mutex<Seen>,
+    logs: &std::path::Path,
+    stdout: &Slot,
+    stderr: &Slot,
+    finished: &Mutex<Option<i64>>,
+) {
+    let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut length = 0;
+    let mut key = None;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).expect("a header");
+        if header == "\r\n" || header.is_empty() {
+            break;
+        }
+        let lower = header.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            length = value.trim().parse().expect("a length");
+        }
+        if lower.starts_with("sec-websocket-key:") {
+            key = Some(header.split_once(':').expect("a value").1.trim().to_owned());
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("a body");
+    let mut parts = line.split_whitespace();
+    let (method, path) = (
+        parts.next().unwrap_or("").to_owned(),
+        parts.next().unwrap_or("").to_owned(),
+    );
+    seen.lock().expect("seen").lines.push(format!(
+        "{method} {}",
+        path.split("?secret=").next().unwrap_or("")
+    ));
+    let mut stream = stream;
+    let reply = |stream: &mut UnixStream, status: u16, value: &Value| {
+        let text = value.to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.0 {status} X\r\nContent-Length: {}\r\n\r\n{text}",
+            text.len()
+        );
+    };
+    let operation = format!("/1.0/operations/{OP}");
+    let fds = json!({"0": "aa00", "1": "bb11", "2": "cc22", "control": "dd33"});
+    if method == "POST" {
+        let body: Value = serde_json::from_slice(&body).expect("a JSON body");
+        if body["record-output"] == true {
+            std::fs::write(logs.join(format!("exec_{OP}.stdout")), b"recorded").expect("a log");
+        }
+        seen.lock().expect("seen").exec_body = Some(body);
+        reply(
+            &mut stream,
+            202,
+            &json!({"type": "async", "operation": operation, "metadata": {"metadata": {"fds": fds}}}),
+        );
+        return;
+    }
+    if method == "GET" && path == operation {
+        // As Incus does: a read of the operation leaves its websocket secrets out; only the exec's own answer holds them.
+        reply(
+            &mut stream,
+            200,
+            &json!({"type": "sync", "metadata": {"id": OP, "metadata": {}}}),
+        );
+        return;
+    }
+    if method == "GET" && path.starts_with(&format!("{operation}/wait")) {
+        for _ in 0..200 {
+            if let Some(code) = *finished.lock().expect("finished") {
+                reply(
+                    &mut stream,
+                    200,
+                    &json!({"type": "sync", "metadata": {"status_code": 200, "metadata": {"return": code}}}),
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        reply(
+            &mut stream,
+            200,
+            &json!({"type": "sync", "metadata": {"status_code": 103}}),
+        );
+        return;
+    }
+    let Some(key) = key else {
+        reply(
+            &mut stream,
+            404,
+            &json!({"type": "error", "error_code": 404, "error": "not found"}),
+        );
+        return;
+    };
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let _ = write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    let socket = WebSocket::from_raw_socket(stream, Role::Server, None);
+    let secret = path.split("?secret=").nth(1).unwrap_or("").to_owned();
+    match secret.as_str() {
+        "dd33" => {
+            let mut socket = socket;
+            while let Ok(message) = socket.read() {
+                if let Message::Text(text) = message {
+                    seen.lock().expect("seen").control.push(text.to_string());
+                    *finished.lock().expect("finished") = Some(137);
+                }
+            }
+        }
+        "aa00" => {
+            let mut socket = socket;
+            let mut input = Vec::new();
+            loop {
+                match socket.read() {
+                    Ok(Message::Binary(data)) => input.extend_from_slice(&data),
+                    Ok(Message::Text(_) | Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            seen.lock().expect("seen").stdin.clone_from(&input);
+            // The command runs once its input ended.
+            let (Some(mut out), Some(mut err)) = (wait_slot(stdout), wait_slot(stderr)) else {
+                return;
+            };
+            match script {
+                Script::Echo => {
+                    let _ = out.send(Message::binary(input));
+                    let _ = err.send(Message::binary(b"warn".to_vec()));
+                    let _ = out.close(None);
+                    let _ = err.close(None);
+                    let _ = out.flush();
+                    let _ = err.flush();
+                    *finished.lock().expect("finished") = Some(3);
+                }
+                Script::Hang => {
+                    thread::sleep(Duration::from_secs(3));
+                }
+                Script::Flood => {
+                    let _ = out.send(Message::binary(vec![b'x'; 4096]));
+                    thread::sleep(Duration::from_secs(3));
+                }
+            }
+        }
+        "bb11" => *stdout.lock().expect("slot") = Some(socket),
+        "cc22" => *stderr.lock().expect("slot") = Some(socket),
+        _ => {}
+    }
+}
+
+fn wait_slot(slot: &Slot) -> Option<WebSocket<UnixStream>> {
+    for _ in 0..200 {
+        if let Some(socket) = slot.lock().expect("slot").take() {
+            return Some(socket);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+fn argv() -> Vec<String> {
+    [
+        "/usr/bin/env",
+        "-i",
+        "/opt/conn-server",
+        "auth",
+        "session",
+        "list",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn command<'a>(argv: &'a [String], stdin: Option<&'a [u8]>, max_output: usize) -> LocalCommand<'a> {
+    LocalCommand {
+        argv,
+        uid: 2750,
+        gid: 2750,
+        cwd: "/",
+        stdin,
+        max_output,
+    }
+}
+
+#[test]
+fn exec_streams_output_in_memory_and_records_nothing() {
+    let fake = Fake::new(Script::Echo);
+    let argv = argv();
+    let executed = fake
+        .local()
+        .exec(
+            "orbit-instances",
+            "instance-7",
+            &command(&argv, Some(b"Authorization: x\n"), 1024),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("the exec");
+    assert_eq!(executed.code, 3);
+    assert_eq!(executed.stdout, b"Authorization: x\n");
+    assert_eq!(executed.stderr, b"warn");
+    let seen = fake.seen.lock().expect("seen");
+    let body = seen.exec_body.as_ref().expect("the exec request");
+    assert_eq!(body["record-output"], false);
+    assert_eq!(body["wait-for-websocket"], true);
+    assert_eq!(body["interactive"], false);
+    assert_eq!(
+        (
+            body["user"].clone(),
+            body["group"].clone(),
+            body["cwd"].clone()
+        ),
+        (json!(2750), json!(2750), json!("/"))
+    );
+    assert_eq!(body["command"], json!(argv));
+    assert_eq!(body["environment"], json!({}));
+    assert_eq!(seen.stdin, b"Authorization: x\n");
+    assert!(
+        seen.control.is_empty(),
+        "no signal for a command that ended"
+    );
+    assert!(
+        seen.lines.iter().all(|line| !line.contains("/logs")),
+        "no log read or delete: {:?}",
+        seen.lines
+    );
+    assert_eq!(
+        seen.lines[0],
+        "POST /1.0/instances/instance-7/exec?project=orbit-instances"
+    );
+    drop(seen);
+    assert!(
+        fake.logs().is_empty(),
+        "nothing in the host's log folder: {:?}",
+        fake.logs()
+    );
+}
+
+#[test]
+fn a_command_past_the_deadline_is_killed() {
+    let fake = Fake::new(Script::Hang);
+    let argv = argv();
+    let failure = fake
+        .local()
+        .exec(
+            "p",
+            "instance-7",
+            &command(&argv, None, 1024),
+            Instant::now() + Duration::from_millis(600),
+        )
+        .expect_err("a timeout");
+    assert_eq!(failure.code, TIMEOUT);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        fake.seen.lock().expect("seen").control,
+        [r#"{"command":"signal","signal":9}"#]
+    );
+    assert_eq!(fake.logs(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn output_over_the_bound_fails_and_kills() {
+    let fake = Fake::new(Script::Flood);
+    let argv = argv();
+    let failure = fake
+        .local()
+        .exec(
+            "p",
+            "instance-7",
+            &command(&argv, None, 1024),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect_err("over the bound");
+    assert_eq!(failure.code, API_FAILED);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(fake.seen.lock().expect("seen").control.len(), 1);
+}
+
+#[test]
+fn query_reads_only_paths_under_the_api() {
+    let fake = Fake::new(Script::Echo);
+    let local = fake.local();
+    assert_eq!(
+        local
+            .query("/etc/passwd", Instant::now() + Duration::from_secs(1))
+            .expect_err("refused")
+            .code,
+        "incus.input_invalid"
+    );
+    assert_eq!(
+        local
+            .query("/1.0 x", Instant::now() + Duration::from_secs(1))
+            .expect_err("refused")
+            .code,
+        "incus.input_invalid"
+    );
+    assert!(local
+        .exec(
+            "p",
+            "../x",
+            &command(&argv(), None, 1),
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+    assert_eq!(fake.seen.lock().expect("seen").lines, Vec::<String>::new());
+}

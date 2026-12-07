@@ -1116,3 +1116,39 @@ fn volume_present_without_a_source_makes_an_empty_filesystem_volume_once() {
     input["take_from"] = json!("v9");
     assert_eq!(codes(volume_ensure(&input)), Err("incus.input_invalid"));
 }
+
+#[test]
+fn root_growth_preserves_larger_or_incompatible_devices_and_requires_readback() {
+    let root = |size| json!({"root": {"type": "disk", "pool": "pool1", "path": "/", "size": size}});
+    let small = root("20GiB");
+    let desired = root("32GiB");
+    let large = root("48GiB");
+    let order = |fake: &Fake| {
+        json!({
+            "socket": fake.socket(), "project": "p1", "instance": "c1", "device": "root",
+            "state": "present", "timeout_ms": 2000, "grow_only": true, "config": desired["root"],
+        })
+    };
+    let fake = Fake::new(vec![
+        ok(instance(small)),
+        queued(),
+        finished(200),
+        ok(instance(desired.clone())),
+    ]);
+    assert_eq!(device_ensure(&order(&fake)), Ok(1));
+    assert_eq!(fake.seen()[1].body["devices"], desired);
+    assert_eq!(fake.seen()[1].if_match.as_deref(), Some("\"e1\""));
+
+    let fake = Fake::new(vec![ok(instance(large))]);
+    assert_eq!(device_ensure(&order(&fake)), Ok(0));
+    assert_eq!(fake.seen().len(), 1);
+
+    let mut other = root("20GiB");
+    other["root"]["pool"] = json!("pool2");
+    let fake = Fake::new(vec![ok(instance(other))]);
+    assert_eq!(
+        device_ensure(&order(&fake)).unwrap_err().code,
+        "incus.not_converged"
+    );
+    assert_eq!(fake.seen().len(), 1);
+}

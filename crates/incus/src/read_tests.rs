@@ -196,6 +196,8 @@ fn answers_the_status_config_and_snapshots_of_one_instance_without_recursion() {
         snapshots,
         expanded,
         devices: None,
+        ipv4_addresses: None,
+        last_used_at: None,
     } = read
     else {
         panic!("present: {read:?}")
@@ -237,6 +239,24 @@ fn answers_the_status_config_and_snapshots_of_one_instance_without_recursion() {
         ],
         "reads only, and never a recursive one"
     );
+}
+
+#[test]
+fn answers_the_last_start_time_only_on_request() {
+    let started = "2026-12-03T02:00:00.001Z";
+    let fake = Fake::instance(
+        &json!({
+            "name": "copy-1", "status": "Running", "config": {}, "last_used_at": started,
+        }),
+        &[],
+    );
+    let mut order = fake.order();
+    order["last_used_at"] = json!(true);
+    let read = instance_read(&order).expect("a start time read");
+    let InstanceRead::Present { last_used_at, .. } = read else {
+        panic!("present: {read:?}")
+    };
+    assert_eq!(last_used_at.as_deref(), Some(started));
 }
 
 #[test]
@@ -1271,4 +1291,27 @@ fn devices_reads_within_one_deadline_of_at_most_60_seconds() {
         3,
         "the deadline ends the read at its third answer"
     );
+}
+
+#[test]
+fn instance_read_names_only_global_ipv4_addresses_on_the_requested_interface() {
+    let mut replies = routes(&expandable());
+    let state = INSTANCE.replace("?project=", "/state?project=");
+    replies.insert(
+        state.clone(),
+        sync(&json!({"network":{
+            "eth0":{"addresses":[
+                {"family":"inet","scope":"global","address":"10.253.6.10"},
+                {"family":"inet","scope":"local","address":"127.0.0.1"},
+                {"family":"inet6","scope":"global","address":"fd00::10"}
+            ]},
+            "eth1":{"addresses":[{"family":"inet","scope":"global","address":"10.253.7.10"}]}
+        }})),
+    );
+    let fake = Fake::new(replies);
+    let mut order = fake.order();
+    order["ipv4_interface"] = json!("eth0");
+    let read = serde_json::to_value(instance_read(&order).expect("a read")).unwrap();
+    assert_eq!(read["ipv4_addresses"], json!(["10.253.6.10"]));
+    assert_eq!(fake.targets(), [INSTANCE, &state, SNAPSHOTS]);
 }

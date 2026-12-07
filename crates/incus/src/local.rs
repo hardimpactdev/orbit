@@ -1,0 +1,346 @@
+//! The Node's own Incus, for reads and for one command run inside one of its containers through the exec API with websockets
+//! (`wait-for-websocket: true`, `record-output: false`).
+//!
+//! The command's standard output and standard error travel only over their websockets into memory here. Nothing it prints,
+//! such as a session token, is written to a file on the Node, as `record-output` would write it under the instance's log
+//! folder. Standard input, when given, goes over its own websocket, followed by the end-of-input barrier (an empty text
+//! message). The time limit is the caller's deadline: a command still running then is killed with signal 9 through the
+//! control websocket.
+//!
+//! A websocket's secret never reaches an error detail.
+
+use std::io::ErrorKind;
+use std::os::unix::net::UnixStream;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+use tungstenite::{Message, WebSocket};
+
+use crate::api::{Answer, NodeSystem, API_FAILED, TIMEOUT};
+use crate::exec::{encoded, names, Executed};
+use crate::{Failure, DEFAULT_SOCKET};
+
+/// The Node's own Incus, behind its default socket or the one a test names.
+#[derive(Debug, Clone)]
+pub struct Local {
+    server: NodeSystem,
+}
+
+/// One command for [`Local::exec`]: its fixed argv, the numeric account and folder it runs with in the instance, what goes to
+/// its standard input, and the most bytes each of its two outputs may hold.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalCommand<'a> {
+    /// The argv, the program first.
+    pub argv: &'a [String],
+    /// The instance's numeric user and group.
+    pub uid: u32,
+    /// The instance's numeric group.
+    pub gid: u32,
+    /// The working folder in the instance.
+    pub cwd: &'a str,
+    /// What the command reads, or `None` for an empty standard input.
+    pub stdin: Option<&'a [u8]>,
+    /// The most bytes standard output or standard error may hold; more fails the call and kills the command.
+    pub max_output: usize,
+}
+
+impl Default for Local {
+    fn default() -> Self {
+        Self::at(DEFAULT_SOCKET)
+    }
+}
+
+impl Local {
+    /// The Incus behind `socket`.
+    #[must_use]
+    pub fn at(socket: &str) -> Self {
+        Self {
+            server: NodeSystem::new(socket, Instant::now()),
+        }
+    }
+
+    /// `GET <path>`: the metadata of a sync answer, as `incus query <path>` prints it.
+    ///
+    /// # Errors
+    ///
+    /// `incus.input_invalid` for a path outside `/1.0`, `incus.api_failed` for any other answer, `incus.operation_timeout`
+    /// past the deadline.
+    pub fn query(&self, path: &str, deadline: Instant) -> Result<Value, Failure> {
+        if !(path == "/1.0" || path.starts_with("/1.0/") || path.starts_with("/1.0?"))
+            || path.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#')
+        {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "a query path outside /1.0",
+            ));
+        }
+        match self.server.until(deadline).request("GET", path, None)? {
+            Answer::Sync(metadata) => Ok(metadata),
+            answer => Err(Failure::new(API_FAILED, format!("GET {path}: {answer:?}"))),
+        }
+    }
+
+    /// Runs `command` inside the instance `name` of `project` and answers how it ended, within `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// `incus.input_invalid` for a name outside the admitted shape or an empty argv; `incus.api_failed` for an exec Incus
+    /// refuses, a websocket that does not open or fails, or output over `max_output`; `incus.operation_timeout` for a command
+    /// still running at the deadline, which is then killed.
+    pub fn exec(
+        &self,
+        project: &str,
+        name: &str,
+        command: &LocalCommand<'_>,
+        deadline: Instant,
+    ) -> Result<Executed, Failure> {
+        names(project, name)?;
+        if command.argv.is_empty() || command.cwd.is_empty() {
+            return Err(Failure::new("incus.input_invalid", "argv or cwd"));
+        }
+        let server = self.server.until(deadline);
+        let path = format!("/1.0/instances/{name}/exec?project={}", encoded(project));
+        let body = json!({
+            "command": command.argv, "environment": {}, "wait-for-websocket": true, "interactive": false,
+            "record-output": false, "user": command.uid, "group": command.gid, "cwd": command.cwd,
+        });
+        // The websocket secrets come only in this answer: a later read of the operation leaves them out.
+        let (code, envelope) = server.envelope("POST", &path, Some(&body))?;
+        let operation = envelope["operation"]
+            .as_str()
+            .filter(|_| (200..300).contains(&code) && envelope["type"] == "async")
+            .ok_or_else(|| {
+                Failure::new(
+                    API_FAILED,
+                    format!(
+                        "POST {path}: HTTP {code} {}",
+                        envelope["error"].as_str().unwrap_or("not an async answer")
+                    ),
+                )
+            })?
+            .to_owned();
+        let id = operation
+            .strip_prefix("/1.0/operations/")
+            .unwrap_or_default();
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Err(Failure::new(
+                API_FAILED,
+                format!("{operation}: an operation id outside its shape"),
+            ));
+        }
+        let fds = envelope["metadata"]["metadata"]["fds"].clone();
+        let open = |fd: &str| {
+            let secret = fds[fd]
+                .as_str()
+                .filter(|secret| {
+                    !secret.is_empty() && secret.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+                .ok_or_else(|| {
+                    Failure::new(
+                        API_FAILED,
+                        format!("{operation}: no secret for websocket {fd}"),
+                    )
+                })?;
+            websocket(&server, &operation, fd, secret)
+        };
+        // Incus starts the command once every websocket is connected; the control one first, as its client does.
+        let mut control = open("control")?;
+        let opened = (|| Ok::<_, Failure>((open("0")?, open("1")?, open("2")?)))();
+        let (stdin, stdout, stderr) = match opened {
+            Ok(sockets) => sockets,
+            Err(failure) => {
+                kill(&mut control);
+                return Err(failure);
+            }
+        };
+        let max = command.max_output;
+        // Each reader reports once; the first failure kills the command at once, and a reader still blocked ends by the deadline.
+        let (sender, results) = std::sync::mpsc::channel();
+        for (fd, socket) in [(1_u8, stdout), (2, stderr)] {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send((fd, drain(socket, max, deadline)));
+            });
+        }
+        drop(sender);
+        if let Err(failure) = feed(stdin, command.stdin, deadline) {
+            kill(&mut control);
+            return Err(failure);
+        }
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        for _ in 0..2 {
+            match results.recv() {
+                Ok((1, Ok(bytes))) => stdout = bytes,
+                Ok((_, Ok(bytes))) => stderr = bytes,
+                Ok((_, Err(failure))) => {
+                    kill(&mut control);
+                    return Err(failure);
+                }
+                Err(_) => {
+                    kill(&mut control);
+                    return Err(Failure::new(
+                        API_FAILED,
+                        "an output reader ended without an answer",
+                    ));
+                }
+            }
+        }
+        let finished = server.finished(&operation);
+        let _ = control.close(None);
+        let _ = control.flush();
+        let code = finished?["metadata"]["return"]
+            .as_i64()
+            .ok_or_else(|| Failure::new(API_FAILED, format!("{operation}: no return code")))?;
+        Ok(Executed {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// Opens the websocket `fd` of `operation`, its reads and writes bounded by the server's deadline.
+fn websocket(
+    server: &NodeSystem,
+    operation: &str,
+    fd: &str,
+    secret: &str,
+) -> Result<WebSocket<UnixStream>, Failure> {
+    let failed =
+        |detail: String| Failure::new(API_FAILED, format!("{operation} websocket {fd}: {detail}"));
+    let stream = server.stream().map_err(|error| {
+        let code = if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            TIMEOUT
+        } else {
+            API_FAILED
+        };
+        Failure::new(code, format!("{operation} websocket {fd}: {error}"))
+    })?;
+    let left = server.remaining().ok_or_else(|| {
+        Failure::new(
+            TIMEOUT,
+            format!("{operation} websocket {fd}: past the deadline"),
+        )
+    })?;
+    stream
+        .set_read_timeout(Some(left))
+        .map_err(|error| failed(error.to_string()))?;
+    stream
+        .set_write_timeout(Some(left))
+        .map_err(|error| failed(error.to_string()))?;
+    let url = format!("ws://incus{operation}/websocket?secret={secret}");
+    let (socket, _) = tungstenite::client::client(url.as_str(), stream).map_err(|error| {
+        failed(match error {
+            tungstenite::HandshakeError::Failure(error) => scrub(&error.to_string(), secret),
+            tungstenite::HandshakeError::Interrupted(_) => {
+                "the handshake did not finish".to_owned()
+            }
+        })
+    })?;
+    Ok(socket)
+}
+
+fn scrub(text: &str, secret: &str) -> String {
+    text.replace(secret, "<secret>")
+}
+
+/// Reads one output websocket to its end: binary messages are the output, and a text message, a close or a closed connection
+/// ends it.
+fn drain(
+    mut socket: WebSocket<UnixStream>,
+    max: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, Failure> {
+    let late = || Failure::new(TIMEOUT, "the command still ran at the deadline");
+    let mut bytes = Vec::new();
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(late)?;
+        socket
+            .get_mut()
+            .set_read_timeout(Some(left))
+            .map_err(|error| Failure::new(API_FAILED, error.to_string()))?;
+        match socket.read() {
+            Ok(Message::Binary(data)) => {
+                if bytes.len() + data.len() > max {
+                    return Err(Failure::new(
+                        API_FAILED,
+                        format!("an output over {max} bytes"),
+                    ));
+                }
+                bytes.extend_from_slice(&data);
+            }
+            Ok(Message::Text(_) | Message::Close(_))
+            | Err(
+                tungstenite::Error::ConnectionClosed
+                | tungstenite::Error::AlreadyClosed
+                | tungstenite::Error::Protocol(
+                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ),
+            ) => break,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                return Err(late())
+            }
+            Err(error) => {
+                return Err(Failure::new(
+                    API_FAILED,
+                    format!("an output websocket: {error}"),
+                ))
+            }
+        }
+    }
+    let _ = socket.close(None);
+    let _ = socket.flush();
+    Ok(bytes)
+}
+
+/// Sends standard input, then the end-of-input barrier, and closes its websocket.
+fn feed(
+    mut socket: WebSocket<UnixStream>,
+    input: Option<&[u8]>,
+    deadline: Instant,
+) -> Result<(), Failure> {
+    let failed = |error: tungstenite::Error| match error {
+        tungstenite::Error::Io(error)
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+        {
+            Failure::new(TIMEOUT, "standard input was not taken before the deadline")
+        }
+        error => Failure::new(API_FAILED, format!("the input websocket: {error}")),
+    };
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| Failure::new(TIMEOUT, "past the deadline"))?;
+    socket
+        .get_mut()
+        .set_write_timeout(Some(left))
+        .map_err(|error| Failure::new(API_FAILED, error.to_string()))?;
+    if let Some(input) = input.filter(|input| !input.is_empty()) {
+        socket
+            .send(Message::binary(input.to_vec()))
+            .map_err(failed)?;
+    }
+    socket.send(Message::text("")).map_err(failed)?;
+    let _ = socket.close(None);
+    let _ = socket.flush();
+    Ok(())
+}
+
+/// Kills the command with signal 9 through the control websocket; a failure here is the caller's failure already.
+fn kill(control: &mut WebSocket<UnixStream>) {
+    let _ = control.send(Message::text(
+        json!({"command": "signal", "signal": 9}).to_string(),
+    ));
+    let _ = control.close(None);
+    let _ = control.flush();
+}

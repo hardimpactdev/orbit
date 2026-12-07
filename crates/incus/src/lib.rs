@@ -13,7 +13,9 @@
 //!   clone, made with `btrfs` in a folder when missing.
 //! - [`profile_ensure`], [`profile_read`]: one profile's description and admitted keys, or its absence.
 //! - [`project_ensure`], [`project_read`]: selected configuration of one project, or its absence.
-//! - [`snapshot_ensure`]: one snapshot of one instance, or its absence.
+//! - [`snapshot_ensure`]: one snapshot of one instance, or its absence; [`snapshot_rename`]: one snapshot renamed.
+//! - [`image_read`]: one local image by fingerprint or alias, read only.
+//! - [`Local`]: the node's own Incus, for reads and for one command run in a container with its output held in memory only.
 //! - [`Inner`]: one command run inside one instance through the exec API, with its folder, user, group and environment
 //!   ([`Session`]); an instance's address and a network's address, read only.
 //!
@@ -30,7 +32,9 @@ mod exec;
 mod exec_tests;
 #[cfg(test)]
 mod fake;
+mod image;
 mod instance;
+mod local;
 mod network;
 mod pool;
 mod profile;
@@ -41,6 +45,8 @@ mod snapshot;
 mod volume;
 mod volume_read;
 
+#[cfg(test)]
+mod local_tests;
 #[cfg(test)]
 mod read_tests;
 #[cfg(test)]
@@ -60,15 +66,17 @@ use serde_json::Value;
 pub use acl::acl_ensure;
 pub use api::NodeSystem;
 pub use create::instance_create;
-pub use device::device_ensure;
+pub use device::{device_bind_guarded, device_ensure};
 pub use exec::{plain_path, Executed, Inner, Session};
+pub use image::{image_read, Image};
 pub use instance::instance_ensure;
+pub use local::{Local, LocalCommand};
 pub use network::network_ensure;
 pub use pool::{pool_ensure, pool_read, PoolRead};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use project::{project_ensure, project_read, ProjectRead};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
-pub use snapshot::snapshot_ensure;
+pub use snapshot::{snapshot_ensure, snapshot_rename};
 pub use volume::volume_ensure;
 pub use volume_read::{volume_read, VolumeRead};
 

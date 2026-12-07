@@ -163,6 +163,26 @@ impl NodeSystem {
         parse(&raw).map_err(|detail| Failure::new(API_FAILED, format!("{method} {path}: {detail}")))
     }
 
+    /// Sends one request and answers the whole Incus envelope as JSON, with its HTTP status: an async answer's `metadata`, which a
+    /// later read of the operation does not repeat in full (an exec's websocket secrets), stays readable.
+    pub(crate) fn envelope(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), Failure> {
+        let raw = self.exchange(method, path, body, None)?;
+        let failed = |detail: &str| Failure::new(API_FAILED, format!("{method} {path}: {detail}"));
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| failed("an answer without headers"))?;
+        let code = status(&raw).ok_or_else(|| failed("an answer without a status"))?;
+        let envelope = serde_json::from_slice(&raw[split + 4..])
+            .map_err(|_| failed("an answer that is not JSON"))?;
+        Ok((code, envelope))
+    }
+
     /// Sends one request and answers the raw HTTP answer, within the deadline.
     fn exchange(
         &self,
@@ -232,6 +252,11 @@ impl NodeSystem {
             return Err(late());
         }
         Ok(raw)
+    }
+
+    /// One connection to the server within the time left, for a websocket of an operation ([`crate::local`]).
+    pub(crate) fn stream(&self) -> std::io::Result<UnixStream> {
+        self.connect()
     }
 
     /// Connects within the time left. A unix connect blocks while the server's backlog is full, so it runs on its own thread,
