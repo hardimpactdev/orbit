@@ -363,6 +363,7 @@ mod tests {
                 status: "active".into(),
                 created_at: now,
                 updated_at: now,
+                create_attempt: None,
             },
             Server {
                 id: 1,

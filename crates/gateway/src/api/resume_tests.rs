@@ -364,6 +364,10 @@ fn database_create_resumes_with_the_stored_owner_password() {
             assert_eq!(d.status, "active");
             let sent = of(&runs, action::DATABASE_CREATE);
             assert_eq!(sent[0]["password"], d.password.as_str());
+            // The create tags the owner with the record's attempt, the same one when it runs again.
+            let attempt = d.create_attempt.expect("a create attempt");
+            assert_eq!(attempt.len(), 32);
+            assert_eq!(sent[0]["attempt"], attempt);
         },
     );
 }
@@ -381,10 +385,35 @@ fn database_destroy_resumes_and_removes_the_record() {
         },
         async |_, runs| {
             assert!(ddb::get_database("shop").await.unwrap().is_none());
-            assert_eq!(
-                of(&runs, action::DATABASE_DESTROY)[0]["users"],
-                json!(["shop"])
-            );
+            let sent = &of(&runs, action::DATABASE_DESTROY)[0];
+            assert_eq!(sent["owner"], "shop");
+            assert_eq!(sent["users"], json!([]));
+            assert_eq!(sent["attempt"].as_str().map(str::len), Some(32));
+            // The create succeeded: a name Orbit cannot prove it made refuses the removal.
+            assert_eq!(sent["strict"], true);
+        },
+    );
+}
+
+#[test]
+fn database_destroy_after_a_failed_create_keeps_foreign_names() {
+    restart_during(
+        async |agent| {
+            fleet(agent).await;
+            let d = ddb::get_database("shop").await.unwrap().unwrap();
+            ddb::set_database_status(d.id, "failed", Utc::now())
+                .await
+                .unwrap();
+            (
+                Method::DELETE,
+                "/api/v1/database-connections/shop".into(),
+                None,
+            )
+        },
+        async |_, runs| {
+            assert!(ddb::get_database("shop").await.unwrap().is_none());
+            // The create failed (a name the server held, say): the node keeps what Orbit did not make.
+            assert_eq!(of(&runs, action::DATABASE_DESTROY)[0]["strict"], false);
         },
     );
 }

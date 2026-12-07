@@ -20,7 +20,7 @@ description: "Create a managed PostgreSQL database and scoped owner login on an 
   2. Derives the PostgreSQL `database` name (up to 63 characters) and owner `username` (up to 32 characters) from `slug`, refusing system databases (`postgres`, `template*`) and reserved system logins (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, and `pg_*`).
   3. Generates a 40-character owner password privately in the Gateway, verifies `slug`, `database`, and `username` are free on the server, stores the password encrypted in SQLite, and inserts a `pending` row in `database_connections`.
   4. Starts a `database.create` Operation with `slug`, `server`, `database`, `username`, and `locale` in `input` (never the password) and returns HTTP `202 Accepted`.
-  5. Publishes a sealed `database.create` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` computes a SCRAM-SHA-256 verifier, creates the unprivileged owner and database in one `psql` batch over the socket (revoking `PUBLIC` access and granting schema `public` to the owner), and verifies the owner login over TCP.
+  5. Publishes a sealed `database.create` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` computes a SCRAM-SHA-256 verifier and runs one `psql` batch over the socket. The batch creates the owner closed (`NOLOGIN`, no elevated attribute), tags it with the record's create attempt as the role comment, and only then sets its password and opens it. It creates the database owned by the owner, revokes `PUBLIC` access, and grants schema `public` to the owner. A login of the name that does not carry this create's tag, or that holds an elevated attribute, and a database of the name that another login holds, refuse the create with `database.name_conflict`. The server's own logins and databases are never changed or taken over. `orbit-agent` then verifies the owner login over TCP.
   6. Marks the database `active` on success or `failed` on failure.
 - **Redaction**: Passwords are stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
@@ -46,7 +46,7 @@ description: "Create a managed PostgreSQL database and scoped owner login on an 
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
 | `409` | `database.slug_conflict` | Another database already uses this slug. |
-| `409` | `database.name_conflict` | The server already has a database or login with the derived name. |
+| `409` | `database.name_conflict` | The server already has a database or login with the derived name. The Operation also fails with this code when the server holds a login or database of the name that Orbit did not make. |
 | `422` | `validation_failed` | One or more body fields are missing, invalid, or unknown. |
 | `422` | `database.system_database` | The derived database name matches a PostgreSQL system database (`postgres` or `template*`). |
 | `422` | `database.user_reserved` | The derived owner login matches a reserved system role. |

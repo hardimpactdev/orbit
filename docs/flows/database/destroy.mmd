@@ -33,10 +33,9 @@ sequenceDiagram
     %%> Status:
     %%> - being built: deleting an external or SQLite connection record synchronously without contacting a server
   else managed server admitted
-    %% not built yet: MySQL/Valkey destroy, test-database pool drop, and create-attempt OID ownership proof (database.ownership_unproven)
+    %% not built yet: MySQL/Valkey destroy and test-database pool drop
     Note over G: Mark removing and start Operation<br/>database.destroy · owner and users
     %%> What it does:
-    %%> - collects all recorded extra user logins plus the owner login
     %%> - marks the row `removing` (keeping its previous status for rollback on failure) and starts a `database.destroy` Operation
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
@@ -45,32 +44,35 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database.destroy<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a JetStream order with `database` and `users` on `orbit.agent.{node}.orders` (30 s timeout)
-    A->>PG: Check existence and blockers<br/>sessions · slots · prepared xacts
+    %%> - publishes a JetStream order with `database`, `owner`, the recorded `users`, the owner's create tag `attempt`, and `strict` (the create succeeded) on `orbit.agent.{node}.orders` (30 s timeout)
+    A->>PG: Classify names and check blockers<br/>tag · owner · sessions · subscriptions
     %%> What it does:
-    %%> - pulls the order from the node consumer and checks `pg_database` for the database; if present, counts active sessions, replication slots, and prepared transactions
-    alt blockers active
-      PG-->>A: Blockers found
+    %%> - reads each login and the database: the owner is Orbit's only with the create tag and no elevated attribute; the database only when that owner holds it; anything else is foreign and is never dropped
+    %%> - counts sessions, replication slots, prepared transactions and subscriptions on the database, and what the logins to drop own outside it
+    alt foreign name or blockers
+      PG-->>A: Foreign name or blockers found
       %%> When:
-      %%> - one or more sessions, replication slots, or prepared transactions still use the database
-      A--xG: Receipt database.in_use<br/>orbit.agent.{node}.receipts · nothing dropped
+      %%> - the create succeeded and the server holds a name Orbit cannot prove it made (`database.ownership_unproven`)
+      %%> - something still uses the database or the logins (`database.in_use`)
+      A--xG: Receipt database.ownership_unproven or database.in_use<br/>orbit.agent.{node}.receipts · nothing dropped
       %%> Returns:
       %%> - refuses before altering the database or dropping any role
       Note over G: Restore previous status and fail<br/>record kept
       %%> Result:
       %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`
     else no blockers
-      A->>PG: Block connections and drop<br/>DROP DATABASE · DROP ROLE
+      A->>PG: Close, check again, then drop<br/>ALLOW_CONNECTIONS false · DROP DATABASE · DROP ROLE
       %%> What it does:
-      %%> - if the database exists, sets `ALLOW_CONNECTIONS false`, runs `DROP OWNED BY` for each listed login, drops the database, then drops each listed login
-      %%> - if the drop batch fails, restores `ALLOW_CONNECTIONS true`
+      %%> - if the database is Orbit's, checks its OID, sets `ALLOW_CONNECTIONS false`, counts the blockers again, and only then drops the database with everything in it
+      %%> - drops each login that is Orbit's, bound to its OID; after a failed create, foreign names stay on the server
+      %%> - if any step fails, gives the database its original `ALLOW_CONNECTIONS` back with all its data
       alt drop succeeds
         PG-->>A: Database and logins dropped
         %%> Returns:
         %%> - confirms the database (if present) and all listed logins are removed
         A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · dropped · users
         %%> Returns:
-        %%> - `database`, `dropped` boolean, and `users` list
+        %%> - `database`, `dropped` boolean, the dropped `users`, and the foreign names `kept`
         Note over G: Delete database record and finish<br/>users cascaded · succeeded
         %%> Result:
         %%> - deletes the `database_connections` row (cascading `database_users`) and marks `database.destroy` as `succeeded`

@@ -59,7 +59,7 @@ sequenceDiagram
     A->>PG: Create owner and database<br/>SCRAM-SHA-256 · PUBLIC revoked
     %%> What it does:
     %%> - pulls the order from the node consumer and computes a SCRAM-SHA-256 verifier so the plaintext password never enters SQL
-    %%> - runs one `psql` batch as `postgres` over the container's socket: refuses a foreign database or privileged existing role (`database.name_conflict`), creates or updates the unprivileged `LOGIN` owner, creates the database (with builtin `locale` on `template0` when set), revokes `PUBLIC` access on the database and schema `public`, and grants schema `public` to the owner
+    %%> - runs one `psql` batch as `postgres` over the container's socket: refuses any existing login without this create's tag or with an elevated attribute, and any database another login holds (`database.name_conflict`), creates the owner `NOLOGIN` with no elevated attribute, tags it with the create attempt as its comment, then sets its password and opens it, creates the database (with builtin `locale` on `template0` when set), revokes `PUBLIC` access on the database and schema `public`, and grants schema `public` to the owner
     A->>PG: Verify owner login over TCP<br/>SELECT current_user
     %%> What it does:
     %%> - connects over `127.0.0.1` as the new owner with the password on stdin and checks `SELECT current_user;`

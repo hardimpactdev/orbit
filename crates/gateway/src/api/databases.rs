@@ -591,11 +591,16 @@ async fn create(
     Ok(accepted(op))
 }
 
-/// The owner's password comes from the database's encrypted column.
+/// The owner's password comes from the database's encrypted column. The create tags the owner login it makes with the
+/// record's create attempt; a login or database of the name that this attempt did not make is `database.name_conflict`.
 async fn create_job(state: AppState, node: String, slug: String) -> JobResult {
     let d = load(&slug).await?;
+    let attempt = d
+        .create_attempt
+        .as_deref()
+        .ok_or("the database has no create attempt")?;
     let params = json!({"database": d.database, "username": d.username,
-        "password": d.password.as_str(), "locale": d.locale});
+        "password": d.password.as_str(), "locale": d.locale, "attempt": attempt});
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
     let status = if res.is_ok() { "active" } else { "failed" };
     ddb::set_database_status(d.id, status, Utc::now())
@@ -785,10 +790,20 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
     Ok(logins)
 }
 
-/// On failure the database gets back the status it had before.
+/// On failure the database gets back the status it had before. The node drops only what it proves Orbit made: the owner
+/// carrying the record's create tag, the database that owner holds, and the recorded users. A database whose create
+/// succeeded is strict: any other holder of its names refuses the removal (`database.ownership_unproven`). One whose
+/// create failed (a name another holder had, say) keeps those names on the server, and its record goes.
 async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
     let d = load(&slug).await?;
-    let params = json!({"database": d.database, "users": logins(&d).await.map_err(db_err)?});
+    let users: Vec<Value> = ddb::list_users(d.id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|u| json!({"name": u.username, "replication": u.replication}))
+        .collect();
+    let params = json!({"database": d.database, "owner": d.username, "users": users,
+        "attempt": d.create_attempt, "strict": previous != "failed"});
     let res = operations::send_action(&state, &node, action::DATABASE_DESTROY, params).await;
     match &res {
         Ok(_) => ddb::delete_database(d.id).await,

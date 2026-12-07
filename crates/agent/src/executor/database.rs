@@ -5,15 +5,16 @@
 //!
 //! - `database_server.create`: the server container runs the pinned image on the node's private address and the
 //!   Instance bridge, initialized with the Gateway's admin password, which then leaves the container.
-//! - `database.create`: the owner login and its database, owned by it, closed to PUBLIC.
-//! - `database.destroy`: refused while sessions use the database; else the database and its
-//!   logins go.
+//! - `database.create`: the owner login, tagged with the create's attempt, and its database, owned by it, closed to
+//!   PUBLIC. Any login or database of the name that the attempt did not make is `database.name_conflict`.
+//! - `database.destroy` ([`destroy`]): only what Orbit provably made goes, the database closed to new sessions first.
 //! - `database_user.create`: a login with exact grants on one database, or an update of it.
 //! - `database_server.destroy`: the server container goes; its data volume stays (Orbit's
 //!   `operation-database-server-destroy` workflow).
 //! - `database.import` and `database.import_read` ([`import`]), `database.read` and `database.write` ([`read`]): one
 //!   sqlx session as the connection's own login.
 
+mod destroy;
 mod dump;
 pub mod import;
 pub mod read;
@@ -279,9 +280,27 @@ pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 // ---- database.create ----
 
-/// The guard and statements that create the owner login and its database
-/// (Orbit's `DatabaseStatements::create` for PostgreSQL).
-pub fn create_sql(database: &str, user: &str, verifier: &str, locale: Option<&str>) -> String {
+/// A create attempt: 32 lower-case hex digits the Gateway records with the database. The create tags the owner login it
+/// makes with it (Orbit's `attempt_tag`).
+fn attempt_tag(attempt: &str) -> bool {
+    attempt.len() == 32
+        && attempt
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The guard and statements that create the owner login and its database (Orbit's `database_owner_create` and
+/// `database_schema_create` for PostgreSQL). A login of the name is this create's only when it carries this attempt's
+/// tag and holds no elevated attribute; a database of the name only when that login holds it. Anything else is
+/// `database.name_conflict` and nothing changes: the server's own logins and databases are never taken over. A new
+/// owner is made closed, tagged, then given its password and opened, in one transaction with the checks.
+pub fn create_sql(
+    database: &str,
+    user: &str,
+    verifier: &str,
+    locale: Option<&str>,
+    attempt: &str,
+) -> String {
     let locale = locale
         .map(|l| {
             format!(
@@ -289,15 +308,21 @@ pub fn create_sql(database: &str, user: &str, verifier: &str, locale: Option<&st
             )
         })
         .unwrap_or_default();
-    let foreign = format!(
-        "SELECT datname FROM pg_database WHERE datname IN ('{database}') AND pg_get_userbyid(datdba) <> '{user}' \
-         UNION ALL SELECT rolname FROM pg_roles WHERE rolname='{user}' AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication)"
-    );
     let statement =
         format!("CREATE DATABASE \"{database}\" OWNER \"{user}\"{locale}").replace('\'', "''");
     format!(
-        "DO $orbit$ BEGIN IF EXISTS ({foreign}) THEN RAISE EXCEPTION 'database.name_conflict'; END IF; END $orbit$;\n\
-         DO $orbit$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{user}') THEN CREATE ROLE \"{user}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '{verifier}'; ELSE ALTER ROLE \"{user}\" PASSWORD '{verifier}'; END IF; END $orbit$;\n\
+        "DO $orbit$ DECLARE r record; BEGIN\n\
+         SELECT shobj_description(oid, 'pg_authid') AS tag, rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls AS elevated \
+         INTO r FROM pg_catalog.pg_authid WHERE rolname = '{user}';\n\
+         IF NOT FOUND THEN\n\
+         CREATE ROLE \"{user}\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;\n\
+         COMMENT ON ROLE \"{user}\" IS '{attempt}';\n\
+         ELSIF r.tag IS DISTINCT FROM '{attempt}' OR r.elevated THEN RAISE EXCEPTION 'database.name_conflict';\n\
+         END IF;\n\
+         IF EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = '{database}' AND pg_get_userbyid(datdba) <> '{user}') THEN \
+         RAISE EXCEPTION 'database.name_conflict'; END IF;\n\
+         ALTER ROLE \"{user}\" LOGIN PASSWORD '{verifier}';\n\
+         END $orbit$;\n\
          SELECT '{statement}' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname='{database}')\\gexec\n\
          REVOKE ALL ON DATABASE \"{database}\" FROM PUBLIC;\n\
          \\connect {database}\n\
@@ -310,6 +335,13 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let database = name_param(params, "database")?;
     let user = name_param(params, "username")?;
     let password = str_param(params, "password")?;
+    let attempt = str_param(params, "attempt")?;
+    if !attempt_tag(attempt) {
+        return Err("params.attempt must be 32 lower-case hex digits".into());
+    }
+    if user == "postgres" || user.starts_with("pg_") {
+        return Err("database.user_reserved: the owner is a system role".into());
+    }
     let locale = match &params["locale"] {
         Value::Null => None,
         Value::String(l) if l == "C" || l == "C.UTF-8" => Some(l.as_str()),
@@ -317,8 +349,17 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     };
     admin(
         ctx,
-        &create_sql(database, user, &scram(password, &salt()?), locale),
-    )?;
+        &create_sql(database, user, &scram(password, &salt()?), locale, attempt),
+    )
+    .map_err(|e| {
+        if e.contains("database.name_conflict") {
+            format!(
+                "database.name_conflict: the server already holds a login or database named {database} or {user} that Orbit did not make"
+            )
+        } else {
+            e
+        }
+    })?;
     let who = as_login(ctx, user, password, database, "SELECT current_user;\n")?;
     if lines(&who) != [user] {
         return Err(format!("the login check answered {:?}", who.trim()));
@@ -328,72 +369,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 // ---- database.destroy ----
 
-/// What blocks dropping the database: sessions, replication slots, prepared transactions.
-fn blockers_sql(database: &str) -> String {
-    format!(
-        "SELECT count(*) FROM (SELECT datname::text FROM pg_stat_activity WHERE datname = '{database}' \
-         UNION ALL SELECT database::text FROM pg_replication_slots WHERE database = '{database}' \
-         UNION ALL SELECT database::text FROM pg_prepared_xacts WHERE database = '{database}') b;\n"
-    )
-}
-
-pub fn destroy_sql(database: &str, users: &[&str], exists: bool) -> String {
-    let mut sql = String::new();
-    if exists {
-        sql.push_str(&format!("\\connect {database}\n"));
-        for u in users {
-            sql.push_str(&format!(
-                "DO $orbit$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname='{u}') THEN EXECUTE 'DROP OWNED BY \"{u}\"'; END IF; END $orbit$;\n"
-            ));
-        }
-        sql.push_str("\\connect postgres\n");
-        // Closed to new sessions first, so none slips in before the drop.
-        sql.push_str(&format!(
-            "ALTER DATABASE \"{database}\" ALLOW_CONNECTIONS false;\nDROP DATABASE IF EXISTS \"{database}\";\n"
-        ));
-    }
-    for u in users {
-        sql.push_str(&format!("DROP ROLE IF EXISTS \"{u}\";\n"));
-    }
-    sql
-}
-
-pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let database = name_param(params, "database")?;
-    let users = params["users"]
-        .as_array()
-        .ok_or("params.users must be a list")?
-        .iter()
-        .map(|u| {
-            u.as_str()
-                .filter(|u| valid_name(u) && *u != "postgres")
-                .ok_or_else(|| "params.users holds an invalid name".to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let exists = lines(&admin(
-        ctx,
-        &format!("SELECT count(*) FROM pg_database WHERE datname = '{database}';\n"),
-    )?) == ["1"];
-    if exists {
-        let blockers = admin(ctx, &blockers_sql(database))?;
-        if lines(&blockers) != ["0"] {
-            return Err(format!(
-                "database.in_use: {} session(s) or dependencies use {database}",
-                blockers.trim()
-            ));
-        }
-    }
-    let result = admin(ctx, &destroy_sql(database, &users, exists));
-    if result.is_err() && exists {
-        // A failed drop leaves the database open again (the batch closes it before dropping).
-        let _ = admin(
-            ctx,
-            &format!("ALTER DATABASE \"{database}\" ALLOW_CONNECTIONS true;\n"),
-        );
-    }
-    result?;
-    Ok(json!({"database": database, "dropped": exists, "users": users}))
-}
+pub use destroy::destroy;
 
 // ---- database_user.create ----
 
@@ -517,29 +493,48 @@ mod tests {
         );
     }
 
+    pub(super) const ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
+
     #[test]
-    fn create_sql_guards_names_and_never_holds_the_password() {
-        let sql = create_sql("shop", "shop", "SCRAM-SHA-256$v", Some("C.UTF-8"));
-        assert!(sql.starts_with("DO $orbit$ BEGIN IF EXISTS (SELECT datname FROM pg_database"));
-        assert!(sql.contains("CREATE ROLE \"shop\" LOGIN NOSUPERUSER"));
+    fn create_sql_makes_a_tagged_owner_and_refuses_any_other_holder() {
+        let sql = create_sql("shop", "shop", "SCRAM-SHA-256$v", Some("C.UTF-8"), ATTEMPT);
+        assert!(sql.starts_with("DO $orbit$ DECLARE r record; BEGIN\n"));
+        assert!(sql.contains(
+            "CREATE ROLE \"shop\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;\n\
+             COMMENT ON ROLE \"shop\" IS '0123456789abcdef0123456789abcdef';"
+        ));
+        // An existing login gets a password only when this attempt tagged it.
+        assert!(sql.contains(
+            "ELSIF r.tag IS DISTINCT FROM '0123456789abcdef0123456789abcdef' OR r.elevated THEN RAISE EXCEPTION 'database.name_conflict';"
+        ));
+        assert!(sql.contains("rolbypassrls AS elevated"));
+        assert!(!sql.contains("ELSE ALTER ROLE"));
+        assert!(sql.contains(
+            "pg_get_userbyid(datdba) <> 'shop') THEN RAISE EXCEPTION 'database.name_conflict'"
+        ));
         assert!(sql.contains("SELECT 'CREATE DATABASE \"shop\" OWNER \"shop\" TEMPLATE template0 ENCODING ''UTF8'' LOCALE_PROVIDER builtin BUILTIN_LOCALE ''C.UTF-8''' WHERE NOT EXISTS"));
         assert!(sql.contains("\\gexec\n"));
         assert!(sql.ends_with("GRANT ALL ON SCHEMA public TO \"shop\";\n"));
-        assert!(!create_sql("shop", "shop", "v", None).contains("TEMPLATE"));
+        assert!(!create_sql("shop", "shop", "v", None, ATTEMPT).contains("TEMPLATE"));
     }
 
     #[test]
-    fn destroy_sql_drops_what_the_logins_own() {
-        let sql = destroy_sql("shop", &["reader", "shop"], true);
-        assert!(sql.starts_with("\\connect shop\n"));
-        assert!(sql.contains("DROP OWNED BY \"reader\""));
-        assert!(sql.contains(
-            "\\connect postgres\nALTER DATABASE \"shop\" ALLOW_CONNECTIONS false;\nDROP DATABASE IF EXISTS \"shop\";\n"
-        ));
-        assert!(sql.ends_with("DROP ROLE IF EXISTS \"reader\";\nDROP ROLE IF EXISTS \"shop\";\n"));
+    fn create_needs_a_create_attempt() {
+        assert!(attempt_tag(ATTEMPT));
+        for bad in [
+            "",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "x'; DROP ROLE x; --",
+            &"a".repeat(33),
+        ] {
+            assert!(!attempt_tag(bad), "{bad:?}");
+        }
+        let ctx = crate::executor::tests::ctx();
+        let params =
+            json!({"database": "shop", "username": "shop", "password": "p", "attempt": "nope"});
         assert_eq!(
-            destroy_sql("shop", &["shop"], false),
-            "DROP ROLE IF EXISTS \"shop\";\n"
+            create(&ctx, &params),
+            Err("params.attempt must be 32 lower-case hex digits".into())
         );
     }
 

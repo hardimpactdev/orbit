@@ -203,6 +203,10 @@ pub struct Database {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The tag (32 lower-case hex digits) the create puts on the owner login it makes; destroy drops only an owner
+    /// with this tag. A connection recorded before tags existed has none, so its owner is never proven.
+    #[serde(skip)]
+    pub create_attempt: Option<String>,
 }
 
 fn database_row(r: &AnyRow) -> Result<Database> {
@@ -219,6 +223,7 @@ fn database_row(r: &AnyRow) -> Result<Database> {
         status: r.try_get(9)?,
         created_at: time(r, 10)?,
         updated_at: time(r, 11)?,
+        create_attempt: r.try_get(12)?,
     })
 }
 
@@ -254,15 +259,15 @@ pub async fn insert_database(
         if name_taken {
             return Ok(Err(DatabaseTaken::Name));
         }
-        let id = sql("INSERT INTO database_connections (slug, driver, server_id, database, locale, username, password, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8) RETURNING id")?.bind(d.slug).bind(d.driver).bind(d.server_id).bind(d.database).bind(d.locale).bind(d.username).bind(&encrypt(d.password.to_owned()).await?).bind(ts(now)).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+        let id = sql("INSERT INTO database_connections (slug, driver, server_id, database, locale, username, password, status, created_at, updated_at, create_attempt)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9) RETURNING id")?.bind(d.slug).bind(d.driver).bind(d.server_id).bind(d.database).bind(d.locale).bind(d.username).bind(&encrypt(d.password.to_owned()).await?).bind(ts(now)).bind(uuid::Uuid::new_v4().simple().to_string()).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
         Ok(Ok(id))
     })
     .await
 }
 
 pub async fn get_database(slug: &str) -> Result<Option<Database>> {
-    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at FROM database_connections WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(database_row).transpose()
+    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt FROM database_connections WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(database_row).transpose()
 }
 
 pub async fn list_databases(
@@ -270,7 +275,7 @@ pub async fn list_databases(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Database>> {
-    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at FROM database_connections
+    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt FROM database_connections
          WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3")?.bind(server_id).bind(after).bind(limit as i64).select().await?.iter().map(database_row).collect()
 }
 
@@ -314,7 +319,7 @@ pub struct Target {
 pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     // The prefix comes last, so the database's columns keep the indices `database_row` reads.
     sql("SELECT c.id, c.slug, c.driver, c.server_id, c.owner_instance_id, c.database, c.locale, c.username,
-                c.password, c.status, c.created_at, c.updated_at, t.prefix
+                c.password, c.status, c.created_at, c.updated_at, c.create_attempt, t.prefix
          FROM database_connection_targets t
          JOIN database_connections c ON c.id = t.database_connection_id
          WHERE t.instance_id = ?1 ORDER BY t.prefix")?
@@ -324,7 +329,7 @@ pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     .iter()
     .map(|r| {
         Ok(Target {
-            prefix: r.try_get(12)?,
+            prefix: r.try_get(13)?,
             database: database_row(r)?,
         })
     })
