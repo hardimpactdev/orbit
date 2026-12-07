@@ -33,7 +33,7 @@ sequenceDiagram
     %%> What it does:
     %%> - writes `.env` in the live release's application folder; `.env.testing` rendering for owned MySQL/PostgreSQL databases is being built
     %% not built yet: .env.testing rendering for owned MySQL/PostgreSQL databases
-    Note over N: Refresh the runtime<br/>config cache · web reload · Processes
+    Note over N: Reload the runtime<br/>config cache · web reload · Processes
     %%> What it does:
     %%> - runs `laravel.config.cache` when cached, reloads the web server, and cycles each running Process with `restart_on_deploy`
     Note over N: Check the release again<br/>same live release still serves
@@ -77,7 +77,7 @@ sequenceDiagram
       B-->>GW: Deliver receipt
       Note over GW: Record result<br/>status: succeeded · no values
       %%> Result:
-      %%> - marks `instance.sync_environment` as `succeeded` with `changed`, `key_count`, `keys`, `environment`, and `restarted`; never includes values
+      %%> - marks `instance.sync_environment` as `succeeded` with `changed`, `key_count`, `keys`, `environment`, and Process outcomes; never includes values
     else order fails
       N--xB: Failure receipt<br/>orbit.agent.{node}.receipts
       B--xGW: Deliver failure
