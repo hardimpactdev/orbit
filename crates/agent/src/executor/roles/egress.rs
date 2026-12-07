@@ -78,6 +78,17 @@ pub fn table(s: &Settings) -> String {
     format!("{}_instance_egress", s.prefix.replace('-', "_"))
 }
 
+/// Alphanumeric Squid service name (`-n`), so two Squid instances on a shared host (such as Beast)
+/// never collide on `/dev/shm/squid-*.shm` IPC segments.
+pub fn service_name(s: &Settings) -> String {
+    let base: String = s
+        .prefix
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    format!("{base}egress")
+}
+
 /// The proxy URL containers use on their bridge: `http://<gateway>:3128`.
 pub fn origin(gateway: &str) -> String {
     format!("http://{gateway}:{PORT}")
@@ -115,6 +126,7 @@ pub struct Config {
     pub unit: String,
     pub table_unit: String,
     pub table: String,
+    pub service_name: String,
     pub port: u16,
     pub private_domains: Vec<String>,
     pub parent: Option<Parent>,
@@ -132,6 +144,7 @@ impl Config {
             unit: unit(s),
             table_unit: table_unit(s),
             table: table(s),
+            service_name: service_name(s),
             port: PORT,
             private_domains: DEFAULT_PRIVATE_DOMAINS
                 .iter()
@@ -318,7 +331,7 @@ pub fn render_proxy_unit(cfg: &Config) -> String {
          User={user}\n\
          Group={user}\n\
          ExecStartPre=+/usr/sbin/nft list table inet {table}\n\
-         ExecStart=/usr/sbin/squid -N -d 1 -f {config}\n\
+         ExecStart=/usr/sbin/squid -N -n {service_name} -d 1 -f {config}\n\
          Restart=always\n\
          RestartSec=2\n\
          CapabilityBoundingSet=\n\
@@ -345,6 +358,7 @@ pub fn render_proxy_unit(cfg: &Config) -> String {
         table_unit = cfg.table_unit,
         user = cfg.user,
         table = cfg.table,
+        service_name = cfg.service_name,
         config = cfg.config_path,
     )
 }
@@ -428,6 +442,8 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
             "squid".into(),
             "-k".into(),
             "parse".into(),
+            "-n".into(),
+            cfg.service_name.clone(),
             "-f".into(),
             "{}".into(),
         ]),
@@ -532,6 +548,7 @@ mod tests {
         assert_eq!(unit(&s), "orbit-omega-instance-egress.service");
         assert_eq!(table_unit(&s), "orbit-omega-instance-egress-table.service");
         assert_eq!(table(&s), "orbit_omega_instance_egress");
+        assert_eq!(service_name(&s), "orbitomegaegress");
     }
 
     #[test]
@@ -599,7 +616,7 @@ mod tests {
             u.contains("ExecStartPre=+/usr/sbin/nft list table inet orbit_omega_instance_egress")
         );
         assert!(u.contains(
-            "ExecStart=/usr/sbin/squid -N -d 1 -f /etc/squid/orbit-omega-instance-egress.conf"
+            "ExecStart=/usr/sbin/squid -N -n orbitomegaegress -d 1 -f /etc/squid/orbit-omega-instance-egress.conf"
         ));
         assert!(u.contains("NoNewPrivileges=true"));
         assert!(u.contains("ProtectSystem=strict"));
