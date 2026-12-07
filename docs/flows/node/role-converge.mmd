@@ -1,0 +1,43 @@
+sequenceDiagram
+  %% kind: node.role_converge
+  autonumber
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=executes tone=amber
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant B as NATS<br/>message bus
+  participant N as Node executor<br/>orbit-agent
+  G->>D: Load role state and digests<br/>node_roles · phase digests
+  %%> What it does:
+  %%> - reads the assigned role, its recorded phase digests, and whether `full` was requested
+  %%> - skips recorded digests when `full` is `true`
+  D-->>G: Role plan inputs
+  G->>B: Request node.role_converge<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - sends the role convergence action over NATS to `orbit-agent` on the target node
+  B->>N: Deliver node.role_converge
+  Note over N: Compare phase digests<br/>skip unchanged unless full
+  %%> What it does:
+  %%> - skips phases whose input digest matches the last converged run unless `full` is `true`
+  Note over N: Reconcile role software<br/>packages · units · services
+  %%> What it does:
+  %%> - reconciles what the role needs (Incus and Caddy for `app-dev` and `app-prod`, Docker for `database`, Reverb for `websocket`)
+  Note over N: Check role services<br/>units · ports · readiness
+  %%> What it does:
+  %%> - verifies the role's services and endpoints are healthy before replying
+  alt every phase passes
+    N-->>B: ActionResult reply<br/>status: ok · digests
+    B-->>G: Deliver ActionResult
+    G->>D: Record role active and digests<br/>node_roles · phase digests
+    %%> Result:
+    %%> - marks the role `active` and saves the new phase digests so later converges can skip unchanged phases
+  else a phase fails or times out
+    N--xB: ActionResult error or timeout
+    B--xG: Deliver failure
+    G->>D: Keep role state and record failure<br/>error · failed step
+    %%> Result:
+    %%> - an `active` role stays `active` and running services keep their last valid configuration
+    %%> - a `failed` role stays `failed` with the error message; rerun `node:converge` after fixing the cause
+  end

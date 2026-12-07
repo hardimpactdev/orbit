@@ -12,6 +12,10 @@ description: "List registered nodes ordered by name with cursor pagination."
 - **Liveness**: Each node reports `online: true` when `last_seen` is within 15 seconds. Before the first heartbeat, `last_seen` and `version` are `null`.
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
+## Flow
+
+<div className="flow-at" data-chart="node/list"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

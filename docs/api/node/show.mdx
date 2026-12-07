@@ -11,6 +11,10 @@ description: "Show one node with its roles, agent version, and online status."
 - **Execution**: Reads the node record and its role assignments (ordered by `role`) from SQLite. Makes no node contact and starts no Operation.
 - **Liveness**: `online` is `true` when `last_seen` is within 15 seconds. Before the first heartbeat, `last_seen` and `version` are `null`.
 
+## Flow
+
+<div className="flow-at" data-chart="node/show"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

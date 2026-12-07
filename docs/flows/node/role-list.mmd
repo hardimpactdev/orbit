@@ -1,0 +1,41 @@
+sequenceDiagram
+  %% command: node:role:list
+  %% kind: node.role_list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: List node roles<br/>GET /api/v1/nodes/{node}/roles
+  %%> Request:
+  %%> - `GET /api/v1/nodes/{node}/roles` with a bearer token in `Authorization`
+  Note over G: Check bearer token
+  %%> Authentication:
+  %%> - verifies the bearer token in `Authorization`
+  alt token missing or invalid
+    G--xC: 401 unauthorized
+    %%> Result:
+    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+  else token valid
+    G->>D: Read node and role rows<br/>ordered by role
+    %%> What it does:
+    %%> - reads the node and its role assignments from SQLite, ordered by `role`
+    %%> Errors:
+    %%> - returns `500` (`internal`) on a database error
+    %%> Not included:
+    %%> - no node contact, no NATS action, and no Operation
+    alt node not found
+      D-->>G: No row
+      G--xC: 404 not_found
+      %%> Result:
+      %%> - returns `404` (`not_found`) when no node has this name
+    else node found
+      D-->>G: Role assignments
+      G-->>C: 200 Roles<br/>data[]
+      %%> Returns:
+      %%> - HTTP `200 OK` with all assigned roles in `data` (no pagination); each status is `pending`, `active`, `removing`, or `failed`
+      %%> - an empty list is a valid response when no roles are assigned
+    end
+  end

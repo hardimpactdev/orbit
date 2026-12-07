@@ -11,6 +11,10 @@ description: "List role assignments and statuses for one node."
 - **Execution**: Reads the node's role assignments from SQLite, ordered by `role`. Makes no node contact and starts no Operation. Returns all assigned roles in `data` without pagination.
 - **Statuses**: Each role has `status` set to `pending`, `active`, `removing`, or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="node/role-list"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

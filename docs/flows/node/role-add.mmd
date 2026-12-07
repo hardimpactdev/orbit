@@ -1,75 +1,90 @@
 sequenceDiagram
+  %% command: node:role:add
   %% kind: node.role_add
   autonumber
-  %% lane Caller icon=terminal pill=caller tone=gray
-  %% lane Gateway icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
-  %% lane Agent icon=server pill=executes tone=amber
-  %% lane Node icon=server pill=host tone=purple
-  participant Caller as Caller<br/>HTTP API · MCP
-  participant Gateway as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
-  participant Agent as Node agent<br/>orbit-agent
-  participant Node as Node<br/>target host
-  Caller->>Gateway: POST /api/v1/nodes/{node}/roles<br/>role
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant B as NATS<br/>message bus
+  participant N as Node executor<br/>orbit-agent
+  C->>G: Add a role<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
-  %%> - checks bearer authentication, validates `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`), and checks that the node exists (`404 not_found`)
-  %%> Guards:
-  %%> - refuses an `active` role (`409 role.exists`) or a `pending`/`removing` role (`409 role.busy`); a `failed` role can be retried
-  Note over Gateway: Set role pending and start<br/>node.role_add · status: running
-  %%> What it does:
-  %%> - sets the role to `pending` in SQLite, inserts a `node.role_add` Operation with `input: {"role": "<role>"}`, and spawns the background job
-  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation record and `poll_after_seconds: 2`
-  Note over Gateway: Check node online<br/>last_seen within 15 s
-  %%> What it does:
-  %%> - verifies the node still exists and reported a heartbeat within the last 15 seconds
-  alt node is offline
-    Note over Gateway: Mark role failed<br/>status: failed
-    %%> Result:
-    %%> - sends no NATS message, sets the role to `failed` in SQLite, and marks `node.role_add` as `failed`
-  else node is online
-    Gateway->>NATS: Request role.add<br/>orbit.agent.{node}.action
-    %%> What it does:
-    %%> - sends `ActionRequest` (`role.add`, 30-minute timeout) over NATS
-    NATS->>Agent: Deliver role.add
-    %%> What it does:
-    %%> - delivers the action to `orbit-agent` on the target node
-    Agent->>Node: Install role software<br/>idempotent steps · role marker
-    %%> What it does:
-    %%> - runs the role's idempotent steps on a blocking worker thread (web proxy and runtime for `app-dev` and `app-prod`, database container for `database`, websocket service for `websocket`, no host steps for `gateway`)
-    %%> - writes the role marker file under `/var/lib/orbit/agent/roles/`
-    Node-->>Agent: Steps finished
-    %%> Returns:
-    %%> - returns step results and change count to the agent
-    alt action succeeds
-      Agent-->>NATS: ActionResult reply<br/>installed: true · steps
+  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, or `websocket`)
+  Note over G: Authenticate and validate<br/>bearer token · role
+  %%> Validation:
+  %%> - verifies the bearer token (`401 unauthorized`) and validates the role name (`422 validation_failed`)
+  alt unauthorized or invalid role
+    G--xC: Error reply<br/>401 · 422
+    %%> Errors:
+    %%> - `401` (`unauthorized`) on missing or invalid bearer token
+    %%> - `422` (`validation_failed`) when the role name is unknown or the JSON body is invalid
+  else valid input
+    G->>D: Check node and role state<br/>nodes · node_roles
+    %%> Guards:
+    %%> - checks that the node exists (`404 not_found`)
+    %%> - refuses `active` (`409 role.exists`) and `pending` or `removing` (`409 role.busy`); a `failed` role can be retried
+    %%> Errors:
+    %%> - returns `500` (`internal`) on a database error
+    D-->>G: Lookup result
+    alt node missing or role conflict
+      G--xC: Error reply<br/>404 · 409
+      %%> Errors:
+      %%> - `404` (`not_found`) when no node has this name
+      %%> - `409` (`role.exists`) when the role is already `active`
+      %%> - `409` (`role.busy`) when the role is `pending` or `removing`
+    else allowed
+      G->>D: Set role pending and record Operation<br/>node.role_add · status: running
+      %%> What it does:
+      %%> - sets the role to `pending` in SQLite, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and spawns the background job
+      D-->>G: Operation ID
+      G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
       %%> Returns:
-      %%> - replies with `ActionResult` containing `role`, `installed`, `changed`, and `steps`
-      NATS-->>Gateway: Deliver ActionResult
+      %%> - HTTP `202 Accepted` with the Operation record and `poll_after_seconds: 2`
+      Note over G: Check node online<br/>last_seen within 15 s
       %%> What it does:
-      %%> - delivers the agent reply to the Gateway
-      Note over Gateway: Mark role active and finish<br/>status: succeeded
-      %%> Result:
-      %%> - sets the role to `active` in SQLite and marks `node.role_add` as `succeeded`
-    else action fails or times out
-      Agent--xNATS: ActionResult error or timeout
-      %%> When:
-      %%> - a role install step fails, the agent is disconnected, or the 30-minute timeout expires
-      NATS--xGateway: Deliver failure
-      %%> What it does:
-      %%> - returns the error or timeout to the Gateway
-      Note over Gateway: Mark role failed<br/>status: failed
-      %%> Result:
-      %%> - sets the role to `failed` in SQLite and marks `node.role_add` as `failed`; retry with `node:role:add`
+      %%> - verifies the node still exists and reported a heartbeat within 15 seconds
+      alt node is offline
+        G->>D: Mark role failed and finish<br/>role: failed · status: failed
+        %%> Result:
+        %%> - sends no NATS request, sets the role to `failed`, and marks `node.role_add` as `failed`
+      else node is online
+        G->>B: Request role.add<br/>orbit.agent.{node}.action
+        %%> What it does:
+        %%> - sends `ActionRequest` (`role.add`, 30-minute timeout) over NATS
+        B->>N: Deliver role.add
+        Note over N: Install role software<br/>idempotent steps · role marker
+        %%> What it does:
+        %%> - runs the role's idempotent steps (no host steps for `gateway`) and writes the role marker under `/var/lib/orbit/agent/roles/`
+        alt action succeeds
+          N-->>B: ActionResult reply<br/>installed: true · steps
+          %%> Returns:
+          %%> - replies with `role`, `installed`, `changed`, and `steps`
+          B-->>G: Deliver ActionResult
+          G->>D: Mark role active and finish<br/>role: active · status: succeeded
+          %%> Result:
+          %%> - sets the role to `active` in SQLite and marks `node.role_add` as `succeeded`
+        else action fails or times out
+          N--xB: ActionResult error or timeout
+          %%> When:
+          %%> - an install step fails, the agent is disconnected, or the 30-minute timeout expires
+          B--xG: Deliver failure
+          G->>D: Mark role failed and finish<br/>role: failed · status: failed
+          %%> Result:
+          %%> - sets the role to `failed` in SQLite and marks `node.role_add` as `failed`; retry with `node:role:add`
+        end
+      end
+      loop every 2 s until finished
+        C->>G: Show Operation<br/>GET /api/v1/operations/{id}
+        %%> What it does:
+        %%> - polls `operation:show` after `poll_after_seconds` while `running`
+        G-->>C: 200 Operation<br/>running · succeeded · failed
+        %%> Returns:
+        %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+      end
     end
-  end
-  loop every 2 s until finished
-    Caller->>Gateway: GET /api/v1/operations/{id}
-    %%> What it does:
-    %%> - polls `operation:show` using `poll_after_seconds` while `running`
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
-    %%> Returns:
-    %%> - `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
   end
