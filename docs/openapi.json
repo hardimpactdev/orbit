@@ -342,7 +342,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.remove` Operation. Refuses while the node owns Instances, database servers, Routes, firewall rules or Processes, or has the `gateway` or `vpn` role. Waits while node liveness is unknown, stops the agent unless `offline` is `true`, then deletes the node and its roles.",
+        "description": "Starts a `node.remove` Operation. Checks guards at admission and again inside the Operation while claiming the node. When `offline` is `false`, sends a `node.remove` order; the agent answers first, then a short-lived unit stops it, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder (keeping `/opt/orbit-agent`, login user, sudoers rule, and SSH hardening) before the Gateway deletes the node record.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -396,7 +396,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node is already being removed (`node.busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
+            "description": "The node is already being removed (`node.busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
             "content": {
               "application/json": {
                 "schema": {

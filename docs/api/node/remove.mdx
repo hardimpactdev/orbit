@@ -2,7 +2,7 @@
 title: "node:remove"
 sidebarTitle: "node:remove"
 openapi: "/openapi.json DELETE /api/v1/nodes/{node}"
-description: "Stop an online node's agent and delete the node record."
+description: "Stop an online node's agent, remove its agent unit, config, key, and state, and delete the node record."
 ---
 
 ## Request body
@@ -20,13 +20,31 @@ An optional JSON object. Each field is a JSON boolean and defaults to `false`.
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.remove` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Execution**:
   1. Checks that the node exists and has no `node.remove` Operation currently `running`.
-  2. Refuses the removal while the node has roles and `force` is not `true`, while it still owns Instances, database servers, Routes, firewall rules or Processes, while it has the `gateway` or `vpn` role, while it runs no Linux agent (`platform` other than `linux`) and `offline` is not `true`, and while it is offline (`last_seen` older than 15 seconds) and `offline` is not `true` (`503 node.liveness_unknown` when the heartbeat subscriber is not current). An `offline` removal does not count the node's own Processes; it deletes them with the node.
+  2. Refuses the removal while the node has roles and `force` is not `true` (`422 node.confirmation_required`), while it still owns Instances (including as a clone source for another Instance), database servers, Routes, firewall rules, or Processes, while it has the `gateway` or `vpn` role, while it runs no Linux agent (`platform` other than `linux`) and `offline` is not `true`, and while it is offline (`last_seen` older than 15 seconds) and `offline` is not `true` (`503 node.liveness_unknown` when the heartbeat subscriber is not current). An `offline` removal requires `force: true` and does not count the node's own Processes; it deletes them with the node.
   3. Starts a `node.remove` Operation with `input: {"offline": <bool>, "force": <bool>}` and returns HTTP `202 Accepted`.
   4. Checks the same records again and claims the node in one transaction. From then on, no Instance, database server, Route, firewall rule or Process can be placed on the node. A refused check fails the Operation with its error code and leaves the node, its records and its agent as they were.
-  5. Unless `offline` is `true`, waits while node liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling) rather than falsely judging the node offline, and fails with `node.unreachable` when it is not online. Then it publishes a sealed `node.remove` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for its receipt (`orbit.agent.<node>.receipts`). `orbit-agent` journals the result, publishes the receipt, acknowledges the order, and then stops and disables its systemd unit. If the order fails, the Operation fails and frees the node.
+  5. Unless `offline` is `true`, waits while node liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling) rather than falsely judging the node offline, and fails with `node.unreachable` when it is not online. Then it publishes a sealed `node.remove` order to NATS JetStream (`orbit.agent.<node>.orders`, order ID `<operation>.node.remove.0`, 30-second timeout) and waits for its receipt (`orbit.agent.<node>.receipts`). `orbit-agent` validates preconditions (refusing with `node.busy` if an agent update is running), journals the result, publishes the receipt, acknowledges the order, and flushes NATS first. Only after the receipt is stored does a short-lived systemd unit stop the agent, check that it stopped, and remove its unit, config, NATS key, and state folder. If the order fails, the Operation fails and frees the node.
   6. Deletes the node with its roles, Tools, apt repositories and websocket state, and sets `node` to `null` on any generic Project referencing it. The database refuses to delete a node that still owns any record from step 2, so no removal takes those records along.
   7. On success, the Operation `result` contains `contacted` (`true` or `false`) and `agent` (agent output or `null`).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
+
+## What is removed from the node
+
+When `offline` is `false` and `orbit-agent` runs under systemd, the agent answers the `node.remove` order first so the Gateway receives the receipt. A short-lived unit (`orbit-agent-remove.service`, outside the agent's cgroup) then stops `orbit-agent.service` and verifies that its state is `inactive` or `failed` before touching any files.
+
+- **If the stop fails**: If `orbit-agent.service` cannot be stopped or stays active, nothing is removed from the node. The agent, its unit, config, NATS key, and state folder stay intact so `node:remove` can be retried.
+- **Removed once stopped**:
+  - The agent's systemd unit (`orbit-agent.service` disabled, `/etc/systemd/system/orbit-agent.service` deleted, systemd reloaded).
+  - The agent's environment file (`/etc/orbit/agent.env`).
+  - The node's NATS key file (`/etc/orbit/nats.nkey`).
+  - The agent's state folder (`/var/lib/orbit/agent`, including `seal.key` and `journal/`).
+  - `/etc/orbit` and `/var/lib/orbit` if empty after those removals.
+- **Kept on the node**:
+  - The agent's binary folder (`/opt/orbit-agent`).
+  - The login user (for example `orbit`).
+  - The sudoers rule (`/etc/sudoers.d/orbit-<login_user>`).
+  - The SSH hardening configuration.
+- **Offline removal**: When `offline: true` is passed, the node is not contacted and nothing on the host is changed.
 
 ## Flow
 
@@ -34,9 +52,9 @@ An optional JSON object. Each field is a JSON boolean and defaults to `false`.
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP`; the `--force` / `--offline` CLI flags are the `force` and `offline` body fields.
-- Replaced WireGuard node access grants and per-primitive planner steps with bearer token authentication (`401 unauthorized`) and a whole-action `node.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) that stops and disables `orbit-agent` when the node is online.
+- Replaced WireGuard node access grants and per-primitive planner steps with bearer token authentication (`401 unauthorized`) and a whole-action `node.remove` JetStream order (`<operation>.node.remove.0` on `orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`); the agent answers first, then a short-lived unit stops `orbit-agent.service`, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder while keeping the binary folder, login user, sudoers rule, and SSH hardening.
 - Kept SSH management key revocation, VPN hub peer removal, private DNS withdrawal, and Conn held-session withdrawal in the chart as not built yet.
-- Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `409 operation.idempotency_conflict`, `422 validation.failed`, `500 internal`, clearing `node` on generic Projects referencing the removed node).
+- Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `409 operation.idempotency_conflict`, `409 node.has_*` including clone-source Instances, `409 node.gateway_removal_forbidden`, `409 node.vpn_removal_forbidden`, `409 node.executor_unavailable`, `409 node.unreachable`, `422 node.confirmation_required`, `422 validation.failed`, `500 internal`, `503 node.liveness_unknown`, re-checking guards and claiming the node inside the Operation, and clearing `node` on generic Projects referencing the removed node).
 </Accordion>
 
 ## Error codes
@@ -47,7 +65,7 @@ An optional JSON object. Each field is a JSON boolean and defaults to `false`.
 | `404` | `not_found` | No node has this name. |
 | `409` | `node.busy` | A `node.remove` Operation is already running for this node. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.remove` request. |
-| `409` | `node.has_instances` | The node still owns Instances. |
+| `409` | `node.has_instances` | The node still owns Instances (including any Instance used as a clone source). |
 | `409` | `node.has_database_servers` | The node still runs a database server. |
 | `409` | `node.gateway_removal_forbidden` | The node has the `gateway` role. |
 | `409` | `node.vpn_removal_forbidden` | The node has the `vpn` role. |

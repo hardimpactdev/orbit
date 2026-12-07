@@ -25,7 +25,7 @@ sequenceDiagram
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - checks that the node exists (`404 not_found`) and has no `node.remove` Operation currently `running` (`409 node.busy`)
   %%> - a node with roles needs `force` (`422 node.confirmation_required`)
-  %%> - refuses while the node owns Instances, Database servers, Routes or firewall rules, or (online) Processes: `409 node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`; a Schedule lives on an Instance
+  %%> - refuses while the node owns Instances (including as a clone source), Database servers, Routes or firewall rules, or (online) Processes: `409 node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`; a Schedule lives on an Instance
   %%> - the gateway and vpn nodes are protected (`409 node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`)
   %%> - online: a non-Linux node runs no agent (`409 node.executor_unavailable`), unknown liveness when the heartbeat subscriber is not current returns `503 node.liveness_unknown`, and an offline node is refused (`409 node.unreachable`); `offline` with `force` removes it
   %%> - returns `500` (`internal`) on a database error
@@ -49,16 +49,25 @@ sequenceDiagram
       %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling) rather than falsely judging the node offline
       GW->>B: Publish node.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`node.remove`, 30-second timeout) with deterministic order ID `<operation-id>.<step>` when `last_seen` is within 15 seconds
+      %%> - publishes a sealed JetStream `Order` (`node.remove`, 30-second timeout) with order ID `<operation>.node.remove.0` when `last_seen` is within 15 seconds
       %%> - a node that is not online fails the Operation with `node.unreachable` and frees the claim
       B->>N: Pull node.remove order
-      %% not built yet: revoking Orbit SSH management keys and removing role units/rules on node:remove
-      Note over N: Revoke management keys & stop agent<br/>systemctl disable --now
+      Note over N: Validate & answer first<br/>keep state intact
       %%> What it does:
-      %%> - journals the result (`unit`, `systemd`, `stopping`), publishes the receipt, acknowledges the order, and flushes the NATS connection before disabling and stopping `orbit-agent`
-      %%> - revoking Orbit SSH management keys and withdrawing role units/firewall rules during `node.remove` are being built
+      %%> - checks preconditions without deleting any agent state (refuses with `node.busy` if an agent update is running under systemd)
+      %%> - journals the result (`unit`, `systemd`, `stopping`), publishes the receipt, acknowledges the order, and flushes NATS before stopping itself
       N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
       B-->>GW: Deliver receipt
+      %% not built yet: revoking Orbit SSH management keys and removing role units/rules on node:remove
+      Note over N: Short-lived removal unit<br/>stop · verify stopped · clean agent files
+      %%> What it does:
+      %%> - under systemd, launches a short-lived unit (`orbit-agent-remove`) outside the agent's cgroup to stop `orbit-agent.service` and verify its state is `inactive` or `failed`
+      %%> - if stopping fails or the unit stays active, removes nothing so `node:remove` can be retried
+      %%> - only once stopped: disables and removes `/etc/systemd/system/orbit-agent.service`, reloads systemd, removes `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, and `/var/lib/orbit/agent` (`seal.key` and `journal/`), and removes `/etc/orbit` and `/var/lib/orbit` if empty
+      %%> Kept on the node:
+      %%> - `/opt/orbit-agent` binary folder, login user, sudoers rule, and SSH hardening stay
+      %%> Status:
+      %%> - revoking Orbit SSH management keys and withdrawing role units/firewall rules during `node.remove` are being built
     end
     %% not built yet: removing VPN hub peer, withdrawing fleet/DNS records, and withdrawing Conn held sessions on node:remove
     opt fleet withdrawal (being built)
