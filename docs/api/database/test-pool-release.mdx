@@ -11,10 +11,18 @@ description: "Reset a leased test database on the database server and return its
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). See [Safe retries](/concepts/operations#safe-retries).
 - **Execution**:
   1. Verifies the connection is active with a test pool, its hosting node is online with an active `database` role, and the lease belongs to this connection.
-  2. Starts a resumable `database.test_pool_release` Operation (`202 Accepted`) and sends a sealed `database.test_clean` order to the server node.
-  3. On the node, `orbit-agent` refuses the primary database and system databases, verifies plain ownership and no active sessions (`database.in_use`), and resets the leased worker database (recreating `public` and owner-owned schemas on PostgreSQL, or recreating the worker database on MySQL).
-  4. Once clean, deletes the lease row in SQLite so the slot is available for the next [`database:test-pool:lease`](/api/database/test-pool-lease).
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
+  2. Starts a resumable `database.test_pool_release` Operation (`202 Accepted`) and sends a sealed `database.test_clean` order (order ID `<operation>.database.test-clean.0`, 30-second timeout) to the server node on NATS JetStream (`orbit.agent.<node>.orders`).
+  3. On the node, `orbit-agent` refuses the primary database and system databases, verifies plain ownership and no active sessions (`database.in_use`), and resets the leased worker database (recreating `public` and dropping extra owner-owned schemas on PostgreSQL, or dropping and recreating the worker database on MySQL).
+  4. Once the journaled receipt (`orbit.agent.<node>.receipts`) confirms the reset, deletes the lease row in SQLite so the slot is available for the next [`database:test-pool:lease`](/api/database/test-pool-lease). On failure, the lease row stays reserved.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="database/test-pool-release"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit had no test-pool lease release endpoint; `database:test-pool:release` adds a resumable `database.test_pool_release` Operation backed by a sealed whole-action `database.test_clean` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`), deleting the lease row only after `orbit-agent` confirms the worker database is clean.
+</Accordion>
 
 ## Error codes
 
@@ -29,4 +37,17 @@ description: "Reset a leased test database on the database server and return its
 | `409` | `operation.target_busy` | The database connection is busy (`pending`, `removing`, or importing). |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another release request. |
 | `422` | `validation.failed` | `Idempotency-Key` is invalid. |
+| `422` | `database.driver_unsupported` | The database server engine does not support test database pools. |
+| `500` | `internal` | Internal database error. |
 | `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current. |
+
+The Operation fails with these codes in its error:
+
+| Code | Meaning |
+| --- | --- |
+| `database.in_use` | Active sessions are still connected to the worker test database. |
+| `database.not_found` | The worker test database does not exist on the server. |
+| `database.ownership_unproven` | The owner login is missing, elevated, does not match the connection, or does not own the worker database. |
+| `database.test_clean_refused` | The target database matches the connection's primary database. |
+| `database.test_clean_incomplete` | Tables still remain in PostgreSQL schema `public` after reset. |
+| `database.query_failed` | An admin SQL statement failed while inspecting or resetting the worker database. |

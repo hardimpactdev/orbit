@@ -15,6 +15,14 @@ description: "Lease one clean parallel test database slot from an Instance-owned
 - **Slot allocation**: Atomically claims the lowest unused worker slot (`1..=test_processes`) in SQLite and returns `201 Created` with the lease metadata and non-secret `env` keys (`DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`). Expired leases remain reserved until [`database:test-pool:cleanup`](/api/database/test-pool-cleanup) resets their databases on the server so a new run never inherits stale tables.
 - **Redaction**: The owner password is never returned; attached Instances already have `DB_PASSWORD` in `.env`.
 
+## Flow
+
+<div className="flow-at" data-chart="database/test-pool-lease"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit let test runners pick `<DB_DATABASE>_test_<token>` directly without Gateway slot tracking; `database:test-pool:lease` adds atomic slot leasing in SQLite (`POST /api/v1/database-connections/{database_connection}/test-pool/lease`, `201 Created`) so parallel runs receive clean slots, expired slots remain reserved until cleaned, and `env.DB_HOST` resolves to the container-reachable bridge or private IPv4 address without returning passwords.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |
@@ -26,3 +34,4 @@ description: "Lease one clean parallel test database slot from an Instance-owned
 | `409` | `database.test_pool_exhausted` | All test pool slots are currently leased or awaiting cleanup. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `holder` or `ttl_seconds` is invalid, or an unknown field was sent. |
 | `422` | `database.driver_unsupported` | The database server engine does not support test database pools. |
+| `500` | `internal` | Internal database error. |

@@ -1,0 +1,80 @@
+sequenceDiagram
+  %% source: none (no prior test-pool chart in hardimpactdev/orbit or panel-old; drawn from built DELETE /test-pool/leases/{lease} handler and database.test_clean agent action)
+  %% command: database:test-pool:release
+  %% kind: database.test_pool_release
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  %% lane PG icon=database pill=target tone=purple
+  %% deviation: Orbit had no HTTP test-pool release endpoint — built in orbit-gateway and orbit-agent using sealed whole-action JetStream database.test_clean orders (ADR 0271)
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Target node<br/>orbit-agent
+  participant PG as Database server<br/>PostgreSQL · MySQL
+  C->>G: database:test-pool:release<br/>DELETE /api/v1/database-connections/{database}/test-pool/leases/{lease}
+  %%> Request:
+  %%> - `DELETE /api/v1/database-connections/{database}/test-pool/leases/{lease}` with a bearer token in `Authorization` and optional `Idempotency-Key` header
+  Note over G: Authenticate, validate and check guards<br/>active pool · settled · online node · lease
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch)
+  %%> - connection exists (`404 not_found`), engine is `pgsql` or `mysql` (`422 database.driver_unsupported`), status is `active` (`409 database.connection_inactive`), and test pool exists (`409 database.test_pool_missing`)
+  %%> - connection is not `pending`, `removing`, or importing (`409 operation.target_busy`); server and node exist (`404 not_found`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - numeric `lease` belongs to this connection (`404 not_found`); database errors return `500` (`internal`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    %%> Failure:
+    %%> - keeps the lease row and starts no Operation
+  else admitted
+    Note over G: Start resumable Operation<br/>database.test_pool_release
+    %%> What it does:
+    %%> - records a resumable `database.test_pool_release` Operation with `slug`, `lease_id`, `slot`, and `database` in `input`
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the running Operation
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    G->>A: Order database.test_clean<br/>&lt;op&gt;.database.test-clean.0 on orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (30 s timeout) with `driver`, private `address`, `port`, `root_password`, `primary_database`, `owner`, `databases: [worker_db]`, `attempt`, and `adopt_owner`
+    %%> - agent refuses the primary database (`database.test_clean_refused`) and system databases (`database.system_database`)
+    alt PostgreSQL (pgsql)
+      A->>PG: Verify owner, worker DB and sessions<br/>sqlx · pg_authid · pg_stat_activity
+      %%> What it does:
+      %%> - checks owner is non-elevated and matches `attempt` or `adopt_owner` (`database.ownership_unproven`), verifies the worker database exists (`database.not_found`) and is owned by `owner`, and confirms zero active sessions (`database.in_use`)
+      A->>PG: Reset schemas and verify empty<br/>DROP/CREATE SCHEMA public · 0 tables
+      %%> What it does:
+      %%> - drops extra owner-owned schemas (`CASCADE`), drops and recreates `public` owned by `owner` (revoking `PUBLIC CREATE` and granting `ALL` to `owner`), and verifies zero tables remain in `public` (`database.test_clean_incomplete`)
+    else MySQL (mysql)
+      A->>PG: Verify owner, grants and sessions<br/>sqlx TLS · PROCESSLIST
+      %%> What it does:
+      %%> - connects over TLS, checks `'<owner>'@'%'` has no other-host accounts or elevated privileges and matches `attempt` or `adopt_owner` (`database.ownership_unproven`), verifies schema exists (`database.not_found`) and is granted, and confirms zero active sessions (`database.in_use`)
+      A->>PG: Drop and recreate worker database<br/>DROP DATABASE · CREATE DATABASE
+      %%> What it does:
+      %%> - drops and recreates the worker database cleanly (owner retains its grants)
+    end
+    alt reset succeeds
+      PG-->>A: Worker database clean
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · cleaned
+      %%> Returns:
+      %%> - `cleaned` list and `owner`
+      Note over G: Delete lease row and finish<br/>slot returned · succeeded
+      %%> Result:
+      %%> - deletes the row from `database_test_leases` so the slot can be leased again, and marks `database.test_pool_release` as `succeeded`
+    else error or timeout
+      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+      %%> When:
+      %%> - active sessions (`database.in_use`), missing DB (`database.not_found`), unproven ownership (`database.ownership_unproven`), refused target (`database.test_clean_refused`), tables remaining (`database.test_clean_incomplete`), SQL error (`database.query_failed`), or 30 s timeout
+      Note over G: Keep lease row and fail<br/>slot stays reserved
+      %%> Result:
+      %%> - leaves the lease row in SQLite so an uncleaned database is never silently reused, and marks `database.test_pool_release` as `failed`
+    end
+    loop poll after poll_after_seconds until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
+  end

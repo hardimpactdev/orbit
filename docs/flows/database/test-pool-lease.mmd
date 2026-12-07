@@ -1,0 +1,47 @@
+sequenceDiagram
+  %% source: none (no prior test-pool chart in hardimpactdev/orbit or panel-old; drawn from built POST /test-pool/lease handler)
+  %% command: database:test-pool:lease
+  %% kind: database.test_pool_lease
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% deviation: Orbit had no HTTP test-pool lease endpoint (tests picked <db>_test_<token> directly) — built in orbit-gateway so parallel runs claim clean slots atomically in SQLite
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: database:test-pool:lease<br/>POST /api/v1/database-connections/{database}/test-pool/lease
+  %%> Request:
+  %%> - `POST /api/v1/database-connections/{database}/test-pool/lease` with a bearer token in `Authorization`
+  %%> Input (optional JSON object; unknown fields refused with `422`):
+  %%> - `instance_id`: optional Instance ID borrowing the slot (defaults to the connection's `owner_instance_id`)
+  %%> - `holder`: optional label (`1` to `128` printable characters; defaults to a generated UUID)
+  %%> - `ttl_seconds`: optional lease duration (`10` to `3600` seconds, default `600`)
+  Note over G: Authenticate, validate and check pool<br/>active SQL pool · optional Instance · server
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid optional body (`422 validation.failed`)
+  %%> - connection exists (`404 not_found`), engine is `pgsql` or `mysql` (`422 database.driver_unsupported`), status is `active` (`409 database.connection_inactive`), and test pool exists (`409 database.test_pool_missing`)
+  %%> - resolved `instance_id` (if any) and database server exist (`404 not_found`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Failure:
+    %%> - records no lease and makes no node contact
+  else pool ready
+    G->>D: Claim lowest free slot in transaction<br/>database_test_leases · slots 1..N
+    %%> What it does:
+    %%> - reads all taken slots in `database_test_leases` (expired leases stay reserved until `database:test-pool:cleanup` resets them) and inserts the lowest free slot (`1..=test_processes`) for `<test_database>_test_<slot>`
+    alt slot claimed
+      D-->>G: Lease row<br/>id · slot · database · expires_at
+      Note over G: Resolve container-reachable DB_HOST<br/>bridge on same node · private IPv4
+      %%> What it does:
+      %%> - when leased for an Instance, sets `env.DB_HOST` to the Instance bridge address on the same node, else the server's private IPv4 address; omits `DB_PASSWORD`
+      G-->>C: 201 Created<br/>lease and non-secret env
+      %%> Returns:
+      %%> - HTTP `201 Created` with lease metadata and non-secret `env` (`DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`); makes no node contact and starts no Operation
+    else all slots leased or awaiting cleanup
+      D-->>G: No free slot
+      G--xC: 409 database.test_pool_exhausted
+      %%> Failure:
+      %%> - every slot is currently leased or awaiting cleanup (`database:test-pool:cleanup`)
+    end
+  end

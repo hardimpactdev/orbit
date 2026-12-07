@@ -1,0 +1,87 @@
+sequenceDiagram
+  %% source: none (no prior test-pool chart in hardimpactdev/orbit or panel-old; drawn from built POST /test-pool/cleanup handler and database.test_clean agent action)
+  %% command: database:test-pool:cleanup
+  %% kind: database.test_pool_cleanup
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  %% lane PG icon=database pill=target tone=purple
+  %% deviation: Orbit had no HTTP test-pool cleanup endpoint — built in orbit-gateway and orbit-agent using sealed whole-action JetStream database.test_clean orders (ADR 0271)
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Target node<br/>orbit-agent
+  participant PG as Database server<br/>PostgreSQL · MySQL
+  C->>G: database:test-pool:cleanup<br/>POST /api/v1/database-connections/{database}/test-pool/cleanup
+  %%> Request:
+  %%> - `POST /api/v1/database-connections/{database}/test-pool/cleanup` with a bearer token in `Authorization` and optional `Idempotency-Key` header
+  %%> Input (optional JSON object; unknown fields refused with `422`):
+  %%> - `force`: optional boolean (default `false`); `false` targets expired leases only (including leases expired when an Instance was destroyed), `true` targets all currently leased slots
+  Note over G: Authenticate, validate and snapshot leases<br/>active pool · settled · online node
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch), and valid optional body (`422 validation.failed`)
+  %%> - connection exists (`404 not_found`), engine is `pgsql` or `mysql` (`422 database.driver_unsupported`), status is `active` (`409 database.connection_inactive`), and test pool exists (`409 database.test_pool_missing`)
+  %%> - connection is not `pending`, `removing`, or importing (`409 operation.target_busy`); server and node exist (`404 not_found`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    %%> Failure:
+    %%> - keeps all lease rows and starts no Operation
+  else admitted
+    Note over G: Snapshot matching leases and start Operation<br/>database.test_pool_cleanup · lease_ids · databases
+    %%> What it does:
+    %%> - collects matching lease IDs and worker database names and starts a resumable `database.test_pool_cleanup` Operation
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the running Operation
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    alt no matching leases
+      Note over G: Skip node order and finish<br/>reclaimed: 0 · cleaned: []
+      %%> Result:
+      %%> - makes no node contact and marks `database.test_pool_cleanup` as `succeeded` with `reclaimed: 0` and `cleaned: []`
+    else one or more matching leases
+      G->>A: Order database.test_clean<br/>&lt;op&gt;.database.test-clean.0 on orbit.agent.{node}.orders
+      %%> What it does:
+      %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (30 s timeout) with `driver`, private `address`, `port`, `root_password`, `primary_database`, `owner`, all matching worker `databases` (up to 33), `attempt`, and `adopt_owner`
+      %%> - agent refuses the primary database (`database.test_clean_refused`) and system databases (`database.system_database`)
+      alt PostgreSQL (pgsql)
+        A->>PG: Verify owner, every worker DB and sessions<br/>sqlx · pg_authid · pg_stat_activity
+        %%> What it does:
+        %%> - checks owner is non-elevated and matches `attempt` or `adopt_owner` (`database.ownership_unproven`), verifies every target database exists (`database.not_found`) and is owned by `owner`, and confirms zero active sessions on all targets (`database.in_use`) before resetting any
+        A->>PG: Reset schemas in every target database<br/>DROP/CREATE SCHEMA public · 0 tables
+        %%> What it does:
+        %%> - for each database: drops extra owner-owned schemas (`CASCADE`), drops and recreates `public` owned by `owner`, and verifies zero tables remain (`database.test_clean_incomplete`)
+      else MySQL (mysql)
+        A->>PG: Verify owner, grants and sessions<br/>sqlx TLS · PROCESSLIST
+        %%> What it does:
+        %%> - connects over TLS, checks `'<owner>'@'%'` has no other-host accounts or elevated privileges and matches `attempt` or `adopt_owner` (`database.ownership_unproven`), verifies every target schema exists (`database.not_found`) and is granted, and confirms zero active sessions (`database.in_use`) before resetting any
+        A->>PG: Drop and recreate every target database<br/>DROP DATABASE · CREATE DATABASE
+        %%> What it does:
+        %%> - drops and recreates each target worker database cleanly
+      end
+      alt all databases reset
+        PG-->>A: Test databases clean
+        A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · cleaned
+        %%> Returns:
+        %%> - `cleaned` database names and `owner`
+        Note over G: Delete cleaned lease rows and finish<br/>slots reclaimed · succeeded
+        %%> Result:
+        %%> - deletes the cleaned rows from `database_test_leases` and marks `database.test_pool_cleanup` as `succeeded` with `reclaimed` count and `cleaned` list
+      else error or timeout
+        A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+        %%> When:
+        %%> - active sessions (`database.in_use`), missing DB (`database.not_found`), unproven ownership (`database.ownership_unproven`), refused target (`database.test_clean_refused`), tables remaining (`database.test_clean_incomplete`), SQL error (`database.query_failed`), or 30 s timeout
+        Note over G: Keep lease rows and fail<br/>slots stay reserved
+        %%> Result:
+        %%> - leaves the lease rows in SQLite so uncleaned databases are never silently reused, and marks `database.test_pool_cleanup` as `failed`
+      end
+    end
+    loop poll after poll_after_seconds until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
+  end

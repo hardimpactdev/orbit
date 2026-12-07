@@ -1,0 +1,40 @@
+sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/database/show.mmd (no prior test-pool chart in hardimpactdev/orbit or panel-old; adapted from database/show.mmd and built GET /test-pool handler)
+  %% command: database:test-pool:show
+  %% kind: database.test_pool_show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% deviation: Orbit had no HTTP test-pool inspection endpoint — built directly in orbit-gateway on top of the database:show read flow
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: database:test-pool:show<br/>GET /api/v1/database-connections/{database}/test-pool
+  %%> Request:
+  %%> - `GET /api/v1/database-connections/{database}/test-pool` with a bearer token in `Authorization`
+  Note over G: Check bearer token
+  %%> Authentication:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  alt token invalid
+    G--xC: 401 unauthorized
+    %%> Result:
+    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+  else token valid
+    G->>D: Load connection, server and leases<br/>database_connections · database_servers · database_test_leases
+    %%> What it does:
+    %%> - looks up the connection by slug (`404 not_found`), checks engine is `pgsql` or `mysql` (`422 database.driver_unsupported`), status is `active` (`409 database.connection_inactive`), and `test_database`/`test_processes` (`1..=32`) are recorded (`409 database.test_pool_missing`)
+    %%> - loads its server (`404 not_found` if missing) and all lease rows ordered by `slot`; makes no node contact and starts no Operation
+    alt pool available
+      D-->>G: Pool configuration and leases<br/>total · free · active · expired
+      %%> Returns:
+      %%> - `test_database`, `test_processes`, all provisioned database names (`<test_database>` and `<test_database>_test_1..N`), slot counts (`total_slots`, `free_slots`, `active_leases`, `expired_leases`), and current `leases` with non-secret `env` (`DB_HOST` set to the server's private address; never passwords)
+      G-->>C: 200 OK<br/>data
+      %%> Returns:
+      %%> - HTTP `200 OK` with the test pool summary and leases
+    else missing, inactive, no pool, or unsupported driver
+      G--xC: Error reply<br/>404 · 409 · 422 · 500
+      %%> Failure:
+      %%> - `404 not_found`, `409 database.connection_inactive` or `database.test_pool_missing`, `422 database.driver_unsupported`, or `500 internal`
+    end
+  end
