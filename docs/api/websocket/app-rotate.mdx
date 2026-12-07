@@ -2,27 +2,37 @@
 title: "websocket:app:rotate"
 sidebarTitle: "websocket:app:rotate"
 openapi: "/openapi.json POST /api/v1/websocket-apps/{websocket_app}/rotate"
-description: "Give a WebSocket app a new secret, on every websocket node and in every attached Instance's stored keys."
+description: "Rotate a WebSocket app's secret across every websocket node and update stored keys for attached Instances."
 ---
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Guards**: the app is not the reserved `gateway` app (`409` `websocket.app_reserved`), and at least one online node holds an active `websocket` role (`409` `websocket.runtime_unavailable`).
-- **Execution** (Orbit's `ChangeWebSocketRegistryAction` for `rotate`):
-  1. In one transaction: issues a new 40-character secret, increments `credential_generation`, stores the app's `REVERB_*` keys with the new secret in the environment of each attached Instance, and advances the registry revision. The `app_id` and `key` stay.
-  2. Starts a `websocket.app_rotate` Operation (`202`) with `name`, `app_id`, `revision`, `credential_generation` and `instance_ids` in `input`.
-  3. Sends `websocket.app_rotate` with the registry snapshot to each websocket node. The agent publishes the snapshot, hints Reverb, and waits up to 25 seconds until a Pusher request signed with the new secret answers `200` and one signed with the previous secret does not.
-- **Instances**: the new keys are stored at once; each attached Instance's `.env` takes them with its next environment sync, as in Orbit.
-- Secrets never appear in the response or the Operation.
+- **Guards**:
+  - The app must exist (`404 not_found`) and must not be the reserved `gateway` app (`409 websocket.app_reserved`).
+  - At least one online node (heartbeat within 15 seconds) must hold an active `websocket` role (`409 websocket.runtime_unavailable`) and have a private IPv4 `host` (`422 validation_failed`).
+- **Execution**:
+  1. In one transaction: generates a new 40-character secret, increments `credential_generation`, writes the app's updated `REVERB_*` keys into the stored environment of every attached Instance, and increments `websocket_registry.revision`. The app's `app_id` and public `key` stay unchanged.
+  2. Starts a `websocket.app_rotate` Operation with `name`, `app_id`, `revision`, `credential_generation`, `instance_ids`, and `nodes` in `input` (never the new or previous secret) and returns HTTP `202 Accepted`. The previous secret is kept encrypted with the Operation until it ends so the Operation can resume if `orbit-gateway` stops while running.
+  3. Publishes a `websocket.app_rotate` order with the full registry snapshot and both secrets to every online `websocket` node at once over NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for each journaled receipt (`orbit.agent.<node>.receipts`).
+  4. On each node, `orbit-agent` refuses a snapshot of the same epoch with a lower revision than it holds (`websocket.registry_superseded`), atomically publishes the snapshot for Reverb, hints Reverb at `/internal/orbit/registry-changed` so other apps keep their connections open, and polls Reverb over Pusher's HTTP API (`GET /apps/{app_id}/channels`) every 500 ms for up to 25 seconds until a request signed with the new secret answers `200` and a request signed with the previous secret does not.
+  5. Updates each node's recorded revision when it already has a record in `websocket_nodes`. The Operation succeeds with `{"revision", "nodes"}` when every node rotated, or fails with `websocket.registry_superseded` (if any node held a newer revision) or the failing nodes' errors.
+- **Instances**: Stored `REVERB_*` keys update immediately during step 1. Attached Instances pick up the new secret in `.env` on their next environment sync; an offline Instance does not delay revocation on Reverb.
+- **Redaction**: Neither the new nor the previous secret ever appears in API responses or Operation inputs.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+<Note>
+  NATS authentication and sealed credentials for agent orders are being built.
+</Note>
 
 ## Flow
 
 <div className="flow-at" data-chart="websocket/app-rotate"></div>
 
 <Accordion title="Changes from Orbit">
-- Reverb's registry pull and runtime reports go to the node's own agent, so the Gateway sends the snapshot with the rotation instead of waiting for a report.
-- No Idempotency-Key.
+- Replaced the CLI lane, interactive `--force` confirmation, `--operation-key` / `Idempotency-Key`, and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), plain `orbit-gateway` and `orbit-agent` naming, and explicit admission refusal codes (`401`, `404`, `409`, `422`).
+- Replaced Reverb's 30-second Gateway registry pull and 5-minute runtime report wait (`websocket.registry_pending`) with `orbit-gateway` publishing a `websocket.app_rotate` order over NATS JetStream (`orbit.agent.{node}.orders`) to every online `websocket` node at once, answered with journaled receipts (`orbit.agent.{node}.receipts`), where `orbit-agent` publishes the snapshot, hints Reverb (`/internal/orbit/registry-changed`), and verifies both secrets over Pusher's HTTP API within 25 seconds.
+- Operation `input` lists attached Instances in `instance_ids` instead of `app.instance_rollout`.
 </Accordion>
 
 ## Error codes
@@ -31,5 +41,7 @@ description: "Give a WebSocket app a new secret, on every websocket node and in 
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No WebSocket app has this name. |
-| `409` | `websocket.app_reserved` | The `gateway` app cannot be rotated here. |
+| `409` | `websocket.app_reserved` | The reserved `gateway` app cannot be rotated here. |
 | `409` | `websocket.runtime_unavailable` | No online node has an active `websocket` role. |
+| `422` | `validation_failed` | An online `websocket` node does not have a private IPv4 `host`. |
+| `500` | `internal` | Internal database or credential generation error. |

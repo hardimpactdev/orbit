@@ -1,12 +1,12 @@
 ---
 title: "Websockets"
-description: "How Orbit runs one Reverb server per websocket node, isolates one websocket app per Project, and attaches credentials to Instances."
+description: "How Orbit runs one Reverb server per websocket node, isolates one websocket app per Project, rotates secrets, and attaches credentials to Instances."
 ---
 
 Orbit provides managed realtime messaging by running **one Reverb server per `websocket` node**, serving isolated **websocket apps**—with **one websocket app per Project**.
 
 <Note>
-  **What is built vs. being built:** `websocket:app:create/list/show/destroy/rotate`, `websocket:registry:show` and `instance:websocket:add/remove` are built. Reverb's registry pulls, boots and runtime reports go to the node's own agent, not the Gateway. Public websocket routing is being built.
+  **What is built vs. being built:** `websocket:app:create/list/show/destroy/rotate`, `websocket:registry:show`, and `instance:websocket:add/remove` are built. Reverb's registry pulls, boots, and runtime reports go to the node's own agent, not the Gateway. Public websocket routing and per-node sealed credentials in orders are being built.
 </Note>
 
 ## Websocket nodes and apps
@@ -21,19 +21,25 @@ Each websocket app has its own generated credentials stored in the Gateway:
 | `app_id` | Server-assigned identifier used by the websocket server. |
 | `key` | Public app key used by browser or native clients to open a websocket connection. |
 | `secret` | Private signing secret stored encrypted in the Gateway and never returned by API endpoints. |
+| `credential_generation` | Integer counter starting at `1` and incremented on each secret rotation. |
 
 Reverb isolates channels per app. Clients connect with an app's public `key` and can only subscribe to that app's channels, while backend broadcast requests must be signed with that app's `secret`.
 
 ## Managing websocket apps
 
-All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations). Each change advances the Gateway's registry revision and sends the updated snapshot to every online `websocket` node, where `orbit-agent` publishes the snapshot to Reverb and verifies with a signed request that Reverb serves (or dropped) the app—leaving existing connections for other apps open.
+All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations). Each change advances the Gateway's registry revision and sends the updated snapshot to every online `websocket` node at once, where `orbit-agent` publishes the snapshot to Reverb and verifies with a signed request that Reverb serves, dropped, or rotated the app—leaving existing connections for other apps open.
+
+- **Secret rotation:** [`websocket:app:rotate`](/api/websocket/app-rotate) generates a new signing secret, increments `credential_generation`, updates the stored `REVERB_*` keys for every attached Instance in the same transaction, and verifies on every `websocket` node that Reverb accepts the new secret and rejects the previous one. Attached Instances pick up the new secret in `.env` on their next environment sync.
+- **Registry status:** [`websocket:registry:show`](/api/websocket/registry-show) reports the registry's `epoch` and `revision` together with each `websocket` node's last applied revision and private listener addresses, without returning secrets or certificates.
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
 | [`websocket:app:create`](/api/websocket/app-create) | `websocket.app_create` | Create a new websocket app, generate its credentials, and publish the updated registry to every `websocket` node. |
-| [`websocket:app:list`](/api/websocket/app-list) | — | List websocket apps with their public metadata (`name`, `app_id`, `key`) and no secrets. |
+| [`websocket:app:list`](/api/websocket/app-list) | — | List websocket apps with their public metadata (`name`, `app_id`, `key`, `credential_generation`) and no secrets. |
 | [`websocket:app:show`](/api/websocket/app-show) | — | Inspect one websocket app and see which Instance IDs attach it. |
+| [`websocket:app:rotate`](/api/websocket/app-rotate) | `websocket.app_rotate` | Issue a new app secret, update attached Instances' stored keys, and verify revocation of the previous secret on every `websocket` node. |
 | [`websocket:app:destroy`](/api/websocket/app-destroy) | `websocket.app_destroy` | Remove an unused websocket app from the Gateway and every `websocket` node. Refused (`409 websocket.app_in_use`) while any Instance still attaches it. |
+| [`websocket:registry:show`](/api/websocket/registry-show) | — | Show the registry's epoch and revision and the revision each `websocket` node last applied. |
 
 ## Attaching a websocket app to an Instance
 
@@ -59,4 +65,4 @@ An Instance attaches at most one websocket app at a time (attaching a different 
 
 - Learn how Instances combine code, routes, databases, and websockets in [Projects and instances](/concepts/projects-and-instances).
 - See how database credentials are attached the same way in [Databases](/concepts/databases).
-- Follow websocket app creation and removal in [Operations](/concepts/operations).
+- Follow websocket app creation, rotation, and removal in [Operations](/concepts/operations).

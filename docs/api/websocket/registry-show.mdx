@@ -2,15 +2,23 @@
 title: "websocket:registry:show"
 sidebarTitle: "websocket:registry:show"
 openapi: "/openapi.json GET /api/v1/websocket-registry"
-description: "Show the WebSocket registry's revision and the revision each websocket node applied."
+description: "Show the WebSocket registry's epoch and revision, and the revision each websocket node last applied."
 ---
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the registry's `epoch` and `revision`, and for each websocket node the `epoch` and `revision` it last applied, the addresses of Reverb's listener for Instances (`address`, `bridge_address`) and `applied_at`. Makes no node contact and starts no Operation.
-- **Records**: Every [`websocket:app:create`](/api/websocket/app-create) and [`websocket:app:destroy`](/api/websocket/app-destroy) sends the registry to all websocket nodes at once and records each node that applied it. A record never moves back to a lower revision of the same epoch.
-- **Redaction**: App secrets and the listener's certificate are never returned.
+- **Execution**: Reads the registry's `epoch` and `revision` plus each recorded `websocket` node's applied `epoch`, `revision`, Reverb listener addresses (`address`, `bridge_address`), and `applied_at`, ordered by node name. Makes no node contact and starts no Operation.
+- **Records**: [`websocket:app:create`](/api/websocket/app-create), [`websocket:app:destroy`](/api/websocket/app-destroy), and [`websocket:app:rotate`](/api/websocket/app-rotate) send the registry to all online `websocket` nodes at once and update each node's applied revision. A node record never moves backward to a lower revision within the same epoch.
+- **Redaction**: App secrets and the listener's root certificate are never returned.
+
+## Flow
+
+<div className="flow-at" data-chart="websocket/registry-show"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the runtime-only registry snapshot pull (`GET /api/v1/websocket-registry` with WireGuard peer check, runtime registry token, `ETag` / `304`, and decrypted app secrets) with an operator-facing status read authenticated by bearer token (`401 unauthorized`) that returns the registry `epoch`, `revision`, and per-node applied revisions without secrets or certificates.
+</Accordion>
 
 ## Error codes
 

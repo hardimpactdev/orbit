@@ -27,16 +27,16 @@ sequenceDiagram
     Note over G: Delete app and start Operation<br/>websocket.app_destroy · revision + 1
     %%> What it does:
     %%> - deletes the app row and increments `websocket_registry.revision` in one SQLite transaction
-    %%> - starts a `websocket.app_destroy` Operation as `running` with `name`, `app_id`, and `revision` in `input`
+    %%> - starts a `websocket.app_destroy` Operation as `running` with `name`, `app_id`, `revision`, and `nodes` in `input`
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    loop every online websocket node
+    par every online websocket node
       G->>A: Order websocket.registry_apply<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - reads the updated registry snapshot (without the removed app) from SQLite and publishes a JetStream order on `orbit.agent.{node}.orders` (30 s timeout)
+      %%> - reads the updated registry snapshot (without the removed app) from SQLite and publishes a JetStream order on `orbit.agent.{node}.orders` (90 s timeout)
       %%> - includes `check` credentials with `present: false` so the agent verifies Reverb dropped the app
       A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
       %%> What it does:

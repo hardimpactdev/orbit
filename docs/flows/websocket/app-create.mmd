@@ -30,16 +30,16 @@ sequenceDiagram
     %%> What it does:
     %%> - generates `app_id` (20 chars), public `key` (20 chars), and private `secret` (40 chars)
     %%> - stores the app (`credential_generation: 1`, secret encrypted in SQLite) and increments `websocket_registry.revision` in one transaction
-    %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, and `revision` in `input` (never `secret`)
+    %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, `revision`, and `nodes` in `input` (never `secret`)
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    loop every online websocket node
+    par every online websocket node
       G->>A: Order websocket.registry_apply<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and publishes a JetStream order on `orbit.agent.{node}.orders` (30 s timeout)
+      %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and publishes a JetStream order on `orbit.agent.{node}.orders` (90 s timeout)
       %%> - includes `check` credentials with `present: true` so the agent verifies Reverb serves the new app
       A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
       %%> What it does:

@@ -6465,7 +6465,7 @@
         "tags": [
           "Websockets"
         ],
-        "description": "Issues a new secret, stores the new `REVERB_*` keys for each attached Instance, advances the registry revision and starts a `websocket.app_rotate` Operation on every websocket node.",
+        "description": "Issues a new 40-character secret, increments `credential_generation`, stores the updated `REVERB_*` keys for each attached Instance, advances the registry revision, and starts a `websocket.app_rotate` Operation across every online `websocket` node.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WebSocketAppName"
@@ -6497,6 +6497,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
