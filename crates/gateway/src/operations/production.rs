@@ -129,6 +129,7 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
 
 /// The release's plan, as the node's `instance.deploy` and `instance.rollback` take it. Its `environment` is a secret.
 async fn plan(
+    state: &AppState,
     i: &Instance,
     p: &Project,
     commit: &str,
@@ -178,6 +179,7 @@ async fn plan(
         "environment": render_env(&i.environment),
         "steps": idb::setup_steps(p.id).await.map_err(db_err)?,
         "processes": jobs::instance_params(&prepared.records),
+        "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
     }))
 }
 
@@ -230,7 +232,7 @@ pub async fn deploy(
     capacity(&figures)?;
     let capacity_secs = secs(t);
     let prepared = jobs::prepare_instance_processes(&target(i, p)).await?;
-    let params = plan(i, p, &commit, &prepared).await?;
+    let params = plan(state, i, p, &commit, &prepared).await?;
     let res = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await;
     finish(state, i, &prepared, res, started, Some(capacity_secs)).await
 }
@@ -245,7 +247,7 @@ pub async fn rollback(state: AppState, id: i64) -> JobResult {
         .clone()
         .ok_or("rollback.release_not_retained: the Instance has no retained release")?;
     let prepared = jobs::prepare_instance_processes(&target(&i, &p)).await?;
-    let mut params = plan(&i, &p, &old, &prepared).await?;
+    let mut params = plan(&state, &i, &p, &old, &prepared).await?;
     // A rollback runs no build steps.
     params["steps"] = json!([]);
     let res = send_action(&state, &i.node, action::INSTANCE_ROLLBACK, params).await;

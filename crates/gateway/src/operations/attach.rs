@@ -11,6 +11,9 @@
 //! and port), and for the websocket app the hosts line `reverb.<suffix>` and the authority that signed Reverb's listener.
 //! A server on the Instance's own node is reached at the Instance bridge's address, one on another node at that node's
 //! private address (Orbit reaches its servers over WireGuard).
+//!
+//! A production Instance's change lands in its live release container; with no release yet the node defers it, and the
+//! first release takes the stored keys and the same access from its plan ([`current_access`]).
 
 use std::future::Future;
 use std::net::Ipv4Addr;
@@ -24,8 +27,8 @@ use super::{JobResult, db_err, require_online, send_action};
 use crate::{
     AppState,
     db::{
-        databases::{Database, Server},
-        instances as idb,
+        databases::{self as ddb, Database, Server},
+        instances::{self as idb, Instance},
         websockets::{self as wdb, App},
     },
 };
@@ -182,6 +185,27 @@ pub fn access(
     json!({"endpoints": endpoints, "hosts": hosts, "trust": trust})
 }
 
+/// The Instance's whole access from what it has attached now ([`access`]): what each of its release containers gets.
+pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Value> {
+    let prefixes: Vec<String> = ddb::targets(i.id)
+        .await?
+        .into_iter()
+        .map(|t| t.prefix)
+        .collect();
+    let records = if wdb::target(i.id).await?.is_some() {
+        wdb::node_records().await?
+    } else {
+        Vec::new()
+    };
+    Ok(access(
+        &i.node,
+        &prefixes,
+        &i.environment,
+        listener_for(&i.node, &records),
+        suffix,
+    ))
+}
+
 /// The websocket app's keys (Orbit's projection without `--public`): Reverb's private listener `reverb.<suffix>:8443`
 /// over https. The secret is a secret.
 pub fn reverb_values(app: &App, suffix: &str) -> Map<String, Value> {
@@ -227,6 +251,8 @@ pub fn fingerprint(key: &str, rendered: &str) -> String {
 pub struct Change {
     pub instance_id: i64,
     pub node: String,
+    /// A production Instance: the change lands in its live release.
+    pub production: bool,
     /// The application folder, which holds `.env`.
     pub application: String,
     /// Keys to write and store. Secrets.
@@ -251,12 +277,16 @@ impl Change {
             .filter_map(|k| stored.get(k).map(|v| (k, v)))
             .map(|(k, v)| json!({"key": k, "fingerprint": fingerprint(k, &super::instances::render_value(v))}))
             .collect();
-        json!({
+        let mut params = json!({
             "instance_id": self.instance_id,
             "application": self.application,
             "environment": {"set": set, "remove": remove},
             "access": self.access,
-        })
+        });
+        if self.production {
+            params["flavor"] = json!("production");
+        }
+        params
     }
 }
 
@@ -302,8 +332,13 @@ where
     .map_err(db_err)?;
     let mut result = summary;
     result["key_count"] = json!(env.len());
-    result["changed"] =
-        json!(out["environment"]["status"] == "changed" || out["access"]["changed"] == true);
+    // `deferred`: no release serves yet, so the stored keys are the change.
+    result["changed"] = json!(
+        matches!(
+            out["environment"]["status"].as_str(),
+            Some("changed" | "deferred")
+        ) || out["access"]["changed"] == true
+    );
     result["node"] = out;
     Ok(result)
 }
@@ -495,9 +530,10 @@ mod tests {
         let stored: Map<String, Value> =
             serde_json::from_value(json!({"DB_PASSWORD": "old pw", "DB_HOST": "127.0.0.1"}))
                 .unwrap();
-        let change = Change {
+        let mut change = Change {
             instance_id: 3,
             node: "dev".into(),
+            production: false,
             application: "/srv/workspace".into(),
             set: serde_json::from_value(json!({"REVERB_HOST": "reverb.orbit"})).unwrap(),
             forget: vec!["DB_PASSWORD".into(), "DB_HOST".into(), "DB_PORT".into()],
@@ -505,6 +541,10 @@ mod tests {
         };
         let p = change.params(&stored);
         assert_eq!(p["access"], json!({"endpoints": []}));
+        // A development container is the node's default target; a production Instance names its flavor.
+        assert!(p.get("flavor").is_none());
+        change.production = true;
+        assert_eq!(change.params(&stored)["flavor"], "production");
         assert_eq!(
             p["environment"]["set"],
             json!([{"key": "REVERB_HOST", "value": "reverb.orbit"}])

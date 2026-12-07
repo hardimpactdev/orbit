@@ -30,7 +30,7 @@ use super::super::Context;
 use super::phases::Step;
 use super::render::Web;
 use super::{in_workspace, parse, valid_branch};
-pub use node::capacity_read;
+pub use node::{Lock, capacity_read};
 use node::{Node, Paths};
 
 /// Params of a production `instance.deploy` or `instance.rollback`. The `.env` content is a secret: it never reaches a
@@ -64,6 +64,9 @@ pub struct ReleaseParams {
     /// Each Process as `process.create` takes it; `start` names whether the release runs it.
     #[serde(default)]
     pub processes: Vec<Value>,
+    /// What the Instance's attachments need each release container to reach, as `instance.connection_environment`
+    /// takes it.
+    pub access: super::attach::Access,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -185,6 +188,28 @@ struct InstanceParams {
     instance_id: u64,
 }
 
+/// A production Instance's live release container, held live by the release lock while the caller changes it.
+pub struct Live {
+    _lock: Lock,
+    pub project: String,
+    pub name: String,
+}
+
+/// The live release container of production Instance `id`, or `None` when no release serves yet. Reads only until
+/// the Instance's release folder exists.
+pub(super) fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
+    if !Paths::new(&ctx.roles, id).private.is_dir() {
+        return Ok(None);
+    }
+    let mut node = Node::new(ctx, id, None)?;
+    let lock = node.lock()?;
+    Ok(node.live_container()?.map(|(project, name)| Live {
+        _lock: lock,
+        project,
+        name,
+    }))
+}
+
 /// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact}`.
 pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: InstanceParams = parse(params)?;
@@ -222,6 +247,7 @@ mod tests {
             "branch": "main", "routes": [{"domain": "shop.orbit", "publication": "private"}], "health_path": "/up",
             "application": "/srv/workspace", "web": {"root": "/srv/workspace/public", "application": "/srv/workspace"},
             "shared_paths": ["storage"], "environment": "APP_KEY=x\n", "steps": [], "processes": [],
+            "access": {},
         })
     }
 
@@ -229,6 +255,10 @@ mod tests {
     fn params_are_checked_before_anything_runs() {
         let ok: ReleaseParams = parse(&params()).unwrap();
         check(&ok).unwrap();
+        // Every release container gets the attachments' access, so the plan always names it.
+        let mut without = params();
+        without.as_object_mut().unwrap().remove("access");
+        assert!(parse::<ReleaseParams>(&without).is_err());
         for (key, bad) in [
             ("commit", json!("abc")),
             ("branch", json!("-x")),

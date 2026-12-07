@@ -70,7 +70,13 @@ async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> {
             format!("node {} of instance {} is offline", i.node, i.id),
         ));
     }
-    let mut kinds = vec![ops::CREATE, ops::DEPLOY, ops::DESTROY];
+    let mut kinds = vec![
+        ops::CREATE,
+        ops::DEPLOY,
+        ops::DESTROY,
+        operations::production::CLONE,
+        operations::production::ROLLBACK,
+    ];
     kinds.extend(kind::ALL);
     if idb::busy(i.id, &kinds).await? {
         return Err(ApiError::conflict(
@@ -285,6 +291,7 @@ async fn database_add_change(
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
+        production: i.is_production(),
         application,
         set: values,
         forget: Vec::new(),
@@ -374,6 +381,7 @@ async fn database_remove_change(
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
+        production: i.is_production(),
         application,
         set: Default::default(),
         forget: keys,
@@ -458,6 +466,7 @@ async fn websocket_add_change(
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
+        production: i.is_production(),
         application,
         set: values,
         forget: Vec::new(),
@@ -520,6 +529,7 @@ async fn websocket_remove_change(
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
+        production: i.is_production(),
         application,
         set: Default::default(),
         forget,
@@ -674,6 +684,65 @@ mod tests {
 
     fn code(v: &Value) -> &str {
         v["error"]["code"].as_str().unwrap_or_default()
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn an_attach_waits_for_a_production_clone_or_rollback(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
+        for kind in [
+            operations::production::CLONE,
+            operations::production::ROLLBACK,
+        ] {
+            let held = crate::db::Operation {
+                id: uuid::Uuid::new_v4(),
+                node: "dev".into(),
+                kind: kind.into(),
+                input: json!({"instance_id": id}),
+                status: crate::db::Status::Running,
+                result: None,
+                error: None,
+                created_at: Utc::now(),
+                finished_at: None,
+            };
+            crate::db::insert_operation(&held).await.unwrap();
+            let (status, res) = call(
+                &s,
+                Method::PUT,
+                &uri(id, "database-connections/shop-dev"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{kind}: {res}");
+            assert_eq!(code(&res), "instance.lifecycle_busy", "{kind}");
+            let mut done = held;
+            done.status = crate::db::Status::Succeeded;
+            done.finished_at = Some(Utc::now());
+            crate::db::finish_operation(&done).await.unwrap();
+        }
+    }
+
+    /// What every release container of a production Instance gets: the same access an attach gives the live one.
+    #[laravel::test(app = crate::app::testing)]
+    async fn current_access_follows_the_stored_attachments(app: Application) {
+        let _s = state(&app).await;
+        let id = fleet().await;
+        let i = idb::get(id).await.unwrap().unwrap();
+        assert_eq!(
+            attach::current_access(&i, "omega").await.unwrap(),
+            json!({"endpoints": [], "hosts": [], "trust": []})
+        );
+        let d = ddb::get_database("shop-dev").await.unwrap().unwrap();
+        ddb::set_target(id, "DB", d.id, Utc::now()).await.unwrap();
+        let mut env = i.environment.clone();
+        env.insert("DB_HOST".into(), json!("10.253.0.1"));
+        env.insert("DB_PORT".into(), json!("5433"));
+        idb::set_environment(id, &env, Utc::now()).await.unwrap();
+        let i = idb::get(id).await.unwrap().unwrap();
+        assert_eq!(
+            attach::current_access(&i, "omega").await.unwrap()["endpoints"],
+            json!([{"address": "10.253.0.1", "port": 5433}])
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

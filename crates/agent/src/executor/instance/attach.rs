@@ -10,6 +10,10 @@
 //! 2. The keys in `.env`, changed in place by Orbit's `.env` editor ([`orbit_host::dotenv_edit`]); the lines Orbit wrote for keys
 //!    that left go. The file keeps its owner and mode; a link or any other entry that is not a regular file is refused.
 //! 3. When `.env` changed: Laravel's cached configuration goes and the Instance's running units restart.
+//!
+//! A production Instance (`"flavor": "production"`) changes its live release container, under the release lock. With no
+//! release serving yet, the node changes nothing (`"status": "deferred"`): every release build applies the same access
+//! and `.env` from the Gateway's plan ([`converge`]), as Orbit's stored keys are the source for the next release.
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -19,6 +23,7 @@ use serde_json::{Value, json};
 
 use super::incus;
 use super::incus::{exec, push_file};
+use super::release;
 use super::{Context, container_name, in_workspace, parse, project};
 use crate::executor::roles::{Settings, access, instances};
 use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dotenv_edit};
@@ -26,6 +31,9 @@ use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dot
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
+    /// `production` for a production Instance; absent for a development container.
+    #[serde(default)]
+    flavor: Option<String>,
     instance_id: u64,
     /// The application folder, which holds `.env`.
     application: String,
@@ -47,7 +55,7 @@ struct Environment {
 /// Everything the Instance's attachments need it to reach, after the change.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Access {
+pub(super) struct Access {
     #[serde(default)]
     endpoints: BTreeSet<access::Endpoint>,
     #[serde(default)]
@@ -116,8 +124,58 @@ fn check(wanted: &Access) -> Result<(), String> {
     Ok(())
 }
 
+/// What a change reaches on the node, after [`converge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reached {
+    pub acl: bool,
+    pub hosts: bool,
+    pub trust: bool,
+}
+
+impl Reached {
+    pub fn changed(self) -> bool {
+        self.acl || self.hosts || self.trust
+    }
+}
+
+/// Checks `wanted` and converges the container's access to it: its own ACL and NIC, the managed hosts lines and the
+/// trusted authorities. The release build calls it for every release container it installs.
+pub(super) fn converge(
+    s: &Settings,
+    instance_id: u64,
+    project: &str,
+    name: &str,
+    wanted: &Access,
+) -> Result<Reached, String> {
+    check(wanted)?;
+    Ok(Reached {
+        acl: converge_acl(s, instance_id, project, name, &wanted.endpoints)?,
+        hosts: converge_hosts(&s.prefix, project, name, &wanted.hosts)?,
+        trust: converge_trust(&s.prefix, project, name, &wanted.trust)?,
+    })
+}
+
+/// The container a change lands in: the development container, or the production Instance's live release (with its
+/// release lock held). `None` when a production Instance has no release yet.
+fn target(
+    ctx: &Context,
+    p: &Params,
+) -> Result<Option<(String, String, Option<release::Live>)>, String> {
+    match p.flavor.as_deref() {
+        None => Ok(Some((
+            project(&ctx.roles),
+            container_name(p.instance_id),
+            None,
+        ))),
+        Some("production") => Ok(release::live(ctx, p.instance_id)?
+            .map(|live| (live.project.clone(), live.name.clone(), Some(live)))),
+        Some(other) => Err(format!("params.flavor {other:?} is not production")),
+    }
+}
+
 /// Params [`Params`]. Answers `{environment: {status, written, added, kept, unchanged, removed}, access, restarted}`:
-/// key names, never a value.
+/// key names, never a value. `status` is `changed`, `unchanged`, or `deferred` for a production Instance with no
+/// release yet.
 pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: Params = parse(params)?;
     if !in_workspace(&p.application) {
@@ -126,8 +184,14 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     dotenv_check(&p.environment.set, &p.environment.remove)?;
     check(&p.access)?;
     let s = &ctx.roles;
-    let project = project(s);
-    let name = container_name(p.instance_id);
+    let Some((project, name, _live)) = target(ctx, &p)? else {
+        return Ok(json!({
+            "environment": {"status": "deferred"},
+            "access": {"changed": false, "acl": false, "hosts": false, "trust": false,
+                "endpoints": p.access.endpoints.len()},
+            "restarted": [],
+        }));
+    };
     let container =
         incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
     if container.status != "Running" {
@@ -136,9 +200,7 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
         ));
     }
 
-    let acl = converge_acl(s, p.instance_id, &project, &name, &p.access.endpoints)?;
-    let hosts = converge_hosts(&s.prefix, &project, &name, &p.access.hosts)?;
-    let trust = converge_trust(&s.prefix, &project, &name, &p.access.trust)?;
+    let reached = converge(s, p.instance_id, &project, &name, &p.access)?;
 
     let file = format!("{}/.env", p.application);
     let (bytes, owner) = incus::pull_file(&project, &name, &file)
@@ -167,8 +229,8 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     });
     Ok(json!({
         "environment": environment,
-        "access": {"changed": acl || hosts || trust, "acl": acl, "hosts": hosts, "trust": trust,
-            "endpoints": p.access.endpoints.len()},
+        "access": {"changed": reached.changed(), "acl": reached.acl, "hosts": reached.hosts,
+            "trust": reached.trust, "endpoints": p.access.endpoints.len()},
         "restarted": restarted,
     }))
 }
@@ -398,6 +460,25 @@ mod tests {
             ),
             "10.0.0.9 reverb.orbit # orbit\n"
         );
+    }
+
+    #[test]
+    fn a_production_change_waits_for_its_first_release() {
+        let ctx = crate::executor::tests::ctx();
+        let params = |flavor: &str| {
+            json!({"flavor": flavor, "instance_id": u64::MAX, "application": "/srv/workspace",
+                "environment": {"set": [{"key": "DB_HOST", "value": "10.0.0.7"}]},
+                "access": {"endpoints": [{"address": "10.0.0.7", "port": 5432}]}})
+        };
+        // No release folder, so nothing serves: the first release writes the keys from its plan.
+        assert_eq!(
+            connection_environment(&ctx, &params("production")).unwrap(),
+            json!({"environment": {"status": "deferred"},
+                "access": {"changed": false, "acl": false, "hosts": false, "trust": false, "endpoints": 1},
+                "restarted": []})
+        );
+        let err = connection_environment(&ctx, &params("staging")).unwrap_err();
+        assert!(err.contains("params.flavor"), "{err}");
     }
 
     #[test]

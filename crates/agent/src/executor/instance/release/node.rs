@@ -18,6 +18,7 @@ use super::super::super::Context;
 use super::super::super::processes::{self, container::Container};
 use super::super::super::roles::{Settings, instances, runtime::Flavor};
 use super::super::super::route;
+use super::super::attach;
 use super::super::phases::Step;
 use super::super::render::{self, Names};
 use super::super::{
@@ -345,6 +346,13 @@ impl<'a> Node<'a> {
         })
     }
 
+    /// The releases project and the container the live link names.
+    pub fn live_container(&mut self) -> Result<Option<(String, String)>, String> {
+        Ok(self
+            .live_link()?
+            .map(|sha| (self.project.clone(), format!("instance-{}-{sha}", self.id))))
+    }
+
     /// The Instance's release lock (`.release/lock`), held for the whole action.
     pub fn lock(&self) -> Result<Lock, String> {
         lock(&self.paths.private.join("lock"))
@@ -411,6 +419,8 @@ impl<'a> Node<'a> {
     fn install(&self, name: &str) -> Result<Vec<Unit>, String> {
         let p = self.plan()?;
         let s = self.s();
+        // The attachments' access first, so the release reaches its servers once `.env` names them.
+        attach::converge(s, self.id, &self.project, name, &p.access)?;
         push_file(
             &self.project,
             name,
