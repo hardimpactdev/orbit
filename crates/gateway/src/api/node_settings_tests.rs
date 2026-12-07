@@ -268,3 +268,63 @@ async fn relocate_keeps_the_role_on_the_source_until_the_target_has_it(app: Appl
         "failed"
     );
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: Application) {
+    let state = state(&app).await;
+    node("gw-src", &["gateway"]).await;
+    node("ing-src", &["ingress"]).await;
+    for (idx, (role, from, held, held_status)) in [
+        ("gateway", "gw-src", "app-dev", "active"),
+        ("gateway", "gw-src", "app-prod", "active"),
+        ("gateway", "gw-src", "database", "active"),
+        ("gateway", "gw-src", "ingress", "pending"),
+        ("ingress", "ing-src", "gateway", "active"),
+        ("ingress", "ing-src", "app-dev", "active"),
+        ("ingress", "ing-src", "database", "pending"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target = format!("relocate-target-{idx}");
+        db::insert_node(&target, "10.0.0.30", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role(&target, held, held_status, Utc::now())
+            .await
+            .unwrap();
+
+        let (status, res) =
+            relocate(&state, &target, role, json!({"force": true, "from": from})).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{role} onto {held} ({held_status}): {res}"
+        );
+        assert_eq!(
+            res["error"]["code"], "node.role_conflict",
+            "{role} onto {held}: {res}"
+        );
+        assert_eq!(
+            res["error"]["message"],
+            format!("Role [{role}] conflicts with assigned role [{held}]."),
+            "{role} onto {held}: {res}"
+        );
+        let ops = db::list_operations(
+            &db::OperationFilter {
+                node: Some(&target),
+                kind: None,
+                status: None,
+                before: None,
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(ops.is_empty(), "{role} onto {held}: unexpected Operation");
+        let roles = db::list_roles(&target).await.unwrap();
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].role, held);
+        assert_eq!(roles[0].status, held_status);
+    }
+}

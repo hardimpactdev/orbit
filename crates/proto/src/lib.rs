@@ -63,6 +63,27 @@ pub fn is_role(role: &str) -> bool {
     ROLES.contains(&role)
 }
 
+/// Unordered role pairs that cannot share a node, ported from Orbit's `RoleRegistry`.
+pub const ROLE_CONFLICT_PAIRS: &[(&str, &str)] = &[
+    ("gateway", "app-dev"),
+    ("gateway", "app-prod"),
+    ("gateway", "database"),
+    ("gateway", "ingress"),
+    ("vpn", "database"),
+    ("ingress", "app-dev"),
+    ("ingress", "database"),
+    ("app-dev", "app-prod"),
+];
+
+/// Whether `first` and `second` cannot share a node (symmetric; a role never conflicts with itself).
+#[must_use]
+pub fn roles_conflict(first: &str, second: &str) -> bool {
+    first != second
+        && ROLE_CONFLICT_PAIRS
+            .iter()
+            .any(|&(a, b)| (a == first && b == second) || (a == second && b == first))
+}
+
 /// Action kinds the Gateway sends to an agent.
 pub mod action {
     /// Answers with the hostname and uptimes.
@@ -766,6 +787,37 @@ mod tests {
         assert!(is_role("app-dev"));
         assert!(is_role("vpn"));
         assert!(!is_role("relay"));
+    }
+
+    #[test]
+    fn role_conflicts_are_symmetric_and_match_orbit_registry() {
+        for &(a, b) in ROLE_CONFLICT_PAIRS {
+            assert!(is_role(a), "unknown role {a} in ROLE_CONFLICT_PAIRS");
+            assert!(is_role(b), "unknown role {b} in ROLE_CONFLICT_PAIRS");
+            assert_ne!(a, b);
+            assert!(roles_conflict(a, b), "expected conflict for ({a}, {b})");
+            assert!(roles_conflict(b, a), "expected conflict for ({b}, {a})");
+        }
+        for &role in ROLES {
+            assert!(!roles_conflict(role, role), "self conflict for {role}");
+            assert!(
+                !roles_conflict("websocket", role),
+                "websocket should share a node with {role}"
+            );
+        }
+        for (a, b) in [
+            ("app-prod", "database"),
+            ("app-prod", "ingress"),
+            ("app-prod", "vpn"),
+            ("app-dev", "database"),
+            ("app-dev", "vpn"),
+            ("gateway", "vpn"),
+            ("gateway", "websocket"),
+            ("ingress", "vpn"),
+        ] {
+            assert!(!roles_conflict(a, b), "unexpected conflict for ({a}, {b})");
+            assert!(!roles_conflict(b, a), "unexpected conflict for ({b}, {a})");
+        }
     }
 
     #[test]

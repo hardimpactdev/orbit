@@ -10,14 +10,14 @@
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
 //! features: `lan_ip`, `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 
-use axum::{Json, body::Bytes, extract::Path, response::Response};
+use axum::{Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::{container::Inject, routing::Router};
 use serde_json::{Map, Value, json};
 
 use super::{
     ApiError, ApiResult, accepted,
-    nodes::{check_role, claim, find_node, valid_name, view},
+    nodes::{assigned_role_conflict, check_role, claim, find_node, valid_name, view},
 };
 use crate::{
     AppState,
@@ -284,6 +284,13 @@ async fn relocate(
             format!("node {node} already has role {role}"),
         ));
     }
+    if let Some(other) = assigned_role_conflict(&role, &target.roles) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "node.role_conflict",
+            format!("Role [{role}] conflicts with assigned role [{other}]."),
+        ));
+    }
     let status = holders
         .iter()
         .find(|(n, _)| *n == source)
@@ -320,6 +327,14 @@ async fn relocate(
         .map_err(|held| {
             ApiError::conflict("node.busy", format!("another Operation holds node {held}"))
         })?;
+    let current = db::list_roles(&node).await?;
+    if let Some(other) = assigned_role_conflict(&role, &current) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "node.role_conflict",
+            format!("Role [{role}] conflicts with assigned role [{other}]."),
+        ));
+    }
     db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
     let (r2, from2, to2) = (role.clone(), source.clone(), node.clone());
     let op = operations::start(

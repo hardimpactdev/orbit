@@ -1296,3 +1296,260 @@ async fn stalled_subscriber_reports_unknown_and_recovers(app: Application) {
     assert_eq!(body["data"]["health"], "offline");
     assert_eq!(body["data"]["agent"]["state"], "not_seen");
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_add_refuses_every_conflicting_pair_before_starting_an_operation(app: Application) {
+    let state = state(&app).await;
+    let pairs = [
+        ("gateway", "app-dev"),
+        ("gateway", "app-prod"),
+        ("gateway", "database"),
+        ("gateway", "ingress"),
+        ("vpn", "database"),
+        ("ingress", "app-dev"),
+        ("ingress", "database"),
+        ("app-dev", "app-prod"),
+    ];
+    assert_eq!(pairs.len(), orbit_proto::ROLE_CONFLICT_PAIRS.len());
+
+    let mut index = 0usize;
+    for (a, b) in pairs {
+        for (held, added) in [(a, b), (b, a)] {
+            index += 1;
+            let name = format!("conflict-{index}");
+            db::insert_node(&name, "10.0.0.10", &[], Utc::now())
+                .await
+                .unwrap();
+            db::set_role(&name, held, "active", Utc::now())
+                .await
+                .unwrap();
+
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                &format!("/api/v1/nodes/{name}/roles"),
+                Some(json!({"role": added})),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{held} -> {added}: {res}"
+            );
+            assert_eq!(
+                res["error"]["code"], "validation.failed",
+                "{held} -> {added}: {res}"
+            );
+            assert_eq!(
+                res["error"]["message"], "The request data is invalid.",
+                "{held} -> {added}: {res}"
+            );
+            assert_eq!(
+                res["error"]["details"]["role"],
+                json!([format!(
+                    "Role [{added}] conflicts with assigned role [{held}]."
+                )]),
+                "{held} -> {added}: {res}"
+            );
+
+            let ops = db::list_operations(
+                &db::OperationFilter {
+                    node: Some(&name),
+                    kind: None,
+                    status: None,
+                    before: None,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+            assert!(
+                ops.is_empty(),
+                "{held} -> {added}: unexpected Operation started"
+            );
+            let roles: Vec<String> = db::list_roles(&name)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.role)
+                .collect();
+            assert_eq!(roles, vec![held], "{held} -> {added}: roles changed");
+        }
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_add_refuses_conflict_with_installing_removing_or_failed_role(app: Application) {
+    let state = state(&app).await;
+    for (idx, role_status) in ["pending", "removing", "failed"].into_iter().enumerate() {
+        let name = format!("status-{idx}");
+        db::insert_node(&name, "10.0.0.11", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role(&name, "app-dev", role_status, Utc::now())
+            .await
+            .unwrap();
+        // While pending, hold the node lock as an active install does: role conflict still wins over node.busy.
+        let _claim = (role_status == "pending")
+            .then(|| state.node_locks.claim(std::slice::from_ref(&name)).unwrap());
+
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            &format!("/api/v1/nodes/{name}/roles"),
+            Some(json!({"role": "app-prod"})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{role_status}: {res}"
+        );
+        assert_eq!(
+            res["error"]["code"], "validation.failed",
+            "{role_status}: {res}"
+        );
+        assert_eq!(
+            res["error"]["message"], "The request data is invalid.",
+            "{role_status}: {res}"
+        );
+        assert_eq!(
+            res["error"]["details"]["role"],
+            json!(["Role [app-prod] conflicts with assigned role [app-dev]."]),
+            "{role_status}: {res}"
+        );
+
+        let ops = db::list_operations(
+            &db::OperationFilter {
+                node: Some(&name),
+                kind: None,
+                status: None,
+                before: None,
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(ops.is_empty(), "{role_status}: unexpected Operation");
+        let roles = db::list_roles(&name).await.unwrap();
+        assert_eq!(roles.len(), 1, "{role_status}: roles changed");
+        assert_eq!(roles[0].role, "app-dev");
+        assert_eq!(roles[0].status, role_status);
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_add_admits_compatible_pairs_including_app_prod_and_database(app: Application) {
+    let state = state(&app).await;
+    for (idx, (held, added)) in [
+        ("app-prod", "database"),
+        ("database", "app-prod"),
+        ("app-dev", "database"),
+        ("gateway", "vpn"),
+        ("gateway", "websocket"),
+        ("app-prod", "ingress"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("compat-{idx}");
+        db::insert_node(&name, "10.0.0.12", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role(&name, held, "active", Utc::now())
+            .await
+            .unwrap();
+
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            &format!("/api/v1/nodes/{name}/roles"),
+            Some(json!({"role": added})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{held} -> {added}: {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_refuses_every_conflicting_role_pair_before_creating_node_or_operation(
+    app: Application,
+) {
+    let state = state(&app).await;
+    let mut index = 0usize;
+    for &(a, b) in orbit_proto::ROLE_CONFLICT_PAIRS {
+        for (first, second) in [(a, b), (b, a)] {
+            index += 1;
+            let name = format!("add-conflict-{index}");
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes",
+                Some(json!({
+                    "name": name,
+                    "host": "10.0.0.20",
+                    "ssh_host_fingerprint": FP,
+                    "roles": [first, second],
+                })),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{first} + {second}: {res}"
+            );
+            assert_eq!(
+                res["error"]["code"], "node.role_conflict",
+                "{first} + {second}: {res}"
+            );
+            assert_eq!(
+                res["error"]["message"],
+                format!("Role [{first}] conflicts with requested role [{second}]."),
+                "{first} + {second}: {res}"
+            );
+            assert!(
+                db::get_node(&name).await.unwrap().is_none(),
+                "{first} + {second}: node should not be recorded"
+            );
+            let ops = db::list_operations(
+                &db::OperationFilter {
+                    node: Some(&name),
+                    kind: None,
+                    status: None,
+                    before: None,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+            assert!(
+                ops.is_empty(),
+                "{first} + {second}: unexpected Operation started"
+            );
+        }
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_admits_compatible_role_pairs(app: Application) {
+    let state = state(&app).await;
+    for (name, roles) in [
+        ("prod-db", vec!["app-prod", "database"]),
+        ("gw-vpn-ws", vec!["gateway", "vpn", "websocket"]),
+    ] {
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": name,
+                "host": "10.0.0.21",
+                "ssh_host_fingerprint": FP,
+                "roles": roles,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{name}: {res}");
+    }
+}

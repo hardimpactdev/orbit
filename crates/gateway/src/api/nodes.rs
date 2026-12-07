@@ -9,7 +9,7 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::{container::Inject, routing::Router};
-use orbit_proto::{ROLES, action, is_role};
+use orbit_proto::{ROLES, action, is_role, roles_conflict};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -109,6 +109,64 @@ pub(super) fn check_role(role: &str) -> ApiResult<()> {
             "role",
             format!("unknown role {role}; roles are {}", ROLES.join(", ")),
         ))
+    }
+}
+
+/// Returns the first recorded role on the node that conflicts with `role`.
+/// Every recorded status (`active`, `pending`, `removing`, `failed`) counts, matching Orbit's `AssignRoleAction`.
+pub(super) fn assigned_role_conflict<'a>(role: &str, assigned: &'a [db::Role]) -> Option<&'a str> {
+    assigned
+        .iter()
+        .map(|r| r.role.as_str())
+        .find(|&other| other != role && roles_conflict(role, other))
+}
+
+/// Refuses a `node:role:add` whose role conflicts with a role the node already holds or is installing.
+/// Matches Orbit's `NodeRolesController::store` (`NodeRoleValidationException`, HTTP 422 `validation.failed`).
+fn check_role_add_conflict(role: &str, assigned: &[db::Role]) -> ApiResult<()> {
+    if let Some(other) = assigned_role_conflict(role, assigned) {
+        return Err(ApiError::validation(
+            "role",
+            format!("Role [{role}] conflicts with assigned role [{other}]."),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a `node:add` whose requested roles conflict with each other.
+/// Matches Orbit's `NodeEnrollmentPolicy` / `AssignRoleAction::preflight` (`RoleAssignmentException`, HTTP 422, `node.role_conflict`).
+fn check_requested_roles_conflict(roles: &[String]) -> ApiResult<()> {
+    for role in roles {
+        if let Some(other) = roles
+            .iter()
+            .find(|other| other.as_str() != role.as_str() && roles_conflict(role, other))
+        {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "node.role_conflict",
+                format!("Role [{role}] conflicts with requested role [{other}]."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_role_add_state(node: &str, role: &str, roles: &[db::Role]) -> ApiResult<()> {
+    check_role_add_conflict(role, roles)?;
+    match roles
+        .iter()
+        .find(|r| r.role == role)
+        .map(|r| r.status.as_str())
+    {
+        Some("active") => Err(ApiError::conflict(
+            "role.exists",
+            format!("node {node} already has role {role}"),
+        )),
+        Some("pending" | "removing") => Err(ApiError::conflict(
+            "role.busy",
+            format!("role {role} on node {node} is changing"),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -235,6 +293,7 @@ async fn add(
     for role in &body.roles {
         check_role(role)?;
     }
+    check_requested_roles_conflict(&body.roles)?;
     body.roles.sort();
     body.roles.dedup();
 
@@ -365,27 +424,11 @@ async fn role_add(
     check_role(&body.role)?;
     let n = find_node(&node).await?;
     let role = body.role;
-    match n
-        .roles
-        .iter()
-        .find(|r| r.role == role)
-        .map(|r| r.status.as_str())
-    {
-        Some("active") => {
-            return Err(ApiError::conflict(
-                "role.exists",
-                format!("node {node} already has role {role}"),
-            ));
-        }
-        Some("pending" | "removing") => {
-            return Err(ApiError::conflict(
-                "role.busy",
-                format!("role {role} on node {node} is changing"),
-            ));
-        }
-        _ => {}
-    }
+    check_role_add_state(&node, &role, &n.roles)?;
     let claim = claim(&state, &node)?;
+    // Re-check under the node lock so concurrent role adds cannot race past conflict or status guards.
+    let current = db::list_roles(&node).await?;
+    check_role_add_state(&node, &role, &current)?;
     db::set_role(&node, &role, "pending", Utc::now()).await?;
     let (n2, r2) = (node.clone(), role.clone());
     let op = operations::start(
