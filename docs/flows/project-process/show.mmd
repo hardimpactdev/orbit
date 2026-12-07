@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% kind: project.process.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Show a Project process<br/>GET /api/v1/projects/{project}/processes/{process}
+  %%> Request:
+  %%> - `GET /api/v1/projects/{project}/processes/{process}` with a bearer token, Project `slug`, and process `name`
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  G->>D: Load Project and process<br/>projects · project_processes
+  %%> What it does:
+  %%> - looks up the Project by `slug`, then the Project process by `name`
+  %%> Not included:
+  %%> - makes no node contact and starts no Operation
+  D-->>G: Project process row or missing
+  alt found
+    Note over G: Redact environment values<br/>keep spec.command
+    %%> What it does:
+    %%> - replaces every value in `spec.environment` with `[REDACTED]` while keeping `spec.command` and all other stored `spec` fields
+    G-->>C: 200 OK<br/>data
+    %%> Returns:
+    %%> - HTTP `200 OK` with the Project process record in `data`
+  else missing or unauthorized
+    G--xC: Error reply<br/>401 · 404
+    %%> Errors:
+    %%> - `401 unauthorized` on missing or invalid bearer token
+    %%> - `404 not_found` when the Project or Project process does not exist
+  end

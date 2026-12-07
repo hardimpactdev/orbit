@@ -13,11 +13,15 @@ description: "Create a Project process template."
   - Rejects duplicate JSON object keys and unsupported keys anywhere in the top-level body, `spec`, or `spec.volumes` items.
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens (`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`), unique within the Project.
   - `environments`: required list of 1 or 2 unique values from `production` and `development`.
-  - `spec`: required object containing `runtime` (`systemd` or `docker`) and `command` (1 to 64 strings, at most 4096 characters each, no line breaks or NUL bytes). Optional `working_directory` must be an absolute path without `..` segments, line breaks, or NUL bytes (at most 4096 characters). Optional `keep_alive` must be a boolean or `null`.
+  - `spec`: required object containing `runtime` (`systemd` or `docker`) and `command` (1 to 64 strings, at most 4096 characters each, no line breaks or NUL bytes). Optional `working_directory` must be an absolute path without `..` segments, line breaks, or NUL bytes (at most 4096 characters). Optional `restart_policy` must be `null` or one of `never`, `on-failure`, `always`, or `unless-stopped`. Optional `keep_alive` must be a boolean or `null`.
   - For `docker`: `image` is required (image reference of at most 255 characters). `environment` (up to 100 variables), `ports` (up to 100 `[ip:]host:container[/tcp|udp]` mappings with ports 1 to 65535), and `volumes` (up to 100 `{source, target, read_only}` objects) are allowed. Omitted `read_only` values are stored and returned as `false`.
   - For `systemd`: `image`, `ports`, and `volumes` are disallowed. `command[0]` must be an absolute path, except for development-only templates (`environments: ["development"]`), which may name an executable on `PATH`.
-  - Development-only `systemd` templates (`environments: ["development"]` and `runtime: "systemd"`) also accept `environment` (up to 100 variables), `environment_file` (absolute path without `..` segments), `required_mount_paths` (up to 64 unique canonical absolute paths), and the `vite` preset (`preset: "vite"`, optional `preset_version: 1`, canonical command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`, and no non-empty `required_mount_paths`).
+  - Development-only `systemd` templates (`environments: ["development"]` and `runtime: "systemd"`) also accept `environment` (up to 100 variables), `environment_file` (absolute path without `..` segments), `restart_on_deploy` (boolean or `null`), `required_mount_paths` (up to 64 unique canonical absolute paths), and the `vite` preset (`preset: "vite"`, optional `preset_version: 1`, canonical command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`, and no non-empty `required_mount_paths`).
 - **Redaction**: Values in `spec.environment` are stored as secrets and always returned as `[REDACTED]`.
+
+## Flow
+
+<div className="flow-at" data-chart="project-process/create"></div>
 
 ## Error codes
 

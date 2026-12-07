@@ -10,6 +10,10 @@ description: "Delete a Project process template."
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Deletes the Project process from SQLite and returns HTTP `200 OK` with the deleted record (including `spec.command`, with `spec.environment` values redacted as `[REDACTED]`). Changes Project configuration only; makes no node contact and starts no Operation.
 
+## Flow
+
+<div className="flow-at" data-chart="project-process/destroy"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

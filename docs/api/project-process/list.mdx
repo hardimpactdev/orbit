@@ -12,6 +12,10 @@ description: "List Project processes ordered by name with cursor pagination."
 - **Redaction and summary**: Every value in `spec.environment` is returned as `[REDACTED]`. List responses omit `spec.command`; call [`project:process:show`](/api/project-process/show) to read the full `spec` including `command`.
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
+## Flow
+
+<div className="flow-at" data-chart="project-process/list"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

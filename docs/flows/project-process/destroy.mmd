@@ -1,0 +1,35 @@
+sequenceDiagram
+  %% kind: project.process.destroy
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway database
+  C->>G: Destroy a Project process<br/>DELETE /api/v1/projects/{project}/processes/{process}
+  %%> Request:
+  %%> - `DELETE /api/v1/projects/{project}/processes/{process}` with a bearer token, Project `slug`, and process `name`
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  G->>D: Load Project and process<br/>projects · project_processes
+  %%> What it does:
+  %%> - looks up the Project by `slug` and the Project process by `name` (`404 not_found` if either is missing)
+  D-->>G: Project process row or missing
+  alt found
+    G->>D: Delete Project process row<br/>project_processes
+    %%> What it does:
+    %%> - deletes the Project process from the Gateway database
+    %%> Not included:
+    %%> - changes Project configuration only; makes no node contact and starts no Operation
+    D-->>G: Deleted
+    G-->>C: 200 OK<br/>data (environment redacted)
+    %%> Returns:
+    %%> - HTTP `200 OK` with the deleted record in `data` (including `spec.command`, with `spec.environment` values replaced by `[REDACTED]`)
+  else missing or unauthorized
+    G--xC: Error reply<br/>401 · 404
+    %%> Errors:
+    %%> - `401 unauthorized` on missing or invalid bearer token
+    %%> - `404 not_found` when the Project or Project process does not exist
+  end
