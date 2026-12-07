@@ -1,0 +1,265 @@
+//! A production Instance's release containers (Orbit's ADR 0263, hot, live and old), in the node's `<prefix>-releases`
+//! project:
+//!
+//! | Container | Name | Role |
+//! | --- | --- | --- |
+//! | Preparation | `prepare-instance-<id>` | Builds each release off traffic, then stops |
+//! | Candidate | `instance-<id>-<sha12>` | Clone of the sealed build, checked privately |
+//! | Live | `instance-<id>-<sha12>` | Serves, autostarts, runs the Processes |
+//! | Old | `instance-<id>-<sha12>` | The previous live, stopped, kept for rollback |
+//!
+//! Every container mounts the Instance's custom volume `instance-<id>-shared` at `/srv/shared`. The node keeps
+//! `/var/lib/<prefix>/production/<id>/`: `live` (link to the serving container), `upstream.caddy` (what the Route's site
+//! imports) and `.release/` (`inventory.json`, `operation.json` and one record per release that served).
+//!
+//! - `instance.create` (`"flavor": "production"`): the volume and the upstream file with a 503 answer, so the Route can go
+//!   live before the first release.
+//! - `instance.deploy` and `instance.rollback`: one release, phase by phase ([`flow`]).
+//! - `instance.release_read`: what serves, checked against the link and the upstream file.
+//! - `instance.capacity_read`: the figures the Gateway's capacity check needs.
+//! - `instance.destroy` (`"flavor": "production"`): every release container, the volume and the node's files.
+
+mod flow;
+mod node;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+use super::super::Context;
+use super::phases::Step;
+use super::render::Web;
+use super::{in_workspace, parse, valid_branch};
+pub use node::capacity_read;
+use node::{Node, Paths};
+
+/// Params of a production `instance.deploy` or `instance.rollback`. The `.env` content is a secret: it never reaches a
+/// log, a progress report, an error or the journal.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseParams {
+    flavor: String,
+    pub instance_id: u64,
+    pub instance_name: String,
+    /// The Gateway's Operation id: names the seal and the journal.
+    pub operation: String,
+    pub commit: String,
+    #[serde(default)]
+    pub expected_live: Option<String>,
+    pub repository_url: String,
+    pub branch: String,
+    /// The Route domains the release answers for, with their publication.
+    pub routes: Vec<RouteSpec>,
+    /// `/up` for a Laravel app, else `/`.
+    pub health_path: String,
+    pub application: String,
+    pub web: Web,
+    /// Workspace paths that live on the shared volume (Orbit's default: the application's `storage`).
+    #[serde(default)]
+    pub shared_paths: Vec<String>,
+    /// The `.env` the Gateway rendered. A secret.
+    pub environment: String,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    /// Each Process as `process.create` takes it; `start` names whether the release runs it.
+    #[serde(default)]
+    pub processes: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSpec {
+    pub domain: String,
+    pub publication: String,
+}
+
+fn is_commit(c: &str) -> bool {
+    c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A path below the workspace, relative, without `..`, `.` or a control character.
+fn valid_shared(p: &str) -> bool {
+    (1..=255).contains(&p.len())
+        && !p.starts_with('/')
+        && !p
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('.'))
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+}
+
+fn check(p: &ReleaseParams) -> Result<(), String> {
+    if p.flavor != "production" {
+        return Err("params.flavor must be production".into());
+    }
+    if !is_commit(&p.commit) || p.expected_live.as_deref().is_some_and(|c| !is_commit(c)) {
+        return Err("params.commit and params.expected_live must be full commit ids".into());
+    }
+    if !valid_branch(&p.branch) {
+        return Err("params.branch is not a branch name".into());
+    }
+    if !p.repository_url.starts_with("https://") || p.repository_url.contains(['\n', '\0', ' ']) {
+        return Err("params.repository_url must be an https URL".into());
+    }
+    if !in_workspace(&p.application)
+        || !in_workspace(&p.web.root)
+        || !in_workspace(&p.web.application)
+    {
+        return Err("params.application and params.web must be inside the workspace".into());
+    }
+    if !p.health_path.starts_with('/')
+        || !p
+            .health_path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._~%=-".contains(&b))
+    {
+        return Err("params.health_path is not a path".into());
+    }
+    if p.routes.is_empty()
+        || p.routes.iter().any(|r| {
+            !crate::executor::tls::valid_domain(&r.domain)
+                || !matches!(r.publication.as_str(), "private" | "public")
+        })
+    {
+        return Err("params.routes must name at least one domain, private or public".into());
+    }
+    if p.shared_paths.iter().any(|s| !valid_shared(s)) {
+        return Err("params.shared_paths must be workspace paths".into());
+    }
+    if p.steps.len() > 32
+        || p.operation.is_empty()
+        || !p
+            .operation
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("params.steps or params.operation is not valid".into());
+    }
+    Ok(())
+}
+
+/// The plan's digest: every admitted value, so a retry with other input is refused. Only its hash is kept.
+fn digest(params: &Value) -> String {
+    format!("{:x}", Sha256::digest(params.to_string().as_bytes()))
+}
+
+fn release(ctx: &Context, params: &Value, action: flow::Action) -> Result<Value, String> {
+    let p: ReleaseParams = parse(params)?;
+    check(&p)?;
+    let plan = flow::Plan {
+        operation: p.operation.clone(),
+        action,
+        sha: p.commit.clone(),
+        expected_live: p.expected_live.clone(),
+        steps: p.steps.clone(),
+        digest: digest(params),
+    };
+    let mut node = Node::new(ctx, p.instance_id, Some(&p))?;
+    let _lock = node.lock()?;
+    let mut out = flow::run(&mut node, &plan)?;
+    // The release checked every running unit active before it was verified.
+    out["started"] = p
+        .processes
+        .iter()
+        .filter(|s| s["start"].as_bool() == Some(true))
+        .map(|s| json!({"process_id": s["process_id"], "state": "active"}))
+        .collect();
+    Ok(out)
+}
+
+/// `instance.deploy` of a production Instance: a new release from preparation, switched in once it is ready.
+pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
+    release(ctx, params, flow::Action::Deploy)
+}
+
+/// `instance.rollback`: the retained `old` serves again; the rolled-away live becomes `old`.
+pub fn rollback(ctx: &Context, params: &Value) -> Result<Value, String> {
+    release(ctx, params, flow::Action::Rollback)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstanceParams {
+    #[serde(default)]
+    flavor: Option<String>,
+    instance_id: u64,
+}
+
+/// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact}`.
+pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: InstanceParams = parse(params)?;
+    let mut node = Node::new(ctx, p.instance_id, None)?;
+    let _lock = node.lock()?;
+    flow::readback(&mut node)
+}
+
+/// `instance.create` of a production Instance: the shared volume and the upstream file. A repeat changes nothing.
+pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: InstanceParams = parse(params)?;
+    let paths = Paths::new(&ctx.roles, p.instance_id);
+    let volume = node::ensure_volume(&ctx.roles, p.instance_id)?;
+    let upstream = paths.ensure_upstream()?;
+    Ok(json!({"volume": volume, "upstream": upstream}))
+}
+
+/// `instance.destroy` of a production Instance: its containers, volume, mirror and node files.
+pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: InstanceParams = parse(params)?;
+    if p.flavor.as_deref() != Some("production") {
+        return Err("params.flavor must be production".into());
+    }
+    node::destroy(&ctx.roles, p.instance_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> Value {
+        json!({
+            "flavor": "production", "instance_id": 4, "instance_name": "production", "operation": "0b9e-11",
+            "commit": "a".repeat(40), "expected_live": null, "repository_url": "https://git.test/shop.git",
+            "branch": "main", "routes": [{"domain": "shop.orbit", "publication": "private"}], "health_path": "/up",
+            "application": "/srv/workspace", "web": {"root": "/srv/workspace/public", "application": "/srv/workspace"},
+            "shared_paths": ["storage"], "environment": "APP_KEY=x\n", "steps": [], "processes": [],
+        })
+    }
+
+    #[test]
+    fn params_are_checked_before_anything_runs() {
+        let ok: ReleaseParams = parse(&params()).unwrap();
+        check(&ok).unwrap();
+        for (key, bad) in [
+            ("commit", json!("abc")),
+            ("branch", json!("-x")),
+            ("repository_url", json!("ssh://git.test/x")),
+            ("application", json!("/etc")),
+            ("health_path", json!("up")),
+            ("routes", json!([])),
+            (
+                "routes",
+                json!([{"domain": "shop.orbit", "publication": "open"}]),
+            ),
+            ("shared_paths", json!(["../etc"])),
+            ("shared_paths", json!([".env"])),
+            ("operation", json!("a b")),
+            ("flavor", json!("development")),
+        ] {
+            let mut p = params();
+            p[key] = bad;
+            let parsed: ReleaseParams = parse(&p).unwrap();
+            assert!(check(&parsed).is_err(), "{key}");
+        }
+        let mut p = params();
+        p["extra"] = json!(1);
+        assert!(parse::<ReleaseParams>(&p).is_err());
+    }
+
+    #[test]
+    fn the_plan_digest_follows_every_value() {
+        let mut other = params();
+        other["environment"] = json!("APP_KEY=y\n");
+        assert_ne!(digest(&params()), digest(&other));
+        assert_eq!(digest(&params()), digest(&params()));
+    }
+}

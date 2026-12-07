@@ -5,6 +5,7 @@ pub mod attach;
 pub mod converge;
 pub mod firewall;
 pub mod instances;
+pub mod production;
 pub mod progress;
 pub mod relocate;
 pub mod schedules;
@@ -72,6 +73,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::INSTANCE_CREATE
         | action::INSTANCE_DESTROY
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
+        | action::INSTANCE_ROLLBACK
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
         action::INSTANCE_TRANSFER_EXPORT | action::INSTANCE_TRANSFER_IMPORT => {
             TRANSFER_ACTION_TIMEOUT
@@ -127,6 +129,11 @@ struct Steps {
 
 tokio::task_local! {
     static STEPS: Steps;
+}
+
+/// The Operation the current job runs for; none outside an Operation.
+pub fn current_operation() -> Option<Uuid> {
+    STEPS.try_with(|s| s.operation).ok()
 }
 
 /// The id of the next order the current job sends; a random one outside an Operation.
@@ -237,6 +244,8 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.input["commit"].as_str().map(str::to_owned),
         )),
         instances::DESTROY => Box::pin(instances::destroy(s, int("instance_id")?)),
+        production::CLONE => Box::pin(production::clone(s, int("instance_id")?)),
+        production::ROLLBACK => Box::pin(production::rollback(s, int("instance_id")?)),
         kind::PROCESS_CREATE => Box::pin(processes::create(
             s,
             int("process")?,
@@ -609,6 +618,8 @@ mod resume_tests {
             (instances::CREATE, json!({"instance_id": 4})),
             (instances::DEPLOY, json!({"instance_id": 4, "commit": null})),
             (instances::DESTROY, json!({"instance_id": 4})),
+            (production::CLONE, json!({"instance_id": 4})),
+            (production::ROLLBACK, json!({"instance_id": 4})),
             (kind::PROCESS_CREATE, json!({"process": 2, "start": true})),
             (kind::PROCESS_STOP, json!({"process": 2})),
             (kind::PROCESS_DESTROY, json!({"process": 2})),

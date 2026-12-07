@@ -107,6 +107,8 @@ pub struct InstanceTarget {
     pub domain: Option<String>,
     /// FrankenPHP's port in the container; none for a Project that serves no web pages.
     pub web_port: Option<u16>,
+    /// A production Instance: its site imports the upstream file its release switch writes.
+    pub production: bool,
 }
 
 /// FrankenPHP's port in every Instance container.
@@ -115,7 +117,7 @@ pub const WEB_PORT: u16 = 8080;
 /// The Instance an app Route would serve, from the instances table.
 pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
     sql(
-        "SELECT i.id, i.project_id, i.node, i.status, i.address, i.domain, p.type
+        "SELECT i.id, i.project_id, i.node, i.status, i.address, i.domain, p.type, i.kind
          FROM instances i JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
     )?
     .bind(id)
@@ -133,6 +135,7 @@ pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
             address: r.try_get(4)?,
             domain: r.try_get(5)?,
             web_port: crate::operations::instances::serves_web_kind(&kind).then_some(WEB_PORT),
+            production: r.try_get::<String>(7)? == crate::db::instances::kind::PRODUCTION,
         })
     })
     .transpose()

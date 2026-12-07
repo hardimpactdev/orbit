@@ -69,7 +69,8 @@ picks the slice; only real design choices go to him.
   so a resent order continues; the seed goes through `next-<commit>` with a seed manifest. Still missing: the container's
   NIC ACL and hostname files before the first start, the Phpactor index (slice 4) and the automatic deploy policy
   (slice 4).
-- Nothing of the production release flow beyond host preparation.
+- Built: production Instances (`instance:clone`, the release deploy, rollback and readback) in release containers; see
+  [production.md](production.md#built-code-compared) for what differs.
 - Database and websocket credentials travel in orders in plain text until per-node sealing is ported.
 - No `node.role_converge`; one action per role.
 - Built: JetStream orders, receipts and the agent's results journal; phase progress on `<prefix>.agent.<node>.progress`.

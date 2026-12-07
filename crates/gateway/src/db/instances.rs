@@ -10,6 +10,12 @@ use serde_json::{Map, Value};
 /// The name of a Project's default Instance, its seed.
 pub const DEFAULT: &str = "default";
 
+/// What an Instance is for: a development container (`development`, the default), or a production Instance served by
+/// release containers.
+pub mod kind {
+    pub const PRODUCTION: &str = "production";
+}
+
 /// The Instance lifecycle: `creating`, then `active`, or `failed` when a create or destroy failed; `destroying` while
 /// its destroy runs.
 pub mod status {
@@ -48,11 +54,24 @@ pub struct Instance {
     pub environment: Map<String, Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// `development` or [`kind::PRODUCTION`].
+    pub kind: String,
+    /// The development Instance a production Instance was cloned from.
+    pub candidate_instance_id: Option<i64>,
+    /// A production Instance's serving and retained commits, and the live release's artifact, as its node read them
+    /// back after the last release.
+    pub release_live: Option<String>,
+    pub release_old: Option<String>,
+    pub release_artifact: Option<String>,
 }
 
 impl Instance {
     pub fn is_default(&self) -> bool {
-        self.name == DEFAULT
+        self.name == DEFAULT && !self.is_production()
+    }
+
+    pub fn is_production(&self) -> bool {
+        self.kind == kind::PRODUCTION
     }
 }
 
@@ -76,6 +95,11 @@ fn row(r: &AnyRow) -> Result<Instance> {
         environment: Map::new(),
         created_at: time(r, 14)?,
         updated_at: time(r, 15)?,
+        kind: r.try_get(16)?,
+        candidate_instance_id: r.try_get(17)?,
+        release_live: r.try_get(18)?,
+        release_old: r.try_get(19)?,
+        release_artifact: r.try_get(20)?,
     })
 }
 
@@ -160,14 +184,14 @@ pub async fn insert(n: &NewInstance, now: DateTime<Utc>) -> Result<Instance> {
 }
 
 pub async fn get(id: i64) -> Result<Option<Instance>> {
-    match sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at FROM instances WHERE id = ?1")?.bind(id).select_one().await? {
+    match sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, release_live, release_old, release_artifact FROM instances WHERE id = ?1")?.bind(id).select_one().await? {
         Some(r) => Ok(Some(load(&r).await?)),
         None => Ok(None),
     }
 }
 
 pub async fn by_name(project_id: i64, name: &str) -> Result<Option<Instance>> {
-    match sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at FROM instances WHERE project_id = ?1 AND name = ?2")?.bind(project_id).bind(name).select_one().await? {
+    match sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, release_live, release_old, release_artifact FROM instances WHERE project_id = ?1 AND name = ?2")?.bind(project_id).bind(name).select_one().await? {
         Some(r) => Ok(Some(load(&r).await?)),
         None => Ok(None),
     }
@@ -183,7 +207,7 @@ pub struct Filter<'a> {
 
 /// Instances in id order.
 pub async fn list(f: &Filter<'_>, limit: usize) -> Result<Vec<Instance>> {
-    let rows = sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at FROM instances
+    let rows = sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, release_live, release_old, release_artifact FROM instances
          WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR node = ?2) AND (?3 IS NULL OR id > ?3)
          ORDER BY id LIMIT ?4")?.bind(f.project_id).bind(f.node).bind(f.after).bind(limit as i64).select().await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -215,6 +239,62 @@ pub async fn set_container(
     sql("UPDATE instances SET container = ?2, address = ?3, branch = ?4, starting_commit = ?5, updated_at = ?6
          WHERE id = ?1")?.bind(id).bind(container).bind(address).bind(branch).bind(commit).bind(ts(now)).update().await?;
     Ok(())
+}
+
+/// Marks a new Instance as production, cloned from `candidate` at `commit` on `branch`.
+pub async fn set_production(
+    id: i64,
+    candidate: i64,
+    branch: &str,
+    commit: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE instances SET kind = ?2, candidate_instance_id = ?3, branch = ?4, starting_commit = ?5, updated_at = ?6
+         WHERE id = ?1")?
+    .bind(id)
+    .bind(kind::PRODUCTION)
+    .bind(candidate)
+    .bind(branch)
+    .bind(commit)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// What a production Instance's node read back: the serving container and its address, the live and retained commits
+/// and the live artifact.
+pub struct Release<'a> {
+    pub container: Option<&'a str>,
+    pub address: Option<&'a str>,
+    pub live: Option<&'a str>,
+    pub old: Option<&'a str>,
+    pub artifact: Option<&'a str>,
+}
+
+pub async fn set_release(id: i64, r: &Release<'_>, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE instances SET container = ?2, address = ?3, release_live = ?4, release_old = ?5, release_artifact = ?6,
+         updated_at = ?7 WHERE id = ?1")?
+    .bind(id)
+    .bind(r.container)
+    .bind(r.address)
+    .bind(r.live)
+    .bind(r.old)
+    .bind(r.artifact)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// The project's production Instance on `node`, if any.
+pub async fn production_on(project_id: i64, node: &str) -> Result<Option<i64>> {
+    sql("SELECT id FROM instances WHERE project_id = ?1 AND node = ?2 AND kind = ?3")?
+        .bind(project_id)
+        .bind(node)
+        .bind(kind::PRODUCTION)
+        .scalar()
+        .await
 }
 
 pub async fn set_seed(id: i64, snapshot: &str, commit: &str, now: DateTime<Utc>) -> Result<()> {

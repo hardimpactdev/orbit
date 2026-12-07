@@ -11,6 +11,10 @@
 //! goes to the Gateway's activation endpoint (`forward_auth`), which wakes the Instance and answers once it runs; then
 //! the proxy serves the visit. Every other visit is written to the Instance's access log, which dates its last visit.
 //!
+//! A production Instance's Route (`site.release`, the Instance's id) imports the Instance's own `upstream.caddy`
+//! (`/var/lib/<prefix>/production/<id>/upstream.caddy`) instead of naming an upstream: the release switch owns that file
+//! and rewrites it under the routing lock, and this render only adds the `import` line (Orbit's production Route).
+//!
 //! Behind a Cluster Router (`cluster.rs`) a Route's site carries a Gateway-signed certificate (`"tls": "orbit"`), so the
 //! Router can check it with the Orbit root, and its Router's addresses (`router_sources`): the site then answers only
 //! the Router and sends every other visitor a 421. Both go away when the Gateway sends the site without them
@@ -37,13 +41,32 @@ pub struct Site {
     pub id: i64,
     pub domain: String,
     pub public: bool,
-    pub upstream: String,
+    pub upstream: Upstream,
     /// The wake handler of a development Instance's Route.
     pub wake: Option<Wake>,
     /// Serve the Gateway-signed certificate of the domain (`"tls": "orbit"`), not one from Caddy's internal authority.
     pub orbit_certificate: bool,
     /// The Cluster Router's addresses. When set, only they reach the site; everyone else gets a 421.
     pub router_sources: Vec<String>,
+}
+
+/// Where the site sends its visits.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Upstream {
+    /// A proxy to this URL.
+    Url(String),
+    /// The production Instance's `upstream.caddy`, which its release switch writes.
+    Release(u64),
+}
+
+/// The folder of the production Instances' release files on the node.
+pub fn production(s: &super::roles::Settings) -> String {
+    format!("{}/production", s.lib())
+}
+
+/// The file a production Instance's site imports.
+pub fn upstream_file(production: &str, instance_id: u64) -> String {
+    format!("{production}/{instance_id}/upstream.caddy")
 }
 
 /// Where a visit to a sleeping Instance goes first.
@@ -95,7 +118,17 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
         .iter()
         .map(|v| {
             let domain = v["domain"].as_str().ok_or("site.domain is required")?;
-            let upstream = v["upstream"].as_str().ok_or("site.upstream is required")?;
+            let upstream = match (&v["upstream"], &v["release"]) {
+                (Value::String(u), Value::Null) => Upstream::Url(u.clone()),
+                (Value::Null, r) if r.as_u64().is_some_and(|id| id > 0) => {
+                    Upstream::Release(r.as_u64().unwrap_or_default())
+                }
+                _ => {
+                    return Err(
+                        "site needs either upstream or release, a positive Instance id".into(),
+                    );
+                }
+            };
             let public = match v["publication"].as_str() {
                 Some("private") => false,
                 Some("public") => true,
@@ -103,7 +136,7 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
             };
             // The Gateway validated both; the agent still refuses anything Caddy would read as
             // more than one token.
-            if !token(domain) || !token(upstream) {
+            if !token(domain) || matches!(&upstream, Upstream::Url(u) if !token(u)) {
                 return Err(format!("site {domain:?} has an invalid domain or upstream"));
             }
             let orbit_certificate = match v["tls"].as_str() {
@@ -127,12 +160,16 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
             if !router_sources.is_empty() && !orbit_certificate {
                 return Err("site.router_sources needs \"tls\": \"orbit\"".into());
             }
+            let wake = parse_wake(&v["wake"])?;
+            if wake.is_some() && matches!(upstream, Upstream::Release(_)) {
+                return Err("site.wake: a production Route has no wake handler yet".into());
+            }
             Ok(Site {
                 id: v["id"].as_i64().ok_or("site.id is required")?,
                 domain: domain.into(),
                 public,
-                upstream: upstream.into(),
-                wake: parse_wake(&v["wake"])?,
+                upstream,
+                wake,
                 orbit_certificate,
                 router_sources,
             })
@@ -154,7 +191,8 @@ pub fn file_name(domain: &str) -> String {
 /// `tls force_automate`. The proxy streams (`flush_interval -1`) and allows long requests.
 /// `hibernation` is the folder of the asleep markers and access logs.
 /// `certificates` is the folder of the Gateway-signed pairs ([`tls::certificates`]).
-pub fn render(site: &Site, hibernation: &str, certificates: &str) -> String {
+/// `production` is the folder of the production Instances' release files ([`production`]).
+pub fn render(site: &Site, hibernation: &str, certificates: &str, production: &str) -> String {
     let (address, tls) = if site.public {
         (site.domain.clone(), "tls force_automate".to_string())
     } else if site.orbit_certificate {
@@ -168,11 +206,11 @@ pub fn render(site: &Site, hibernation: &str, certificates: &str) -> String {
             "tls internal".to_string(),
         )
     };
-    let proxy = format!(
-        "reverse_proxy {upstream} {{\n        flush_interval -1\n        \
-         transport http {{\n            read_timeout 1h\n            response_header_timeout 1h\n        }}\n    }}",
-        upstream = site.upstream,
-    );
+    let proxy = match &site.upstream {
+        Upstream::Url(url) => proxy(url),
+        // Slice 6 (ADR 0265) adds the production wake handler around this import.
+        Upstream::Release(id) => format!("import {}", upstream_file(production, *id)),
+    };
     let mut handlers = match &site.wake {
         None => proxy,
         Some(wake) => container_wake(wake, hibernation, &proxy),
@@ -189,6 +227,14 @@ pub fn render(site: &Site, hibernation: &str, certificates: &str) -> String {
         "# Managed by Orbit: route {id}. route.caddy_converge rewrites this file.\n\
          {address} {{\n    {tls}\n    {handlers}\n}}\n",
         id = site.id,
+    )
+}
+
+/// The streaming proxy to `upstream` every site uses, and a production release's `upstream.caddy` holds.
+pub fn proxy(upstream: &str) -> String {
+    format!(
+        "reverse_proxy {upstream} {{\n        flush_interval -1\n        \
+         transport http {{\n            read_timeout 1h\n            response_header_timeout 1h\n        }}\n    }}"
     )
 }
 
@@ -245,10 +291,22 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
     let hibernation = caddy::hibernation(s);
     let folder = tls::certificates(s);
+    let production = production(s);
     let mut desired = BTreeMap::new();
     for site in &sites {
+        if let Upstream::Release(id) = site.upstream
+            && !Path::new(&upstream_file(&production, id)).is_file()
+        {
+            return Err(format!(
+                "site {}: instance {id} has no upstream.caddy; create the production Instance first",
+                site.domain
+            ));
+        }
         if desired
-            .insert(file_name(&site.domain), render(site, &hibernation, &folder))
+            .insert(
+                file_name(&site.domain),
+                render(site, &hibernation, &folder, &production),
+            )
             .is_some()
         {
             return Err(format!("domain {} is sent twice", site.domain));
@@ -351,6 +409,11 @@ pub(super) fn site_files(s: &super::roles::Settings) -> Result<Vec<String>, Stri
     list_caddy_files(&format!("{}/caddy/sites", s.etc()))
 }
 
+/// Validates the node's live Caddy configuration as the Caddy user.
+pub(super) fn validate_live(s: &super::roles::Settings) -> Result<(), String> {
+    validate(s, &caddy::user(s), &format!("{}/caddy/Caddyfile", s.etc()))
+}
+
 fn validate(s: &super::roles::Settings, user: &str, config: &str) -> Result<(), String> {
     let data = format!("{}/caddy", s.lib());
     let bin = caddy::binary(s);
@@ -421,6 +484,34 @@ mod tests {
     use super::*;
 
     const CERTS: &str = "/etc/orbit/caddy/certificates";
+    const PROD: &str = "/var/lib/orbit/production";
+
+    #[test]
+    fn a_production_route_imports_its_instances_upstream_file_with_the_route_tls() {
+        let params = json!({"sites": [{"id": 9, "domain": "shop.orbit", "publication": "private", "release": 12}]});
+        let site = parse(&params).unwrap().remove(0);
+        assert_eq!(site.upstream, Upstream::Release(12));
+        assert_eq!(
+            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD),
+            "# Managed by Orbit: route 9. route.caddy_converge rewrites this file.\n\
+             https://shop.orbit {\n    tls internal\n    import /var/lib/orbit/production/12/upstream.caddy\n}\n"
+        );
+        let public = json!({"sites": [{"id": 9, "domain": "shop.example", "publication": "public", "release": 12}]});
+        let text = render(&parse(&public).unwrap()[0], "/h", CERTS, PROD);
+        assert!(
+            text.contains("\nshop.example {\n    tls force_automate\n    import "),
+            "{text}"
+        );
+        for bad in [
+            json!({"id": 9, "domain": "a.orbit", "publication": "private", "release": 0}),
+            json!({"id": 9, "domain": "a.orbit", "publication": "private", "release": 3, "upstream": "http://x"}),
+            json!({"id": 9, "domain": "a.orbit", "publication": "private"}),
+            json!({"id": 9, "domain": "a.orbit", "publication": "private", "release": 3,
+                "wake": {"instance_id": 3, "activation_origin": "http://x"}}),
+        ] {
+            assert!(parse(&json!({"sites": [bad]})).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn sites_render_one_proxy_each() {
@@ -428,13 +519,13 @@ mod tests {
             id: 3,
             domain: "docs.orbit".into(),
             public: false,
-            upstream: "http://127.0.0.1:9000".into(),
+            upstream: Upstream::Url("http://127.0.0.1:9000".into()),
             wake: None,
             orbit_certificate: false,
             router_sources: Vec::new(),
         };
         assert_eq!(
-            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS),
+            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD),
             "# Managed by Orbit: route 3. route.caddy_converge rewrites this file.\n\
              https://docs.orbit {\n    tls internal\n    reverse_proxy http://127.0.0.1:9000 {\n        \
              flush_interval -1\n        transport http {\n            read_timeout 1h\n            \
@@ -447,6 +538,7 @@ mod tests {
             },
             "/var/lib/orbit/caddy/hibernation",
             CERTS,
+            PROD,
         );
         assert!(public.contains("\ndocs.orbit {\n    tls force_automate\n"));
         assert_eq!(file_name("docs.orbit"), "route-docs.orbit.caddy");
@@ -459,7 +551,7 @@ mod tests {
             id: 4,
             domain: "shop.orbit".into(),
             public: false,
-            upstream: "http://10.0.3.7:8080".into(),
+            upstream: Upstream::Url("http://10.0.3.7:8080".into()),
             wake: Some(Wake {
                 instance_id: 7,
                 origin: "http://10.0.0.1:8080".into(),
@@ -468,7 +560,7 @@ mod tests {
             orbit_certificate: false,
             router_sources: Vec::new(),
         };
-        let text = render(&site, "/var/lib/orbit/caddy/hibernation", CERTS);
+        let text = render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD);
         assert_eq!(
             text,
             "# Managed by Orbit: route 4. route.caddy_converge rewrites this file.\n\
@@ -505,7 +597,7 @@ mod tests {
         let site = parse(&params).unwrap().remove(0);
         assert!(site.orbit_certificate);
         assert_eq!(
-            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS),
+            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD),
             "# Managed by Orbit: route 5. route.caddy_converge rewrites this file.\n\
              https://shop.test {\n    \
              tls /etc/orbit/caddy/certificates/shop.test/cert.pem /etc/orbit/caddy/certificates/shop.test/key.pem\n    \
@@ -521,7 +613,7 @@ mod tests {
         )
         .unwrap()
         .remove(0);
-        let text = render(&direct, "/var/lib/orbit/caddy/hibernation", CERTS);
+        let text = render(&direct, "/var/lib/orbit/caddy/hibernation", CERTS, PROD);
         assert!(text.contains("tls internal") && !text.contains("orbit_direct"));
         for bad in [
             json!({"tls": "orbit", "publication": "public"}),

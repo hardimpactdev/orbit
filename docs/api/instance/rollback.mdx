@@ -1,0 +1,35 @@
+---
+title: "instance:rollback"
+sidebarTitle: "instance:rollback"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/rollback"
+description: "Serve a production Instance's retained release again."
+---
+
+Rolls a production Instance back to its `old` release, the previous live that the last deploy kept stopped. The rollback starts that container again and switches the Route to it in the same way a deploy switches to a new release. The release it replaces becomes the new `old`, so a second rollback goes forward again.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/14/rollback
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**:
+  1. Checks that the Instance is an `active` production Instance with a retained release and that no other Operation holds it, starts an `instance.rollback` Operation and returns HTTP `202 Accepted`.
+  2. **Wake**: starts the retained container, writes the current `.env`, refreshes Laravel's cached configuration when the release has one, and installs the current Processes.
+  3. **Ready**, **switch**, **public** and **retire** run as in [`instance:deploy`](/api/instance/deploy). The rolled-away live drains, stops and becomes `old`.
+- **Limits**: a rollback runs no build steps, does no capacity check and never restores database data. Keep migrations expand-only across one release, so both releases run against the current database.
+- **On failure**: the live keeps serving, and the retained release drains and stops again.
+- **Tracking**: Poll [`operation:show`](/api/operation/show). The phases are `wake`, `ready`, `switch`, `public` and `retire`; the result names the new `live` and `old` commits.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `instance.rollback_unsupported` | The Instance is not a production Instance. |
+| `409` | `operation.target_busy` | The Instance is not `active`, or another Operation holds it. |
+| `409` | `rollback.release_not_retained` | The Instance has no retained release. |
+
+A rollback that fails on the node reports `rollback.release_not_retained`, `deployment.not_ready`, `deployment.switch_failed` or `deployment.selection_invalid` in the Operation's `error`.

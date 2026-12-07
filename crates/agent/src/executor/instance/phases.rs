@@ -134,13 +134,13 @@ pub struct Phases {
 }
 
 /// What a phase did.
-enum Outcome<T> {
+pub(super) enum Outcome<T> {
     Done(T),
     Skipped(T),
 }
 
 impl Phases {
-    fn run<T>(
+    pub(super) fn run<T>(
         &mut self,
         name: &str,
         f: impl FnOnce() -> Result<Outcome<T>, String>,

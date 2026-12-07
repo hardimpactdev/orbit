@@ -73,7 +73,7 @@ pub fn serves_web_kind(kind: &str) -> bool {
     !matches!(kind, "laravel-package" | "node-package")
 }
 
-async fn load(id: i64) -> Result<(Instance, Project), String> {
+pub(super) async fn load(id: i64) -> Result<(Instance, Project), String> {
     let i = idb::get(id)
         .await
         .map_err(db_err)?
@@ -208,7 +208,10 @@ pub async fn create(state: AppState, id: i64) -> JobResult {
 }
 
 /// Marks the Instance's pending Routes active and renders the node's Caddy. Answers the Instance's own domain, if any.
-async fn publish_routes(state: &AppState, i: &Instance) -> Result<Option<String>, String> {
+pub(super) async fn publish_routes(
+    state: &AppState,
+    i: &Instance,
+) -> Result<Option<String>, String> {
     let ids: Vec<i64> = {
         rdb::for_instance(i.id)
             .await
@@ -234,7 +237,7 @@ async fn publish_routes(state: &AppState, i: &Instance) -> Result<Option<String>
 
 /// Takes the Instance's Routes off its node's Caddy: `failed` after a failed create, so the domain stays reserved for the
 /// destroy, and deleted when the Instance goes. A failed converge leaves each Route as it was.
-async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), String> {
+pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), String> {
     let (node, routes) = {
         let Some(i) = idb::get(id).await.map_err(db_err)? else {
             return Ok(());
@@ -382,6 +385,9 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
 pub async fn deploy(state: AppState, id: i64, commit: Option<String>) -> JobResult {
     let started = Instant::now();
     let (i, p) = load(id).await?;
+    if i.is_production() {
+        return super::production::deploy(&state, &i, &p, commit).await;
+    }
     require_online(&i.node).await?;
     let branch = i
         .branch
@@ -453,16 +459,15 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
         // while the teardown steps run (Orbit's order). The attachments go with the record: the container and its `.env`
         // go too.
         withdraw_routes(&state, id, true).await?;
-        let teardown = crate::db::steps::teardown_steps(p.id)
-            .await
-            .map_err(db_err)?;
-        send_action(
-            &state,
-            &i.node,
-            action::INSTANCE_DESTROY,
-            json!({"instance_id": i.id, "teardown_steps": teardown}),
-        )
-        .await
+        let params = if i.is_production() {
+            json!({"instance_id": i.id, "flavor": "production"})
+        } else {
+            let teardown = crate::db::steps::teardown_steps(p.id)
+                .await
+                .map_err(db_err)?;
+            json!({"instance_id": i.id, "teardown_steps": teardown})
+        };
+        send_action(&state, &i.node, action::INSTANCE_DESTROY, params).await
     }
     .await;
     match res {
@@ -493,7 +498,7 @@ fn best_effort_steps(steps: &Value) -> Value {
 
 /// After a Gateway restart fails an interrupted Instance Operation, its Instance is `failed`.
 pub async fn interrupted(op: &Operation) -> crate::db::Result<()> {
-    if (op.kind == CREATE || op.kind == DESTROY)
+    if (op.kind == CREATE || op.kind == DESTROY || op.kind == super::production::CLONE)
         && let Some(id) = op.input["instance_id"].as_i64()
     {
         idb::set_status(id, status::FAILED, Utc::now()).await?;
@@ -501,7 +506,7 @@ pub async fn interrupted(op: &Operation) -> crate::db::Result<()> {
     Ok(())
 }
 
-fn secs(t: Instant) -> f64 {
+pub(super) fn secs(t: Instant) -> f64 {
     (t.elapsed().as_secs_f64() * 10.0).round() / 10.0
 }
 
@@ -547,6 +552,11 @@ mod tests {
             environment: Map::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            kind: "development".into(),
+            candidate_instance_id: None,
+            release_live: None,
+            release_old: None,
+            release_artifact: None,
         }
     }
 

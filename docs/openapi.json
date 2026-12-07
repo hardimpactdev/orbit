@@ -1800,11 +1800,11 @@
     "/api/v1/instances/{instance}/deploy": {
       "post": {
         "operationId": "instance-deploy",
-        "summary": "Deploy a Project's default",
+        "summary": "Deploy a Project's default or a production Instance",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.deploy` Operation that moves a Project's `default` development Instance to a new commit of its branch: start, fetch, and probe; when already deployed, nothing more. Otherwise check out, run setup steps whose inputs changed, install and start FrankenPHP and Processes, check, and retake the seed through `next-<commit>`. A failed deploy keeps the old seed. Copies of the default are refused while it runs.",
+        "description": "Starts an `instance.deploy` Operation that moves a Project's `default` development Instance to a new commit of its branch: start, fetch, and probe; when already deployed, nothing more. Otherwise check out, run setup steps whose inputs changed, install and start FrankenPHP and Processes, check, and retake the seed through `next-<commit>`. A failed deploy keeps the old seed. Copies of the default are refused while it runs. On a production Instance it checks the node's capacity, builds the commit in the preparation container, clones and checks a candidate (three exact 200 answers), switches the Route to it, checks the public site, then drains and stops the previous live, which stays for rollback.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -1824,7 +1824,7 @@
                       "null"
                     ],
                     "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
-                    "description": "Full lowercase hex commit on the branch's first-parent chain. Omitted or null deploys the branch head."
+                    "description": "Full lowercase hex commit on the branch's first-parent chain. Omitted or null deploys the branch head on a default, and the commit the clone took on a production Instance's first deploy; a production Instance that already serves needs it."
                   }
                 }
               }
@@ -1849,7 +1849,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is not a Project's default (`instance.deploy_unsupported`), is not active or another Operation holds it (`operation.target_busy`), or its Project holds no repository (`project.repository_required`).",
+            "description": "The Instance is neither a Project's default nor a production Instance (`instance.deploy_unsupported`), is not active or another Operation holds it (`operation.target_busy`), or its Project holds no repository (`project.repository_required`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8221,6 +8221,125 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/clone": {
+      "post": {
+        "operationId": "instance-clone",
+        "summary": "Clone a production Instance from a candidate",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Records a production Instance of the candidate's Project on an app-prod node, with its own rendered `.env` and its Route, and starts an `instance.clone` Operation. The Operation reads the candidate's workspace (branch, commit, clean tree), makes the Instance's shared volume and its upstream file on the node, and publishes the Route, which answers 503 until the first deploy. It makes no container: the first `instance:deploy` builds the first release at the commit the clone took.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "name",
+                  "domain"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "An active app-prod node."
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "The new Instance's name: 1 to 63 lowercase letters, digits or inner hyphens, not `default`."
+                  },
+                  "domain": {
+                    "type": "string",
+                    "description": "The Route's domain. A domain under the Gateway's suffix is private, any other is public."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.clone` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The candidate is not an active development Instance of a Project that serves web pages (`instance.candidate_unavailable`), the node has no active app-prod role (`instance.host_unavailable`), the Project already has a production Instance on the node (`instance.production_exists`), the name is taken (`instance.exists`), or another Route serves the domain (`route.target_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/rollback": {
+      "post": {
+        "operationId": "instance-rollback",
+        "summary": "Roll a production Instance back to its retained release",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.rollback` Operation: the stopped `old` release starts again with the current `.env` and Processes, passes the readiness checks, takes the Route through the same switch as a deploy, and the rolled-away live drains, stops and becomes `old`. It runs no build steps and never restores database data.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.rollback` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is not a production Instance (`instance.rollback_unsupported`), is not active or another Operation holds it (`operation.target_busy`), or has no retained release (`rollback.release_not_retained`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

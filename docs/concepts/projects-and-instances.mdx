@@ -45,7 +45,7 @@ A Project also owns shared [Project processes](/concepts/processes#project-proce
 An **Instance** is one running copy of a repository Project in an isolated container on an `app-dev` or `app-prod` node. Each Instance has its own container, workspace (`/srv/workspace`), `.env` configuration, [Route](/concepts/routes), [Processes](/concepts/processes), and attached services.
 
 <Note>
-  **What is built vs. being built:** Development Instance creation, listing, inspection, manual `default` deploys (`instance:deploy`), destruction, setup steps, Routes, container Processes, and database/websocket attachments are built. Production release containers and rollback on `app-prod`, automatic per-minute deploys, and Gateway HTTP endpoints for sleep, wake, power on/off, transfer, and application logs are being built.
+  **What is built vs. being built:** Development Instance creation, listing, inspection, manual `default` deploys (`instance:deploy`), destruction, setup steps, Routes, container Processes, and database/websocket attachments are built. Production Instances (`instance:clone`, release deploys and `instance:rollback`) are built. Automatic per-minute deploys, and Gateway HTTP endpoints for sleep, wake, power on/off, transfer, and application logs are being built.
 </Note>
 
 ### Runtime inside each container
@@ -61,7 +61,7 @@ Orbit places Instances on nodes by role so development experiments stay isolated
 | Placement | Node role | Purpose |
 | --- | --- | --- |
 | Development Instance | `app-dev` | Isolated container for a branch, feature, or coding-agent task. |
-| Production Instance | `app-prod` | Dedicated release container serving live traffic and updated through deploys (being built). |
+| Production Instance | `app-prod` | Release containers serving live traffic and updated through deploys. |
 
 On an `app-dev` node, a Project's first Instance must be its **`default`** Instance (named `default` or the Project's `default_branch`):
 
@@ -71,11 +71,22 @@ On an `app-dev` node, a Project's first Instance must be its **`default`** Insta
 
 You cannot destroy a `default` Instance while copies made from it still exist (`instance.default_has_copies`).
 
+A production Instance comes from a development candidate through [`instance:clone`](/api/instance/clone). It runs in **release containers** on its `app-prod` node, all of which mount the Instance's shared volume at `/srv/shared` (the Laravel `storage` folder lives there):
+
+| Container | Role |
+| --- | --- |
+| Preparation | Builds each release off traffic, then stops until the next deploy. |
+| Candidate | A clone of the finished build, checked privately before it takes traffic. |
+| Live | Serves the Route, starts at boot and runs the Processes. |
+| Old | The previous live, stopped and kept for [`instance:rollback`](/api/instance/rollback). |
+
 ### Instance endpoints
 
 | Endpoint | Purpose |
 | --- | --- |
 | [`instance:create`](/api/instance/create) | Create a development Instance on an `app-dev` node (`instance.create` Operation). |
+| [`instance:clone`](/api/instance/clone) | Make a production Instance from a development candidate (`instance.clone` Operation). |
+| [`instance:rollback`](/api/instance/rollback) | Serve a production Instance's retained release again (`instance.rollback` Operation). |
 | [`instance:list`](/api/instance/list) | List Instances across the fleet or filtered by Project or node. |
 | [`instance:show`](/api/instance/show) | Inspect one Instance by ID, including its node, branch, container, address, Route URL, seed, and status. |
 | [`instance:destroy`](/api/instance/destroy) | Withdraw the Instance's Routes and remove its container, Processes, and service attachments (`instance.destroy` Operation). |
@@ -84,7 +95,7 @@ You cannot destroy a `default` Instance while copies made from it still exist (`
 
 A Project stores an ordered list of named **setup steps** that prepare a checkout before the Instance starts serving—such as installing dependencies, compiling assets, or initializing application state.
 
-Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order during `instance:create`.
+Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order during `instance:create`, and as the build steps of each production release.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -129,7 +140,7 @@ See [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for how these 
 ## Deploys
 
 - **Development default deploys (`instance:deploy`, built):** Manual [`instance:deploy`](/api/instance/deploy) updates a Project's `default` container in place on its `app-dev` node as one whole `instance.deploy` action: starts the container if stopped, fetches and checks out the target commit (refusing a dirty or diverged tree), runs the [dev deploy steps](#dev-deploy-steps) whose `inputs` or command changed, converges Processes, checks health, and retakes `seed-<commit>` (atomically via `next-<commit>`). Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). Automatic per-minute deploys are being built.
-- **Production deploys (being built):** On `app-prod` nodes, deploys build each release in an isolated preparation container, clone a verified candidate container, check readiness privately, switch traffic through the Instance's `upstream.caddy` file, hand over Processes and Schedules, and keep the previous release stopped for fast rollback.
+- **Production deploys (built):** On `app-prod` nodes, [`instance:deploy`](/api/instance/deploy) builds each release in the preparation container, clones a candidate and checks it privately (three exact `200`s), switches traffic through the Instance's `upstream.caddy` file, hands over the Processes, checks the public site, and only then drains and stops the previous live, which stays for [`instance:rollback`](/api/instance/rollback). A failure before the public check passed leaves the previous live serving. Freezing the preparation container into swap and Schedules' handover are being built.
 
 ## Routes and service attachments
 

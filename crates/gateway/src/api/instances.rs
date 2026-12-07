@@ -6,6 +6,7 @@
 //! default to its branch's new commit and retakes the seed; clones are refused while it runs.
 
 mod attachments;
+mod production;
 pub(crate) mod setup_steps;
 mod teardown_steps;
 
@@ -44,6 +45,7 @@ pub fn routes(route: &mut Router) {
     route.get("/instances/{instance}", show);
     route.delete("/instances/{instance}", destroy);
     route.post("/instances/{instance}/deploy", deploy);
+    production::routes(route);
     setup_steps::routes(route);
     teardown_steps::routes(route);
     attachments::routes(route);
@@ -77,6 +79,11 @@ fn view(i: Instance, p: &Project) -> Value {
         "starting_commit": i.starting_commit,
         "source_instance_id": i.source_instance_id,
         "seed": seed,
+        "kind": i.kind,
+        "candidate_instance_id": i.candidate_instance_id,
+        "release": i.is_production().then(|| json!({
+            "live": i.release_live, "old": i.release_old, "artifact": i.release_artifact,
+        })),
         "created_at": i.created_at,
         "updated_at": i.updated_at,
     })
@@ -463,14 +470,7 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         let i = find(&id).await?;
         if i.status == status::CREATING
             || i.status == status::DESTROYING
-            || idb::busy(
-                i.id,
-                &[ops::CREATE, ops::DEPLOY, ops::DESTROY]
-                    .into_iter()
-                    .chain(attach::kind::ALL)
-                    .collect::<Vec<_>>(),
-            )
-            .await?
+            || idb::busy(i.id, &busy_kinds()).await?
         {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -497,6 +497,19 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
     )
     .await?;
     Ok(accepted(op))
+}
+
+/// Every Operation kind that holds an Instance while it runs.
+fn busy_kinds() -> Vec<&'static str> {
+    let mut kinds = vec![
+        ops::CREATE,
+        ops::DEPLOY,
+        ops::DESTROY,
+        operations::production::CLONE,
+        operations::production::ROLLBACK,
+    ];
+    kinds.extend(attach::kind::ALL);
+    kinds
 }
 
 // ---- deploy ----
@@ -536,14 +549,13 @@ async fn deploy(
     };
     let i = crate::api::transaction(async || {
         let i = find(&id).await?;
-        if !i.is_default() {
+        if !i.is_default() && !i.is_production() {
             return Err(ApiError::conflict(
                 "instance.deploy_unsupported",
-                "only a Project's default deploys; other Instances copy its seed",
+                "only a Project's default and production Instances deploy; other Instances copy the default's seed",
             ));
         }
-        let mut kinds = vec![ops::CREATE, ops::DEPLOY, ops::DESTROY];
-        kinds.extend(attach::kind::ALL);
+        let kinds = busy_kinds();
         if i.status != status::ACTIVE || idb::busy(i.id, &kinds).await? {
             return Err(ApiError::conflict(
                 "operation.target_busy",

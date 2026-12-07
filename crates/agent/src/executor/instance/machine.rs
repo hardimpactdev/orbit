@@ -189,7 +189,30 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
-fn is_commit(c: &str) -> bool {
+/// Params of `instance.source_read`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceParams {
+    instance_id: u64,
+}
+
+/// `instance.source_read`: what a development Instance's workspace holds, read-only, so `instance:clone` can take it as
+/// a production candidate (Orbit's "Check candidate source"). Answers `{branch, commit, dirty}`.
+pub fn source_read(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: SourceParams = parse(params)?;
+    let mut m = Container::new(ctx, p.instance_id, String::new(), String::new());
+    if !incus::exists(&m.project, &m.name)? {
+        return Err(format!(
+            "instance.candidate_unavailable: container {} not found",
+            m.name
+        ));
+    }
+    m.start_container()?;
+    let w = m.workspace()?;
+    Ok(json!({"branch": w.branch, "commit": w.head, "dirty": w.dirty}))
+}
+
+pub(super) fn is_commit(c: &str) -> bool {
     matches!(c.len(), 40 | 64) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -260,7 +283,7 @@ impl<'a> Container<'a> {
 }
 
 /// Git in the node's mirror; answers its exit code and standard output.
-fn mirror_git(mirror: &str, args: &[&str]) -> Result<(i32, String), String> {
+pub(super) fn mirror_git(mirror: &str, args: &[&str]) -> Result<(i32, String), String> {
     let out = Command::new("timeout")
         .args(["120", "git", "-C", mirror])
         .args(args)
@@ -283,7 +306,7 @@ impl Machine for Container<'_> {
 
     fn make_container(&mut self) -> Result<String, String> {
         let from = match &self.source {
-            None => create_from_image(&self.ctx.roles, &self.project, &self.name)?,
+            None => create_from_image(&self.ctx.roles, FLAVOR, &self.name, &json!({}))?,
             Some(src) => copy_seed(
                 &self.project,
                 &self.name,

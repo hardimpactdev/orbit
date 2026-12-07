@@ -20,6 +20,7 @@ mod env;
 pub(super) mod incus;
 mod machine;
 mod phases;
+mod release;
 pub mod render;
 
 use std::path::Path;
@@ -34,7 +35,8 @@ use incus::{exec, exec_in, push_file};
 use orbit_incus::Session;
 
 pub use attach::connection_environment;
-pub use machine::{create, deploy};
+pub use machine::source_read;
+pub use release::{capacity_read, release_read, rollback};
 mod power;
 mod rootfs;
 mod transfer;
@@ -131,6 +133,31 @@ fn git_at(project: &str, name: &str) -> Value {
     json!({"instance": {"project": project, "name": name}, "user": "agent"})
 }
 
+/// Whether an order is for a production Instance's release containers (`"flavor": "production"`).
+fn production(params: &Value) -> bool {
+    params.get("flavor").and_then(Value::as_str) == Some("production")
+}
+
+/// `instance.create`: a development Instance's container ([`machine::create`]), or a production Instance's shared volume
+/// and upstream file ([`release::create`]).
+pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if production(params) {
+        release::create(ctx, params)
+    } else {
+        machine::create(ctx, params)
+    }
+}
+
+/// `instance.deploy`: a development default's new commit and seed ([`machine::deploy`]), or a production release
+/// ([`release::deploy`]).
+pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if production(params) {
+        release::deploy(ctx, params)
+    } else {
+        machine::deploy(ctx, params)
+    }
+}
+
 // ---- instance.create ----
 
 #[derive(Debug, Deserialize)]
@@ -201,19 +228,41 @@ fn settings() -> Value {
     json!({"security.idmap.isolated": "true", "limits.cpu": "4", "limits.memory": "8GiB", "limits.processes": "4096"})
 }
 
-/// Makes the container from the Instance image, with [`settings`] and a 40 GiB root disk where the pool can bound it (a
-/// btrfs pool takes no size).
-fn create_from_image(s: &Settings, project: &str, name: &str) -> Result<&'static str, String> {
-    let pool = instances::pool(s, FLAVOR);
+/// A release container's settings: Orbit's limits on the default unprivileged ID map, which every release of the
+/// Instance shares with its shared volume, so a clone needs no shift either.
+fn release_settings() -> Value {
+    json!({"limits.cpu": "4", "limits.memory": "8GiB", "limits.processes": "4096"})
+}
+
+/// Makes the container from the Instance image in the flavor's project, with [`settings`] and `config`, and a 40 GiB root
+/// disk where the pool can bound it (a btrfs pool takes no size).
+fn create_from_image(
+    s: &Settings,
+    flavor: Flavor,
+    name: &str,
+    config: &Value,
+) -> Result<&'static str, String> {
+    let pool = instances::pool(s, flavor);
+    let role = match flavor {
+        Flavor::Development => "app-dev",
+        Flavor::Production => "app-prod",
+    };
     let driver = orbit_incus::pool_read(&json!({"pool": pool, "timeout_ms": 30_000}))
         .map_err(|f| match f.code {
-            "incus.pool_missing" => format!("pool {pool} not found: add the app-dev role first"),
+            "incus.pool_missing" => format!("pool {pool} not found: add the {role} role first"),
             _ => incus::incus_error(f),
         })?
         .driver;
+    let mut merged = match flavor {
+        Flavor::Development => settings(),
+        Flavor::Production => release_settings(),
+    };
+    if let (Some(m), Some(c)) = (merged.as_object_mut(), config.as_object()) {
+        m.extend(c.clone());
+    }
     let mut input = json!({
-        "project": project, "name": name, "image": instances::image(s), "timeout_seconds": 600,
-        "config": settings(),
+        "project": instances::project(s, flavor), "name": name, "image": instances::image(s), "timeout_seconds": 600,
+        "config": merged,
     });
     if driver == "zfs" {
         input["root"] = json!({"pool": pool, "size": "40GiB"});
@@ -290,14 +339,28 @@ fn start_container(project: &str, name: &str, unshift: Option<&str>) -> Result<(
         }
         return Err(e);
     }
-    // Wait for systemd; `degraded` still counts as up.
-    let _ = exec(
-        project,
-        name,
-        90,
-        &["systemctl", "is-system-running", "--wait"],
-    );
-    Ok(())
+    wait_systemd(project, name)
+}
+
+/// Waits until the container's systemd has booted; `degraded` still counts as up. Right after a start its bus may not
+/// exist yet, and `systemctl` then fails at once instead of waiting: that is retried for up to 90 seconds.
+fn wait_systemd(project: &str, name: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        match exec(
+            project,
+            name,
+            90,
+            &["systemctl", "is-system-running", "--wait"],
+        ) {
+            Ok(_) => return Ok(()),
+            Err(e) if !e.contains("Failed to connect") => return Ok(()),
+            Err(e) if Instant::now() >= deadline => {
+                return Err(format!("systemd in {name} did not come up within 90s: {e}"));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
 }
 
 /// The container's IPv4 address on eth0, once DHCP gave it one.
@@ -651,6 +714,9 @@ fn teardown(
 /// `{container, removed, teardown}`; a container that is already gone counts as removed. A failed teardown step stops
 /// the removal, so the Instance stays for a rerun.
 pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
+    if production(params) {
+        return release::destroy(ctx, params);
+    }
     let p: DestroyParams = parse(params)?;
     check_teardown(&p.teardown_steps)?;
     let s = &ctx.roles;

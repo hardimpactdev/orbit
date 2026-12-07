@@ -129,6 +129,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
             proxy: s.instance_proxy.clone(),
             guard_acl: access::guard_acl(s),
             guarded_ports: access::guarded_ports(s),
+            isolated: flavor == Flavor::Development,
         }),
         script(
             "instance-image",
@@ -170,6 +171,10 @@ pub struct Host {
     pub guard_acl: String,
     /// The ports the guard closes on the node's addresses.
     pub guarded_ports: std::collections::BTreeSet<u16>,
+    /// Admit only containers with an isolated ID map (development). Release containers share the default unprivileged
+    /// map instead, as Orbit's do: every release of an Instance mounts its one shared volume, which Incus maps to a
+    /// single ID map.
+    pub isolated: bool,
 }
 
 /// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs. Backups
@@ -182,7 +187,14 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
         ("features.networks", "false"),
         ("restricted", "true"),
         ("restricted.networks.access", host.bridge.as_str()),
-        ("restricted.containers.privilege", "isolated"),
+        (
+            "restricted.containers.privilege",
+            if host.isolated {
+                "isolated"
+            } else {
+                "unprivileged"
+            },
+        ),
         ("restricted.devices.disk", "allow"),
         ("restricted.devices.proxy", "allow"),
         ("restricted.snapshots", "allow"),
@@ -587,6 +599,16 @@ esac
         assert_eq!(config["restricted.networks.access"], "orbitomegainst0");
         assert_eq!(config["restricted.containers.privilege"], "isolated");
         assert_eq!(config["limits.virtual-machines"], "0");
+        let Some(Step::InstanceHost(releases)) = install(&s, Flavor::Production)
+            .into_iter()
+            .find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("no host step")
+        };
+        assert_eq!(
+            project_config(&releases)["restricted.containers.privilege"],
+            "unprivileged"
+        );
         assert_eq!(config["features.networks"], "false");
         assert_eq!(config["restricted.backups"], "allow");
     }
@@ -604,6 +626,7 @@ esac
             proxy: Some("http://10.253.0.1:3128".into()),
             guard_acl: "orbit-instances".into(),
             guarded_ports: [5432, 8443].into(),
+            isolated: true,
         };
         let real = profile(&host, false);
         // Every container sits behind the guard ACL and rejects what no rule allows.

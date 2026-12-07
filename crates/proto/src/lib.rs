@@ -137,7 +137,22 @@ pub mod action {
     /// check, and retake the seed through `next-<commit>`. A failure keeps the old seed.
     pub const INSTANCE_DEPLOY: &str = "instance.deploy";
     /// Params `{"instance_id"}`. Deletes the Instance's container and the node's mirror of its repository.
+    /// With `"flavor": "production"`, `instance.create`, `instance.deploy` and `instance.destroy` act on a production
+    /// Instance's release containers instead: create makes its shared volume and upstream file; deploy builds a release
+    /// in preparation, clones and checks a candidate, switches the Route's upstream to it, checks the public site and
+    /// drains the old live; destroy removes every release container, the volume and the node's files.
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
+    /// A production Instance's retained `old` serves again through the same switch, checks and retire as a deploy.
+    pub const INSTANCE_ROLLBACK: &str = "instance.rollback";
+    /// Params `{"instance_id"}`. What serves a production Instance (`live`, `old`, address, artifact), checked against
+    /// the node's live link and upstream file.
+    pub const INSTANCE_RELEASE_READ: &str = "instance.release_read";
+    /// Params `{"instance_id"}`. The node's free memory, swap and release pool, and the memory preparation and live hold,
+    /// for the Gateway's capacity check before a production deploy.
+    pub const INSTANCE_CAPACITY_READ: &str = "instance.capacity_read";
+    /// Params `{"instance_id"}`. A development Instance's workspace branch, commit and whether it is dirty, for
+    /// `instance:clone`.
+    pub const INSTANCE_SOURCE_READ: &str = "instance.source_read";
     /// Params `{"process_id", "name", "command", "start", ...}`. Renders, verifies and installs
     /// a Process's systemd unit, then starts it or leaves it stopped. Every `process.*` action
     /// takes an optional `instance_id`: the unit is then in that Instance's container.

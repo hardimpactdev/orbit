@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::Context;
 use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
-use super::roles::{instances, runtime};
+use super::roles::{instances, runtime, runtime::Flavor};
 use container::Container;
 use render::{DEFAULT_RESTART_POLICY, Placement, Spec};
 use unit::{
@@ -135,7 +135,7 @@ pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
             .map_err(|e| e.to_string());
     }
     let input: CreateInput = parse(params)?;
-    let placed = place(ctx, input)?;
+    let placed = place(ctx, input, instance::FLAVOR)?;
     on_target!(ctx, placed.instance_id, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
         .map_err(|e| e.to_string()))
 }
@@ -179,9 +179,10 @@ struct Placed {
 }
 
 /// The spec of `input` where it runs. On the node the unit runs as the named account or the
-/// agent user. In a container it runs as the app account with the container's `PATH`, and a
-/// bare program name resolves to the runtime folder's build (Orbit's `ContainerProcessCommands`).
-fn place(ctx: &Context, input: CreateInput) -> Result<Placed, String> {
+/// agent user. In a container it runs as the app account with the `PATH` of the container's
+/// `flavor`, and a bare program name resolves to that runtime folder's build (Orbit's
+/// `ContainerProcessCommands`).
+fn place(ctx: &Context, input: CreateInput, flavor: Flavor) -> Result<Placed, String> {
     let s = &ctx.roles;
     let (user, command, placement) = match input.instance_id {
         None => (
@@ -195,10 +196,10 @@ fn place(ctx: &Context, input: CreateInput) -> Result<Placed, String> {
             }
             (
                 APP_USER.to_owned(),
-                resolve(ctx, input.command),
+                resolve(ctx, input.command, flavor),
                 Placement::Container {
                     home: APP_HOME.into(),
-                    path: instances::path(s, instance::FLAVOR),
+                    path: instances::path(s, flavor),
                 },
             )
         }
@@ -225,14 +226,14 @@ fn place(ctx: &Context, input: CreateInput) -> Result<Placed, String> {
 
 /// A bare program name resolves to the runtime folder's PHP build or programs, which every
 /// Instance container mounts at the same path; any other name stays for systemd's search path.
-fn resolve(ctx: &Context, mut command: Vec<String>) -> Vec<String> {
+fn resolve(ctx: &Context, mut command: Vec<String>, flavor: Flavor) -> Vec<String> {
     if let Some(first) = command.first_mut()
         && !first.contains('/')
     {
         let s = &ctx.roles;
         let candidates = [
-            format!("{}/{first}", instances::php_bin(s, instance::FLAVOR)),
-            format!("{}/current/bin/{first}", runtime::root(s, instance::FLAVOR)),
+            format!("{}/{first}", instances::php_bin(s, flavor)),
+            format!("{}/current/bin/{first}", runtime::root(s, flavor)),
         ];
         if let Some(found) = candidates.into_iter().find(|c| Path::new(c).exists()) {
             *first = found;
@@ -481,9 +482,33 @@ pub fn install_instance_definitions_action(ctx: &Context, params: &Value) -> Res
             return Err(invalid("each Process belongs to the Instance").to_string());
         }
         p.instance_id = Some(input.instance_id);
-        placed.push(place(ctx, p)?);
+        placed.push(place(ctx, p, instance::FLAVOR)?);
     }
     let mut node = in_container(ctx, input.instance_id)?;
+    install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
+}
+
+/// Installs a production Instance's Processes in one of its release containers, as
+/// [`install_instance_definitions_action`] does in a development container: every other Process
+/// unit goes, and each listed one is installed stopped and disabled, with the production
+/// runtime's `PATH`. The release switch enables the ones that run.
+pub fn install_release_definitions(
+    ctx: &Context,
+    container: &Container,
+    instance_id: u64,
+    processes: &[Value],
+) -> Result<Value, String> {
+    let mut placed = Vec::new();
+    for p in processes {
+        let mut input: CreateInput = parse(p)?;
+        if input.instance_id.is_some_and(|i| i != instance_id) {
+            return Err(invalid("each Process belongs to the Instance").to_string());
+        }
+        input.instance_id = Some(instance_id);
+        input.start = false;
+        placed.push(place(ctx, input, Flavor::Production)?);
+    }
+    let mut node = node_with(ctx, container.clone(), container.clone());
     install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
 }
 
@@ -623,6 +648,7 @@ mod tests {
         place(
             &crate::executor::tests::ctx(),
             serde_json::from_value(params).unwrap(),
+            instance::FLAVOR,
         )
         .unwrap()
     }
@@ -727,8 +753,29 @@ mod tests {
             "command": ["/bin/true"], "start": false
         }))
         .unwrap();
-        let err = place(&ctx, input).err().unwrap();
+        let err = place(&ctx, input, instance::FLAVOR).err().unwrap();
         assert!(err.starts_with("process.invalid"), "{err}");
+    }
+
+    /// A production Instance's Process runs in a release container with the production runtime's `PATH`.
+    #[test]
+    fn a_release_process_runs_with_the_production_runtime_path() {
+        let ctx = crate::executor::tests::ctx();
+        let input: CreateInput = serde_json::from_value(json!({
+            "instance_id": 9, "process_id": 5, "name": "queue", "command": ["php", "artisan", "queue:work"],
+            "start": true
+        }))
+        .unwrap();
+        let p = place(&ctx, input, Flavor::Production).unwrap();
+        let path = instances::path(&ctx.roles, Flavor::Production);
+        assert!(path.starts_with("/opt/orbit-production-runtime/"), "{path}");
+        assert_eq!(
+            p.spec.placement,
+            Placement::Container {
+                home: APP_HOME.into(),
+                path
+            }
+        );
     }
 
     #[test]

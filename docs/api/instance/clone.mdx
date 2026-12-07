@@ -1,0 +1,49 @@
+---
+title: "instance:clone"
+sidebarTitle: "instance:clone"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/clone"
+description: "Make a production Instance from a development candidate."
+---
+
+Makes a production Instance of the candidate's Project on an `app-prod` node. The candidate is a development Instance whose workspace holds the code to release. The clone records the production Instance with its own `.env` and its [Route](/concepts/routes), and prepares the node. It starts no container: the first [`instance:deploy`](/api/instance/deploy) builds the first release at the commit the clone took.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"node":"web-1","name":"production","domain":"shop.example.com"}' \
+  https://gateway.example/api/v1/instances/12/clone
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `node` | Yes | An active `app-prod` node. |
+| `name` | Yes | The new Instance's name: 1 to 63 lowercase letters, digits or inner hyphens, not `default`. |
+| `domain` | Yes | The Route's domain. A domain under the Gateway's suffix (such as `.orbit`) is private, any other is public; TLS follows the [Route](/concepts/routes) rules. |
+
+- **`.env`**: the production Instance gets `APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` from the domain and, for a Laravel app, its own new `APP_KEY`. The values never show in the API.
+- **Execution**:
+  1. Checks that the candidate is an `active` development Instance of a Project that serves web pages, that the node has an active `app-prod` role, that the Project has no production Instance on that node, and that the name and domain are free.
+  2. Records the Instance as `creating` with its Route reserved, starts an `instance.clone` Operation and returns HTTP `202 Accepted`.
+  3. Reads the candidate's workspace: its branch, its commit and whether it is clean. A workspace with uncommitted changes is refused.
+  4. On the `app-prod` node, `orbit-agent` makes the Instance's shared volume and its upstream file, which answers `503 Orbit Route unavailable` until the first release.
+  5. The Route goes live. The Instance is `active` with no release yet.
+- **Retry**: a failed clone leaves the Instance `failed` with its domain reserved; destroy it and clone again.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches the candidate. |
+| `409` | `instance.candidate_unavailable` | The candidate is not an active development Instance, or its Project serves no web pages. |
+| `409` | `instance.host_unavailable` | The node has no active `app-prod` role. |
+| `409` | `instance.production_exists` | The Project already has a production Instance on the node. |
+| `409` | `instance.exists` | The Project already has an Instance with this name. |
+| `409` | `route.target_conflict` | Another Route serves the domain. |
+| `422` | `validation_failed` | A field is missing or malformed. |
+
+A clone that fails on a node reports `instance.clone_source_dirty`, `instance.clone_source_detached` or `instance.clone_source_empty` (the candidate's workspace) in the Operation's `error`.

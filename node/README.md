@@ -22,7 +22,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 ## What each role installs
 
 - **app-dev:** Caddy, the development runtime folder `/opt/<prefix>-runtime/current/` with `php/8.5/bin/{php,frankenphp}` (static PHP 8.5.13, FrankenPHP 1.13.5) and Composer 2.9.5, and the Instance container host (below) with the Incus project `<prefix>-instances`.
-- **app-prod:** Caddy, the production runtime folder `/opt/<prefix>-production-runtime/`, and the container host with the Incus project `<prefix>-releases`.
+- **app-prod:** Caddy, the production runtime folder `/opt/<prefix>-production-runtime/`, and the container host with the Incus project `<prefix>-releases`, which admits unprivileged containers (release containers share one ID map).
 - **database:** `docker.io`, as Orbit's role does. `database:server:create` (`database_server.create`) runs PostgreSQL 18 in Docker (`postgres:18` at a pinned digest) on `<ORBIT_POSTGRES_PORT>`, published on the node's private address (its `host` in the Gateway) and, when the node has it, the Instance bridge's address; never on `127.0.0.1`. Restart `unless-stopped`, data in the volume `<prefix>-postgres-data`. As in Orbit, the Gateway generates the admin password and keeps it encrypted. The node gets it for the first start only: a 0600 file in `/run/<prefix>/postgres/` (tmpfs) that the agent removes as soon as the container is created. After an admin login over TCP the agent makes the container again without the password, logs in again, and `docker inspect` no longer shows it.
 - **websocket:** Caddy, the development runtime folder, and Reverb (`hardimpactdev/orbit-reverb` at Orbit's pinned ref) on `127.0.0.1:<ORBIT_WEBSOCKET_PORT>`, run as the agent user `<prefix>` with `orbit:reverb:start`. Reverb loads its apps from a registry endpoint over HTTPS and applies changes without a restart, as in Orbit. Orbit's Reverb pulls the Gateway; here the node's Caddy serves the snapshot the agent writes to `/var/lib/<prefix>/websocket-registry/snapshot.json` (`websocket.registry_apply`). The registry token (`/etc/<prefix>/websocket/registry.env`) and the revision-hint token (`notification.env`) are 0600 files systemd passes to Caddy and Reverb. The first snapshot is empty; the first one from the Gateway carries its epoch, so Reverb restarts once.
 - **gateway:** nothing; the Gateway node's bootstrap installs the Gateway.
@@ -35,7 +35,7 @@ As Orbit's app-dev convergence prepares a Node:
 - **Git** from the distribution: the node keeps each Instance's mirror. **zstd** too: Incus packs and unpacks an Instance transfer's export with it.
 - **Pool** `<prefix>-instances` (`<prefix>-releases` for app-prod), ZFS or btrfs, so a copy is a clone. A real node needs the pool its operator made. A node inside a container makes a btrfs pool in `/var/lib/<prefix>/instance-pool` (`release-pool`). The operator makes that folder on a btrfs filesystem first: a btrfs mount, or a folder on a btrfs root.
 - **Bridge** with NAT on the first free `/24` of `10.253.0.0/16`. When ufw is active on the node, the containers get DHCP and DNS from the bridge and their traffic is forwarded, through ufw rules commented `<bridge>-dhcp`, `-dns-udp`, `-dns-tcp` and `-forward`, as Orbit does for its container bridges. Removing the bridge removes these rules.
-- **Project** with Orbit's restrictions: only that bridge, only isolated unprivileged containers, no VMs. Backups are allowed, because an Instance transfer moves the container as its `incus export`.
+- **Project** with Orbit's restrictions: only that bridge, only isolated unprivileged containers (unprivileged containers on the shared map for `<prefix>-releases`), no VMs. Backups are allowed, because an Instance transfer moves the container as its `incus export`.
 - **Default profile**: the root disk on the pool, `eth0` on the bridge behind the guard ACL (below), and the runtime folder mounted read-only at its own path (idmapped, or unshifted on a nested node). Every session gets the runtime folder's `PATH` and, with `ORBIT_INSTANCE_PROXY`, the HTTP proxy.
 - **Image** `<prefix>-instance`, from `images:ubuntu/26.04` with Orbit's packages, the users `www-data` (FrankenPHP and Processes) and `agent` (2750, owner of `/srv/workspace`, passwordless sudo).
 
@@ -67,6 +67,18 @@ Packages, users, the Instance image build, the container host's removal, the dow
 | `ORBIT_WEBSOCKET_PORT` | `8790` |
 | `ORBIT_POSTGRES_PORT` | `5432` |
 | `ORBIT_INSTANCE_PROXY` | none: the HTTP proxy Instance containers reach the internet through, such as `http://10.253.0.1:3128` |
+
+## Production release actions
+
+On app-prod, a production Instance's actions carry `"flavor": "production"` and act on its release containers in `<prefix>-releases` (`prepare-instance-<id>`, `instance-<id>-<sha12>`) and its files in `/var/lib/<prefix>/production/<id>/` (`live`, `upstream.caddy`, `.release/`):
+
+- **`instance.create`**: the shared volume `instance-<id>-shared` and `upstream.caddy` with a 503 answer.
+- **`instance.deploy`**: build in preparation, seal, clone and check the candidate, switch `upstream.caddy` under the routing lock (`.routing.lock`), check the public site, drain and stop the old live. Each phase resumes from `.release/operation.json`.
+- **`instance.rollback`**: the stopped `old` serves again through the same switch.
+- **`instance.release_read`**, **`instance.capacity_read`**: what serves, and the figures for the Gateway's capacity check.
+- **`instance.destroy`**: every release container, the volume and the node's files.
+
+Release containers share the default unprivileged ID map, so each release mounts the one shared volume.
 
 ## Actions on the role's services
 

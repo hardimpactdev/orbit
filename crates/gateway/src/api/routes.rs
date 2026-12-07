@@ -514,6 +514,14 @@ async fn converge_node(
 /// Route serves (Orbit's container site: `<address>:8080` on the node's Instance bridge). `None` while that Instance has
 /// no container yet.
 pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Value>, String> {
+    // A production Instance's site imports its upstream file, which serves 503 until the first release switches it.
+    if let (None, Some(t)) = (&r.upstream, target)
+        && t.production
+    {
+        return Ok(Some(json!({
+            "id": r.id, "domain": r.domain, "publication": r.publication, "release": t.id,
+        })));
+    }
     let upstream = match (&r.upstream, r.instance_id) {
         (Some(upstream), _) => upstream.clone(),
         (None, Some(id)) => {
@@ -844,10 +852,19 @@ mod tests {
             address: Some("10.253.0.20".into()),
             domain: Some("a.orbit".into()),
             web_port: Some(rdb::WEB_PORT),
+            production: false,
         };
         assert_eq!(
             site(&r, Some(&t)).unwrap().unwrap()["upstream"],
             "http://10.253.0.20:8080"
+        );
+        // A production Instance's site imports its upstream file, also before its first release has an address.
+        let mut prod = t.clone();
+        prod.production = true;
+        prod.address = None;
+        assert_eq!(
+            site(&r, Some(&prod)).unwrap(),
+            Some(json!({"id": 4, "domain": "a.orbit", "publication": "private", "release": 1}))
         );
         // Not served before the container exists; refused when the Instance is gone or serves no web.
         t.address = None;

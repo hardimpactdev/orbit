@@ -1,0 +1,616 @@
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use super::*;
+
+/// One release container in memory.
+#[derive(Debug, Clone, Default)]
+struct Box_ {
+    running: bool,
+    autostart: bool,
+    web: bool,
+    work: bool,
+    artifact: String,
+    queued: u32,
+}
+
+/// The node in memory. Its journal goes through JSON as the file does. `crash_at` panics at a call, as an agent that
+/// dies there; `fail_at` makes it fail once. `calls` lists the work each run did.
+#[derive(Debug, Default)]
+struct Fake {
+    journal: Option<String>,
+    inventory: Inventory,
+    link: Option<String>,
+    upstream: String,
+    records: BTreeMap<String, Record>,
+    releases: BTreeMap<String, Box_>,
+    prep: Option<bool>,
+    prep_tree: String,
+    seal: bool,
+    sha: String,
+    public_down: bool,
+    crash_at: Option<String>,
+    fail_at: Option<String>,
+    clock: i64,
+    calls: Vec<String>,
+}
+
+impl Fake {
+    fn call(&mut self, name: &str) -> Result<(), String> {
+        self.calls.push(name.to_owned());
+        if self.crash_at.as_deref() == Some(name) {
+            self.crash_at = None;
+            panic!("the agent died at {name}");
+        }
+        if self.fail_at.as_deref() == Some(name) {
+            self.fail_at = None;
+            return Err(format!("{name} broke"));
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, sha: &str) -> &mut Box_ {
+        self.releases.get_mut(sha).expect("release exists")
+    }
+
+    fn did(&self, name: &str) -> bool {
+        self.calls.iter().any(|c| c == name)
+    }
+}
+
+const UNAVAILABLE: &str = "respond 503";
+
+impl Releases for Fake {
+    fn journal(&mut self) -> Result<Option<Journal>, String> {
+        Ok(self
+            .journal
+            .as_deref()
+            .map(|t| serde_json::from_str(t).expect("journal")))
+    }
+    fn save_journal(&mut self, j: &Journal) -> Result<(), String> {
+        self.journal = Some(serde_json::to_string(j).expect("journal"));
+        Ok(())
+    }
+    fn inventory(&mut self) -> Result<Inventory, String> {
+        Ok(self.inventory.clone())
+    }
+    fn save_inventory(&mut self, inventory: &Inventory) -> Result<(), String> {
+        self.call("save_inventory")?;
+        self.inventory = inventory.clone();
+        Ok(())
+    }
+    fn live_link(&mut self) -> Result<Option<String>, String> {
+        Ok(self.link.clone())
+    }
+    fn upstream(&mut self) -> Result<String, String> {
+        Ok(self.upstream.clone())
+    }
+    fn proxy_to(&self, address: &str) -> String {
+        format!("proxy {address}")
+    }
+    fn record(&mut self, sha: &str) -> Result<Option<Record>, String> {
+        Ok(self.records.get(sha).cloned())
+    }
+    fn save_record(&mut self, sha: &str, record: &Record) -> Result<(), String> {
+        self.records.insert(sha.into(), record.clone());
+        Ok(())
+    }
+    fn wake_preparation(&mut self) -> Result<(), String> {
+        self.call("wake_preparation")?;
+        self.prep = Some(true);
+        Ok(())
+    }
+    fn prepare_checkout(&mut self) -> Result<Vec<Unit>, String> {
+        self.call("prepare_checkout")?;
+        self.prep_tree = self.sha.clone();
+        Ok(vec![Unit {
+            name: "orbit-process-1-queue.service".into(),
+            running: true,
+        }])
+    }
+    fn run_step(&mut self, step: &Step) -> Result<(), String> {
+        self.call(&format!("step:{}", step.name))
+    }
+    fn digest(&mut self, release: Option<&str>) -> Result<String, String> {
+        Ok(match release {
+            None => artifact(&self.prep_tree),
+            Some(sha) => self.release(sha).artifact.clone(),
+        })
+    }
+    fn build_bytes(&mut self) -> Result<u64, String> {
+        Ok(1000)
+    }
+    fn clone_candidate(&mut self, artifact: &str) -> Result<(), String> {
+        self.call("clone_candidate")?;
+        self.seal = true;
+        let sha = self.sha.clone();
+        self.releases.insert(
+            sha,
+            Box_ {
+                running: true,
+                artifact: artifact.into(),
+                ..Box_::default()
+            },
+        );
+        self.call("seal_deleted")?;
+        self.seal = false;
+        Ok(())
+    }
+    fn park_preparation(&mut self) -> Result<(), String> {
+        self.call("park_preparation")?;
+        self.prep = Some(false);
+        Ok(())
+    }
+    fn reawaken(&mut self, sha: &str) -> Result<Vec<Unit>, String> {
+        self.call(&format!("reawaken:{sha}"))?;
+        self.release(sha).running = true;
+        Ok(self.records[sha].units.clone())
+    }
+    fn resume(&mut self, sha: &str) -> Result<(), String> {
+        self.release(sha).running = true;
+        Ok(())
+    }
+    fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, String> {
+        self.call(&format!("ready:{sha}:{check_links}"))?;
+        self.release(sha).web = true;
+        Ok(format!("10.0.0.{}", &sha[1..]))
+    }
+    fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, String> {
+        let work = self.release(sha).work;
+        Ok(vec![UnitState {
+            name: "orbit-process-1-queue.service".into(),
+            active: work,
+            enabled: work,
+        }])
+    }
+    fn public_statuses(&mut self) -> Result<Vec<u16>, String> {
+        Ok(vec![if self.upstream == UNAVAILABLE {
+            503
+        } else {
+            200
+        }])
+    }
+    fn route_switch(&mut self, upstream: &str, live: Option<&str>) -> Result<(), String> {
+        self.call(&format!("route_switch:{}", live.unwrap_or("-")))?;
+        self.upstream = upstream.into();
+        self.link = live.map(str::to_owned);
+        Ok(())
+    }
+    fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), String> {
+        self.release(sha).autostart = on;
+        Ok(())
+    }
+    fn stop_work(&mut self, sha: &str, _units: &[String]) -> Result<(), String> {
+        self.call(&format!("stop_work:{sha}"))?;
+        self.release(sha).work = false;
+        Ok(())
+    }
+    fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), String> {
+        self.release(sha).work = units.iter().any(|u| u.active);
+        Ok(())
+    }
+    fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
+        self.call(&format!("enable:{sha}"))?;
+        let r = self.release(sha);
+        r.web = true;
+        r.autostart = true;
+        if !units.is_empty() {
+            r.work = true;
+        }
+        Ok(())
+    }
+    fn stop_web(&mut self, sha: &str) -> Result<(), String> {
+        self.call(&format!("stop_web:{sha}"))?;
+        self.release(sha).web = false;
+        Ok(())
+    }
+    fn public_probe(&mut self) -> Result<(), String> {
+        self.call("public_probe")?;
+        let serving = self
+            .link
+            .clone()
+            .is_some_and(|l| self.releases.get(&l).is_some_and(|r| r.web));
+        if self.public_down || !serving {
+            return Err("deployment.not_ready: the public check failed".into());
+        }
+        Ok(())
+    }
+    fn units_active(&mut self, sha: &str, _units: &[Unit]) -> Result<(), String> {
+        if self.release(sha).work {
+            Ok(())
+        } else {
+            Err("deployment.not_ready: a unit is inactive".into())
+        }
+    }
+    fn drained(&mut self, sha: &str) -> Result<bool, String> {
+        let r = self.release(sha);
+        if r.queued == 0 {
+            return Ok(true);
+        }
+        r.queued -= 1;
+        Ok(false)
+    }
+    fn now(&mut self) -> i64 {
+        self.clock
+    }
+    fn pause(&mut self) {
+        self.clock += 1;
+    }
+    fn parked(&mut self, sha: &str) -> Result<bool, String> {
+        let r = self.release(sha);
+        Ok(!r.running && !r.autostart)
+    }
+    fn running(&mut self, sha: &str) -> Result<bool, String> {
+        Ok(self.releases.get(sha).is_some_and(|r| r.running))
+    }
+    fn retire(&mut self, sha: &str) -> Result<(), String> {
+        self.call(&format!("retire:{sha}"))?;
+        let r = self.release(sha);
+        r.running = false;
+        r.autostart = false;
+        r.web = false;
+        Ok(())
+    }
+    fn discard(&mut self, sha: &str) -> Result<(), String> {
+        self.call(&format!("discard:{sha}"))?;
+        if self.releases.get(sha).is_some_and(|r| r.autostart) {
+            return Err(invalid("refusing to remove an autostart release"));
+        }
+        self.releases.remove(sha);
+        self.records.remove(sha);
+        Ok(())
+    }
+    fn discard_seal(&mut self) -> Result<(), String> {
+        self.call("discard_seal")?;
+        self.seal = false;
+        Ok(())
+    }
+    fn address(&mut self, sha: &str) -> Result<String, String> {
+        Ok(format!("10.0.0.{}", &sha[1..]))
+    }
+    fn artifact(&mut self, sha: &str) -> Result<String, String> {
+        Ok(self.release(sha).artifact.clone())
+    }
+}
+
+fn artifact(sha: &str) -> String {
+    format!("sha256:{:0>64}", sha.trim_start_matches('c'))
+}
+
+fn steps() -> Vec<Step> {
+    ["composer", "migrate"]
+        .map(|name| Step {
+            name: name.into(),
+            command: format!("run {name}"),
+            timeout_seconds: 60,
+            inputs: vec![],
+            required: name != "composer",
+        })
+        .to_vec()
+}
+
+fn plan(m: &mut Fake, op: &str, sha: &str, action: Action) -> Plan {
+    m.sha = sha.into();
+    Plan {
+        operation: op.into(),
+        action,
+        sha: sha.into(),
+        expected_live: m.inventory.live.clone(),
+        steps: steps(),
+        digest: format!("digest-{op}"),
+    }
+}
+
+fn node() -> Fake {
+    Fake {
+        upstream: UNAVAILABLE.into(),
+        ..Fake::default()
+    }
+}
+
+fn deploy(m: &mut Fake, op: &str, sha: &str) -> Result<Value, String> {
+    let p = plan(m, op, sha, Action::Deploy);
+    run(m, &p)
+}
+
+fn journal(m: &Fake) -> Journal {
+    serde_json::from_str(m.journal.as_deref().unwrap()).unwrap()
+}
+
+/// The first release of a new Instance: built in preparation, cloned, checked, switched from the 503 answer, verified.
+#[test]
+fn a_first_deploy_builds_clones_switches_and_parks_preparation() {
+    let mut m = node();
+    let out = deploy(&mut m, "op1", "c1").unwrap();
+    assert_eq!(
+        m.calls,
+        [
+            "wake_preparation",
+            "prepare_checkout",
+            "step:composer",
+            "step:migrate",
+            "clone_candidate",
+            "seal_deleted",
+            "park_preparation",
+            "ready:c1:true",
+            "route_switch:c1",
+            "enable:c1",
+            "public_probe",
+            "save_inventory",
+        ]
+    );
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c1".into()),
+            old: None
+        }
+    );
+    assert_eq!(m.upstream, "proxy 10.0.0.1");
+    assert_eq!(m.prep, Some(false));
+    assert!(m.releases["c1"].autostart && m.releases["c1"].work);
+    assert!(journal(&m).retired);
+    assert_eq!(out["artifact"], artifact("c1"));
+    for phase in [
+        "build", "clone", "park", "ready", "switch", "public", "retire",
+    ] {
+        assert_eq!(out["phases"][phase]["state"], "done", "{phase}");
+    }
+}
+
+/// The second deploy drains the old live before it stops it, keeps it for rollback, and the third removes the release
+/// before that.
+#[test]
+fn a_later_deploy_drains_and_keeps_the_former_live_and_drops_the_one_before() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.release("c1").queued = 3;
+    m.calls.clear();
+    let out = deploy(&mut m, "op2", "c2").unwrap();
+    assert_eq!(out["drain"], "drained");
+    let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
+    assert!(at("route_switch:c2") < at("stop_work:c1"));
+    assert!(at("stop_work:c1") < at("enable:c2"));
+    assert!(at("public_probe") < at("stop_web:c1"));
+    assert!(at("stop_web:c1") < at("retire:c1"));
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c2".into()),
+            old: Some("c1".into())
+        }
+    );
+    let c1 = &m.releases["c1"];
+    assert!(!c1.running && !c1.autostart && !c1.work);
+    m.calls.clear();
+    deploy(&mut m, "op3", "c3").unwrap();
+    assert!(m.did("discard:c1"));
+    assert!(!m.releases.contains_key("c1"));
+    assert_eq!(m.inventory.old.as_deref(), Some("c2"));
+}
+
+/// The agent dies after the candidate passed readiness. The resent order continues at the switch: nothing is built,
+/// cloned or checked again.
+#[test]
+fn a_redelivered_deploy_after_an_agent_crash_continues_from_the_last_finished_phase() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.calls.clear();
+    m.crash_at = Some("route_switch:c2".into());
+    let p = plan(&mut m, "op2", "c2", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    m.calls.clear();
+    run(&mut m, &p).unwrap();
+    for done in [
+        "wake_preparation",
+        "prepare_checkout",
+        "step:composer",
+        "clone_candidate",
+    ] {
+        assert!(!m.did(done), "{done} ran again: {:?}", m.calls);
+    }
+    assert!(
+        !m.calls.iter().any(|c| c.starts_with("ready:")),
+        "{:?}",
+        m.calls
+    );
+    assert_eq!(m.inventory.live.as_deref(), Some("c2"));
+    assert_eq!(m.upstream, "proxy 10.0.0.2");
+}
+
+/// A step that is not required may fail; a required one stops the build before anything is cloned.
+#[test]
+fn only_a_required_build_step_stops_the_release() {
+    let mut m = node();
+    m.fail_at = Some("step:composer".into());
+    let out = deploy(&mut m, "op1", "c1").unwrap();
+    assert_eq!(out["best_effort_failed"], json!(["composer"]));
+    m.fail_at = Some("step:migrate".into());
+    let err = deploy(&mut m, "op2", "c2").unwrap_err();
+    assert!(
+        err.starts_with("build: deployment.step_failed: build step 2 (migrate)"),
+        "{err}"
+    );
+    assert!(!m.releases.contains_key("c2"));
+    assert_eq!(m.inventory.live.as_deref(), Some("c1"));
+}
+
+/// A crash in the second build step: the first step and the checkout are kept, the cut-off step runs again.
+#[test]
+fn a_crash_in_a_build_step_runs_only_that_step_and_the_rest_again() {
+    let mut m = node();
+    m.crash_at = Some("step:migrate".into());
+    let p = plan(&mut m, "op1", "c1", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    m.calls.clear();
+    run(&mut m, &p).unwrap();
+    assert_eq!(
+        &m.calls[..3],
+        ["wake_preparation", "step:migrate", "clone_candidate"]
+    );
+    assert_eq!(m.inventory.live.as_deref(), Some("c1"));
+}
+
+/// A crash during the drain keeps its deadline: the resumed drain counts from the first check.
+#[test]
+fn a_resumed_drain_keeps_its_first_deadline() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.release("c1").queued = 10_000;
+    m.crash_at = Some("retire:c1".into());
+    let p = plan(&mut m, "op2", "c2", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    assert_eq!(m.clock, DRAIN_SECONDS);
+    let out = run(&mut m, &p).unwrap();
+    assert_eq!(out["drain"], "timeout");
+    assert_eq!(m.clock, DRAIN_SECONDS, "no second wait");
+    assert!(!m.releases["c1"].autostart && !m.releases["c1"].running);
+}
+
+/// A candidate that fails readiness never serves: it and its seal go, preparation parks, the live is untouched, and the
+/// next Operation deploys normally.
+#[test]
+fn a_failed_readiness_check_removes_the_candidate_and_keeps_the_live() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.fail_at = Some("ready:c2:true".into());
+    let err = deploy(&mut m, "op2", "c2").unwrap_err();
+    assert!(err.starts_with("ready: ready:c2:true broke"), "{err}");
+    assert!(m.did("discard:c2") && m.did("discard_seal"));
+    assert!(!m.releases.contains_key("c2"));
+    assert_eq!(m.prep, Some(false));
+    assert_eq!(m.link.as_deref(), Some("c1"));
+    assert!(m.releases["c1"].web && m.releases["c1"].work);
+    assert!(journal(&m).cleaned);
+    deploy(&mut m, "op3", "c2").unwrap();
+    assert_eq!(m.inventory.live.as_deref(), Some("c2"));
+}
+
+/// The public check fails after the switch: the previous live serves and works again, from the same upstream.
+#[test]
+fn a_failed_public_check_switches_back_to_the_previous_live() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    let before = m.upstream.clone();
+    m.fail_at = Some("public_probe".into());
+    let err = deploy(&mut m, "op2", "c2").unwrap_err();
+    assert!(err.starts_with("public: public_probe broke"), "{err}");
+    assert_eq!(m.upstream, before);
+    assert_eq!(m.link.as_deref(), Some("c1"));
+    let c1 = &m.releases["c1"];
+    assert!(c1.web && c1.work && c1.autostart);
+    assert!(!m.releases.contains_key("c2"));
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c1".into()),
+            old: None
+        }
+    );
+}
+
+/// A failed first switch of a new Instance puts its 503 answer back.
+#[test]
+fn a_failed_first_switch_restores_the_unavailable_answer() {
+    let mut m = node();
+    m.fail_at = Some("enable:c1".into());
+    let err = deploy(&mut m, "op1", "c1").unwrap_err();
+    assert!(
+        err.contains("deployment.switch_failed: restored the previous selection"),
+        "{err}"
+    );
+    assert_eq!(m.upstream, UNAVAILABLE);
+    assert_eq!(m.link, None);
+    assert!(m.releases.is_empty());
+}
+
+#[test]
+fn a_rollback_serves_the_retained_release_again_and_retains_the_rolled_away_one() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    deploy(&mut m, "op2", "c2").unwrap();
+    m.calls.clear();
+    let p = plan(&mut m, "op3", "c1", Action::Rollback);
+    let out = run(&mut m, &p).unwrap();
+    assert_eq!(out["action"], "rollback");
+    assert!(m.did("reawaken:c1") && m.did("ready:c1:false") && m.did("retire:c2"));
+    assert!(!m.did("wake_preparation") && !m.did("clone_candidate"));
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c1".into()),
+            old: Some("c2".into())
+        }
+    );
+    assert!(
+        m.releases.contains_key("c2"),
+        "the rolled-away live stays for rollback"
+    );
+    assert_eq!(m.upstream, "proxy 10.0.0.1");
+}
+
+#[test]
+fn refusals_name_their_code() {
+    let mut m = node();
+    let p = plan(&mut m, "op1", "c1", Action::Rollback);
+    assert!(
+        run(&mut m, &p)
+            .unwrap_err()
+            .starts_with("rollback.release_not_retained")
+    );
+    m.journal = None;
+    deploy(&mut m, "op2", "c1").unwrap();
+    let err = deploy(&mut m, "op3", "c1").unwrap_err();
+    assert!(
+        err.starts_with("deployment.selection_invalid: the commit is already retained"),
+        "{err}"
+    );
+    // Another input under the same Operation.
+    m.journal = None;
+    let mut p = plan(&mut m, "op4", "c4", Action::Deploy);
+    m.crash_at = Some("clone_candidate".into());
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    p.digest = "other".into();
+    assert!(
+        run(&mut m, &p)
+            .unwrap_err()
+            .contains("input changed on retry")
+    );
+    // A live link that moved under the Gateway.
+    let mut m = node();
+    m.link = Some("c9".into());
+    assert!(
+        deploy(&mut m, "op1", "c1")
+            .unwrap_err()
+            .contains("live link changed")
+    );
+}
+
+/// An Operation whose agent died and whose Gateway gave up left its journal unfinished: the next one finishes that
+/// cleanup first, then deploys.
+#[test]
+fn a_new_operation_recovers_an_abandoned_one_first() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.crash_at = Some("ready:c2:true".into());
+    let p = plan(&mut m, "op2", "c2", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    assert!(m.releases.contains_key("c2"));
+    m.calls.clear();
+    let out = deploy(&mut m, "op3", "c3").unwrap();
+    assert_eq!(out["phases"]["recover"]["state"], "done");
+    assert!(m.did("discard:c2"));
+    assert_eq!(m.inventory.live.as_deref(), Some("c3"));
+    assert_eq!(m.inventory.old.as_deref(), Some("c1"));
+}
+
+#[test]
+fn readback_checks_the_upstream_against_the_live_address() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    let out = readback(&mut m).unwrap();
+    assert_eq!(out["live"], "c1");
+    assert_eq!(out["address"], "10.0.0.1");
+    m.upstream = "proxy 10.0.0.9".into();
+    assert!(readback(&mut m).unwrap_err().contains("upstream differs"));
+}
