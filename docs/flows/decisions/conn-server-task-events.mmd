@@ -1,10 +1,13 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/task/copy-turn.mmd
   %% kind: decisions.conn_server_task_events
+  %% not built yet: Gateway task driver and orbit-agent Conn Server attention event relay (ADR 0279)
   autonumber
   %% lane GW icon=gateway pill=decides tone=blue
   %% lane NATS icon=workflow pill=bus tone=green
   %% lane Agent icon=server pill=relays tone=amber
   %% lane Conn icon=terminal pill=instance tone=gray
+  %% deviation: removed CLI lane, Swamp operation-task-copy-turn workflow, tasks.copy_turn Operation, turn locks, settling loop, copy_turn_unended holds, and transcript archive — ADR 0279 Conn Server event-driven task driver
   participant GW as Gateway<br/>orbit-gateway
   participant NATS as NATS<br/>observations · orders
   participant Agent as Node agent<br/>orbit-agent
@@ -13,6 +16,7 @@ sequenceDiagram
   %%> What it does:
   %%> - picks the implementer or reviewer agent according to the Project's `task_orchestration` setting (`per_subtask` or `per_task_group`)
   %%> - composes the role prompt pointing to the receipt skill and `orbit-receipt` helper installed outside the repository
+  %% deviation: plain Gateway-internal task:turn request returning thread ID immediately replaces blocking tasks.copy_turn Operation — ADR 0279
   GW->>Agent: Send task:turn<br/>plain request · not an Operation
   %%> What it does:
   %%> - `task:turn` is a plain Gateway-internal request, never a Gateway Operation (`tasks.copy_turn`, turn locks, settling, and `copy_turn_unended` holds are dropped)
@@ -25,6 +29,7 @@ sequenceDiagram
   %%> What it does:
   %%> - Conn Server runs the turn inside the task instance and owns the conversation transcript; `orbit-agent` pulls usage and line diff once per minute (and once at completion)
   %%> - the container holds no Gateway credential and never calls the Gateway (`task-instance:handoff` is dropped)
+  %% deviation: orbit-agent subscribes to Conn Server attention events (turn_finished, turn_failed, input, approval, cleared) and relays them with turn-end receipts over NATS instead of RPC question interception — ADR 0279
   Conn-->>Agent: Emit attention event<br/>turn_finished · turn_failed · input · approval · cleared
   %%> Events relayed:
   %%> - `turn_finished`: agent completed its turn; `orbit-agent` reads `.git/orbit/receipts/<turn>.json` and attaches it

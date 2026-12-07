@@ -1,14 +1,18 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/task/pr-when-done.mmd (combined with docs/cli/task/pr-merge.mmd)
   %% kind: decisions.receipt_delivery_gate
+  %% not built yet: receipt delivery gate, task_handoffs validation, and auto-merge driver (ADR 0278)
   autonumber
   %% lane TI icon=terminal pill=instance tone=gray
   %% lane Agent icon=server pill=relays tone=amber
   %% lane GW icon=gateway pill=decides tone=blue
   %% lane GH icon=server pill=target tone=purple
+  %% deviation: removed CLI lane, Swamp worker steps, and permanent task-copy no-merge refusal — ADR 0278 receipt-gated delivery
   participant TI as Task instance<br/>.git/orbit/receipts
   participant Agent as Node agent<br/>orbit-agent
   participant GW as Gateway<br/>orbit-gateway
   participant GH as GitHub<br/>App token · merge queue
+  %% deviation: JSON receipts in .git/orbit/receipts/ read by orbit-agent at turn_finished and relayed over NATS replace agent HTTP callbacks (task-instance:handoff, task-instance:pull-request) — ADR 0278 container trust boundary
   Note over TI: Implementer ends turn<br/>writes delivery receipt
   %%> What it does:
   %%> - writes a JSON delivery receipt into `.git/orbit/receipts/<turn>.json` using the receipt skill and `orbit-receipt` helper installed outside the repository
@@ -51,6 +55,7 @@ sequenceDiagram
       %%> - runs Gateway-internal `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` by publish mode using a short-lived GitHub App token
       %%> - pushes the task branch and opens or updates a ready-for-review PR with the title and body from the review receipt
       GH-->>GW: Open PR · CI status
+      %% deviation: task_handoffs approved review receipt on exact head SHA, green CI, per-Project auto_merge, and Orbit GitHub App task-PR authorship check replace GitHub approval reviews and project:pr-merge — ADR 0278
       opt Project auto_merge is on
         Note over GW: Verify merge right<br/>App PR · exact head · green CI
         %%> Requirements:
