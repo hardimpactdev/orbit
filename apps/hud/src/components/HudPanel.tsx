@@ -1,26 +1,9 @@
 import { useCallback, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import {
-  Activity,
-  AlertCircle,
-  ArrowDownToLine,
-  Box,
-  Cpu,
-  Database,
-  Globe,
-  HardDrive,
-  LayoutDashboard,
-  Radio,
-  RefreshCw,
-  Search,
-  Server,
-  Trash2,
-  WifiOff,
-  X,
-  Zap,
-} from "lucide-react";
+import { AlertCircle, ArrowDownToLine, Database, HardDrive, Radio, RefreshCw, Search, Trash2, WifiOff, X } from "lucide-react";
 import { StatusDot } from "@/components/Badges";
 import { InspectorDrawer } from "@/components/InspectorDrawer";
 import { OverviewView } from "@/components/OverviewView";
+import { SectionTabs } from "@/components/SectionTabs";
 import {
   ActivityView,
   InstancesView,
@@ -30,20 +13,10 @@ import {
   RoutesView,
 } from "@/components/ResourceViews";
 import { cn, formatDurationMs, formatRelativeTime, shortSha } from "@/lib/format";
-import { formatRoute, parseRoute, SECTION_TITLES, type PanelRoute } from "@/lib/panelRoute";
+import { formatRoute, parseRoute, SECTION_TITLES } from "@/lib/panelRoute";
 import { applySwUpdate } from "@/lib/swRegister";
 import { useHudStore } from "@/store/hudStore";
 import type { HudTab, RealtimeLiveness } from "@/types";
-
-const TABS: Array<{ id: HudTab; label: string; icon: typeof LayoutDashboard }> = [
-  { id: "overview", label: "Dashboard", icon: LayoutDashboard },
-  { id: "nodes", label: "Nodes", icon: Server },
-  { id: "instances", label: "Instances", icon: Box },
-  { id: "routes", label: "Routes", icon: Globe },
-  { id: "processes", label: "Processes", icon: Cpu },
-  { id: "operations", label: "Ops", icon: Zap },
-  { id: "activity", label: "Activity", icon: Activity },
-];
 
 /** A 24px icon button with a 14px glyph, quiet until hovered. */
 const ICON_BUTTON =
@@ -51,15 +24,6 @@ const ICON_BUTTON =
 
 /** How often the lists load while the live subscription is down. */
 export const POLL_MS = 30_000;
-
-function OrbitGlyph() {
-  return (
-    <svg aria-hidden viewBox="0 0 24 24" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="2">
-      <circle cx="12" cy="12" r="3" />
-      <ellipse cx="12" cy="12" rx="9" ry="4.5" transform="rotate(-25 12 12)" />
-    </svg>
-  );
-}
 
 export function realtimeBadge(status: RealtimeLiveness, events: number) {
   switch (status) {
@@ -102,7 +66,6 @@ export function HudPanel() {
   const swServedFromCache = useHudStore((s) => s.swServedFromCache);
   const inspector = useHudStore((s) => s.inspector);
 
-  const setTab = useHudStore((s) => s.setTab);
   const setQuery = useHudStore((s) => s.setQuery);
   const setFilters = useHudStore((s) => s.setFilters);
   const clearFilters = useHudStore((s) => s.clearFilters);
@@ -113,17 +76,10 @@ export function HudPanel() {
   const clearLocalCaches = useHudStore((s) => s.clearLocalCaches);
   const refresh = useHudStore((s) => s.refresh);
   const openInspector = useHudStore((s) => s.openInspector);
+  const navigate = useHudStore((s) => s.navigate);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLElement>(null);
-
-  const navigate = useCallback(
-    (route: PanelRoute) => {
-      if (route.record) openInspector(route.record);
-      else setTab(route.tab);
-    },
-    [setTab, openInspector],
-  );
 
   // The page stack lives in the URL hash: open the linked page, follow back/forward, push each move once.
   useEffect(() => {
@@ -208,21 +164,12 @@ export function HudPanel() {
   }, [setQuery, openInspector]);
 
   const runningOps = operations.filter((o) => o.status === "running").length;
-  const badgeCount = (id: HudTab): number | null => {
-    switch (id) {
-      case "nodes":
-        return nodes.length || null;
-      case "instances":
-        return instances.length || null;
-      case "routes":
-        return routes.length || null;
-      case "processes":
-        return processes.length || null;
-      case "operations":
-        return runningOps || null;
-      default:
-        return null;
-    }
+  const tabCounts: Partial<Record<HudTab, number | null>> = {
+    nodes: nodes.length || null,
+    instances: instances.length || null,
+    routes: routes.length || null,
+    processes: processes.length || null,
+    operations: runningOps || null,
   };
 
   const rt = realtimeBadge(realtimeStatus, realtimeEventCount);
@@ -237,39 +184,7 @@ export function HudPanel() {
       data-hud-realtime={realtimeStatus}
       data-hud-sw={swStatus}
     >
-      <nav
-        aria-label="Orbit HUD sections"
-        className="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-shell-divider px-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-      >
-        {TABS.map((item) => {
-          const Icon = item.icon;
-          const count = badgeCount(item.id);
-          return (
-            <button
-              key={item.id}
-              type="button"
-              data-tab={item.id}
-              aria-current={tab === item.id ? "page" : undefined}
-              title={SECTION_TITLES[item.id]}
-              onClick={() => navigate({ tab: item.id, record: null })}
-              className={cn(
-                "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-control px-2 text-ui transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                tab === item.id
-                  ? "bg-shell-control text-foreground"
-                  : "text-muted-foreground hover:bg-shell-control/70 hover:text-foreground",
-              )}
-            >
-              {item.id === "overview" ? <OrbitGlyph /> : <Icon aria-hidden className="size-3.5" />}
-              <span className={cn(item.id === "overview" && "sr-only @min-[480px]:not-sr-only")}>{item.label}</span>
-              {count !== null && (
-                <span className={cn("text-xs tabular-nums", item.id === "operations" ? "text-info-foreground" : "text-muted-foreground/80")}>
-                  {count}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
+      <SectionTabs active={tab} counts={tabCounts} onSelect={(t) => navigate({ tab: t, record: null })} />
 
       <div className="flex shrink-0 items-center gap-2 px-2 py-1.5">
         <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-control bg-shell-field px-2.5 focus-within:ring-2 focus-within:ring-ring">

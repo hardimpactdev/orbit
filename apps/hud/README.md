@@ -14,6 +14,10 @@ an event names. After a reconnect it loads the lists again, because events have 
 down it loads the lists every 30 s. The lists are cached in IndexedDB per HUD origin and paint before the network
 answers; a service worker caches the page shell.
 
+The page's place (section and open record) lives in the URL hash. A tab click, a panel tool, a link, the record's
+back button and browser back/forward all move it the same way, so the highlighted tab is always the section shown.
+The highlight moves at once, and the tab strip scrolls the active tab into view.
+
 `server.ts` holds the Gateway's token. It forwards only `GET` and `HEAD` under `/api/`, and adds the token to the
 page's NATS `CONNECT` on `/realtime`, so the page never holds a secret. The Gateway's NATS auth callout gives that
 connection subscribe-only access to record events.

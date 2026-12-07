@@ -24,7 +24,7 @@ export async function handleToolCall(tool: string, rawArgs: unknown): Promise<un
 
   if (tool === "orbit_navigate") {
     const tab = text(args.tab)?.toLowerCase() as HudTab | undefined;
-    if (tab && SECTIONS.includes(tab)) store.setTab(tab);
+    if (tab && SECTIONS.includes(tab)) store.navigate({ tab, record: null });
     if (typeof args.query === "string") store.setQuery(args.query);
     store.setFilters({
       nodeFilter: typeof args.node === "string" ? text(args.node) : undefined,

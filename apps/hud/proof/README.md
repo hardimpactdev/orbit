@@ -38,3 +38,7 @@ realtime=live
 `live-processes-before.png`, `live-operations-during.png` (running), `live-operations-after.png` (succeeded),
 `live-operation-record.png`, `live-processes-after.png`, `live-activity-after.png` (the new `process:restart` row
 with its Operation link on top).
+
+A second short run on the same clone, after the tab highlight fix, replaced `06-operations.png` (42 rows) and
+`live-operations-during.png`. The restart (Operation `335dbc51`) was listed 302 ms after the click on Ops, and the
+Ops tab shows active and whole in the same frame. The HUD server was removed again afterwards.

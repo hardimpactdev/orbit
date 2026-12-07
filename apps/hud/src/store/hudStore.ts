@@ -6,7 +6,7 @@ import {
   type CachedFleetPayload,
 } from "@/lib/fleetCache";
 import { fetchFleetSnapshot, fetchOperation, fetchProcessLogs } from "@/lib/hudClient";
-import { sectionForRecord } from "@/lib/panelRoute";
+import { sectionForRecord, type PanelRoute } from "@/lib/panelRoute";
 import {
   applyRealtimeEvent,
   createRealtimeClient,
@@ -63,6 +63,8 @@ export interface HudState extends FleetCollections {
 
   setContext: (context: ConnPanelContext) => void;
   setTab: (tab: HudTab) => void;
+  /** Every move between pages (tab click, panel tool, deep link, back/forward, record links) goes through here. */
+  navigate: (route: PanelRoute) => void;
   setQuery: (query: string) => void;
   setFilters: (patch: { nodeFilter?: string | null; statusFilter?: string | null }) => void;
   clearFilters: () => void;
@@ -184,6 +186,11 @@ export const useHudStore = create<HudState>((set, get) => {
     setTab(tab) {
       // A section is its list page: leaving for (or re-entering) a section closes the record.
       set({ tab, inspector: null, logsText: null, logsError: null, logsLoading: false });
+    },
+
+    navigate(route) {
+      if (route.record) get().openInspector(route.record);
+      else get().setTab(route.tab);
     },
 
     setQuery(query) {
