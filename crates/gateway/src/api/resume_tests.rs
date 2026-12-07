@@ -33,9 +33,20 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
             "listener": {"bridge_address": "10.253.0.1", "certificate": "CERT"},
         }),
         action::WEBSOCKET_APP_ROTATE => json!({"revision": params["snapshot"]["revision"]}),
+        action::INSTANCE_CREATE => json!({
+            "container": "instance-99",
+            "address": "10.253.0.99",
+            "branch": "main",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "conn": {"environment_id": "env-99"},
+            "seed": {"snapshot": "seed-0123456"},
+            "started": [],
+            "timings": {}
+        }),
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             json!({"environment": {"status": "changed"}, "access": {"changed": true}})
         }
+        action::DATABASE_TEST_CLEAN => json!({"cleaned": params["databases"]}),
         action::NODE_CONVERGE => {
             let roles: Map<String, Value> = params["roles"]
                 .as_array()
@@ -4097,6 +4108,272 @@ fn systemd_process_update_resumes_after_restart_and_commits_spec_on_success() {
             assert_eq!(p.spec["environment"]["TOKEN"], "new-token-2222");
             assert_eq!(p.spec["retired_secrets"], json!(["old-token-1111"]));
             assert_operations_hold_none_of(&["old-token-1111", "new-token-2222"]).await;
+        },
+    );
+}
+
+#[test]
+fn instance_create_resumes_mid_attach_after_gateway_restart() {
+    restart(
+        false,
+        Some(action::INSTANCE_CONNECTION_ENVIRONMENT),
+        async |agent, state| {
+            fleet(agent).await;
+            let server = ddb::get_server("pg").await.unwrap().unwrap();
+            let analytics = ddb::insert_database(
+                &ddb::NewDatabase {
+                    slug: "analytics",
+                    driver: "pgsql",
+                    server_id: server.id,
+                    database: "analytics",
+                    locale: None,
+                    username: "analytics",
+                    password: "analytics-owner-secret",
+                    acl_rules: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            ddb::set_database_status(analytics, "active", Utc::now())
+                .await
+                .unwrap();
+
+            let (st, res) = call(
+                state,
+                Method::POST,
+                "/api/v1/projects",
+                Some(json!({
+                    "slug": "crm",
+                    "type": "laravel-app",
+                    "repository_url": "https://github.com/acme/crm.git",
+                    "root": "public",
+                    "default_branch": "main",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{res}");
+
+            (
+                Method::POST,
+                "/api/v1/instances".into(),
+                Some(json!({
+                    "project": "crm",
+                    "node": "n",
+                    "name": "default",
+                    "databases": [
+                        "shop",
+                        {"slug": "analytics", "prefix": "ANALYTICS"}
+                    ]
+                })),
+            )
+        },
+        async |_| {
+            assert_operations_hold_none_of(&["owner-secret", "analytics-owner-secret"]).await;
+        },
+        async |done, runs| {
+            assert_eq!(done["status"], "succeeded", "{done}");
+            // Container create ran once and was skipped on resume via create.container checkpoint.
+            assert_eq!(of(&runs, action::INSTANCE_CREATE).len(), 1, "{runs:?}");
+            let attaches = of(&runs, action::INSTANCE_CONNECTION_ENVIRONMENT);
+            assert_eq!(attaches.len(), 2, "{runs:?}");
+            let env0 = written(&attaches[0]);
+            let env1 = written(&attaches[1]);
+            assert_eq!(env0["DB_DATABASE"], "shop");
+            assert_eq!(env0["DB_PASSWORD"], "owner-secret");
+            assert_eq!(env1["ANALYTICS_DATABASE"], "analytics");
+            assert_eq!(env1["ANALYTICS_PASSWORD"], "analytics-owner-secret");
+
+            let proj = db::projects::get_project("crm").await.unwrap().unwrap();
+            let inst = idb::by_name(proj.id, "default").await.unwrap().unwrap();
+            assert_eq!(inst.status, idb::status::ACTIVE);
+            let shop_db = ddb::get_database("shop").await.unwrap().unwrap();
+            let analytics_db = ddb::get_database("analytics").await.unwrap().unwrap();
+            let targets = ddb::targets(inst.id).await.unwrap();
+            assert!(
+                targets
+                    .iter()
+                    .any(|t| t.database.id == shop_db.id && t.prefix == "DB")
+            );
+            assert!(
+                targets
+                    .iter()
+                    .any(|t| t.database.id == analytics_db.id && t.prefix == "ANALYTICS")
+            );
+            assert_operations_hold_none_of(&[
+                "owner-secret",
+                "analytics-owner-secret",
+                "admin-secret",
+            ])
+            .await;
+        },
+    );
+}
+
+#[test]
+fn database_register_resumes_with_the_password_its_operation_kept() {
+    restart_during(
+        async |agent| {
+            fleet(agent).await;
+            (
+                Method::POST,
+                "/api/v1/database-connections/register".into(),
+                Some(json!({
+                    "slug": "existing-crm",
+                    "server": "pg",
+                    "database": "existing_crm",
+                    "username": "existing_crm",
+                    "password": "existing-crm-secret"
+                })),
+            )
+        },
+        async |_done, runs| {
+            let sent = of(&runs, action::DATABASE_REGISTER);
+            assert_eq!(sent.len(), 1, "{runs:?}");
+            assert_eq!(sent[0]["database"], "existing_crm");
+            assert_eq!(sent[0]["username"], "existing_crm");
+            assert_eq!(sent[0]["password"], "existing-crm-secret");
+            assert_eq!(sent[0]["root_password"], "admin-secret");
+            let d = ddb::get_database("existing-crm").await.unwrap().unwrap();
+            assert_eq!(d.status, "active");
+            assert_eq!(d.password.as_str(), "existing-crm-secret");
+            assert_eq!(d.create_attempt.as_deref().map(str::len), Some(32));
+            assert_operations_hold_none_of(&["existing-crm-secret", "admin-secret"]).await;
+        },
+    );
+}
+
+#[test]
+fn database_test_pool_release_and_cleanup_resume() {
+    let lease_cell = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let lease_setup = Arc::clone(&lease_cell);
+    let lease_check = Arc::clone(&lease_cell);
+
+    restart_during(
+        async move |agent| {
+            let inst_id = fleet(agent).await;
+            let server = ddb::get_server("pg").await.unwrap().unwrap();
+            let id = ddb::insert_database_with_pool(
+                &ddb::NewDatabase {
+                    slug: "pool-app",
+                    driver: "pgsql",
+                    server_id: server.id,
+                    database: "pool_app",
+                    locale: None,
+                    username: "pool_owner",
+                    password: "pool-owner-secret",
+                    acl_rules: None,
+                },
+                Some(&ddb::PoolSpec {
+                    owner_instance_id: inst_id,
+                    test_database: "pool_app_test",
+                    test_processes: 2,
+                    shared_owner: false,
+                }),
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            ddb::set_database_status(id, "active", Utc::now())
+                .await
+                .unwrap();
+            let lease = ddb::acquire_test_lease(
+                id,
+                "pool_app_test",
+                2,
+                Some(inst_id),
+                "resume-holder",
+                300,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            lease_setup.store(lease.id, std::sync::atomic::Ordering::SeqCst);
+            (
+                Method::DELETE,
+                format!(
+                    "/api/v1/database-connections/pool-app/test-pool/leases/{}",
+                    lease.id
+                ),
+                None,
+            )
+        },
+        async move |_done, runs| {
+            let lid = lease_check.load(std::sync::atomic::Ordering::SeqCst);
+            let sent = of(&runs, action::DATABASE_TEST_CLEAN);
+            assert_eq!(sent.len(), 1, "{runs:?}");
+            assert_eq!(sent[0]["databases"], json!(["pool_app_test_test_1"]));
+            let d = ddb::get_database("pool-app").await.unwrap().unwrap();
+            assert!(ddb::get_test_lease(d.id, lid).await.unwrap().is_none());
+            assert_operations_hold_none_of(&["admin-secret", "pool-owner-secret"]).await;
+        },
+    );
+
+    // Also verify test_pool_cleanup resumes cleanly.
+    restart_during(
+        async |agent| {
+            let inst_id = fleet(agent).await;
+            let server = ddb::get_server("pg").await.unwrap().unwrap();
+            let id = ddb::insert_database_with_pool(
+                &ddb::NewDatabase {
+                    slug: "pool-cleanup",
+                    driver: "pgsql",
+                    server_id: server.id,
+                    database: "pool_cleanup",
+                    locale: None,
+                    username: "pool_cleanup_owner",
+                    password: "pool-cleanup-secret",
+                    acl_rules: None,
+                },
+                Some(&ddb::PoolSpec {
+                    owner_instance_id: inst_id,
+                    test_database: "pool_cleanup_test",
+                    test_processes: 2,
+                    shared_owner: false,
+                }),
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            ddb::set_database_status(id, "active", Utc::now())
+                .await
+                .unwrap();
+            let lease = ddb::acquire_test_lease(
+                id,
+                "pool_cleanup_test",
+                2,
+                Some(inst_id),
+                "expired-holder",
+                300,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            db::sql("UPDATE database_test_leases SET expires_at = ?1 WHERE id = ?2")
+                .unwrap()
+                .bind("2020-01-01T00:00:00+00:00")
+                .bind(lease.id)
+                .update()
+                .await
+                .unwrap();
+            (
+                Method::POST,
+                "/api/v1/database-connections/pool-cleanup/test-pool/cleanup".into(),
+                Some(json!({})),
+            )
+        },
+        async |_done, runs| {
+            let sent = of(&runs, action::DATABASE_TEST_CLEAN);
+            assert_eq!(sent.len(), 1, "{runs:?}");
+            assert_eq!(sent[0]["databases"], json!(["pool_cleanup_test_test_1"]));
+            let d = ddb::get_database("pool-cleanup").await.unwrap().unwrap();
+            assert!(ddb::list_test_leases(d.id).await.unwrap().is_empty());
+            assert_operations_hold_none_of(&["admin-secret", "pool-cleanup-secret"]).await;
         },
     );
 }

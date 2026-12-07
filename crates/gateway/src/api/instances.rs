@@ -36,14 +36,14 @@ use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, p
 use crate::{
     AppState,
     db::{
-        self, conn as cdb,
+        self, conn as cdb, databases as ddb,
         instances::{self as idb, DEFAULT, Instance, NewInstance, status},
         projects::{self as pdb, Project},
         routes::{self as rdb, NewRoute},
     },
     operations::{
-        self,
-        instances::{self as ops, DEVELOPMENT, WORKSPACE},
+        self, attach,
+        instances::{self as ops, AttachDatabase, DEVELOPMENT, WORKSPACE},
     },
 };
 
@@ -164,6 +164,7 @@ struct CreateBody {
     root: Option<Value>,
     domain: Option<Value>,
     seed_archive: Option<Value>,
+    databases: Option<Value>,
 }
 
 struct Create {
@@ -174,6 +175,83 @@ struct Create {
     root: Option<String>,
     domain: Option<String>,
     seed_archive: Option<Value>,
+    databases: Vec<AttachDatabase>,
+}
+
+/// Validates optional `databases` on `instance:create`: a list of at most 16 entries, each either
+/// a database connection slug string (prefix `DB`) or `{slug, prefix?}`. Duplicate prefixes are refused.
+fn check_create_databases(e: &mut Errors, value: &Value) -> Vec<AttachDatabase> {
+    let Some(items) = value.as_array() else {
+        e.add(
+            "databases",
+            "must be an array of database slugs or {slug, prefix}",
+        );
+        return Vec::new();
+    };
+    if items.len() > 16 {
+        e.add("databases", "must contain at most 16 database attachments");
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen_prefixes = std::collections::BTreeSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let field = format!("databases.{idx}");
+        let (slug, prefix) = match item {
+            Value::String(s) => (s.as_str(), attach::DEFAULT_PREFIX),
+            Value::Object(map) => {
+                if let Some(unknown) = map
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "slug" | "prefix"))
+                {
+                    e.add(&field, format!("unknown field {unknown}"));
+                    continue;
+                }
+                let Some(slug) = map.get("slug").and_then(Value::as_str) else {
+                    e.add(&field, "slug must be a string");
+                    continue;
+                };
+                let prefix = match map.get("prefix") {
+                    None | Some(Value::Null) => attach::DEFAULT_PREFIX,
+                    Some(Value::String(p)) => p.as_str(),
+                    Some(_) => {
+                        e.add(&field, "prefix must be a string");
+                        continue;
+                    }
+                };
+                (slug, prefix)
+            }
+            _ => {
+                e.add(
+                    &field,
+                    "must be a database slug string or {slug, prefix} object",
+                );
+                continue;
+            }
+        };
+        if !crate::api::databases::valid_slug(slug) {
+            e.add(
+                &field,
+                "slug must be 1 to 63 lowercase letters or digits, words joined by single hyphens",
+            );
+            continue;
+        }
+        if !attach::valid_prefix(prefix) {
+            e.add(
+                &field,
+                "prefix must be an uppercase name of at most 32 characters that starts with a letter",
+            );
+            continue;
+        }
+        if !seen_prefixes.insert(prefix.to_owned()) {
+            e.add(&field, format!("duplicate database prefix {prefix}"));
+            continue;
+        }
+        out.push(AttachDatabase {
+            slug: slug.to_owned(),
+            prefix: prefix.to_owned(),
+        });
+    }
+    out
 }
 
 /// The largest seed archive, as the transfer of an Instance's export allows.
@@ -246,6 +324,10 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
     if let Some(a) = &seed_archive {
         check_seed_archive(&mut e, a);
     }
+    let databases = match b.databases.as_ref().filter(|v| !v.is_null()) {
+        Some(v) => check_create_databases(&mut e, v),
+        None => Vec::new(),
+    };
     e.finish()?;
     Ok(Create {
         project: project.expect("validated").to_owned(),
@@ -255,6 +337,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         root: root.map(str::to_owned),
         domain,
         seed_archive,
+        databases,
     })
 }
 
@@ -463,6 +546,37 @@ async fn create(
                 ),
             ));
         }
+        for spec in &c.databases {
+            let d = ddb::get_database(&spec.slug).await?.ok_or_else(|| {
+                ApiError::not_found(format!("database {} not found", spec.slug))
+            })?;
+            if d.status != "active" {
+                return Err(ApiError::conflict(
+                    "operation.target_busy",
+                    format!("database {} is {}", d.slug, d.status),
+                ));
+            }
+            let server = ddb::get_server_by_id(d.server_id).await?.ok_or_else(|| {
+                ApiError::not_found(format!("database {} has no server", d.slug))
+            })?;
+            if attach::server_address(
+                &node.name,
+                &server.node,
+                server.address.as_deref(),
+                server.bridge_address.as_deref(),
+            )
+            .is_none()
+            {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "database.network_unavailable",
+                    format!(
+                        "database server {} records no address node {} can reach; run database:server:create again",
+                        server.slug, node.name
+                    ),
+                ));
+            }
+        }
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
         let instance = idb::insert(&new, Utc::now()).await?;
@@ -507,16 +621,24 @@ async fn create(
         } else {
             None
         };
-        let input = json!({"instance_id": instance.id, "project": c.project, "name": instance.name,
-            "seed_archive": c.seed_archive});
+        let mut input = json!({
+            "instance_id": instance.id,
+            "project": c.project,
+            "name": instance.name,
+            "seed_archive": c.seed_archive,
+        });
+        if !c.databases.is_empty() {
+            input["databases"] = json!(c.databases);
+        }
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
         Ok((instance, op, claim))
     })
     .await?;
     let id = instance.id;
     let archive = c.seed_archive.clone();
+    let databases = c.databases.clone();
     operations::run(&state, op.clone(), move |s| async move {
-        let res = ops::create(s, id, archive).await;
+        let res = ops::create(s, id, archive, databases).await;
         drop(claim);
         res
     });

@@ -25,12 +25,19 @@ use super::processes as jobs;
 use crate::{
     AppState,
     db::{
-        Operation,
+        Operation, databases as ddb,
         instances::{self as idb, Instance, status},
         projects::{self as pdb, Project},
         routes as rdb,
     },
 };
+
+/// One database to attach as part of `instance.create`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttachDatabase {
+    pub slug: String,
+    pub prefix: String,
+}
 
 pub const CREATE: &str = "instance.create";
 pub const DEPLOY: &str = "instance.deploy";
@@ -215,14 +222,24 @@ pub(super) async fn finish_failed_provision_rollback(
     Err(error)
 }
 
-/// instance.create: makes the container and its checkout, runs the setup steps, starts the Instance, and seeds a
-/// default. A default with `seed_archive` adopts an existing seed: its container comes from that archive in place of
-/// the Instance image. Every phase's seconds go into the result.
-pub async fn create(state: AppState, id: i64, seed_archive: Option<Value>) -> JobResult {
+const STEP_CREATE_CONTAINER: &str = "create.container";
+const STEP_CREATE_SCHEDULES: &str = "create.schedules";
+
+/// instance.create: makes the container and its checkout, runs the setup steps, starts the Instance,
+/// seeds a default, attaches any requested databases (writing `.env` and container ACLs as
+/// `instance:database:add` does), installs Schedules, and publishes its Route. Every phase is
+/// checkpointed in `operation_steps` so a Gateway restart resumes where it stopped without
+/// repeating completed orders.
+pub async fn create(
+    state: AppState,
+    id: i64,
+    seed_archive: Option<Value>,
+    databases: Vec<AttachDatabase>,
+) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_failed_provision_rollback(&state, id, &rollback).await;
     }
-    match create_phases(&state, id, seed_archive).await {
+    match create_phases(&state, id, seed_archive, &databases).await {
         Ok(out) => {
             idb::set_status(id, status::ACTIVE, Utc::now())
                 .await
@@ -419,113 +436,247 @@ fn web(i: &Instance, p: &Project) -> Value {
     )
 }
 
-async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -> JobResult {
+async fn create_phases(
+    state: &AppState,
+    id: i64,
+    seed_archive: Option<Value>,
+    databases: &[AttachDatabase],
+) -> JobResult {
     let started = Instant::now();
     let (i, p) = load(id).await?;
     require_online(state, &i.node).await?;
-    let mut seed_source = None;
-    let source = match i.source_instance_id {
-        None => Value::Null,
-        Some(src) => {
-            let d = idb::get(src)
+    let container_step = match load_step(STEP_CREATE_CONTAINER).await? {
+        Some(saved) => saved,
+        None => {
+            let mut seed_source = None;
+            let source = match i.source_instance_id {
+                None => Value::Null,
+                Some(src) => {
+                    let d = idb::get(src)
+                        .await
+                        .map_err(db_err)?
+                        .ok_or("the default Instance was removed")?;
+                    seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
+                    let snapshot = d
+                        .seed_snapshot
+                        .ok_or("instance.default_seed_missing: the default has no seed")?;
+                    json!({"instance_id": d.id, "snapshot": snapshot})
+                }
+            };
+            // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
+            let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
+            // The App's write token for the repository: the node fetches with it, and the workspace pushes and opens pull
+            // requests with it until the refresher ([`crate::github::refresh`]) replaces it.
+            let github_token =
+                crate::github::source_token(&state.github_api, &p, crate::github::Access::Write)
+                    .await?
+                    .map(|t| t.token);
+            let conn = conn_params(&i, &p).await?;
+            let plan = jobs::plan_instance_processes(&process_target(&i, &p)).await?;
+            let params = json!({
+                "instance_id": i.id,
+                "instance_name": i.name,
+                "repository_url": p.repository_url,
+                "github_token": github_token,
+                "branch": i.branch,
+                "source": source,
+                "application": application(&i, &p),
+                "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
+                "steps": steps,
+                "web": web(&i, &p),
+                "processes": jobs::instance_params(&plan.records),
+                "seed": i.is_default(),
+                "seed_archive": seed_archive,
+                "conn": conn,
+            });
+            let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
+                Ok(made) => made,
+                Err(e) => {
+                    jobs::fail_instance_plan(&plan).await?;
+                    return Err(e);
+                }
+            };
+            let units = &made["started"];
+            laravel::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
+                .await
+                .map_err(db_err)?;
+            let field = |k: &str| {
+                made[k]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(format!("create: the answer has no {k}"))
+            };
+            let (container, address, branch, commit) = (
+                field("container")?,
+                field("address")?,
+                field("branch")?,
+                field("commit")?,
+            );
+            idb::set_container(id, &container, &address, &branch, &commit, Utc::now())
+                .await
+                .map_err(db_err)?;
+            let environment = made["conn"]["environment_id"]
+                .as_str()
+                .ok_or("create: the answer has no Conn environment id")?;
+            crate::db::conn::set_environment_id(id, environment, Utc::now())
+                .await
+                .map_err(db_err)?;
+            if let Some(snapshot) = made["seed"]["snapshot"].as_str() {
+                idb::set_seed(id, snapshot, &commit, Utc::now())
+                    .await
+                    .map_err(db_err)?;
+            }
+            let saved = json!({
+                "container": container,
+                "address": address,
+                "branch": branch,
+                "commit": commit,
+                "from": made["container_from"],
+                "seed": made["seed"]["snapshot"],
+                "steps": made["steps"],
+                "units": made["units"],
+                "processes": made["started"],
+                "conn_environment_id": environment,
+                "phases": made["phases"],
+            });
+            record_step(STEP_CREATE_CONTAINER, &saved).await?;
+            saved
+        }
+    };
+
+    // Attach any databases requested on instance:create, writing `.env` and opening container ACLs
+    // identically to `instance:database:add`. Each attachment is checkpointed by prefix so a Gateway
+    // restart mid-attach resumes from the exact in-flight order without repeating earlier ones.
+    let mut attached_databases = Vec::with_capacity(databases.len());
+    let attach_t = Instant::now();
+    if !databases.is_empty() {
+        let app_dir = application(&i, &p);
+        for spec in databases {
+            let step_key = format!("create.attach.{}", spec.prefix);
+            if let Some(done) = load_step(&step_key).await? {
+                attached_databases.push(done);
+                continue;
+            }
+            let fresh = idb::get(id)
                 .await
                 .map_err(db_err)?
-                .ok_or("the default Instance was removed")?;
-            seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
-            let snapshot = d
-                .seed_snapshot
-                .ok_or("instance.default_seed_missing: the default has no seed")?;
-            json!({"instance_id": d.id, "snapshot": snapshot})
+                .ok_or_else(|| format!("instance {id} was removed"))?;
+            let d = ddb::get_database(&spec.slug)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| format!("database {} was removed", spec.slug))?;
+            if d.status != "active" {
+                return Err(format!(
+                    "operation.target_busy: database {} is {}",
+                    d.slug, d.status
+                ));
+            }
+            let server = ddb::get_server_by_id(d.server_id)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| format!("database {} has no server", d.slug))?;
+            let host = attach::server_address(
+                &fresh.node,
+                &server.node,
+                server.address.as_deref(),
+                server.bridge_address.as_deref(),
+            )
+            .ok_or_else(|| {
+                format!(
+                    "database.network_unavailable: database server {} records no reachable address",
+                    server.slug
+                )
+            })?;
+            let values = attach::database_values(&spec.prefix, &d, &server, host);
+            let mut after_prefixes: Vec<String> = ddb::targets(fresh.id)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .map(|t| t.prefix)
+                .collect();
+            if !after_prefixes.iter().any(|p| p == &spec.prefix) {
+                after_prefixes.push(spec.prefix.clone());
+            }
+            let mut env_after = fresh.environment.clone();
+            env_after.extend(values.clone());
+            let access = attach::access(
+                &fresh.node,
+                &after_prefixes,
+                &env_after,
+                None,
+                &state.domain_suffix,
+            );
+            let summary = json!({
+                "instance_id": fresh.id,
+                "slug": d.slug,
+                "prefix": spec.prefix,
+                "keys": attach::database_keys(&spec.prefix),
+                "host": host.to_string(),
+                "port": server.port,
+                "operation": "attach",
+            });
+            let change = attach::Change {
+                instance_id: fresh.id,
+                node: fresh.node.clone(),
+                production: false,
+                application: app_dir.clone(),
+                set: values,
+                forget: Vec::new(),
+                access,
+            };
+            let order_step = format!("attach-db-{}", spec.prefix);
+            let prefix = spec.prefix.clone();
+            let connection_id = d.id;
+            attach::run_step(
+                state.clone(),
+                change,
+                summary.clone(),
+                &order_step,
+                move || async move { ddb::set_target(id, &prefix, connection_id, Utc::now()).await },
+            )
+            .await?;
+            record_step(&step_key, &summary).await?;
+            attached_databases.push(summary);
         }
-    };
-    // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
-    let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
-    // The App's write token for the repository: the node fetches with it, and the workspace pushes and opens pull
-    // requests with it until the refresher ([`crate::github::refresh`]) replaces it.
-    let github_token =
-        crate::github::source_token(&state.github_api, &p, crate::github::Access::Write)
-            .await?
-            .map(|t| t.token);
-    let conn = conn_params(&i, &p).await?;
-    let plan = jobs::plan_instance_processes(&process_target(&i, &p)).await?;
-    let params = json!({
-        "instance_id": i.id,
-        "instance_name": i.name,
-        "repository_url": p.repository_url,
-        "github_token": github_token,
-        "branch": i.branch,
-        "source": source,
-        "application": application(&i, &p),
-        "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
-        "steps": steps,
-        "web": web(&i, &p),
-        "processes": jobs::instance_params(&plan.records),
-        "seed": i.is_default(),
-        "seed_archive": seed_archive,
-        "conn": conn,
-    });
-    let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
-        Ok(made) => made,
-        Err(e) => {
-            jobs::fail_instance_plan(&plan).await?;
-            return Err(e);
-        }
-    };
-    let units = &made["started"];
-    laravel::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
-        .await
-        .map_err(db_err)?;
-    let field = |k: &str| {
-        made[k]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(format!("create: the answer has no {k}"))
-    };
-    let (container, address, branch, commit) = (
-        field("container")?,
-        field("address")?,
-        field("branch")?,
-        field("commit")?,
-    );
-    idb::set_container(id, &container, &address, &branch, &commit, Utc::now())
-        .await
-        .map_err(db_err)?;
-    let environment = made["conn"]["environment_id"]
-        .as_str()
-        .ok_or("create: the answer has no Conn environment id")?;
-    crate::db::conn::set_environment_id(id, environment, Utc::now())
-        .await
-        .map_err(db_err)?;
-    if let Some(snapshot) = made["seed"]["snapshot"].as_str() {
-        idb::set_seed(id, snapshot, &commit, Utc::now())
-            .await
-            .map_err(db_err)?;
     }
+    let attach_seconds = secs(attach_t);
+
     // As Orbit: the Instance's Schedules come from its Project schedules, timers disabled; the install also removes
     // the Schedules a copy brought from its seed.
     let t = Instant::now();
-    let schedules = super::schedules::install_for_instance(state, &i, &p).await?;
+    let schedules = match load_step(STEP_CREATE_SCHEDULES).await? {
+        Some(saved) => saved,
+        None => {
+            let installed = super::schedules::install_for_instance(state, &i, &p).await?;
+            record_step(STEP_CREATE_SCHEDULES, &installed).await?;
+            installed
+        }
+    };
     let schedules_seconds = secs(t);
     // The Instance's own Route, reserved at admission, goes live now that FrankenPHP answers.
     let t = Instant::now();
     let route = publish_routes(state, &i).await?;
-    let mut phases = made["phases"].clone();
+    let mut phases = container_step["phases"].clone();
+    if !databases.is_empty() {
+        phases["databases"] = json!({"state": "done", "seconds": attach_seconds});
+    }
     phases["schedules"] = json!({"state": "done", "seconds": schedules_seconds});
     if route.is_some() {
         phases["route"] = json!({"state": "done", "seconds": secs(t)});
     }
     Ok(json!({
         "instance_id": i.id,
-        "container": container,
-        "address": address,
-        "branch": branch,
-        "commit": commit,
-        "from": made["container_from"],
-        "seed": made["seed"]["snapshot"],
-        "steps": made["steps"],
-        "units": made["units"],
-        "processes": made["started"],
-        "conn": {"environment_id": environment, "url": conn_url(id).await?},
+        "container": container_step["container"],
+        "address": container_step["address"],
+        "branch": container_step["branch"],
+        "commit": container_step["commit"],
+        "from": container_step["from"],
+        "seed": container_step["seed"],
+        "steps": container_step["steps"],
+        "units": container_step["units"],
+        "processes": container_step["processes"],
+        "databases": attached_databases,
+        "conn": {"environment_id": container_step["conn_environment_id"], "url": conn_url(id).await?},
         "schedules": schedules["installed"],
         "route": route,
         "phases": phases,
@@ -757,6 +908,8 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     .await;
     match res {
         Ok(out) => {
+            // Expire any active test-pool leases held by this Instance so pool cleanup reclaims and wipes them.
+            let _ = ddb::expire_instance_leases(id, Utc::now()).await;
             idb::delete(id).await.map_err(db_err)?;
             Ok(out)
         }

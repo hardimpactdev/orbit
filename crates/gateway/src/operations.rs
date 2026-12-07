@@ -397,14 +397,21 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 res
             })
         }
-        instances::CREATE => Box::pin(instances::create(
-            s,
-            int("instance_id")?,
-            op.input
-                .get("seed_archive")
-                .filter(|v| !v.is_null())
-                .cloned(),
-        )),
+        instances::CREATE => {
+            let databases: Vec<instances::AttachDatabase> = match op.input.get("databases") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).ok()?,
+            };
+            Box::pin(instances::create(
+                s,
+                int("instance_id")?,
+                op.input
+                    .get("seed_archive")
+                    .filter(|v| !v.is_null())
+                    .cloned(),
+                databases,
+            ))
+        }
         instances::DEPLOY => Box::pin(instances::deploy(
             s,
             int("instance_id")?,

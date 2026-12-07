@@ -300,6 +300,22 @@ pub async fn run<R>(
 where
     R: Future<Output = crate::db::Result<()>> + Send,
 {
+    let step = format!("instance-{}", change.instance_id);
+    run_step(state, change, summary, &step, record).await
+}
+
+/// As [`run`], using an explicit deterministic order step name so compound Operations (such as
+/// `instance.create` attaching one or more databases) resume each attach order by its own id.
+pub async fn run_step<R>(
+    state: AppState,
+    change: Change,
+    summary: Value,
+    step: &str,
+    record: impl FnOnce() -> R + Send + 'static,
+) -> JobResult
+where
+    R: Future<Output = crate::db::Result<()>> + Send,
+{
     require_online(&state, &change.node).await?;
     let current = idb::get(change.instance_id)
         .await
@@ -309,7 +325,7 @@ where
         &state,
         &change.node,
         action::INSTANCE_CONNECTION_ENVIRONMENT,
-        &format!("instance-{}", change.instance_id),
+        step,
         change.params(&current.environment),
     )
     .await?;
@@ -365,6 +381,8 @@ mod tests {
                 updated_at: now,
                 create_attempt: None,
                 acl_rules: None,
+                test_database: None,
+                test_processes: None,
             },
             Server {
                 id: 1,

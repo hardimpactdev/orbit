@@ -1019,3 +1019,191 @@ async fn create_refuses_reserved_platform_hostnames_and_invalid_domains(app: App
         assert_eq!(code(&body), "validation.failed", "{invalid}");
     }
 }
+
+fn attach_on_create_app() -> Application {
+    crate::app::testing_with(|s| {
+        with_agent(s, |kind, _params| {
+            Ok(match kind {
+                orbit_proto::action::INSTANCE_CREATE => json!({
+                    "container": "instance-1",
+                    "address": "10.253.0.20",
+                    "branch": "main",
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
+                    "conn": {"environment_id": "env-1"},
+                    "seed": {"snapshot": "seed-0123456"},
+                    "started": [],
+                    "timings": {}
+                }),
+                orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT => {
+                    json!({"environment": {"status": "changed"}, "access": {"changed": true}})
+                }
+                _ => json!({}),
+            })
+        });
+    })
+}
+
+#[laravel::test(app = attach_on_create_app)]
+async fn create_instance_attaches_requested_databases_and_validates_inputs(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes().await;
+    db::set_role("db", "database", "active", Utc::now())
+        .await
+        .unwrap();
+    for node in ["dev", "db"] {
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        db::record_heartbeat(node, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+    }
+    project(&s, "shop", "laravel-app").await;
+
+    let server = db::databases::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    db::databases::set_server_active(server, "10.44.0.6", None, Utc::now())
+        .await
+        .unwrap();
+    let db_main = db::databases::insert_database(
+        &db::databases::NewDatabase {
+            slug: "shop-main",
+            driver: "pgsql",
+            server_id: server,
+            database: "shop_main",
+            locale: None,
+            username: "shop_main",
+            password: "main-db-secret",
+            acl_rules: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::databases::set_database_status(db_main, "active", Utc::now())
+        .await
+        .unwrap();
+    let db_analytics = db::databases::insert_database(
+        &db::databases::NewDatabase {
+            slug: "shop-analytics",
+            driver: "pgsql",
+            server_id: server,
+            database: "shop_analytics",
+            locale: None,
+            username: "shop_analytics",
+            password: "analytics-db-secret",
+            acl_rules: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::databases::set_database_status(db_analytics, "active", Utc::now())
+        .await
+        .unwrap();
+    let _db_pending = db::databases::insert_database(
+        &db::databases::NewDatabase {
+            slug: "shop-pending",
+            driver: "pgsql",
+            server_id: server,
+            database: "shop_pending",
+            locale: None,
+            username: "shop_pending",
+            password: "pending-secret",
+            acl_rules: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Missing database -> 404 not_found.
+    let (st, res) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default", "databases": ["no-such-db"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{res}");
+    assert_eq!(code(&res), "not_found");
+
+    // Pending/inactive database -> 409 operation.target_busy.
+    let (st, res) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default", "databases": ["shop-pending"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "operation.target_busy");
+
+    // Duplicate prefixes -> 422 validation.failed.
+    let (st, res) = create(
+        &s,
+        json!({
+            "project": "shop",
+            "node": "dev",
+            "name": "default",
+            "databases": ["shop-main", {"slug": "shop-analytics", "prefix": "DB"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(code(&res), "validation.failed");
+
+    // Valid attach-on-create with two databases (default DB + custom ANALYTICS prefix).
+    let (st, res) = create(
+        &s,
+        json!({
+            "project": "shop",
+            "node": "dev",
+            "name": "default",
+            "databases": ["shop-main", {"slug": "shop-analytics", "prefix": "ANALYTICS"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    let runs = agent.runs();
+    let create_idx = runs
+        .iter()
+        .position(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .expect("instance.create ran");
+    let attaches: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.kind == orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT)
+        .collect();
+    assert_eq!(attaches.len(), 2, "{runs:?}");
+    assert!(attaches[0].0 > create_idx && attaches[1].0 > create_idx);
+    assert!(attaches[0].1.order.ends_with(".attach-db-DB"));
+    assert!(attaches[1].1.order.ends_with(".attach-db-ANALYTICS"));
+
+    let inst = idb::by_name(
+        db::projects::get_project("shop").await.unwrap().unwrap().id,
+        "default",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(inst.status, status::ACTIVE);
+    let targets = db::databases::targets(inst.id).await.unwrap();
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.database.id == db_main && t.prefix == "DB")
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.database.id == db_analytics && t.prefix == "ANALYTICS")
+    );
+    crate::api::tests::assert_operations_hold_none_of(&["main-db-secret", "analytics-db-secret"])
+        .await;
+}
