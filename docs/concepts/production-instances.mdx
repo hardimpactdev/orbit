@@ -106,7 +106,7 @@ Database attachments ([`instance:database:add`](/api/instance/database-add), [`i
 - **Live release vs. no release yet:** When a live release serves, `orbit-agent` holds the release lock and changes the live release container (`instance-<id>-<sha12>`) in place—network ACL rules, managed `/etc/hosts` lines, certificate authority trust, and `{application}/.env`—clears cached Laravel config, and reloads active units. When no release serves yet (between `instance:clone` and the first `instance:deploy`), the node changes nothing (`status: deferred`) and the Gateway only stores or removes the attachment record and encrypted keys.
 - **Carried into every release:** Every `instance:deploy` and `instance:rollback` plan carries the Instance's stored keys and current attachment network access. `orbit-agent` applies access to preparation before writing `.env`, restores the attachments' hosts lines on each cloned candidate after the digest check (cloning rewrites `/etc/hosts`), and applies access to a rolled-back release before its `.env`.
 - **Waits for clone or rollback:** Attachment calls refuse with `409 instance.lifecycle_busy` while `instance.clone`, `instance.rollback`, `instance.deploy`, `instance.destroy`, or another attachment Operation runs on the Instance.
-- **Environment sync:** Running `env:sync` on a production Instance writes the rendered `.env` to the live release container, regenerates Laravel's config cache when present, reloads the web server, and cycles running Processes whose `restart_on_deploy` is not `false`.
+- **Environment sync:** Running [`env:sync`](/api/env/sync) on a production Instance writes the rendered `.env` to the live release container, regenerates Laravel's config cache when present, reloads the web server, and cycles running Processes whose `restart_on_deploy` is not `false`.
 
 ## Shared storage and database rules
 
@@ -114,14 +114,58 @@ Database attachments ([`instance:database:add`](/api/instance/database-add), [`i
 - **Expand-only schema changes:** Because `live` and `old` share one database, keep every database schema change and queued job payload expand-only across one release so both releases run safely against the current schema. Remove old columns or shapes in a following release once neither `live` nor `old` reads them.
 - **SQL and Valkey listeners (being built):** Guest-loopback `127.64.x.y` SQL and Valkey listeners and preflight database endpoint checks (`deployment.database_endpoint_unconfirmed`) are being built.
 
+## Automatic deploys
+
+Turn automatic deployments on for an active production Instance with [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) (and off with [`instance:auto-deploy:disable`](/api/instance/auto-deploy-disable)). Automatic deployment starts only after a first release is live (`not_deployed` until then); a production [`instance:deploy`](/api/instance/deploy) without a `commit` builds the clone's commit for its first release and reads the deployment branch's head for every release after that.
+
+### Per-minute tick and source reads
+
+Every minute at second 30, `orbit-gateway` evaluates every enabled production Instance:
+
+- **Branch head and commits:** Reads the deployment branch head and, when a gate is configured, up to 20 first-parent commits (scanning at most 100) from GitHub's REST API (`ORBIT_GITHUB_API_URL`)—the same reads exposed by [`instance:deployment-source:head`](/api/instance/deployment-source-head) and [`instance:deployment-source:commits`](/api/instance/deployment-source-commits). When the stored [GitHub App](/concepts/github-app) is installed on the repository, the Gateway authenticates with a short-lived `contents: read` installation token; otherwise it calls GitHub anonymously (public repositories only; 60 requests an hour). Projects with `source_access: "gh_cli"` and non-`github.com` repositories cannot be read by the Gateway.
+- **Merge check gate:** Set or clear the Required check with [`instance:auto-deploy:policy:update`](/api/instance/auto-deploy-policy-update) (and inspect it with [`instance:deployment-source:checks`](/api/instance/deployment-source-checks)). When `merge_check` is set, the Gateway reads check runs through the GitHub App (`checks: read`; never anonymous). Every matching run must come from `github-actions` on that exact commit and complete with `success`; `missing` counts as `pending`. The tick picks the newest unblocked first-parent commit descending from `live` whose check passed. Without `merge_check`, every new branch head deploys (`instance:auto-deploy:enable` warns about this).
+
+The latest tick result is stored on the Instance under `auto_deploy.last`:
+
+| Result | Meaning |
+| --- | --- |
+| `up_to_date` | The Instance already serves the branch head. |
+| `started` | The tick admitted an automatic `instance.deploy` for the named commit. |
+| `deploying` | An automatic deploy for this Instance is already running. |
+| `gate_pending` | The head's Required check is pending or missing, and no older commit is green. |
+| `gate_failed` | The head's Required check failed, with no older green commit. |
+| `no_green_commit` | No eligible commit can deploy (head is blocked or does not descend from `live`, such as after a force push). |
+| `commit_failed` | The head is blocked and no `merge_check` gate is configured. |
+| `busy` | Another Operation holds the Instance. |
+| `backing_off` | A failed commit is waiting for its retry backoff window. |
+| `paused` | A manual deploy or rollback paused automatic deployments. |
+| `not_deployed` | No release is live yet; run one manual deploy first. |
+| `failed` | Reading the source or admitting the deploy failed (`error_code` names why). |
+
+### Backoff, blocking, and pauses
+
+Automatic deployment derives all pause, block, and backoff memory from the Instance's [deployment history](/api/instance/deployment-list) (each Instance retains its 50 newest finished rows plus every running row):
+
+- **Early failures back off:** Failures before deploy steps run (`recover`, `capacity`, `source`, or pre-step `build` failures) wait **10 minutes**, then **20 minutes**, and the **third failure blocks** the commit from automatic deploy.
+- **Later failures block at once:** A failure in a deploy step or later (`deployment.step_failed`, `deployment.not_ready`, `deployment.switch_failed`, `deployment.cancelled`, `deployment.commit_not_on_branch`, `deployment.selection_invalid`) blocks the commit immediately.
+- **Capacity refusals never count:** `deployment.node_capacity` waits 10 minutes and never counts toward the three-failure block.
+- **Manual runs pause; rollbacks block:** Any manual [`instance:deploy`](/api/instance/deploy) or any [`instance:rollback`](/api/instance/rollback) after `resumed_after` pauses automatic deployment until you call [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) again (which sets `resumed_after` to the newest history row). Every rollback permanently blocks the commit it rolled away from, even after automatic deployment is re-enabled.
+- **Admission recheck:** Before starting an automatic `instance.deploy`, the Gateway re-checks the Instance in one transaction and refuses with `deployment.paused` (disabled, inactive, or paused) or `deployment.commit_blocked` (or `operation.target_busy`).
+
+<Note>
+  **Being built:** Activity entries (`auto_deploy.<result>`) and release alerts for automatic deploys, the 5-minute recheck cooldown for a failed gate, and a rollback superseding a queued deploy are being built.
+</Note>
+
 ## Capacity
 
-Before waking preparation on a deploy, the agent reads host memory (`/proc/meminfo`), releases pool space, and the cgroups of preparation and `live`; the Gateway checks two limits and refuses with `deployment.node_capacity` when either is short (capacity refusals retry without counting toward automatic-deploy commit blocks):
+Every production release container (`prepare-instance-<id>` and `instance-<id>-<sha12>`) runs with the Instance container limits—**4 CPUs**, **8 GiB memory**, and **4,096 processes**—on the default unprivileged ID map shared with `instance-<id>-shared`.
 
-- **RAM:** `2 × working + max(0, live_need - live_resident) + 1 GiB - prep_resident`, where `working = max(prep_need, live_need)`. This reserves two working copies because preparation and a separate candidate run beside `live`, plus `1 GiB` headroom.
+Before waking preparation on a deploy, the agent reads host memory (`/proc/meminfo`), releases pool space, and the cgroups of preparation and `live`; the Gateway checks two limits and refuses with `deployment.node_capacity` when either is short (capacity refusals wait 10 minutes and never count toward automatic-deploy commit blocks):
+
+- **RAM:** `2 × working + max(0, live_need − live_resident) + 1 GiB − prep_resident`, where `working = max(prep_need, live_need)`. This reserves two working copies because preparation and a separate candidate run beside `live`, plus `1 GiB` headroom. With `live` running under its `8 GiB` limit and preparation stopped (`prep_resident = 0`), a second deploy needs **`2 × 8 + (8 − live resident) + 1 GiB`** of available memory on the `app-prod` node (for example, `24 GiB` when `live` holds `1 GiB` resident).
 - **Pool space:** `release_bytes + max(1 GiB, pool_total / 10)`.
 
-The memory a running container holds is its cgroup's `memory.current` less `active_file` and `inactive_file` from `memory.stat` (file cache is excluded because the kernel reclaims it on demand and `MemAvailable` already counts it as free; anonymous, shared, locked, socket, and kernel memory count in full). A configured `limits.memory` counts when larger; a stopped container counts as `0` and reserves no limit. If a running container's memory cannot be measured, the check refuses with `deployment.node_capacity`.
+The memory a running container holds is its cgroup's `memory.current` less `active_file` and `inactive_file` from `memory.stat` (file cache is excluded because the kernel reclaims it on demand and `MemAvailable` already counts it as free; anonymous, shared, locked, socket, and kernel memory count in full). A container's need is `max(held + swap, limits.memory)`; a stopped container counts as `0` and reserves no limit. If a running container's memory cannot be measured, the check refuses with `deployment.node_capacity`.
 
 Rollback runs no capacity check. If a build is interrupted after preparation wakes, starting a rollback can briefly leave three containers running (`live`, preparation, and the rollback target). Swap checks for frozen preparation and capacity reservations across parallel deploys are being built.
 
@@ -162,9 +206,10 @@ Failures before or during `switch` (or on the `public` check) leave the previous
 ## Related pages
 
 - [Projects and instances](/concepts/projects-and-instances) for Projects, development `default` seeds, and setup steps.
-- [`instance:clone`](/api/instance/clone), [`instance:deploy`](/api/instance/deploy), [`instance:rollback`](/api/instance/rollback), and [`instance:destroy`](/api/instance/destroy).
+- [`instance:clone`](/api/instance/clone), [`instance:deploy`](/api/instance/deploy), [`instance:rollback`](/api/instance/rollback), [`instance:update`](/api/instance/update), and [`instance:destroy`](/api/instance/destroy).
+- [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable), [`instance:deployment-source:head`](/api/instance/deployment-source-head), [`instance:deploy-step:list`](/api/instance/deploy-step-list), [`instance:deployment:list`](/api/instance/deployment-list), and [`env:sync`](/api/env/sync).
 - [Routes](/concepts/routes), [Databases](/concepts/databases), [Websockets](/concepts/websockets), and [Processes](/concepts/processes).
 
 ---
 
-*Based on Orbit's reference page: Production containers.*
+*Based on Orbit's reference pages: Production containers and Deployments.*
