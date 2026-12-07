@@ -1,0 +1,69 @@
+sequenceDiagram
+  %% kind: architecture.operation
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane DB icon=database pill=store tone=purple
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant DB as SQLite<br/>fleet state
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  Caller->>Gateway: Request a state change<br/>HTTP /api/v1 · MCP
+  %%> Request:
+  %%> - panels, scripts, and coding agents call the HTTP API under `/api/v1` or the MCP server
+  %%> - both interfaces share the same handlers and check the bearer token in constant time
+  %%> Before admission:
+  %%> - the Gateway validates inputs and guards before recording anything, returning `401`, `404`, `409`, or `422` on refusal
+  Gateway->>DB: Record Operation<br/>status: running
+  %%> What it does:
+  %%> - writes a durable Operation row with a UUID, target node, kind, recorded inputs, and `status: running`
+  %%> Why before dispatch:
+  %%> - recording the Operation first guarantees a stable ID even if the connection closes or the Gateway recovers from downtime
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll hint
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation record, its UUID, and `poll_after_seconds: 2`
+  %%> Async contract:
+  %%> - closing the HTTP connection never cancels the Operation; the Gateway finishes the work in the background
+  Gateway->>NATS: Publish ActionRequest<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - sends a typed JSON `ActionRequest` over NATS request/reply with a 30-second timeout
+  %%> - default subject prefix is `orbit`, addressed to the target node name
+  NATS->>Agent: Deliver ActionRequest<br/>subject subscription
+  %%> What it does:
+  %%> - delivers the `ActionRequest` to `orbit-agent` on the target node, which subscribes to its own action subject
+  Note over Agent: Run whole action<br/>executor worker thread
+  %%> What it does:
+  %%> - the agent's `executor` runs the whole self-contained action on a blocking worker thread
+  %%> - the Gateway decides what should happen; the agent owns how to execute it on the node
+  alt action succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok · result
+    %%> Returns:
+    %%> - replies on the NATS inbox with a structured `ActionResult` carrying the action output
+    NATS-->>Gateway: Deliver ActionResult
+    %%> What it does:
+    %%> - routes the agent's reply back to the waiting Gateway request
+    Gateway->>DB: Save state and finish<br/>status: succeeded
+    %%> Result:
+    %%> - updates fleet state and marks the Operation `succeeded` with its `result` and `finished_at`
+  else action fails or times out
+    Agent--xNATS: ActionResult error<br/>error message or timeout
+    %%> When:
+    %%> - the agent returns an error result, or the 30-second NATS request/reply timeout expires
+    NATS--xGateway: Deliver failure
+    %%> What it does:
+    %%> - returns the agent error or timeout to the Gateway
+    Gateway->>DB: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks the Operation `failed` with its `error` message and `finished_at`
+  end
+  loop every 2 s until finished
+    Caller->>Gateway: Poll Operation status<br/>GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` using `poll_after_seconds` (`2` seconds while `running`)
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    %%> Returns:
+    %%> - while `running`, keep polling; once `succeeded` or `failed`, `poll_after_seconds` is `null` and `result` or `error` holds the outcome
+  end

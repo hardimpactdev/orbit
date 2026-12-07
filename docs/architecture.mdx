@@ -22,26 +22,7 @@ Orbit has no CLI. Panels, scripts, and coding agents talk directly to the Gatewa
 
 Every state change runs asynchronously as an [Operation](/concepts#operations). A caller starts the Operation on the Gateway, the Gateway sends an action over NATS, and the target agent carries it out locally and sends back the result.
 
-```mermaid
-sequenceDiagram
-    participant Caller as Caller (HTTP / MCP)
-    participant Gateway as Rust Gateway
-    participant DB as SQLite
-    participant NATS as NATS
-    participant Agent as Node Agent
-
-    Caller->>Gateway: Request change (e.g. add role or create instance)
-    Gateway->>DB: Record Operation (running)
-    Gateway-->>Caller: 202 Accepted (Operation ID)
-    Gateway->>NATS: ActionRequest on orbit.agent.{node}.action
-    NATS->>Agent: Deliver ActionRequest
-    Agent->>Agent: Executor runs whole action on node
-    Agent->>NATS: ActionResult reply
-    NATS->>Gateway: Deliver ActionResult
-    Gateway->>DB: Update state and finish Operation
-    Caller->>Gateway: Poll GET /api/v1/operations/{id}
-    Gateway-->>Caller: 200 OK (succeeded or failed)
-```
+<div className="flow-at" data-chart="architecture/operation"></div>
 
 Two NATS message patterns connect the Gateway and every agent:
 
