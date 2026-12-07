@@ -110,6 +110,8 @@ async fn disable(Path(id): Path<String>) -> ApiResult {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyBody {
+    /// Absent is refused; `null` clears the gate.
+    #[serde(default, deserialize_with = "super::production::present")]
     merge_check: Option<Value>,
 }
 

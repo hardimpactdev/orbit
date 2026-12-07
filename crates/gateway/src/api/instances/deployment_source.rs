@@ -3,12 +3,13 @@
 //! Gateway reads them itself; the automatic deployment tick uses the same reads.
 
 use axum::extract::{Path, Query, rejection::QueryRejection};
-use laravel::routing::Router;
+use laravel::{container::Inject, routing::Router};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{deploy_steps::deployable, find, project_of, valid_commit};
 use crate::{
+    AppState,
     api::{ApiError, ApiResult, data},
     db::instances::Instance,
     source::{self, SourceError},
@@ -35,16 +36,12 @@ async fn production(id: &str) -> ApiResult<(Instance, String)> {
     Ok((i, branch))
 }
 
-async fn head(Path(id): Path<String>) -> ApiResult {
+async fn head(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
     let (i, branch) = production(&id).await?;
     let p = project_of(&i).await?;
-    let url = p.repository_url.as_deref().ok_or_else(|| {
-        ApiError::conflict(
-            "project.repository_required",
-            "the Project holds no repository",
-        )
-    })?;
-    let head = source::head(url, &branch).await.map_err(source_error)?;
+    let head = source::head(&state.github_api, &p, &branch)
+        .await
+        .map_err(source_error)?;
     Ok(data(json!({"branch": branch, "head": head})))
 }
 
@@ -55,6 +52,7 @@ struct CommitsQuery {
 }
 
 async fn commits(
+    state: Inject<AppState>,
     Path(id): Path<String>,
     q: Result<Query<CommitsQuery>, QueryRejection>,
 ) -> ApiResult {
@@ -66,7 +64,7 @@ async fn commits(
     }
     let (i, branch) = production(&id).await?;
     let p = project_of(&i).await?;
-    let c = source::commits(&p, &branch, &q.base)
+    let c = source::commits(&state.github_api, &p, &branch, &q.base)
         .await
         .map_err(source_error)?;
     Ok(data(c))
@@ -79,6 +77,7 @@ struct ChecksQuery {
 }
 
 async fn checks(
+    state: Inject<AppState>,
     Path(id): Path<String>,
     q: Result<Query<ChecksQuery>, QueryRejection>,
 ) -> ApiResult {
@@ -93,8 +92,10 @@ async fn checks(
         return Ok(data(json!({"gate": null, "checks": []})));
     };
     let p = project_of(&i).await?;
-    let runs = source::checks(&p, &q.commit, &gate)
+    let check = source::checks(&state.github_api, &p, &q.commit, &gate)
         .await
         .map_err(source_error)?;
-    Ok(data(json!({"gate": gate, "checks": runs})))
+    Ok(data(
+        json!({"gate": gate, "state": check.state, "checks": check.runs}),
+    ))
 }

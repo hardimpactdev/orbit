@@ -87,7 +87,7 @@ struct UpdateBody {
 }
 
 /// A member that may be `null`: absent stays `None`, `null` becomes `Some(Value::Null)`.
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+pub(super) fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
 

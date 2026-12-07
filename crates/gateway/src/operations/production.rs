@@ -233,14 +233,10 @@ pub async fn deploy(
             .clone()
             .ok_or("deployment.selection_invalid: the Instance has no commit to deploy")?,
         (None, Some(_)) => {
-            let url = p
-                .repository_url
-                .as_deref()
-                .ok_or("project.repository_required: the Project holds no repository")?;
             let branch = i
                 .deployment_branch()
                 .ok_or("deployment_config.unavailable: the Instance has no deployment branch")?;
-            crate::source::head(url, branch)
+            crate::source::head(&state.github_api, p, branch)
                 .await
                 .map_err(|e| format!("source: {e}"))?
         }

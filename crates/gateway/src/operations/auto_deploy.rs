@@ -234,16 +234,13 @@ pub async fn memory(i: &Instance) -> Result<History, String> {
 
 /// Reads the source facts: the head, and with a gate the candidates and their checks.
 async fn facts(
+    api: &str,
     p: &Project,
     branch: &str,
     live: &str,
     gate: Option<&str>,
 ) -> Result<Facts, SourceError> {
-    let url = p
-        .repository_url
-        .as_deref()
-        .ok_or_else(|| SourceError::HeadUnavailable("the Project holds no repository".into()))?;
-    let head = source::head(url, branch).await?;
+    let head = source::head(api, p, branch).await?;
     let Some(gate) = gate else {
         return Ok(Facts {
             head,
@@ -256,11 +253,11 @@ async fn facts(
             candidates: Some(Vec::new()),
         });
     }
-    let walked = source::commits(p, branch, live).await?;
+    let walked = source::commits(api, p, branch, live).await?;
     let mut candidates = Vec::with_capacity(walked.commits.len());
     for c in walked.commits {
         let state = if c.descends {
-            source::gate(&source::checks(p, &c.sha, gate).await?)
+            Gate::from(source::checks(api, p, &c.sha, gate).await?.state)
         } else {
             Gate::Failed
         };
@@ -336,7 +333,15 @@ async fn tick_one(state: &AppState, i: &Instance) -> Result<(), String> {
     let branch = i
         .deployment_branch()
         .ok_or("the Instance has no deployment branch")?;
-    let facts = match facts(&p, branch, &live, i.auto_deploy.merge_check.as_deref()).await {
+    let facts = match facts(
+        &state.github_api,
+        &p,
+        branch,
+        &live,
+        i.auto_deploy.merge_check.as_deref(),
+    )
+    .await
+    {
         Ok(f) => f,
         Err(e) => {
             let mut v = result("failed", None, None);

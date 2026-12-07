@@ -5,11 +5,7 @@
 //! `RequiredCheckState` and the Rust Gateway's `github_app.rs` (the RS256 JWT and the read-token check). The key, the
 //! JWT and every installation token stay in the Gateway's memory: no log line, error or answer carries them.
 
-// The auto-deploy merge check and `instance:deployment-source:checks` (prod-pipeline) call these; until they land, only
-// the tests do.
-#[allow(dead_code, reason = "the auto-deploy merge check calls required_check")]
 pub mod checks;
-#[allow(dead_code, reason = "the auto-deploy merge check calls required_check")]
 pub mod repository;
 
 pub mod token;
@@ -53,7 +49,6 @@ pub enum GitHubError {
     /// The stored App key does not read as an RSA key, so no JWT can be signed.
     Key,
     /// The App is not installed on the repository.
-    #[allow(dead_code, reason = "the auto-deploy merge check calls required_check")]
     NotInstalled,
     /// An argument is malformed (a SHA, a check name or a repository).
     Invalid(&'static str),

@@ -539,8 +539,12 @@ async fn the_policy_sets_a_readable_merge_check(app: Application) {
         let (st, _) = call(&s, Method::PUT, &url, Some(bad.clone())).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
-    let (_, res) = call(&s, Method::PUT, &url, Some(json!({"merge_check": null}))).await;
+    // `null` clears the gate; it is not read as the member being absent.
+    let (st, res) = call(&s, Method::PUT, &url, Some(json!({"merge_check": null}))).await;
+    assert_eq!(st, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["auto_deploy"]["merge_check"], json!(null));
+    let (_, shown) = call(&s, Method::GET, &format!("/api/v1/instances/{id}"), None).await;
+    assert_eq!(shown["data"]["auto_deploy"]["merge_check"], json!(null));
     // A gate on a Project read through the GitHub CLI cannot be read.
     db::sql("UPDATE projects SET source_access = 'gh_cli'")
         .unwrap()
