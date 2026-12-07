@@ -11,9 +11,7 @@ pub mod seal;
 pub mod state;
 pub mod version;
 
-pub use health_check::{
-    DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS,
-};
+pub use health_check::{DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS};
 pub use role_settings::{RoleSettingError, RoleSettings};
 
 /// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Gateway and every agent

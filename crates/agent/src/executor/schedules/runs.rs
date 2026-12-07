@@ -61,6 +61,7 @@ pub struct Ended {
 }
 
 /// Parses one line of [`READ`]. Answers `None` for a line that is not a whole, valid record.
+#[cfg(test)]
 pub fn parse(instance_id: u64, line: &str) -> Option<Ended> {
     parse_in("", "", true, instance_id, line)
 }
@@ -160,8 +161,12 @@ trait Backend {
     /// Lists entry names in `dir` inside a container; `Ok(vec![])` when the directory is absent.
     fn list_files(&self, project: &str, container: &str, dir: &str) -> Result<Vec<String>, String>;
     /// Reads a file from a container; `Ok(None)` when absent.
-    fn read_file(&self, project: &str, container: &str, path: &str)
-    -> Result<Option<String>, String>;
+    fn read_file(
+        &self,
+        project: &str,
+        container: &str,
+        path: &str,
+    ) -> Result<Option<String>, String>;
     /// Deletes a file from a container; succeeds when already absent.
     fn delete_file(&self, project: &str, container: &str, path: &str) -> Result<(), String>;
 }
@@ -248,8 +253,11 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
     match backend.list(&dev_project) {
         Ok(list) => {
             for (id, name) in dev_containers(&list) {
-                match backend.exec(&dev_project, &name, &["sh", "-c", READ, "sh", &folder, &units])
-                {
+                match backend.exec(
+                    &dev_project,
+                    &name,
+                    &["sh", "-c", READ, "sh", &folder, &units],
+                ) {
                     Ok(out) => ended.extend(
                         out.lines()
                             .filter_map(|line| parse_in(&dev_project, &name, true, id, line)),
@@ -608,7 +616,10 @@ mod tests {
         backend.timers.insert(
             (prod.clone(), live.into()),
             HashMap::from([
-                (format!("orbit-schedule-{ID}.timer"), "enabled active".into()),
+                (
+                    format!("orbit-schedule-{ID}.timer"),
+                    "enabled active".into(),
+                ),
                 (
                     format!("orbit-schedule-{OTHER}.timer"),
                     "enabled active".into(),

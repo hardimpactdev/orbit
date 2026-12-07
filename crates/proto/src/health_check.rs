@@ -83,7 +83,11 @@ mod tests {
                 timeout_seconds: None,
             },
             HealthCheck {
-                command: vec!["/usr/bin/curl".into(), "-fsS".into(), "http://127.0.0.1".into()],
+                command: vec![
+                    "/usr/bin/curl".into(),
+                    "-fsS".into(),
+                    "http://127.0.0.1".into(),
+                ],
                 timeout_seconds: Some(1),
             },
             HealthCheck {

@@ -1266,7 +1266,9 @@ mod tests {
     #[test]
     fn removing_or_clearing_env_changes_the_spec_label_and_recreates_the_container() {
         let mut with_two = input(OLD);
-        with_two.environment.insert("EXTRA".into(), "secret2".into());
+        with_two
+            .environment
+            .insert("EXTRA".into(), "secret2".into());
         let with_one = input(OLD);
         let mut cleared = input(OLD);
         cleared.environment.clear();
@@ -1284,7 +1286,11 @@ mod tests {
         };
         assert_eq!(spec(&o_two).len(), 64);
         assert_eq!(spec(&o_two), spec(&o_two_again));
-        assert_ne!(spec(&o_two), spec(&o_one), "removing an env var must change the spec hash");
+        assert_ne!(
+            spec(&o_two),
+            spec(&o_one),
+            "removing an env var must change the spec hash"
+        );
         assert_ne!(
             spec(&o_one),
             spec(&o_cleared),
@@ -1301,15 +1307,36 @@ mod tests {
         let world = Rc::new(World::default());
         let engine = Fake(world.clone());
         create(&engine, &place, &with_two).unwrap();
-        let out = update(&engine, &place, &with_one, &Counted::default(), Timing::DEFAULT).unwrap();
+        let out = update(
+            &engine,
+            &place,
+            &with_one,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap();
         assert_eq!(out["outcome"], "applied");
         assert!(world.log.borrow().ends_with(&["commit".to_string()]));
 
-        let out = update(&engine, &place, &cleared, &Counted::default(), Timing::DEFAULT).unwrap();
+        let out = update(
+            &engine,
+            &place,
+            &cleared,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap();
         assert_eq!(out["outcome"], "applied");
         assert!(!dir.join("7.env").exists());
 
-        let out = update(&engine, &place, &cleared, &Counted::default(), Timing::DEFAULT).unwrap();
+        let out = update(
+            &engine,
+            &place,
+            &cleared,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap();
         assert_eq!(out["outcome"], "unchanged");
         let _ = std::fs::remove_dir_all(&dir);
     }

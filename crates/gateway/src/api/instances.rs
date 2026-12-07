@@ -911,9 +911,8 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
 /// one of its Processes or Schedules runs. Then the transaction that records the change checks [`ops::busy_kinds`] and
 /// answers its own busy code (`operation.target_busy`, or `instance.lifecycle_busy`) when the change still runs.
 pub(crate) async fn wait_for_processes(state: &AppState, instance_id: i64) -> ApiResult<()> {
-    let mut kinds = Vec::with_capacity(
-        operations::kind::PROCESS.len() + operations::schedules::ALL.len(),
-    );
+    let mut kinds =
+        Vec::with_capacity(operations::kind::PROCESS.len() + operations::schedules::ALL.len());
     kinds.extend(operations::kind::PROCESS);
     kinds.extend(operations::schedules::ALL);
     ops::wait_until_free(instance_id, &kinds, state.process_admission_wait).await?;
