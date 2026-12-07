@@ -611,7 +611,7 @@ fn intent(path: &str, d: &Definition) -> Result<Intent, ScheduleError> {
 fn container(ctx: &Context, instance_id: u64) -> Result<Target<Container>, String> {
     let project = instance::project(&ctx.roles);
     let name = instance::container_name(instance_id);
-    if incus::query(&incus::instance_path(&project, &name))?.is_none() {
+    if !incus::exists(&project, &name)? {
         return Err(ScheduleError::TargetUnavailable {}.to_string());
     }
     Ok(Target {

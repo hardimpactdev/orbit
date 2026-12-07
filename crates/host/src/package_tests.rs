@@ -597,13 +597,11 @@ fn removal_of_a_held_package_fails_before_dpkg() {
     manager.hold("hello", "2.10-3");
     let error = package_ensure(&manager, &absent("hello")).expect_err("held");
     assert_eq!(error.code, "package.held");
-    assert!(
-        manager
-            .calls
-            .borrow()
-            .iter()
-            .all(|argv| !argv.iter().any(|arg| arg == "/usr/bin/dpkg"))
-    );
+    assert!(manager
+        .calls
+        .borrow()
+        .iter()
+        .all(|argv| !argv.iter().any(|arg| arg == "/usr/bin/dpkg")));
     assert_eq!(
         manager.database(),
         BTreeMap::from([

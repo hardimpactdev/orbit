@@ -2747,8 +2747,11 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "libc",
+ "orbit-docker",
  "orbit-firewall",
+ "orbit-git",
  "orbit-host",
+ "orbit-incus",
  "orbit-power",
  "orbit-proto",
  "orbit-redact",
@@ -2764,6 +2767,17 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "orbit-docker"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2798,9 +2812,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-git"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "orbit-host"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "orbit-incus",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "orbit-incus"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

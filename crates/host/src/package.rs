@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::{Failure, System, invalid, parse, strings};
+use crate::{invalid, parse, strings, Failure, System};
 
 /// How long a `dpkg-query` or `apt-cache` read may take.
 const QUERY: Duration = Duration::from_secs(30);
@@ -49,9 +49,18 @@ struct Absent {
     package: String,
 }
 
+/// Whether the transaction may install packages other than the asked one: a Tool's dependencies, never an upgrade or a
+/// removal of another package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Others {
+    Refused,
+    MayInstall,
+}
+
 /// The installed package, from the rows `dpkg-query` answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
+    /// The installed version, as `dpkg-query` reports it.
     pub version: String,
     /// Any installed row is `hold ok installed`.
     pub held: bool,
@@ -97,7 +106,11 @@ pub fn package_ensure(system: &impl System, input: &serde_json::Value) -> Result
                 system,
                 &wanted.package,
                 &wanted.version,
-                wanted.new_dependencies,
+                if wanted.new_dependencies {
+                    Others::MayInstall
+                } else {
+                    Others::Refused
+                },
             )
         }
         Input::Absent(wanted) => {
@@ -113,7 +126,7 @@ fn present(
     system: &impl System,
     package: &str,
     version: &str,
-    new_dependencies: bool,
+    others: Others,
 ) -> Result<u32, Failure> {
     match read(system, package)? {
         Some(installed) if installed.version == version => Ok(0),
@@ -131,7 +144,7 @@ fn present(
                     format!("{package}={version}"),
                 ));
             }
-            install(system, package, version, new_dependencies)?;
+            install(system, package, version, others)?;
             match read(system, package)? {
                 Some(installed) if installed.version == version => Ok(1),
                 Some(installed) => {
@@ -284,7 +297,7 @@ fn install(
     system: &impl System,
     package: &str,
     version: &str,
-    new_dependencies: bool,
+    others: Others,
 ) -> Result<(), Failure> {
     let stdout = system
         .run_clean(
@@ -297,7 +310,7 @@ fn install(
                 format!("apt-get --simulate: {detail}"),
             )
         })?;
-    transaction(&stdout, package, version, new_dependencies)?;
+    transaction(&stdout, package, version, others)?;
     system
         .change(INSTALL_SECONDS, &apt_argv(package, version, Apt::Install))
         .map_err(|detail| {
@@ -311,16 +324,11 @@ fn install(
 
 /// Refuses a simulated transaction that would install or upgrade any package but the pin, before the host changes. With
 /// `new_dependencies`, a fresh install of another package passes; an upgrade or removal never does.
-fn transaction(
-    stdout: &str,
-    package: &str,
-    version: &str,
-    new_dependencies: bool,
-) -> Result<(), Failure> {
+fn transaction(stdout: &str, package: &str, version: &str, others: Others) -> Result<(), Failure> {
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("Inst ") {
             if let Some(other) = other_inst(rest, package)? {
-                if new_dependencies && other.starts_with("install ") {
+                if others == Others::MayInstall && other.starts_with("install ") {
                     continue;
                 }
                 return Err(Failure::new(

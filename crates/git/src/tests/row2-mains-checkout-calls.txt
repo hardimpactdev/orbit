@@ -1,0 +1,73 @@
+rev-parse --show-toplevel
+config --list --null --show-scope --includes
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+symbolic-ref --quiet -- refs/heads/fresh
+show-ref --verify --hash -- refs/heads/fresh
+ls-tree -r -z --full-tree --end-of-options {first}
+ls-files -z --stage
+switch --quiet --no-guess --no-track --create fresh --end-of-options {first}
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/fresh
+show-ref --verify --hash -- refs/heads/fresh
+rev-parse --verify --quiet HEAD^{commit}
+symbolic-ref --quiet -- refs/heads/fresh
+show-ref --verify --hash -- refs/heads/fresh
+rev-parse --show-toplevel
+config --list --null --show-scope --includes
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/fresh
+show-ref --verify --hash -- refs/heads/fresh
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+ls-tree -r -z --full-tree --end-of-options refs/heads/main
+ls-files -z --stage
+switch --quiet --no-guess --end-of-options main
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+rev-parse --verify --quiet HEAD^{commit}
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+rev-parse --show-toplevel
+config --list --null --show-scope --includes
+ls-files -z --stage
+ls-files -z -v
+ls-tree -r -z --full-tree --end-of-options {second}
+ls-files -z --stage
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+rev-parse --verify --quiet HEAD^{commit}
+status --porcelain=v2 -z --untracked-files=no --ignore-submodules=all --no-renames
+status --porcelain=v2 -z --untracked-files=no --ignore-submodules=all --no-renames
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+rev-parse --verify --quiet HEAD^{commit}
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+rev-parse --show-toplevel
+config --list --null --show-scope --includes
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+ls-files -z --stage
+ls-files -z -v
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+ls-files -z --others --exclude-standard --directory --no-empty-directory
+clean --quiet --force -d --
+ls-files -z --others --exclude-standard --directory --no-empty-directory
+symbolic-ref --quiet --no-recurse HEAD
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main
+rev-parse --verify --quiet HEAD^{commit}
+symbolic-ref --quiet -- refs/heads/main
+show-ref --verify --hash -- refs/heads/main

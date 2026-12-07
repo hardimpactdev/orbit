@@ -2,7 +2,9 @@
 //!
 //! The steps of each role live in [`super::roles`]. The agent records each role it installed
 //! as an empty file under `/var/lib/<prefix>/agent/roles/`, so a removal keeps the parts
-//! another installed role still uses.
+//! another installed role still uses. One role action runs at a time on a node: each holds the
+//! exclusive lock `/var/lib/<prefix>/agent/roles.lock` (`orbit-host`'s `lock_exclusive`), as
+//! apt, Caddy and the role records are shared.
 
 use std::fs;
 
@@ -15,6 +17,7 @@ use super::{Context, roles};
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
     let s = &ctx.roles;
+    let _lock = lock(s)?;
     let steps = roles::run(&roles::install(role, s))?;
     let marks = s.role_marks();
     fs::create_dir_all(&marks).map_err(|e| format!("create {marks}: {e}"))?;
@@ -32,6 +35,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
         _ => return Err("params.purge must be a boolean".into()),
     };
     let s = &ctx.roles;
+    let _lock = lock(s)?;
     let remaining = installed_roles(&s.role_marks())
         .into_iter()
         .filter(|r| r != role)
@@ -47,6 +51,14 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     out["purged"] = json!(purge);
     out["kept_for"] = json!(remaining);
     Ok(out)
+}
+
+/// Takes the node's role lock; it holds until the returned file drops.
+fn lock(s: &roles::Settings) -> Result<fs::File, String> {
+    fs::create_dir_all(&s.state).map_err(|e| format!("create {}: {e}", s.state))?;
+    let path = format!("{}/roles.lock", s.state);
+    orbit_host::lock_exclusive(&orbit_host::NodeSystem::new(), &path, orbit_host::LOCK_WAIT)
+        .map_err(|f| format!("{}: {}", f.code, f.detail))
 }
 
 fn report(role: &str, done: &str, steps: Vec<Value>) -> Value {
@@ -92,5 +104,25 @@ mod tests {
         );
         fs::remove_dir_all(&dir).unwrap();
         assert!(installed_roles(dir.to_str().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_role_action_waits_for_the_one_holding_the_lock() {
+        let mut settings = crate::executor::roles::tests::settings("orbit");
+        settings.state = std::env::temp_dir()
+            .join(format!("orbit-role-lock-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let held = lock(&settings).expect("the first lock");
+        let path = format!("{}/roles.lock", settings.state);
+        let second = orbit_host::lock_exclusive(
+            &orbit_host::NodeSystem::new(),
+            &path,
+            std::time::Duration::from_millis(300),
+        );
+        assert_eq!(second.map(drop).map_err(|f| f.code), Err("host.lock_busy"));
+        drop(held);
+        assert!(lock(&settings).is_ok());
+        fs::remove_dir_all(&settings.state).unwrap();
     }
 }

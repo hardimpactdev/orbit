@@ -1,47 +1,93 @@
-//! Bounded `incus`, `git` and helper commands on the node. Errors name the program and its verb with the tail of its
-//! standard error; other arguments, which may carry a step's command, stay out of them.
+//! The node's Incus for the Instance actions, through `orbit-incus` (the REST API over its socket) and `orbit-host` (files
+//! inside a container). Errors carry the primitive's code and its detail, which names paths and never content.
 
-use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use orbit_incus::{Inner, InstanceRead, Session};
+use serde_json::{Value, json};
 
-/// Runs `argv` under `timeout <secs>`, with `stdin` as its input, and returns its standard output.
-pub fn run(secs: u64, argv: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
-    run_bytes(secs, argv, stdin).map(|out| String::from_utf8_lossy(&out).into_owned())
+/// An `orbit-incus` failure as an action error.
+pub fn incus_error(failure: orbit_incus::Failure) -> String {
+    format!("{}: {}", failure.code, failure.detail)
 }
 
-/// [`run`], with the standard output's bytes as they came.
-pub fn run_bytes(secs: u64, argv: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
+/// An `orbit-host` failure as an action error.
+pub fn host_error(failure: orbit_host::Failure) -> String {
+    format!("{}: {}", failure.code, failure.detail)
+}
+
+/// The node's own Incus.
+fn node() -> Result<Inner, String> {
+    Inner::node(None).map_err(incus_error)
+}
+
+fn after(secs: u64) -> Instant {
+    Instant::now() + Duration::from_secs(secs)
+}
+
+/// The container as Incus holds it: status, own configuration and snapshots; `None` when it is not there.
+pub fn instance(project: &str, name: &str) -> Result<Option<Present>, String> {
+    let read = orbit_incus::instance_read(&json!({
+        "project": project, "name": name, "timeout_seconds": 30,
+    }))
+    .map_err(incus_error)?;
+    Ok(match read {
+        InstanceRead::Present {
+            status,
+            config,
+            snapshots,
+            ..
+        } => Some(Present {
+            status,
+            config,
+            snapshots: snapshots.into_iter().map(|s| s.name).collect(),
+        }),
+        _ => None,
+    })
+}
+
+/// What [`instance`] answers of a container that is there.
+#[derive(Debug)]
+pub struct Present {
+    pub status: String,
+    pub config: std::collections::BTreeMap<String, String>,
+    pub snapshots: Vec<String>,
+}
+
+/// Whether the container is there.
+pub fn exists(project: &str, name: &str) -> Result<bool, String> {
+    instance(project, name).map(|found| found.is_some())
+}
+
+/// The container as Incus holds it, with its expanded configuration and devices: `status`, `config` (`volatile.*` keys
+/// included), `expanded_devices`; `None` when it is not there.
+pub fn read(project: &str, name: &str) -> Result<Option<Value>, String> {
+    let read = orbit_incus::instance_read(&json!({
+        "project": project, "name": name, "timeout_seconds": 30, "devices": true,
+    }))
+    .map_err(incus_error)?;
+    let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
+    Ok((read["state"] == "present").then_some(read))
+}
+
+/// Runs the `incus` command under `timeout <secs>` and answers its standard output. Only for what `orbit-incus` has no
+/// primitive for: `export`, `import` and the resume of a frozen container. Errors name the program and its verb with
+/// the tail of its standard error; other arguments stay out of them.
+pub fn command(secs: u64, argv: &[&str]) -> Result<String, String> {
     let label = match argv {
         [program, verb, ..] if !verb.starts_with('-') => format!("{program} {verb}"),
         [program, ..] => (*program).to_owned(),
         [] => return Err("no command".into()),
     };
-    let mut child = Command::new("timeout")
+    let out = std::process::Command::new("timeout")
         .arg("--kill-after=10")
         .arg(secs.to_string())
         .args(argv)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{label}: {e}"))?;
-    // A failed write still waits for the child, so no process is left behind; its exit then reports the failure.
-    let written = match (stdin, child.stdin.take()) {
-        (Some(bytes), Some(mut pipe)) => pipe.write_all(bytes).map_err(|e| e.to_string()),
-        _ => Ok(()),
-    };
-    let out = child
-        .wait_with_output()
+        .stdin(std::process::Stdio::null())
+        .output()
         .map_err(|e| format!("{label}: {e}"))?;
     if out.status.success() {
-        written.map_err(|e| format!("{label}: write input: {e}"))?;
-        return Ok(out.stdout);
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     if out.status.code() == Some(124) {
         return Err(format!("{label} did not finish within {secs}s"));
@@ -51,6 +97,204 @@ pub fn run_bytes(secs: u64, argv: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u
         out.status,
         tail(&String::from_utf8_lossy(&out.stderr), 5)
     ))
+}
+
+/// The container's devices as Incus applies them, its profiles' included.
+pub fn devices(project: &str, name: &str) -> Result<Option<Value>, String> {
+    let read = orbit_incus::instance_read(&json!({
+        "project": project, "name": name, "timeout_seconds": 30, "devices": true,
+    }))
+    .map_err(incus_error)?;
+    let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
+    Ok((read["state"] == "present").then(|| read["expanded_devices"].clone()))
+}
+
+/// Runs `argv` in the container as root within `secs` and answers its standard output. A command that exits other than 0
+/// fails with the tail of its standard error; its arguments, which may carry a step's command, stay out of the error.
+pub fn exec(project: &str, name: &str, secs: u64, argv: &[&str]) -> Result<String, String> {
+    exec_in(project, name, secs, &Session::default(), argv)
+}
+
+/// [`exec`] in `session`'s folder with its environment.
+pub fn exec_in(
+    project: &str,
+    name: &str,
+    secs: u64,
+    session: &Session<'_>,
+    argv: &[&str],
+) -> Result<String, String> {
+    let label = argv.first().copied().unwrap_or("exec");
+    let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+    let done = node()?
+        .exec_as(project, name, &argv, session, after(secs))
+        .map_err(|f| {
+            if f.code == "incus.operation_timeout" {
+                format!("{label} did not finish within {secs}s")
+            } else {
+                format!("{label}: {}", incus_error(f))
+            }
+        })?;
+    if done.code == 0 {
+        return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
+    }
+    Err(format!(
+        "{label} exited with {}: {}",
+        done.code,
+        tail(&String::from_utf8_lossy(&done.stderr), 5)
+    ))
+}
+
+/// The container's IPv4 address on `eth0`, or `None` while it has none.
+pub fn address(project: &str, name: &str) -> Result<Option<String>, String> {
+    node()?
+        .address(project, name, "eth0", after(30))
+        .map_err(incus_error)
+}
+
+/// The bridge's own IPv4 address, without its prefix length.
+pub fn bridge_address(bridge: &str) -> Result<Option<String>, String> {
+    Ok(node()?
+        .network_address(bridge, after(30))
+        .map_err(incus_error)?
+        .and_then(|cidr| cidr.split('/').next().map(str::to_owned)))
+}
+
+/// Writes `content` to `path` in the container with that numeric owner and mode, making missing parent folders (root,
+/// `0755`) first. A file that already holds all three changes nothing.
+pub fn push_file(
+    project: &str,
+    name: &str,
+    path: &str,
+    uid: u32,
+    gid: u32,
+    mode: &str,
+    content: &[u8],
+) -> Result<(), String> {
+    let at = json!({"instance": {"project": project, "name": name}});
+    let mut system = orbit_host::NodeSystem::new();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    // The first folder below `/` is always there (`/etc`, `/var`, `/srv`, `/tmp`).
+    for depth in 2..parts.len() {
+        let folder = format!("/{}", parts[..depth].join("/"));
+        orbit_host::file_ensure(
+            &system,
+            &json!({"state": "directory", "at": at, "path": folder,
+                "owner": {"uid": 0, "gid": 0, "mode": "0755"}}),
+        )
+        .map_err(host_error)?;
+    }
+    let blob = system.blob(content.to_vec());
+    orbit_host::file_ensure(
+        &system,
+        &json!({"state": "file", "at": at, "path": path, "content": blob,
+            "owner": {"uid": uid, "gid": gid, "mode": mode}}),
+    )
+    .map(drop)
+    .map_err(host_error)
+}
+
+/// Copies the node's plain file `source` to `path` in the container with that numeric owner and mode.
+pub fn push_node_file(
+    project: &str,
+    name: &str,
+    source: &str,
+    path: &str,
+    owner: (u32, u32, &str),
+) -> Result<(), String> {
+    let (uid, gid, mode) = owner;
+    orbit_host::file_ensure(
+        &orbit_host::NodeSystem::new(),
+        &json!({"state": "file", "at": {"instance": {"project": project, "name": name}}, "path": path,
+            "content": {"node_file": source}, "owner": {"uid": uid, "gid": gid, "mode": mode}}),
+    )
+    .map(drop)
+    .map_err(host_error)
+}
+
+/// Removes `path` in the container; a path that is not there changes nothing.
+pub fn remove_file(project: &str, name: &str, path: &str) -> Result<(), String> {
+    orbit_host::file_ensure(
+        &orbit_host::NodeSystem::new(),
+        &json!({"state": "absent", "at": {"instance": {"project": project, "name": name}}, "path": path}),
+    )
+    .map(drop)
+    .map_err(host_error)
+}
+
+/// A plain file of the container: its numeric owner, group and mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: String,
+}
+
+/// The bytes and owner of a plain file in the container, `None` when nothing is at the path. A folder or a link fails.
+pub fn pull_file(
+    project: &str,
+    name: &str,
+    path: &str,
+) -> Result<Option<(Vec<u8>, Owner)>, String> {
+    // `file.read` answers at most 32 KiB per range, each with the whole file's digest: the ranges join while it holds.
+    const RANGE: u64 = 32 * 1024;
+    let system = orbit_host::NodeSystem::new();
+    let mut bytes = Vec::new();
+    let mut digest: Option<String> = None;
+    loop {
+        let read = orbit_host::file_read(
+            &system,
+            &json!({"at": {"instance": {"project": project, "name": name}}, "path": path,
+                "content": {"offset": bytes.len(), "length": RANGE}}),
+        )
+        .map_err(host_error)?;
+        let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
+        if read["state"] == "absent" {
+            return Ok(None);
+        }
+        if read["type"] != "file" {
+            return Err(format!("{path} is not a plain file"));
+        }
+        let sha = read["sha256"].as_str().unwrap_or_default().to_owned();
+        if digest.as_ref().is_some_and(|d| *d != sha) {
+            return Err(format!("{path} changed while it was read"));
+        }
+        digest = Some(sha);
+        let chunk = read["content"]["base64"]
+            .as_str()
+            .map(|b| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b))
+            .transpose()
+            .map_err(|e| format!("{path}: {e}"))?
+            .unwrap_or_default();
+        let done = chunk.len() < usize::try_from(RANGE).unwrap_or(usize::MAX);
+        bytes.extend(chunk);
+        if done
+            || read["size"]
+                .as_u64()
+                .is_some_and(|s| bytes.len() as u64 >= s)
+        {
+            let owner = Owner {
+                uid: read["uid"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                gid: read["gid"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                mode: read["mode"].as_str().unwrap_or("0644").to_owned(),
+            };
+            return Ok(Some((bytes, owner)));
+        }
+    }
+}
+
+/// Converges the container with `orbit_incus::instance_ensure` (`state`, and any of `source`, `unshift`, `force`).
+pub fn ensure(project: &str, name: &str, secs: u64, order: Value) -> Result<u32, String> {
+    let mut input = json!({"project": project, "name": name, "timeout_seconds": secs});
+    if let (Some(input), Some(order)) = (input.as_object_mut(), order.as_object()) {
+        input.extend(order.clone());
+    }
+    orbit_incus::instance_ensure(&input).map_err(incus_error)
 }
 
 /// The last `lines` non-empty lines of `text`, joined with ` | `, at most 1,000 characters.
@@ -70,44 +314,22 @@ pub fn tail(text: &str, lines: usize) -> String {
     }
 }
 
-/// `incus query <path>` as JSON, or `None` when Incus answers that it does not exist.
-pub fn query(path: &str) -> Result<Option<Value>, String> {
-    match run(30, &["incus", "query", "--", path], None) {
-        Ok(text) => serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|e| format!("incus query: invalid answer: {e}")),
-        Err(e) if e.contains("not found") || e.contains("Not Found") => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// The URL path of an instance in a project.
-pub fn instance_path(project: &str, name: &str) -> String {
-    format!("/1.0/instances/{name}?project={project}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn errors_name_only_program_and_verb() {
-        let err = run(5, &["sh", "-c", "echo secret-arg-free >&2; exit 3"], None).unwrap_err();
-        assert!(err.starts_with("sh exited with"), "{err}");
-        assert!(err.contains("secret-arg-free"));
-        assert!(!err.contains("echo"), "{err}");
-        let err = run(1, &["sleep", "5"], None).unwrap_err();
-        assert_eq!(err, "sleep 5 did not finish within 1s");
-    }
-
-    #[test]
-    fn passes_stdin() {
-        assert_eq!(run(5, &["cat"], Some(b"hi")).unwrap(), "hi");
-    }
-
-    #[test]
     fn tail_keeps_the_last_lines() {
         assert_eq!(tail("a\n\nb\nc\n", 2), "b | c");
         assert_eq!(tail(&"x".repeat(2000), 1).chars().count(), 1001);
+    }
+
+    #[test]
+    fn errors_carry_the_code_and_detail() {
+        let failure = orbit_incus::instance_read(
+            &json!({"project": "p", "name": "../x", "timeout_seconds": 1}),
+        )
+        .expect_err("a bad name");
+        assert!(incus_error(failure).starts_with("incus.input_invalid: "));
     }
 }

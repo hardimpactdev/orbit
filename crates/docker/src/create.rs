@@ -1,0 +1,855 @@
+//! The `create` input of `docker.container.ensure`: one container from a pinned image.
+
+use std::collections::BTreeSet;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::{encode, Answer, NodeSystem, API_FAILED};
+use crate::container::{
+    invalid, name_ok, refuse_auto_remove, system, target, unexpected, WhenStopped,
+};
+use crate::image::reference_ok;
+use crate::Failure;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateInput {
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    state: Converge,
+    /// `repository@sha256:` and 64 hex digits. Docker receives this same reference as `Image`.
+    image: String,
+    #[serde(default)]
+    mounts: Vec<MountInput>,
+    /// Absolute path of a mode `0600` file. Its bytes never leave this function except as the create request's `Env`.
+    #[serde(default)]
+    env: Option<String>,
+    /// TCP ports published on the node. Named, they must match exactly; left out, they are not compared.
+    #[serde(default)]
+    ports: Option<Vec<PortInput>>,
+    /// Docker's restart policy: `no`, `always` or `unless-stopped`. Left out, it is not compared.
+    #[serde(default)]
+    restart: Option<String>,
+    timeout_seconds: u64,
+    create: bool,
+}
+
+/// One TCP port of the container published on one node address.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortInput {
+    /// An IP address of the node, such as `127.0.0.1`.
+    host_ip: String,
+    host_port: u16,
+    container_port: u16,
+}
+
+/// A published port: node address, node port, container port.
+type Port = (String, u16, u16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Converge {
+    Running,
+    Stopped,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MountInput {
+    #[serde(rename = "type")]
+    kind: MountKind,
+    source: String,
+    target: String,
+    #[serde(default)]
+    read_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MountKind {
+    Bind,
+    Volume,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Mount {
+    kind: MountKind,
+    source: String,
+    target: String,
+    read_only: bool,
+}
+
+struct Spec {
+    id: String,
+    status: String,
+    auto_remove: bool,
+    image: String,
+    config_image: String,
+    mounts: Vec<Mount>,
+    env: Vec<String>,
+    ports: BTreeSet<Port>,
+    restart: String,
+}
+
+struct Want<'a> {
+    name: &'a str,
+    /// The pinned `repository@digest` the order named.
+    image: &'a str,
+    state: Converge,
+    mounts: &'a [Mount],
+    /// Destinations the image declares with `VOLUME` and the order does not mount itself.
+    declared: &'a BTreeSet<String>,
+    env: Option<&'a [String]>,
+    ports: Option<&'a BTreeSet<Port>>,
+    restart: Option<&'a str>,
+}
+
+/// `O_NOFOLLOW`: a link in the env file's place is never followed.
+const NOFOLLOW: i32 = 0o400_000;
+/// `O_NONBLOCK`: opening a fifo does not wait for another writer.
+const NONBLOCK: i32 = 0o4_000;
+
+/// Creates or converges one container when the order sets `create`. A repeat that already matches answers 0.
+///
+/// Mounts and the env file are checked before any request, so a bad mount does not replace a container. Create sends
+/// the order's `repository@digest` as `Image`, the reference Docker resolves when the config digest differs. A
+/// replacement is created, and started when the order wants it running, under another name while the current container
+/// stays. The current container is then
+/// parked under a backup name. It stays, writable layer included, until the replacement reads back as ordered, and
+/// only then is it removed. A failed read-back puts it back on the ordered name, starts it again when it was running,
+/// and deletes the replacement. Env values are read from the named file and sent only as the create body's `Env`.
+/// They are not written into an error.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape, including an env file that is not mode `0600`;
+/// `docker.mount_invalid` for a mount this host cannot use; `docker.container_auto_remove` and
+/// `docker.container_state_unsupported` before a replace or a state change; `docker.api_failed` when Docker refuses a
+/// request; `docker.timeout` past the budget; `docker.readback_mismatch` when the container does not read back as ordered.
+pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
+    if input
+        .as_object()
+        .is_some_and(|fields| fields.values().any(Value::is_null))
+    {
+        return Err(invalid("an explicit null"));
+    }
+    let input: CreateInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    if !input.create {
+        return Err(invalid("create must be true"));
+    }
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    if !reference_ok(&input.image) {
+        return Err(invalid("image"));
+    }
+    let mounts = checked_mounts(&input.mounts)?;
+    let ports = input.ports.as_deref().map(checked_ports).transpose()?;
+    if input
+        .restart
+        .as_deref()
+        .is_some_and(|policy| !matches!(policy, "no" | "always" | "unless-stopped"))
+    {
+        return Err(invalid("restart"));
+    }
+    let env = input.env.as_deref().map(read_env).transpose()?;
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let declared = image_volumes(&docker, &input.image)?;
+    let want = Want {
+        name: &input.name,
+        image: &input.image,
+        state: input.state,
+        mounts: &mounts,
+        declared: &declared,
+        env: env.as_deref(),
+        ports: ports.as_ref(),
+        restart: input.restart.as_deref(),
+    };
+    let found = read_spec(&docker, want.name)?;
+    let (changes, backup) = match &found {
+        None => {
+            make(&docker, &want)?;
+            (1, None)
+        }
+        Some(found) if settled(found, &want) => (0, None),
+        Some(found) if differs(found, &want) => (1, Some(replace(&docker, &want, found)?)),
+        Some(found) => {
+            move_state(&docker, &want, found)?;
+            (1, None)
+        }
+    };
+    if let Err(error) = confirm(&docker, &want) {
+        if let Some(backup) = backup {
+            restore_backup(&docker, want.name, &backup);
+        }
+        return Err(error);
+    }
+    if let Some(backup) = backup {
+        remove(&docker, &backup.id)?;
+    }
+    Ok(changes)
+}
+
+fn settled(found: &Spec, want: &Want<'_>) -> bool {
+    !differs(found, want) && status_ok(&found.status, want.state)
+}
+
+fn differs(found: &Spec, want: &Want<'_>) -> bool {
+    drift(found, want).is_some()
+}
+
+fn drift(found: &Spec, want: &Want<'_>) -> Option<&'static str> {
+    if found.image != want.image && found.config_image != want.image {
+        return Some("image differs");
+    }
+    if !mounts_match(&found.mounts, want.mounts, want.declared) {
+        return Some("mounts differ");
+    }
+    if !env_matches(&found.env, want.env) {
+        return Some("env differs");
+    }
+    if want.ports.is_some_and(|ports| *ports != found.ports) {
+        return Some("ports differ");
+    }
+    if want.restart.is_some_and(|policy| policy != found.restart) {
+        return Some("restart policy differs");
+    }
+    None
+}
+
+/// The ports, each once, on an IP address of the node and non-zero ports.
+fn checked_ports(ports: &[PortInput]) -> Result<BTreeSet<Port>, Failure> {
+    let mut out = BTreeSet::new();
+    for port in ports {
+        if port.host_ip.parse::<std::net::IpAddr>().is_err()
+            || port.host_port == 0
+            || port.container_port == 0
+            || !out.insert((port.host_ip.clone(), port.host_port, port.container_port))
+        {
+            return Err(invalid("ports"));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the container publishes a node port, which only one container can bind at a time.
+fn publishes(want: &Want<'_>) -> bool {
+    want.ports.is_some_and(|ports| !ports.is_empty())
+}
+
+fn status_ok(status: &str, state: Converge) -> bool {
+    match state {
+        Converge::Running => status == "running",
+        Converge::Stopped => status == "exited" || status == "created",
+    }
+}
+
+/// Explicit mounts match as a set. A `VOLUME` destination the order does not mount is the anonymous volume Docker
+/// adds, so it is not drift and a repeat keeps that volume's data.
+fn mounts_match(found: &[Mount], want: &[Mount], declared: &BTreeSet<String>) -> bool {
+    if want.iter().any(|mount| !found.contains(mount)) {
+        return false;
+    }
+    let ordered: BTreeSet<&str> = want.iter().map(|mount| mount.target.as_str()).collect();
+    if found
+        .iter()
+        .any(|mount| !ordered.contains(mount.target.as_str()) && !implicit_volume(mount, declared))
+    {
+        return false;
+    }
+    declared
+        .iter()
+        .filter(|target| !ordered.contains(target.as_str()))
+        .all(|target| found.iter().filter(|mount| mount.target == *target).count() == 1)
+}
+
+fn implicit_volume(mount: &Mount, declared: &BTreeSet<String>) -> bool {
+    mount.kind == MountKind::Volume && !mount.read_only && declared.contains(&mount.target)
+}
+
+fn env_matches(found: &[String], want: Option<&[String]>) -> bool {
+    let Some(want) = want else { return true };
+    want.iter().all(|pair| found.contains(pair))
+}
+
+fn replace(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<Backup, Failure> {
+    let when_stopped = if found.auto_remove {
+        WhenStopped::Removed
+    } else {
+        WhenStopped::Kept
+    };
+    refuse_auto_remove(want.name, when_stopped)?;
+    if !matches!(found.status.as_str(), "running" | "exited" | "created") {
+        return Err(unsupported(want.name, &found.status));
+    }
+    // The current container keeps its name until Docker has accepted the replacement, and its writable layer until
+    // that replacement reads back.
+    let staged = stand_in(&found.id, StandIn::Next)?;
+    let new_id = create_only(docker, want, &staged)?;
+    // A replacement that publishes a node port cannot start while the current container holds it: it starts after the
+    // swap, and the read-back puts the current container back when it does not run.
+    let start_late = publishes(want);
+    if want.state == Converge::Running && !start_late {
+        if let Err(error) = post(docker, &format!("/containers/{new_id}/start")) {
+            let _ = discard(docker, &new_id);
+            return Err(error);
+        }
+    }
+    let previous = move_into_place(docker, want, found, &new_id)?;
+    if want.state == Converge::Running && start_late {
+        let _ = post(docker, &format!("/containers/{new_id}/start"));
+    }
+    Ok(Backup {
+        id: found.id.clone(),
+        previous,
+        replacement: new_id,
+    })
+}
+
+/// The previous container, renamed aside and still present, and the replacement that now holds the ordered name.
+struct Backup {
+    id: String,
+    previous: PreviousRun,
+    replacement: String,
+}
+
+/// Which name a container takes while another still holds the ordered name.
+#[derive(Clone, Copy)]
+enum StandIn {
+    /// The replacement, created and validated before the current container is touched.
+    Next,
+    /// The current container, renamed aside so the replacement can take the ordered name.
+    Previous,
+}
+
+/// A container name derived from `id` that is not the ordered name.
+fn stand_in(id: &str, kind: StandIn) -> Result<String, Failure> {
+    let marker = match kind {
+        StandIn::Next => 's',
+        StandIn::Previous => 'b',
+    };
+    let mut name = String::new();
+    name.push(marker);
+    for character in id.chars() {
+        if name.len() == 64 {
+            break;
+        }
+        if character.is_ascii_alphanumeric() {
+            name.push(character.to_ascii_lowercase());
+        }
+    }
+    if !name_ok(&name) {
+        return Err(Failure::new(
+            API_FAILED,
+            "the container id cannot stage a replacement".to_owned(),
+        ));
+    }
+    Ok(name)
+}
+
+/// Stops and removes a staged container. The ordered container is not this id.
+fn discard(docker: &NodeSystem, id: &str) -> Result<(), Failure> {
+    let _ = post(docker, &format!("/containers/{id}/stop"));
+    remove(docker, id)
+}
+
+fn remove(docker: &NodeSystem, id: &str) -> Result<(), Failure> {
+    let url = format!("/containers/{id}?v=false&force=false");
+    match docker.request("DELETE", &url)? {
+        Answer {
+            status: 204 | 404, ..
+        } => Ok(()),
+        other => Err(unexpected(&url, &other)),
+    }
+}
+
+fn rename(docker: &NodeSystem, id: &str, name: &str) -> Result<(), Failure> {
+    post(
+        docker,
+        &format!("/containers/{id}/rename?name={}", encode(name)),
+    )
+}
+
+/// How the current container was running before a swap. A failure starts it again when it was running.
+#[derive(Clone, Copy)]
+enum PreviousRun {
+    Running,
+    Idle,
+}
+
+fn restore_run(docker: &NodeSystem, id: &str, previous: PreviousRun) {
+    if matches!(previous, PreviousRun::Running) {
+        let _ = post(docker, &format!("/containers/{id}/start"));
+    }
+}
+
+/// Moves the accepted replacement onto the ordered name and parks the previous container under a backup name.
+/// Any failure before that swap completes puts the previous container back on the ordered name and, when it was
+/// running, starts it again. The parked container is removed only after the replacement's read-back succeeds.
+fn move_into_place(
+    docker: &NodeSystem,
+    want: &Want<'_>,
+    old: &Spec,
+    new_id: &str,
+) -> Result<PreviousRun, Failure> {
+    let backup = stand_in(&old.id, StandIn::Previous)?;
+    let previous = if old.status == "running" {
+        PreviousRun::Running
+    } else {
+        PreviousRun::Idle
+    };
+    if matches!(previous, PreviousRun::Running) {
+        if let Err(error) = post(docker, &format!("/containers/{}/stop", old.id)) {
+            let _ = discard(docker, new_id);
+            return Err(error);
+        }
+    }
+    if let Err(error) = rename(docker, &old.id, &backup) {
+        restore_run(docker, &old.id, previous);
+        let _ = discard(docker, new_id);
+        return Err(error);
+    }
+    if let Err(error) = rename(docker, new_id, want.name) {
+        let _ = rename(docker, &old.id, want.name);
+        restore_run(docker, &old.id, previous);
+        let _ = discard(docker, new_id);
+        return Err(error);
+    }
+    Ok(previous)
+}
+
+/// Puts the parked container back on `name` after the replacement's read-back failed, and removes the replacement.
+/// The parked container keeps its id and writable layer, and is started again when it was running.
+fn restore_backup(docker: &NodeSystem, name: &str, backup: &Backup) {
+    let _ = discard(docker, &backup.replacement);
+    let _ = rename(docker, &backup.id, name);
+    restore_run(docker, &backup.id, backup.previous);
+}
+
+fn move_state(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), Failure> {
+    let when_stopped = if found.auto_remove {
+        WhenStopped::Removed
+    } else {
+        WhenStopped::Kept
+    };
+    refuse_auto_remove(want.name, when_stopped)?;
+    let url = match (want.state, found.status.as_str()) {
+        (Converge::Running, "exited" | "created") => format!("/containers/{}/start", found.id),
+        (Converge::Stopped, "running") => format!("/containers/{}/stop", found.id),
+        (_, status) => return Err(unsupported(want.name, status)),
+    };
+    post(docker, &url)
+}
+
+fn make(docker: &NodeSystem, want: &Want<'_>) -> Result<(), Failure> {
+    let id = create_only(docker, want, want.name)?;
+    if want.state == Converge::Running {
+        post(docker, &format!("/containers/{id}/start"))?;
+    }
+    Ok(())
+}
+
+fn create_only(docker: &NodeSystem, want: &Want<'_>, name: &str) -> Result<String, Failure> {
+    let url = format!("/containers/create?name={}", encode(name));
+    let bytes = serde_json::to_vec(&spec_body(want)).map_err(|_| {
+        Failure::new(
+            API_FAILED,
+            format!("{url}: the request could not be encoded"),
+        )
+    })?;
+    match docker.request_json("POST", &url, &bytes)? {
+        Answer { status: 201, body } => body
+            .get("Id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: HTTP 201 with no Id"))),
+        Answer { status, .. } => Err(Failure::new(API_FAILED, format!("{url}: HTTP {status}"))),
+    }
+}
+
+/// Destinations declared by `Config.Volumes` of one image reference.
+fn image_volumes(docker: &NodeSystem, reference: &str) -> Result<BTreeSet<String>, Failure> {
+    let url = format!("/images/{}/json", encode(reference));
+    let answer = docker.request("GET", &url)?;
+    match answer.status {
+        200 => {}
+        404 => {
+            return Err(Failure::new(
+                API_FAILED,
+                format!("{reference} is not local"),
+            ))
+        }
+        _ => return Err(unexpected(&url, &answer)),
+    }
+    Ok(answer
+        .body
+        .pointer("/Config/Volumes")
+        .and_then(Value::as_object)
+        .map(|paths| {
+            paths
+                .keys()
+                .filter(|path| !path.is_empty())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn spec_body(want: &Want<'_>) -> Value {
+    let mounts: Vec<Value> = want
+        .mounts
+        .iter()
+        .map(|mount| {
+            json!({
+                "Type": match mount.kind { MountKind::Bind => "bind", MountKind::Volume => "volume" },
+                "Source": mount.source,
+                "Target": mount.target,
+                "ReadOnly": mount.read_only,
+            })
+        })
+        .collect();
+    let mut spec = json!({"Image": want.image, "HostConfig": {"Mounts": mounts}});
+    if let Some(env) = want.env {
+        spec["Env"] = json!(env);
+    }
+    if let Some(ports) = want.ports {
+        let mut exposed = serde_json::Map::new();
+        let mut bindings = serde_json::Map::new();
+        for (ip, host_port, container_port) in ports {
+            let key = format!("{container_port}/tcp");
+            exposed.insert(key.clone(), json!({}));
+            let entry = bindings.entry(key).or_insert_with(|| json!([]));
+            if let Some(list) = entry.as_array_mut() {
+                list.push(json!({"HostIp": ip, "HostPort": host_port.to_string()}));
+            }
+        }
+        spec["ExposedPorts"] = Value::Object(exposed);
+        spec["HostConfig"]["PortBindings"] = Value::Object(bindings);
+    }
+    if let Some(policy) = want.restart {
+        spec["HostConfig"]["RestartPolicy"] = json!({"Name": policy});
+    }
+    spec
+}
+
+fn confirm(docker: &NodeSystem, want: &Want<'_>) -> Result<(), Failure> {
+    let Some(found) = read_spec(docker, want.name)? else {
+        return Err(Failure::new(
+            "docker.readback_mismatch",
+            format!("{} is missing", want.name),
+        ));
+    };
+    if let Some(why) = drift(&found, want) {
+        return Err(Failure::new(
+            "docker.readback_mismatch",
+            format!("{}: {why}", want.name),
+        ));
+    }
+    if !status_ok(&found.status, want.state) {
+        return Err(Failure::new(
+            "docker.readback_mismatch",
+            format!("{} is {}", want.name, found.status),
+        ));
+    }
+    Ok(())
+}
+
+fn read_spec(docker: &NodeSystem, name: &str) -> Result<Option<Spec>, Failure> {
+    let url = format!("/containers/{name}/json");
+    let answer = docker.request("GET", &url)?;
+    match answer.status {
+        404 => return Ok(None),
+        200 => {}
+        _ => return Err(unexpected(&url, &answer)),
+    }
+    let reported = answer
+        .body
+        .get("Name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if reported != format!("/{name}") {
+        return Err(Failure::new(
+            API_FAILED,
+            format!("{url}: Name is not /{name}"),
+        ));
+    }
+    let id = answer
+        .body
+        .get("Id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: no Id")))?
+        .to_owned();
+    let status = answer
+        .body
+        .pointer("/State/Status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if status.is_empty() {
+        return Err(Failure::new(API_FAILED, format!("{url}: no State.Status")));
+    }
+    let auto_remove = answer
+        .body
+        .pointer("/HostConfig/AutoRemove")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: no HostConfig.AutoRemove")))?;
+    let image = answer
+        .body
+        .get("Image")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let config_image = answer
+        .body
+        .pointer("/Config/Image")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mounts = mounts_of(&answer.body)?;
+    let env = answer
+        .body
+        .pointer("/Config/Env")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let ports = ports_of(&answer.body);
+    let restart = answer
+        .body
+        .pointer("/HostConfig/RestartPolicy/Name")
+        .and_then(Value::as_str)
+        .unwrap_or("no")
+        .to_owned();
+    Ok(Some(Spec {
+        id,
+        status,
+        auto_remove,
+        image,
+        config_image,
+        mounts,
+        env,
+        ports,
+        restart: if restart.is_empty() {
+            "no".to_owned()
+        } else {
+            restart
+        },
+    }))
+}
+
+/// The TCP ports `HostConfig.PortBindings` publishes. An empty `HostPort` is a port Docker picks, never one an order names.
+fn ports_of(body: &Value) -> BTreeSet<Port> {
+    let mut out = BTreeSet::new();
+    let Some(bindings) = body
+        .pointer("/HostConfig/PortBindings")
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (key, list) in bindings {
+        let Some(container_port) = key
+            .strip_suffix("/tcp")
+            .and_then(|port| port.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        for binding in list.as_array().into_iter().flatten() {
+            let ip = binding["HostIp"].as_str().unwrap_or("").to_owned();
+            if let Some(host_port) = binding["HostPort"]
+                .as_str()
+                .and_then(|port| port.parse::<u16>().ok())
+            {
+                out.insert((ip, host_port, container_port));
+            }
+        }
+    }
+    out
+}
+
+fn mounts_of(body: &Value) -> Result<Vec<Mount>, Failure> {
+    let Some(items) = body.get("Mounts").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    items.iter().map(one_mount).collect()
+}
+
+fn one_mount(value: &Value) -> Result<Mount, Failure> {
+    let kind = match value.get("Type").and_then(Value::as_str) {
+        Some("bind") => MountKind::Bind,
+        Some("volume") => MountKind::Volume,
+        _ => return Err(Failure::new(API_FAILED, "a mount of an unknown type")),
+    };
+    let target = value
+        .get("Destination")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let source = match kind {
+        MountKind::Volume => value
+            .get("Name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(""),
+        MountKind::Bind => value.get("Source").and_then(Value::as_str).unwrap_or(""),
+    }
+    .to_owned();
+    let read_only = !value.get("RW").and_then(Value::as_bool).unwrap_or(true);
+    if source.is_empty() || target.is_empty() {
+        return Err(Failure::new(
+            API_FAILED,
+            "a mount without a source or a target",
+        ));
+    }
+    Ok(Mount {
+        kind,
+        source,
+        target,
+        read_only,
+    })
+}
+
+fn checked_mounts(mounts: &[MountInput]) -> Result<Vec<Mount>, Failure> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(mounts.len());
+    for mount in mounts {
+        let at = mount.target.as_str();
+        if !path_ok(at) {
+            return Err(mount_invalid(at, "target"));
+        }
+        if !seen.insert(at.to_owned()) {
+            return Err(mount_invalid(at, "a duplicate target"));
+        }
+        match mount.kind {
+            MountKind::Bind => {
+                if !path_ok(&mount.source) || std::fs::symlink_metadata(&mount.source).is_err() {
+                    return Err(mount_invalid(at, "source"));
+                }
+            }
+            MountKind::Volume => {
+                if !name_ok(&mount.source) {
+                    return Err(mount_invalid(at, "source"));
+                }
+            }
+        }
+        out.push(Mount {
+            kind: mount.kind,
+            source: mount.source.clone(),
+            target: mount.target.clone(),
+            read_only: mount.read_only,
+        });
+    }
+    Ok(out)
+}
+
+/// An absolute path with no empty, `.` or `..` segment, and not `/` alone.
+fn path_ok(path: &str) -> bool {
+    path.starts_with('/')
+        && path != "/"
+        && !path.chars().any(char::is_whitespace)
+        && !path
+            .split('/')
+            .skip(1)
+            .any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+fn read_env(path: &str) -> Result<Vec<String>, Failure> {
+    let fail = || Failure::new("docker.input_invalid", "env".to_owned());
+    if !path_ok(path) {
+        return Err(fail());
+    }
+    // One descriptor: a rotation that replaces the path after this open cannot change the bytes that are sent.
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(NOFOLLOW | NONBLOCK)
+        .open(path)
+        .map_err(|_| fail())?;
+    let meta = file.metadata().map_err(|_| fail())?;
+    if !meta.file_type().is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(fail());
+    }
+    #[cfg(test)]
+    after_env_validated(path);
+    let text = std::io::read_to_string(file).map_err(|_| fail())?;
+    if text.contains('\0') {
+        return Err(fail());
+    }
+    let mut pairs = Vec::new();
+    let mut keys = BTreeSet::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(fail());
+        };
+        if !key_ok(key) || !keys.insert(key.to_owned()) {
+            return Err(fail());
+        }
+        pairs.push(format!("{key}={value}"));
+    }
+    Ok(pairs)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENV_ROTATION: std::cell::RefCell<Option<fn(&str)>> = const { std::cell::RefCell::new(None) };
+    static ENV_ROTATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `rotate` after the env file is open and its type and mode have been checked, before its bytes are read.
+#[cfg(test)]
+pub(crate) fn on_env_validated(rotate: fn(&str)) {
+    ENV_ROTATED.with(|flag| flag.set(false));
+    ENV_ROTATION.with(|slot| *slot.borrow_mut() = Some(rotate));
+}
+
+/// Whether [`on_env_validated`] ran during the last read.
+#[cfg(test)]
+pub(crate) fn env_was_rotated() -> bool {
+    ENV_ROTATED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn after_env_validated(path: &str) {
+    let rotate = ENV_ROTATION.with(|slot| slot.borrow_mut().take());
+    if let Some(rotate) = rotate {
+        ENV_ROTATED.with(|flag| flag.set(true));
+        rotate(path);
+    }
+}
+
+fn key_ok(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn post(docker: &NodeSystem, url: &str) -> Result<(), Failure> {
+    match docker.request("POST", url)? {
+        Answer {
+            status: 204 | 304, ..
+        } => Ok(()),
+        other => Err(unexpected(url, &other)),
+    }
+}
+
+fn unsupported(name: &str, status: &str) -> Failure {
+    Failure::new(
+        "docker.container_state_unsupported",
+        format!("{name} is {status}"),
+    )
+}
+
+fn mount_invalid(target: &str, reason: &str) -> Failure {
+    Failure::new("docker.mount_invalid", format!("{target}: {reason}"))
+}

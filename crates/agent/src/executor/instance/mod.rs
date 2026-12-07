@@ -21,7 +21,6 @@ mod dotenv;
 mod env;
 pub(super) mod incus;
 pub mod render;
-mod shift;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -31,7 +30,8 @@ use serde_json::{Value, json};
 
 use super::Context;
 use super::roles::{Settings, instances, runtime::Flavor};
-use incus::{query, run};
+use incus::{exec, exec_in, push_file};
+use orbit_incus::Session;
 use render::{Names, Process, Web};
 
 pub use attach::connection_environment;
@@ -45,8 +45,8 @@ pub use transfer::{transfer_export, transfer_import, transfer_restore};
 /// The workspace inside the container.
 const WORKSPACE: &str = instances::WORKSPACE;
 /// `agent`, the workspace's owner, and the group the app account shares the files with.
-const AGENT_UID: &str = "2750";
-const APP_GID: &str = "33";
+const AGENT_UID: u32 = 2750;
+const APP_GID: u32 = 33;
 
 pub(super) const FLAVOR: Flavor = Flavor::Development;
 
@@ -94,111 +94,41 @@ pub(super) fn in_workspace(p: &str) -> bool {
         && !p.contains(['\n', '\r', '\0'])
 }
 
-/// Runs `argv` in the container as root.
-fn exec(
-    project: &str,
-    name: &str,
-    secs: u64,
-    argv: &[&str],
-    stdin: Option<&[u8]>,
-) -> Result<String, String> {
-    let mut full = vec!["incus", "exec", "--project", project, name, "--"];
-    full.extend_from_slice(argv);
-    run(secs, &full, stdin)
-}
-
-/// Runs `argv` in the workspace as `agent`.
+/// Runs `argv` in `dir` as `agent`, through `runuser` so it gets agent's groups.
 fn as_agent(
     project: &str,
     name: &str,
     dir: &str,
     secs: u64,
-    env: &[String],
+    env: &[(&str, &str)],
     argv: &[&str],
 ) -> Result<String, String> {
-    let mut full = vec![
-        "incus",
-        "exec",
-        "--project",
-        project,
-        "--cwd",
-        dir,
-        "--env",
-        "HOME=/home/agent",
-        "--env",
-        "USER=agent",
-    ];
-    for e in env {
-        full.extend(["--env", e]);
-    }
-    full.extend([name, "--", "runuser", "-u", "agent", "--"]);
+    let mut environment = vec![("HOME", "/home/agent"), ("USER", "agent")];
+    environment.extend_from_slice(env);
+    let session = Session {
+        cwd: Some(dir),
+        environment: &environment,
+        ..Session::default()
+    };
+    let mut full = vec!["runuser", "-u", "agent", "--"];
     full.extend_from_slice(argv);
-    run(secs, &full, None)
-}
-
-/// Orbit's Git calls in the workspace start no hooks and no automatic maintenance.
-fn git_in_workspace<'a>(rest: &[&'a str]) -> Vec<&'a str> {
-    let mut argv = vec![
-        "git",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "maintenance.auto=false",
-        "-c",
-        "gc.auto=0",
-    ];
-    argv.extend_from_slice(rest);
-    argv
-}
-
-fn push_file(
-    project: &str,
-    name: &str,
-    path: &str,
-    uid: &str,
-    gid: &str,
-    mode: &str,
-    content: &[u8],
-) -> Result<(), String> {
-    let target = format!("{name}{path}");
-    run(
-        60,
-        &[
-            "incus",
-            "file",
-            "push",
-            "--project",
-            project,
-            "--create-dirs",
-            "--uid",
-            uid,
-            "--gid",
-            gid,
-            "--mode",
-            mode,
-            "-",
-            &target,
-        ],
-        Some(content),
-    )
-    .map(|_| ())
+    exec_in(project, name, secs, &session, &full)
 }
 
 /// A file of the container, or `None` when it does not exist.
 fn pull_file(project: &str, name: &str, path: &str) -> Result<Option<String>, String> {
-    match exec(project, name, 30, &["test", "-f", path], None) {
-        Ok(_) => {}
-        Err(_) => return Ok(None),
-    }
-    let source = format!("{name}{path}");
-    run(
-        60,
-        &["incus", "file", "pull", "--project", project, &source, "-"],
-        None,
-    )
-    .map(Some)
+    Ok(incus::pull_file(project, name, path)?
+        .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// A `orbit-git` failure as an action error; its detail masks any credential.
+fn git_error(failure: orbit_git::Failure) -> String {
+    format!("{}: {}", failure.code, failure.detail)
+}
+
+/// Git as `agent` inside the container.
+fn git_at(project: &str, name: &str) -> Value {
+    json!({"instance": {"project": project, "name": name}, "user": "agent"})
 }
 
 fn seconds(since: Instant) -> f64 {
@@ -257,7 +187,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
     let project = project(s);
     let name = container_name(p.instance_id);
-    if query(&incus::instance_path(&project, &name))?.is_some() {
+    if incus::exists(&project, &name)? {
         return Err(format!("container {name} already exists"));
     }
     let mut timings = serde_json::Map::new();
@@ -276,7 +206,6 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let from = match &p.source {
         None => create_from_image(s, &project, &name)?,
         Some(src) => copy_seed(
-            s,
             &project,
             &name,
             &container_name(src.instance_id),
@@ -286,7 +215,8 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     timings.insert("container".into(), json!(seconds(t)));
 
     let t = Instant::now();
-    start_container(&project, &name)?;
+    let unshift = p.source.as_ref().map(|src| container_name(src.instance_id));
+    start_container(&project, &name, unshift.as_deref())?;
     let address = address(&project, &name)?;
     timings.insert("start".into(), json!(seconds(t)));
 
@@ -296,7 +226,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
         &name,
         &mirror,
         &branch,
-        fetched,
+        fetched.as_deref(),
         p.source.is_none(),
     )?;
     let keys = write_env(
@@ -320,14 +250,28 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     }))
 }
 
-/// The branch the origin's `HEAD` names.
+/// The branch the origin's `HEAD` names (`git ls-remote --symref`; `orbit-git` reads only named refs).
 fn remote_head(url: &str) -> Result<String, String> {
-    let out = run(
-        60,
-        &["git", "ls-remote", "--symref", "--", url, "HEAD"],
-        None,
-    )?;
-    out.lines()
+    if !url.starts_with("https://") {
+        return Err("params.repository_url must be an https URL".into());
+    }
+    let out = std::process::Command::new("timeout")
+        .args(["60", "git", "ls-remote", "--symref", "--", url, "HEAD"])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("git ls-remote: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-remote exited with {}: {}",
+            out.status,
+            incus::tail(&String::from_utf8_lossy(&out.stderr), 3)
+        ));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
         .find_map(|l| l.strip_prefix("ref: refs/heads/"))
         .and_then(|l| l.split('\t').next())
         .filter(|b| valid_branch(b))
@@ -335,115 +279,79 @@ fn remote_head(url: &str) -> Result<String, String> {
         .ok_or_else(|| "the origin names no default branch".into())
 }
 
-/// Fetches `branch` into the mirror. Returns false when the origin has no such branch, which only a copy accepts.
-fn fetch(mirror: &str, url: &str, branch: &str, required: bool) -> Result<bool, String> {
-    if !Path::new(mirror).join("HEAD").exists() {
-        std::fs::create_dir_all(mirror).map_err(|e| format!("create mirror: {e}"))?;
-        run(30, &["git", "init", "--quiet", "--bare", mirror], None)?;
+/// Fetches `branch` into the node's mirror, a bare repository made on the first fetch. Answers the commit, or `None` when
+/// the origin has no such branch, which only a copy accepts.
+fn fetch(mirror: &str, url: &str, branch: &str, required: bool) -> Result<Option<String>, String> {
+    if let Some(parent) = Path::new(mirror).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create mirror folder: {e}"))?;
     }
     let refname = format!("refs/heads/{branch}");
-    let listed = run(
-        60,
-        &["git", "ls-remote", "--heads", "--", url, &refname],
-        None,
-    )?;
-    if listed.trim().is_empty() {
-        if required {
-            return Err(format!("the origin has no branch {branch}"));
-        }
-        return Ok(false);
+    let fetched = orbit_git::fetch(
+        &orbit_git::NodeSystem::new(),
+        &json!({"repository": mirror, "source": {"url": {"url": url}}, "ref": refname, "into": refname,
+            "create": true}),
+    )
+    .map_err(git_error)?;
+    match fetched.commit {
+        None if required => Err(format!("the origin has no branch {branch}")),
+        commit => Ok(commit),
     }
-    let refspec = format!("+{refname}:{refname}");
-    run(
-        600,
-        &[
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-C",
-            mirror,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--",
-            url,
-            &refspec,
-        ],
-        None,
-    )?;
-    Ok(true)
 }
 
-/// Orbit's container settings: an isolated ID map, 4 CPUs, 8 GiB, 4,096 processes, and a 40 GiB root disk where the
-/// pool can bound it (a btrfs pool takes no size).
-fn config_args(s: &Settings) -> Result<Vec<String>, String> {
-    let mut args: Vec<String> = [
-        "security.idmap.isolated=true",
-        "limits.cpu=4",
-        "limits.memory=8GiB",
-        "limits.processes=4096",
-    ]
-    .iter()
-    .flat_map(|c| ["--config".to_owned(), (*c).to_owned()])
-    .collect();
-    let pool = instances::pool(s, FLAVOR);
-    let driver = query(&format!("/1.0/storage-pools/{pool}"))?
-        .and_then(|p| p["driver"].as_str().map(str::to_owned))
-        .ok_or_else(|| format!("pool {pool} not found: add the app-dev role first"))?;
-    if driver == "zfs" {
-        args.extend(["--device".into(), "root,size=40GiB".into()]);
-    }
-    Ok(args)
+/// Orbit's container settings: an isolated ID map, 4 CPUs, 8 GiB and 4,096 processes, for a create and a copy alike.
+fn settings() -> Value {
+    json!({"security.idmap.isolated": "true", "limits.cpu": "4", "limits.memory": "8GiB", "limits.processes": "4096"})
 }
 
+/// Makes the container from the Instance image, with [`settings`] and a 40 GiB root disk where the pool can bound it (a
+/// btrfs pool takes no size).
 fn create_from_image(s: &Settings, project: &str, name: &str) -> Result<&'static str, String> {
-    let image = instances::image(s);
-    let config = config_args(s)?;
-    let mut argv = vec!["incus", "init", "--project", project, &image, name];
-    argv.extend(config.iter().map(String::as_str));
-    run(600, &argv, None)?;
+    let pool = instances::pool(s, FLAVOR);
+    let driver = orbit_incus::pool_read(&json!({"pool": pool, "timeout_ms": 30_000}))
+        .map_err(|f| match f.code {
+            "incus.pool_missing" => format!("pool {pool} not found: add the app-dev role first"),
+            _ => incus::incus_error(f),
+        })?
+        .driver;
+    let mut input = json!({
+        "project": project, "name": name, "image": instances::image(s), "timeout_seconds": 600,
+        "config": settings(),
+    });
+    if driver == "zfs" {
+        input["root"] = json!({"pool": pool, "size": "40GiB"});
+    }
+    orbit_incus::instance_create(&input).map_err(incus::incus_error)?;
     Ok("image")
 }
 
-/// Copies the seed snapshot: a clone on a ZFS or btrfs pool. The copy gets its own machine id before its first start.
+/// Copies the seed snapshot: a clone on a ZFS or btrfs pool, with the seed's own configuration and devices. The copy
+/// gets its own machine id before its first start, which shifts its files back ([`start_container`]).
 fn copy_seed(
-    s: &Settings,
     project: &str,
     name: &str,
     source: &str,
     snapshot: &str,
 ) -> Result<&'static str, String> {
-    let listed = query(&format!(
-        "/1.0/instances/{source}/snapshots?project={project}&recursion=1"
-    ))?
-    .ok_or_else(|| format!("instance.default_seed_missing: {source} not found"))?;
-    let held = listed
-        .as_array()
-        .is_some_and(|rows| rows.iter().any(|r| r["name"] == snapshot));
-    if !held {
+    let seed = incus::instance(project, source)?
+        .ok_or_else(|| format!("instance.default_seed_missing: {source} not found"))?;
+    if !seed.snapshots.iter().any(|s| s == snapshot) {
         return Err(format!(
             "instance.default_seed_moved: {source} has no snapshot {snapshot}"
         ));
     }
-    let config = config_args(s)?;
-    let from = format!("{source}/{snapshot}");
-    let mut argv = vec!["incus", "copy", "--project", project, &from, name];
-    argv.extend(config.iter().map(String::as_str));
-    run(600, &argv, None)?;
-    if let Err(e) = unshift(project, name, source) {
-        // A chown may clear modes or capabilities before a restore fails; the copy goes, as in Orbit.
-        let _ = run(
-            120,
-            &["incus", "delete", "--force", "--project", project, name],
-            None,
-        );
-        return Err(format!("instance.clone_idmap_unshift_failed: {e}"));
-    }
+    incus::ensure(
+        project,
+        name,
+        600,
+        json!({"state": "stopped", "profiles": ["default"], "config": settings(),
+            "source": {"project": project, "instance": source, "snapshot": snapshot}}),
+    )?;
     // The copy's own machine id, from its Incus UUID, as Orbit's create writes it before the first start.
-    let copied = query(&incus::instance_path(project, name))?
-        .ok_or_else(|| format!("the copy {name} is missing"))?;
-    let id = copied["config"]["volatile.uuid"]
-        .as_str()
+    let copied =
+        incus::instance(project, name)?.ok_or_else(|| format!("the copy {name} is missing"))?;
+    let id = copied
+        .config
+        .get("volatile.uuid")
         .map(|u| u.replace('-', ""))
         .filter(|id| id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .ok_or_else(|| format!("the copy {name} has no Incus UUID"))?;
@@ -451,88 +359,40 @@ fn copy_seed(
         project,
         name,
         "/etc/machine-id",
-        "0",
-        "0",
+        0,
+        0,
         "0444",
         format!("{id}\n").as_bytes(),
     )?;
     Ok("seed")
 }
 
-/// One range of an Incus ID map, as Incus records it in `volatile.last_state.idmap`.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Range {
-    isuid: bool,
-    isgid: bool,
-    hostid: u32,
-    nsid: u32,
-    maprange: u32,
-}
-
-impl shift::Map for Range {
-    fn back(&self, id: u32) -> Option<u32> {
-        (self.hostid <= id && id - self.hostid < self.maprange)
-            .then(|| id - self.hostid + self.nsid)
+/// Starts the container. A copy of `unshift`'s seed first has its files shifted back by the seed's ID map (Orbit's
+/// `unshift`): Incus copies them as they are on disk but drops the copy's record of the map, so the first start would
+/// shift them again from the wrong base. A failed unshift deletes the copy, as in Orbit.
+fn start_container(project: &str, name: &str, unshift: Option<&str>) -> Result<(), String> {
+    let mut order = json!({"state": "running"});
+    if let Some(source) = unshift {
+        order["unshift"] = json!({"project": project, "instance": source});
     }
-}
-
-fn idmap(instance: &Value) -> Result<Vec<Range>, String> {
-    let text = instance
-        .pointer("/config/volatile.last_state.idmap")
-        .and_then(Value::as_str)
-        .unwrap_or("[]");
-    serde_json::from_str(text).map_err(|e| format!("invalid idmap: {e}"))
-}
-
-/// Shifts a stopped copy's files back when its source's files were shifted (Orbit's `unshift`): Incus copies them as
-/// they are on disk but strips the copy's record of the map, so its first start would shift them again from the wrong
-/// base. A source on idmapped mounts records no map and needs nothing. Answers whether a file changed.
-fn unshift(project: &str, name: &str, source: &str) -> Result<bool, String> {
-    let copy =
-        query(&incus::instance_path(project, name))?.ok_or_else(|| format!("{name} not found"))?;
-    if !idmap(&copy)?.is_empty() {
-        return Ok(false);
+    if let Err(e) = incus::ensure(project, name, 120, order) {
+        if unshift.is_some() && e.starts_with("incus.idmap_unshift") {
+            let _ = incus::ensure(
+                project,
+                name,
+                120,
+                json!({"state": "absent", "force": true}),
+            );
+            return Err(format!("instance.clone_idmap_unshift_failed: {e}"));
+        }
+        return Err(e);
     }
-    let src = query(&incus::instance_path(project, source))?
-        .ok_or_else(|| format!("{source} not found"))?;
-    let ranges = idmap(&src)?;
-    if ranges.is_empty() {
-        return Ok(false);
-    }
-    let pool_name = copy
-        .pointer("/expanded_devices/root/pool")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let pool = query(&format!("/1.0/storage-pools/{pool_name}"))?
-        .ok_or_else(|| format!("pool {pool_name} not found"))?;
-    if pool["driver"] != "btrfs" {
-        return Err(format!(
-            "instance.clone_idmap_unshift_unsupported: {pool_name}"
-        ));
-    }
-    let base = pool
-        .pointer("/config/source")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let root = Path::new(base)
-        .join("containers")
-        .join(format!("{project}_{name}"))
-        .join("rootfs");
-    let uids: Vec<&Range> = ranges.iter().filter(|r| r.isuid).collect();
-    let gids: Vec<&Range> = ranges.iter().filter(|r| r.isgid).collect();
-    shift::back(&root, &uids, &gids).map_err(|e| format!("{}: {e}", root.display()))
-}
-
-fn start_container(project: &str, name: &str) -> Result<(), String> {
-    run(120, &["incus", "start", "--project", project, name], None)?;
     // Wait for systemd; `degraded` still counts as up.
     let _ = exec(
         project,
         name,
         90,
         &["systemctl", "is-system-running", "--wait"],
-        None,
     );
     Ok(())
 }
@@ -541,14 +401,7 @@ fn start_container(project: &str, name: &str) -> Result<(), String> {
 fn address(project: &str, name: &str) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let state = query(&format!("/1.0/instances/{name}/state?project={project}"))?
-            .unwrap_or(Value::Null);
-        let found = state["network"]["eth0"]["addresses"]
-            .as_array()
-            .and_then(|a| a.iter().find(|a| a["family"] == "inet"))
-            .and_then(|a| a["address"].as_str())
-            .map(str::to_owned);
-        if let Some(addr) = found {
+        if let Some(addr) = incus::address(project, name)? {
             return Ok(addr);
         }
         if Instant::now() >= deadline {
@@ -558,82 +411,88 @@ fn address(project: &str, name: &str) -> Result<String, String> {
     }
 }
 
-/// Brings the branch into the workspace through a bundle from the mirror. The default's workspace starts empty; a copy's
-/// holds the seed's checkout and moves to its own branch. Returns the checked-out commit.
+/// The branch a fresh workspace's `HEAD` names until the checkout; no Instance branch is valid under this name.
+const UNBORN: &str = "orbit/unborn";
+
+/// Brings the branch into the workspace through a bundle from the mirror: fetched into `refs/remotes/origin/<branch>` and
+/// checked out with `orbit-git` as `agent`. The default's workspace starts empty; a copy's holds the seed's checkout and
+/// moves to its own branch, at `fetched`, or at the seed's commit when the origin lacks the branch. Returns the commit.
 fn checkout(
     project: &str,
     name: &str,
     mirror: &str,
     branch: &str,
-    fetched: bool,
+    fetched: Option<&str>,
     fresh: bool,
 ) -> Result<String, String> {
-    let git = |args: &[&str]| as_agent(project, name, WORKSPACE, 300, &[], &git_in_workspace(args));
-    let refname = format!("refs/heads/{branch}");
-    // The commit the branch must hold: the mirror's branch after a fetch, or the seed's commit.
-    let expected = if fetched {
-        run(
-            30,
-            &["git", "-C", mirror, "rev-parse", "--verify", &refname],
-            None,
-        )?
-    } else {
-        git(&["rev-parse", "HEAD"])?
-    };
-    let expected = expected.trim().to_owned();
+    let system = orbit_git::NodeSystem::new();
+    let at = git_at(project, name);
+    // A fresh workspace starts on an unborn placeholder branch: `orbit-git` makes the real branch at its commit and refuses
+    // a `HEAD` that already names the wanted branch without one. The placeholder never holds a commit, so it leaves no ref.
     if fresh {
-        git(&["init", "--quiet", "--initial-branch", branch])?;
-    }
-    if fetched {
-        let bundle = format!("/tmp/{name}-{}.bundle", std::process::id());
-        let made = run(
-            300,
-            &[
-                "git", "-C", mirror, "bundle", "create", "--quiet", &bundle, &refname,
-            ],
-            None,
-        );
-        let pushed = made.and_then(|_| {
-            let content = std::fs::read(&bundle).map_err(|e| format!("read bundle: {e}"));
-            let _ = std::fs::remove_file(&bundle);
-            push_file(
-                project,
-                name,
-                "/tmp/workspace.bundle",
-                AGENT_UID,
-                AGENT_UID,
-                "0600",
-                &content?,
-            )
-        });
-        let _ = std::fs::remove_file(&bundle);
-        pushed?;
-        git(&[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "/tmp/workspace.bundle",
-            &refname,
-        ])?;
-        git(&["checkout", "--quiet", "-B", branch, "FETCH_HEAD"])?;
-        exec(
+        as_agent(
             project,
             name,
-            30,
-            &["rm", "-f", "/tmp/workspace.bundle"],
-            None,
+            WORKSPACE,
+            60,
+            &[],
+            &["git", "init", "--quiet", "--initial-branch", UNBORN],
         )?;
-    } else {
-        git(&["checkout", "--quiet", "-B", branch])?;
     }
-    let head = git(&["rev-parse", "HEAD"])?.trim().to_owned();
-    let on = git(&["symbolic-ref", "--short", "HEAD"])?.trim().to_owned();
-    if head != expected || on != branch {
-        return Err(format!(
-            "the workspace is at {head} on {on}, not {expected} on {branch}"
-        ));
+    let order = match fetched {
+        Some(commit) => {
+            let refname = format!("refs/heads/{branch}");
+            let remote = format!("refs/remotes/origin/{branch}");
+            let bundle = format!("/tmp/{name}-{}.bundle", std::process::id());
+            let made = orbit_git::bundle_ensure(
+                &system,
+                &json!({"repository": mirror, "ref": refname, "path": bundle, "mode": "0600"}),
+            )
+            .map_err(git_error);
+            let pushed = made.and_then(|_| {
+                incus::push_node_file(
+                    project,
+                    name,
+                    &bundle,
+                    "/tmp/workspace.bundle",
+                    (AGENT_UID, AGENT_UID, "0600"),
+                )
+            });
+            let _ = std::fs::remove_file(&bundle);
+            pushed?;
+            let into = orbit_git::fetch(
+                &system,
+                &json!({"repository": WORKSPACE, "source": {"bundle": {"path": "/tmp/workspace.bundle"}},
+                    "ref": refname, "into": remote, "at": at}),
+            )
+            .map_err(git_error);
+            incus::remove_file(project, name, "/tmp/workspace.bundle")?;
+            if into?.commit.as_deref() != Some(commit) {
+                return Err(format!("the bundle did not bring {commit}"));
+            }
+            json!({"worktree": WORKSPACE, "branch": branch, "start": remote, "reset": commit,
+                "destructive": true, "at": at})
+        }
+        None => {
+            let read = orbit_git::worktree_read(
+                &system,
+                &json!({"worktree": WORKSPACE, "counts_only": true, "at": at}),
+            )
+            .map_err(git_error)?;
+            let head = serde_json::to_value(read).map_err(|e| e.to_string())?["head"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("the seed's workspace has no commit")?;
+            json!({"worktree": WORKSPACE, "branch": branch, "start": head, "at": at})
+        }
+    };
+    let done = orbit_git::checkout(&system, &order).map_err(git_error)?;
+    match (done.branch.as_deref(), done.head) {
+        (Some(on), Some(head)) if on == branch => Ok(head),
+        (on, head) => Err(format!(
+            "the workspace is at {head:?} on {on:?}, not on {branch}"
+        )),
     }
-    Ok(head)
 }
 
 /// Records which Instance the workspace was checked out for and at which commit (Orbit's `workspace-checkout` mark).
@@ -649,8 +508,8 @@ fn mark_checkout(
         project,
         name,
         &format!("/var/lib/{}/workspace-checkout", s.prefix),
-        "0",
-        "0",
+        0,
+        0,
         "0600",
         mark.as_bytes(),
     )
@@ -751,9 +610,10 @@ pub fn run_steps(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
+    let id = p.instance_id.to_string();
     let env = [
-        format!("ORBIT_INSTANCE_ID={}", p.instance_id),
-        format!("ORBIT_INSTANCE_NAME={}", p.instance_name),
+        ("ORBIT_INSTANCE_ID", id.as_str()),
+        ("ORBIT_INSTANCE_NAME", p.instance_name.as_str()),
     ];
     let mut report = Vec::new();
     for step in &p.steps {
@@ -832,8 +692,8 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
             &project,
             &name,
             &n.web_config(),
-            "0",
-            "0",
+            0,
+            0,
             "0644",
             render::web_config(web, &proxy).as_bytes(),
         )?;
@@ -841,8 +701,8 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
             &project,
             &name,
             &format!("{unit_dir}/{}", n.web_unit()),
-            "0",
-            "0",
+            0,
+            0,
             "0644",
             render::web_unit(&n, web).as_bytes(),
         )?;
@@ -857,8 +717,8 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
                 &project,
                 &name,
                 &n.process_env(process),
-                "0",
-                "0",
+                0,
+                0,
                 "0600",
                 render::process_env(process).as_bytes(),
             )?;
@@ -867,8 +727,8 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
             &project,
             &name,
             &format!("{unit_dir}/{unit}"),
-            "0",
-            "0",
+            0,
+            0,
             "0644",
             render::process_unit(&n, process, &command).as_bytes(),
         )?;
@@ -887,7 +747,6 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
             "sh",
             &n.process_unit_prefix(),
         ],
-        None,
     )?;
     for stale in listed
         .lines()
@@ -899,24 +758,22 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
             &name,
             60,
             &["systemctl", "disable", "--now", "--quiet", "--", stale],
-            None,
         )?;
         exec(
             &project,
             &name,
             30,
             &["rm", "-f", "--", &format!("{unit_dir}/{stale}")],
-            None,
         )?;
     }
-    exec(&project, &name, 60, &["systemctl", "daemon-reload"], None)?;
+    exec(&project, &name, 60, &["systemctl", "daemon-reload"])?;
     if !units.is_empty() {
         let mut enable = vec!["systemctl", "enable", "--quiet", "--"];
         enable.extend(units.iter().map(String::as_str));
-        exec(&project, &name, 60, &enable, None)?;
+        exec(&project, &name, 60, &enable)?;
         let mut restart = vec!["systemctl", "restart", "--"];
         restart.extend(units.iter().map(String::as_str));
-        exec(&project, &name, 120, &restart, None)?;
+        exec(&project, &name, 120, &restart)?;
     }
     wait_active(&project, &name, &units)?;
     if p.web.is_some() {
@@ -953,17 +810,7 @@ fn resolve(s: &Settings, command: &[String]) -> Vec<String> {
 /// The bridge's own address, the one the node's Caddy reaches containers from.
 fn bridge_gateway(s: &Settings) -> Result<String, String> {
     let bridge = instances::bridge(s);
-    let cidr = run(
-        30,
-        &["incus", "network", "get", &bridge, "ipv4.address"],
-        None,
-    )?;
-    cidr.trim()
-        .split('/')
-        .next()
-        .filter(|a| !a.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("bridge {bridge} has no IPv4 address"))
+    incus::bridge_address(&bridge)?.ok_or_else(|| format!("bridge {bridge} has no IPv4 address"))
 }
 
 fn wait_active(project: &str, name: &str, units: &[String]) -> Result<(), String> {
@@ -975,7 +822,6 @@ fn wait_active(project: &str, name: &str, units: &[String]) -> Result<(), String
                 name,
                 15,
                 &["systemctl", "is-active", "--quiet", "--", unit],
-                None,
             )
             .is_ok()
             {
@@ -993,7 +839,7 @@ fn wait_active(project: &str, name: &str, units: &[String]) -> Result<(), String
 fn wait_port(project: &str, name: &str, port: u16) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let probe = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
-    while exec(project, name, 10, &["bash", "-c", &probe], None).is_err() {
+    while exec(project, name, 10, &["bash", "-c", &probe]).is_err() {
         if Instant::now() >= deadline {
             return Err(format!("nothing answers on port {port} within 30s"));
         }
@@ -1034,47 +880,25 @@ pub fn seed(ctx: &Context, params: &Value) -> Result<Value, String> {
             "--",
             &pattern,
         ],
-        None,
     )?;
     let units: Vec<&str> = listed
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .collect();
-    let snapshots = query(&format!(
-        "/1.0/instances/{name}/snapshots?project={project}&recursion=1"
-    ))?
-    .unwrap_or(json!([]));
-    let names: Vec<String> = snapshots
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|r| r["name"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let names = incus::instance(&project, &name)?
+        .ok_or_else(|| format!("container {name} not found"))?
+        .snapshots;
     if !names.contains(&p.snapshot) {
         if !units.is_empty() {
             let mut stop = vec!["systemctl", "stop", "--"];
             stop.extend(&units);
-            exec(&project, &name, 120, &stop, None)?;
+            exec(&project, &name, 120, &stop)?;
         }
-        let taken = run(
-            300,
-            &[
-                "incus",
-                "snapshot",
-                "create",
-                "--project",
-                &project,
-                &name,
-                &p.snapshot,
-            ],
-            None,
-        );
+        let taken = snapshot(&project, &name, &p.snapshot, "present");
         if !units.is_empty() {
             let mut start = vec!["systemctl", "start", "--"];
             start.extend(&units);
-            exec(&project, &name, 120, &start, None)?;
+            exec(&project, &name, 120, &start)?;
         }
         taken?;
     }
@@ -1082,21 +906,21 @@ pub fn seed(ctx: &Context, params: &Value) -> Result<Value, String> {
         .iter()
         .filter(|n| n.starts_with("seed-") && **n != p.snapshot)
     {
-        run(
-            120,
-            &[
-                "incus",
-                "snapshot",
-                "delete",
-                "--project",
-                &project,
-                &name,
-                old,
-            ],
-            None,
-        )?;
+        snapshot(&project, &name, old, "absent")?;
     }
     Ok(json!({"snapshot": p.snapshot}))
+}
+
+/// One snapshot of the container, `present` or `absent`.
+fn snapshot(project: &str, name: &str, snapshot: &str, state: &str) -> Result<u32, String> {
+    let mut order = json!({
+        "project": project, "instance": name, "name": snapshot, "state": state, "timeout_ms": 300_000,
+    });
+    // A seed is a stopped-units filesystem snapshot, never the running state.
+    if state == "present" {
+        order["stateful"] = json!(false);
+    }
+    orbit_incus::snapshot_ensure(&order).map_err(incus::incus_error)
 }
 
 // ---- instance.destroy ----
@@ -1114,12 +938,13 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
     let project = project(s);
     let name = container_name(p.instance_id);
-    let existed = query(&incus::instance_path(&project, &name))?.is_some();
+    let existed = incus::exists(&project, &name)?;
     if existed {
-        run(
+        incus::ensure(
+            &project,
+            &name,
             300,
-            &["incus", "delete", "--force", "--project", &project, &name],
-            None,
+            json!({"state": "absent", "force": true}),
         )?;
     }
     let mirror = mirror(s, p.instance_id);
@@ -1156,15 +981,15 @@ mod tests {
     }
 
     #[test]
-    fn params_refuse_unknown_members() {
-        let err = parse::<DestroyParams>(&json!({"instance_id": 1, "x": 1})).unwrap_err();
-        assert!(err.contains("unknown field"), "{err}");
+    fn the_placeholder_branch_is_never_an_instance_branch_name_git_would_hold() {
+        // Valid for Git, so `git init` takes it; it cannot be asked for as an Instance branch that is also unborn there.
+        assert!(valid_branch(UNBORN));
+        assert_ne!(UNBORN, "main");
     }
 
     #[test]
-    fn git_calls_run_no_hooks() {
-        let argv = git_in_workspace(&["status"]);
-        assert_eq!(argv[..3], ["git", "-c", "core.hooksPath=/dev/null"]);
-        assert_eq!(argv.last(), Some(&"status"));
+    fn params_refuse_unknown_members() {
+        let err = parse::<DestroyParams>(&json!({"instance_id": 1, "x": 1})).unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
     }
 }

@@ -6,7 +6,8 @@ A fresh start for Orbit: a Rust Gateway and a Rust node agent that talk over NAT
 crates/gateway   HTTP API, MCP, SQLite (WAL), auth; runs on the gateway node's host
 crates/agent     orbit-agent: observer/ and executor/ in one binary
 crates/proto     NATS subjects (<prefix>.agent.<node>.*) and shared message types
-crates/host      host primitives the agent's actions call (package.ensure)
+crates/incus, crates/host, crates/git, crates/docker
+                 executor libraries ported from the old Orbit agent; the agent's actions call them
 swamp/           node bootstrap over SSH; proofs later
 node/            files the agent installs on a node
 docs/            Mintlify docs site

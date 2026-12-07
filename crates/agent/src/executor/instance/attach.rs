@@ -12,8 +12,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::dotenv::{self, Pair, Written};
-use super::incus::{instance_path, query, run, run_bytes};
-use super::{Context, container_name, exec, in_workspace, parse, project, push_file};
+use super::incus;
+use super::incus::{exec, push_file};
+use super::{Context, container_name, in_workspace, parse, project};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,29 +82,34 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     let s = &ctx.roles;
     let project = project(s);
     let name = container_name(p.instance_id);
-    let container = query(&instance_path(&project, &name))?
-        .ok_or_else(|| format!("container {name} not found"))?;
-    if container["status"] != "Running" {
+    let container =
+        incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
+    if container.status != "Running" {
         return Err(format!(
             "process.target_inactive: container {name} is not running"
         ));
     }
 
-    let paths = converge_paths(&project, &name, &container["devices"], &p.paths)?;
+    let devices = incus::devices(&project, &name)?.unwrap_or_default();
+    let paths = converge_paths(&project, &name, &devices, &p.paths)?;
 
     let file = format!("{}/.env", p.application);
-    let (uid, gid, mode) = regular_file(&project, &name, &file)?;
-    let source = format!("{name}{file}");
-    let bytes = run_bytes(
-        60,
-        &["incus", "file", "pull", "--project", &project, &source, "-"],
-        None,
-    )?;
+    let (bytes, owner) = incus::pull_file(&project, &name, &file)
+        .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?
+        .ok_or_else(|| format!("env.configuration_invalid: {file} is missing"))?;
     let (changed, report) = dotenv::apply(&bytes, &p.environment.set, &p.environment.remove)
         .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?;
     let mut restarted = Vec::new();
     if let Some(content) = &changed {
-        push_file(&project, &name, &file, &uid, &gid, &mode, content)?;
+        push_file(
+            &project,
+            &name,
+            &file,
+            owner.uid,
+            owner.gid,
+            &owner.mode,
+            content,
+        )?;
         restarted = refresh(&s.prefix, &project, &name, &p.application)?;
     }
     let mut environment = serde_json::to_value(&report).map_err(|e| e.to_string())?;
@@ -124,82 +130,25 @@ fn converge_paths(
 ) -> Result<Vec<String>, String> {
     let mut changed = Vec::new();
     for path in paths {
-        let current = devices.get(&path.name);
-        let wanted = proxy(path.port);
-        match (current, path.present) {
-            (Some(c), true) if *c == wanted => continue,
-            (None, false) => continue,
-            (Some(c), _) if c["type"] != "proxy" => {
-                return Err(format!(
-                    "device {} of {name} is not Orbit's proxy",
-                    path.name
-                ));
-            }
-            (Some(_), _) => {
-                run(
-                    60,
-                    &[
-                        "incus",
-                        "config",
-                        "device",
-                        "remove",
-                        "--project",
-                        project,
-                        name,
-                        &path.name,
-                    ],
-                    None,
-                )?;
-            }
-            (None, true) => {}
+        if devices
+            .get(&path.name)
+            .is_some_and(|c| c["type"] != "proxy")
+        {
+            return Err(format!(
+                "device {} of {name} is not Orbit's proxy",
+                path.name
+            ));
         }
+        let mut order = json!({"project": project, "instance": name, "device": path.name,
+            "state": if path.present { "present" } else { "absent" }, "timeout_ms": 60_000});
         if path.present {
-            let end = format!("tcp:127.0.0.1:{}", path.port);
-            let listen = format!("listen={end}");
-            let connect = format!("connect={end}");
-            run(
-                60,
-                &[
-                    "incus",
-                    "config",
-                    "device",
-                    "add",
-                    "--project",
-                    project,
-                    name,
-                    &path.name,
-                    "proxy",
-                    &listen,
-                    &connect,
-                    "bind=instance",
-                ],
-                None,
-            )?;
+            order["config"] = proxy(path.port);
         }
-        changed.push(path.name.clone());
+        if orbit_incus::device_ensure(&order).map_err(incus::incus_error)? > 0 {
+            changed.push(path.name.clone());
+        }
     }
     Ok(changed)
-}
-
-/// The owner (uid, gid) and mode of a regular file in the container. A link, a missing file or any other entry fails.
-fn regular_file(project: &str, name: &str, path: &str) -> Result<(String, String, String), String> {
-    let out = exec(
-        project,
-        name,
-        30,
-        &["stat", "-c", "%F %u %g %a", "--", path],
-        None,
-    )
-    .map_err(|_| format!("env.configuration_invalid: {path} is missing"))?;
-    let fields: Vec<&str> = out.trim().rsplitn(4, ' ').collect();
-    match fields.as_slice() {
-        [mode, gid, uid, kind] if *kind == "regular file" || *kind == "regular empty file" => {
-            Ok(((*uid).to_owned(), (*gid).to_owned(), format!("0{mode}")))
-        }
-        _ => Err(format!(
-            "env.configuration_invalid: {path} is not a regular file"
-        )),
-    }
 }
 
 /// Removes Laravel's cached configuration (what `config:clear` removes) and restarts the Instance's running units, as
@@ -211,7 +160,7 @@ fn refresh(
     application: &str,
 ) -> Result<Vec<String>, String> {
     let cached = format!("{application}/bootstrap/cache/config.php");
-    exec(project, name, 30, &["rm", "-f", "--", &cached], None)?;
+    exec(project, name, 30, &["rm", "-f", "--", &cached])?;
     let pattern = format!("{prefix}-*.service");
     let listed = exec(
         project,
@@ -226,7 +175,6 @@ fn refresh(
             "--",
             &pattern,
         ],
-        None,
     )?;
     let units: Vec<String> = listed
         .lines()
@@ -236,7 +184,7 @@ fn refresh(
     if !units.is_empty() {
         let mut argv = vec!["systemctl", "try-restart", "--"];
         argv.extend(units.iter().map(String::as_str));
-        exec(project, name, 120, &argv, None)?;
+        exec(project, name, 120, &argv)?;
     }
     Ok(units)
 }

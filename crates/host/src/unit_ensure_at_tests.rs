@@ -1,0 +1,329 @@
+//! `systemd.unit.ensure` with `at`: the strict calls inside one running Incus instance, and `daemon-reload` when systemd
+//! reports `NeedDaemonReload=yes` for the unit there.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::{strings, unit_ensure, unit_ensure_answer, Exit, System};
+
+const QUERY: &str = "/1.0/instances/copy-1/state?project=copies";
+
+/// One unit inside one instance: its state, whether its file changed since systemd loaded it, and every argv with its limit.
+struct Guest {
+    root: tempfile::TempDir,
+    status: Option<&'static str>,
+    active: RefCell<&'static str>,
+    file: RefCell<&'static str>,
+    need_reload: RefCell<&'static str>,
+    reload_fails: bool,
+    /// Whether `daemon-reload` leaves systemd still asking for one.
+    reload_sticks: bool,
+    calls: RefCell<Vec<(Duration, Vec<String>)>>,
+}
+
+impl Guest {
+    fn new(active: &'static str, file: &'static str, need_reload: &'static str) -> Self {
+        Self {
+            root: tempfile::tempdir().expect("a scratch root"),
+            status: Some("Running"),
+            active: RefCell::new(active),
+            file: RefCell::new(file),
+            need_reload: RefCell::new(need_reload),
+            reload_fails: false,
+            reload_sticks: false,
+            calls: RefCell::default(),
+        }
+    }
+
+    fn argvs(&self) -> Vec<Vec<String>> {
+        self.calls
+            .borrow()
+            .iter()
+            .map(|(_, argv)| argv.clone())
+            .collect()
+    }
+}
+
+fn exec_prefix(seconds: &str) -> Vec<String> {
+    strings(&[
+        "/usr/bin/incus",
+        "--project",
+        "copies",
+        "exec",
+        "--disable-stdin",
+        "copy-1",
+        "--",
+        "/usr/bin/env",
+        "-i",
+        "/usr/bin/timeout",
+        seconds,
+    ])
+}
+
+impl System for Guest {
+    fn root(&self) -> &Path {
+        self.root.path()
+    }
+
+    fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!("the plain runner: {argv:?}"))
+    }
+
+    fn change(&self, _seconds: u32, _argv: &[String]) -> Result<String, String> {
+        Err("the changing runner".to_owned())
+    }
+
+    fn status(&self, _seconds: u32, _argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        Err("no status".to_owned())
+    }
+
+    fn run_clean(&self, _limit: Duration, _argv: &[String]) -> Result<String, String> {
+        Err("the clean runner".to_owned())
+    }
+
+    fn run_for(&self, limit: Duration, argv: &[String]) -> Result<Exit, String> {
+        self.calls.borrow_mut().push((limit, argv.to_vec()));
+        let done = |stdout: String| {
+            Ok(Exit {
+                code: Some(0),
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
+            })
+        };
+        let error = |message: &str| {
+            Ok(Exit {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: message.as_bytes().to_vec(),
+            })
+        };
+        if argv == strings(&["/usr/bin/incus", "query", QUERY]) {
+            return match self.status {
+                Some(status) => done(json!({"status": status}).to_string()),
+                None => error("Error: Instance not found"),
+            };
+        }
+        let prefix = exec_prefix(&crate::at::seconds(limit));
+        let Some(inner) = argv.strip_prefix(prefix.as_slice()) else {
+            return error("not inside the instance");
+        };
+        let inner: Vec<&str> = inner.iter().map(String::as_str).collect();
+        match inner.as_slice() {
+            ["/usr/bin/systemctl", "daemon-reload"] if self.reload_fails => {
+                error("Failed to reload daemon")
+            }
+            ["/usr/bin/systemctl", "daemon-reload"] => {
+                if !self.reload_sticks {
+                    *self.need_reload.borrow_mut() = "no";
+                }
+                done(String::new())
+            }
+            ["/usr/bin/systemctl", "show", .., "--", "web.service"] => {
+                let reload = if inner.contains(&"--property=NeedDaemonReload")
+                    && *self.need_reload.borrow() != "omitted"
+                {
+                    format!("NeedDaemonReload={}\n", self.need_reload.borrow())
+                } else {
+                    String::new()
+                };
+                done(format!("LoadState=loaded\nActiveState={}\nSubState=x\nUnitFileState={}\nNextElapseUSecRealtime=\n{reload}", self.active.borrow(), self.file.borrow()))
+            }
+            ["/usr/bin/systemctl", "enable", "--", "web.service"] => {
+                *self.file.borrow_mut() = "enabled";
+                done(String::new())
+            }
+            ["/usr/bin/systemctl", "disable", "--", "web.service"] => {
+                *self.file.borrow_mut() = "disabled";
+                done(String::new())
+            }
+            ["/usr/bin/systemctl", "start", "--", "web.service"] => {
+                *self.active.borrow_mut() = "active";
+                done(String::new())
+            }
+            ["/usr/bin/systemctl", "stop", "--", "web.service"] => {
+                *self.active.borrow_mut() = "inactive";
+                done(String::new())
+            }
+            _ => error("an unexpected call"),
+        }
+    }
+
+    fn blob(&self, _sha256: &str) -> Result<Vec<u8>, String> {
+        Err("no blobs".to_owned())
+    }
+}
+
+fn at() -> Value {
+    json!({"instance": {"project": "copies", "name": "copy-1"}})
+}
+
+fn order(fields: &Value) -> Value {
+    let mut input = json!({"unit": "web.service", "enabled": true, "state": "running", "budget_ms": 20000, "strict": true, "at": at()});
+    input
+        .as_object_mut()
+        .expect("object")
+        .extend(fields.as_object().expect("object").clone());
+    input
+}
+
+fn inside(args: &[&str]) -> Vec<String> {
+    [
+        exec_prefix("20.000"),
+        strings(&["/usr/bin/systemctl"]),
+        strings(args),
+    ]
+    .concat()
+}
+
+fn show() -> Vec<String> {
+    inside(&[
+        "show",
+        "--property=LoadState",
+        "--property=ActiveState",
+        "--property=SubState",
+        "--property=UnitFileState",
+        "--property=NextElapseUSecRealtime",
+        "--property=NeedDaemonReload",
+        "--",
+        "web.service",
+    ])
+}
+
+fn query() -> Vec<String> {
+    strings(&["/usr/bin/incus", "query", QUERY])
+}
+
+#[test]
+fn ensure_at_reads_the_state_first_then_runs_the_strict_calls_inside_with_their_limit() {
+    let guest = Guest::new("inactive", "disabled", "no");
+    assert_eq!(unit_ensure(&guest, &order(&json!({}))), Ok(2));
+    assert_eq!(
+        guest.argvs(),
+        [
+            query(),
+            show(),
+            inside(&["enable", "--", "web.service"]),
+            inside(&["start", "--", "web.service"]),
+            show()
+        ]
+    );
+    assert!(guest
+        .calls
+        .borrow()
+        .iter()
+        .all(|(limit, _)| *limit == Duration::from_secs(20)));
+    // Disable and stop, the other way.
+    let guest = Guest::new("active", "enabled", "no");
+    assert_eq!(
+        unit_ensure(
+            &guest,
+            &order(&json!({"enabled": false, "state": "stopped"}))
+        ),
+        Ok(2)
+    );
+    assert_eq!(
+        guest.argvs(),
+        [
+            query(),
+            show(),
+            inside(&["disable", "--", "web.service"]),
+            inside(&["stop", "--", "web.service"]),
+            show()
+        ]
+    );
+    // A unit already in its state changes nothing.
+    let guest = Guest::new("active", "enabled", "no");
+    assert_eq!(unit_ensure(&guest, &order(&json!({}))), Ok(0));
+    assert_eq!(guest.argvs(), [query(), show(), show()]);
+}
+
+#[test]
+fn ensure_at_reloads_systemd_once_when_the_unit_needs_it_and_takes_the_read_after_it() {
+    let guest = Guest::new("active", "enabled", "yes");
+    let answer = unit_ensure_answer(&guest, &order(&json!({"report": true}))).expect("an answer");
+    assert_eq!(answer.changes, 1);
+    assert_eq!(
+        guest.argvs(),
+        [query(), show(), inside(&["daemon-reload"]), show(), show()]
+    );
+    let report: Value = serde_json::from_str(&answer.report.expect("a report")).expect("json");
+    assert_eq!(report["changes"], 1);
+    // A failed reload is a failed change, and nothing else runs.
+    let mut guest = Guest::new("active", "enabled", "yes");
+    guest.reload_fails = true;
+    assert_eq!(
+        unit_ensure(&guest, &order(&json!({}))).map_err(|failure| failure.code),
+        Err("unit.apply_failed")
+    );
+    assert_eq!(guest.argvs(), [query(), show(), inside(&["daemon-reload"])]);
+}
+
+#[test]
+fn ensure_at_fails_an_instance_that_is_not_running_before_any_call_inside() {
+    for status in [Some("Stopped"), Some("Frozen"), None] {
+        let mut guest = Guest::new("inactive", "disabled", "no");
+        guest.status = status;
+        assert_eq!(
+            unit_ensure(&guest, &order(&json!({}))).map_err(|failure| failure.code),
+            Err("unit.apply_failed"),
+            "{status:?}"
+        );
+        assert_eq!(guest.argvs(), [query()], "{status:?}");
+    }
+}
+
+#[test]
+fn ensure_at_refuses_orders_outside_its_shape_before_any_call() {
+    let guest = Guest::new("inactive", "disabled", "no");
+    let instance =
+        |project: &str, name: &str| json!({"instance": {"project": project, "name": name}});
+    for input in [
+        // `at` takes the strict form alone.
+        json!({"unit": "web.service", "enabled": true, "state": "running", "budget_ms": 20000, "at": at()}),
+        order(&json!({"strict": false})),
+        order(&json!({"at": null})),
+        order(&json!({"at": [at()]})),
+        order(&json!({"at": instance("copies", "copy_1")})),
+        order(&json!({"at": instance("my_copies", "copy-1")})),
+        order(
+            &json!({"at": {"instance": {"project": "copies", "name": "copy-1", "socket": "/x"}}}),
+        ),
+        order(&json!({"unit": "-web.service"})),
+        json!(["web.service", true, "running", 20000, at()]),
+    ] {
+        assert_eq!(
+            unit_ensure(&guest, &input).map_err(|failure| failure.code),
+            Err("host.input_invalid"),
+            "{input}"
+        );
+    }
+    assert_eq!(guest.argvs(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn ensure_at_requires_a_recognised_need_daemon_reload_and_a_final_no() {
+    // Missing or not one of systemd's two answers: the first read fails, and nothing changes.
+    for value in ["omitted", "", "maybe", "Yes"] {
+        let guest = Guest::new("inactive", "disabled", value);
+        assert_eq!(
+            unit_ensure(&guest, &order(&json!({}))).map_err(|failure| failure.code),
+            Err("unit.apply_failed"),
+            "{value}"
+        );
+        assert_eq!(guest.argvs(), [query(), show()], "{value}");
+    }
+    // A reload after which systemd still asks for one is not convergence.
+    let mut guest = Guest::new("active", "enabled", "yes");
+    guest.reload_sticks = true;
+    assert_eq!(
+        unit_ensure(&guest, &order(&json!({}))).map_err(|failure| failure.code),
+        Err("unit.state_mismatch")
+    );
+    assert_eq!(
+        guest.argvs(),
+        [query(), show(), inside(&["daemon-reload"]), show(), show()]
+    );
+}

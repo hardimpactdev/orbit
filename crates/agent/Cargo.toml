@@ -6,8 +6,11 @@ license.workspace = true
 
 [dependencies]
 orbit-proto = { path = "../proto" }
+orbit-docker = { path = "../docker" }
 orbit-firewall = { path = "../firewall" }
+orbit-git = { path = "../git" }
 orbit-host = { path = "../host" }
+orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
 orbit-redact = { path = "../redact" }
 anyhow.workspace = true
@@ -31,3 +34,6 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 flate2 = "1"
 regex = "1"
 zeroize = "1"
+
+# The stricter workspace lints are for the crates ported from the old Orbit agent.
+[lints]

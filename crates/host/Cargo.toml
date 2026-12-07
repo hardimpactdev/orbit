@@ -1,13 +1,22 @@
 [package]
 name = "orbit-host"
 version.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
-description = "Host primitives the agent's whole actions call: one resource on this machine reaches one state."
+rust-version = "1.89"
+description = "Host primitives: files, dotenv keys, systemd units, HTTP probes, PostgreSQL databases and roles, and locks, on the node or inside one Incus instance"
 
 [dependencies]
+base64 = "0.22"
+orbit-incus = { path = "../incus" }
+regex = "1"
+rustix = { version = "1", features = ["fs", "process", "system", "thread"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

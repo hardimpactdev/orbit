@@ -163,7 +163,7 @@ fn locked<T>(work: impl FnOnce() -> T) -> T {
 /// Params [`ToolInput`]. Installs a new Tool's package.
 pub fn install_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: ToolInput = parse(params)?;
-    let system = NodeSystem;
+    let system = NodeSystem::new();
     locked(|| write(&node_apt(ctx, &system), Kind::Install, &input, true))
         .map_err(|e| e.to_string())
 }
@@ -171,14 +171,14 @@ pub fn install_action(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// Params [`ToolInput`]. Updates an owned Tool to its pin or the manager's candidate.
 pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: ToolInput = parse(params)?;
-    let system = NodeSystem;
+    let system = NodeSystem::new();
     locked(|| write(&node_apt(ctx, &system), Kind::Update, &input, true)).map_err(|e| e.to_string())
 }
 
 /// Params [`ToolInput`], with `repository_packages` the owned members that stay. Removes an owned Tool's package.
 pub fn remove_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: ToolInput = parse(params)?;
-    let system = NodeSystem;
+    let system = NodeSystem::new();
     locked(|| remove(&node_apt(ctx, &system), &input)).map_err(|e| e.to_string())
 }
 
@@ -197,7 +197,7 @@ pub fn apt_repository_add_action(ctx: &Context, params: &Value) -> Result<Value,
     if !input.packages.iter().all(|p| valid_package(p)) {
         return Err(ToolError::new("tool.package_invalid", "packages").to_string());
     }
-    let system = NodeSystem;
+    let system = NodeSystem::new();
     locked(|| node_apt(ctx, &system).publish(&input.repository, &input.packages))
         .map_err(|e| e.to_string())
 }
@@ -211,7 +211,7 @@ pub struct RemoveRepositoryInput {
 /// Params `{"name"}`. Removes a repository's source, keyring, preference and login.
 pub fn apt_repository_remove_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: RemoveRepositoryInput = parse(params)?;
-    let system = NodeSystem;
+    let system = NodeSystem::new();
     locked(|| node_apt(ctx, &system).unpublish(&input.name)).map_err(|e| e.to_string())
 }
 
@@ -230,7 +230,7 @@ pub struct ConvergeInput {
 /// repository. Each part is judged on its own; the action fails only on input outside its shape.
 pub fn converge_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: ConvergeInput = parse(params)?;
-    let system = NodeSystem;
+    let system = NodeSystem::new();
     locked(|| converge(&node_apt(ctx, &system), &input))
 }
 

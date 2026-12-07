@@ -10,3 +10,6 @@ regex = "1"
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+# The stricter workspace lints are for the crates ported from the old Orbit agent.
+[lints]

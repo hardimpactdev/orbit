@@ -3,7 +3,7 @@
 //! as `postgres` over the container's socket, with SQL on stdin and passwords only as SCRAM
 //! verifiers. Each login check runs as the new login over TCP, with its password on stdin.
 //!
-//! - `database_server.create`: the server runs the expected image and answers.
+//! - `database_server.create`: the server container (read with `orbit-docker`) runs the pinned image and answers.
 //! - `database.create`: the owner login and its database, owned by it, closed to PUBLIC.
 //! - `database.destroy`: refused while sessions use the database; else the database and its
 //!   logins go.
@@ -24,7 +24,10 @@ use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Context, process, roles::database};
+use super::{
+    Context, process,
+    roles::{database, pins},
+};
 
 /// Orbit's `DatabaseStatements::NAME`: database and login names the statements may hold.
 fn valid_name(name: &str) -> bool {
@@ -153,26 +156,28 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         ));
     }
     let container = database::container(s);
-    let inspect = process::run(
-        &[
-            "docker",
-            "container",
-            "inspect",
-            "--format",
-            "{{.State.Running}} {{.Config.Image}}",
-            &container,
-        ],
-        b"",
-        &[],
-    )
-    .map_err(|e| format!("{container} is not there; is the database role installed? {e}"))?;
-    let (running, image) = inspect.trim().split_once(' ').unwrap_or(("", ""));
-    if running != "true" {
+    let found = orbit_docker::container_read(&json!({"name": container, "timeout_seconds": 30}))
+        .map_err(|f| {
+            format!(
+                "{container} is not there; is the database role installed? {}: {}",
+                f.code, f.detail
+            )
+        })?;
+    if found.status != "running" {
         return Err(format!("{container} is not running"));
     }
-    let want = format!("postgres:{tag}");
-    if image != want {
-        return Err(format!("{container} runs {image}, not {want}"));
+    if tag != pins::POSTGRES_MAJOR {
+        return Err(format!(
+            "the database role runs PostgreSQL {}, not {tag}",
+            pins::POSTGRES_MAJOR
+        ));
+    }
+    if found.image != pins::POSTGRES_IMAGE {
+        return Err(format!(
+            "{container} runs {}, not {}",
+            found.image,
+            pins::POSTGRES_IMAGE
+        ));
     }
     let version = admin(ctx, "SHOW server_version;\n")?;
     let version = version.trim();

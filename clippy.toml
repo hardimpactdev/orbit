@@ -1,0 +1,10 @@
+# Thresholds for the lints of the crates ported from the old Orbit agent (`[workspace.lints]` in Cargo.toml). The other
+# crates do not enable these lints, so these values change nothing for them.
+
+# Flag any function with a bool parameter: use a two-variant enum or two methods instead.
+max-fn-params-bools = 0
+
+# Allow unwrap, expect and printing in tests, where a panic is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true

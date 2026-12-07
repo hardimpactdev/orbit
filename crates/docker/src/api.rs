@@ -1,0 +1,356 @@
+//! A minimal client of the Docker Engine API over its unix socket: one HTTP/1.0 request per connection, so the answer is
+//! never chunked and ends when Docker closes the connection.
+
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::Failure;
+
+/// The code for a request Docker did not answer as expected.
+pub(crate) const API_FAILED: &str = "docker.api_failed";
+/// The code for an order that did not finish within its budget.
+pub(crate) const TIMEOUT: &str = "docker.timeout";
+/// The largest answer read from Docker.
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
+/// The largest inspect [`NodeSystem::read_fields`] reads: it keeps only the fields it needs, so the limit only bounds the
+/// read, well above an inspect with large labels or environment.
+const MAX_INSPECT: u64 = 256 * 1024 * 1024;
+/// The longest headers [`NodeSystem::read_fields`] reads.
+const MAX_HEAD: usize = 64 * 1024;
+
+/// The Docker Engine behind one unix socket, reached within one deadline.
+#[derive(Debug, Clone)]
+pub struct NodeSystem {
+    socket: PathBuf,
+    deadline: Instant,
+}
+
+/// One answer of the Docker API: its HTTP status and its JSON body, `Null` when it has none.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) body: Value,
+}
+
+impl NodeSystem {
+    /// The Docker Engine behind `socket`, every request finished by `deadline`.
+    pub fn new(socket: impl Into<PathBuf>, deadline: Instant) -> Self {
+        Self {
+            socket: socket.into(),
+            deadline,
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Sends one request and answers Docker's status and body. The connect, every write, every read and the answer itself
+    /// share the one deadline: an answer that arrives in slow fragments fails once the deadline passes.
+    pub(crate) fn request(&self, method: &str, path: &str) -> Result<Answer, Failure> {
+        self.exchange(method, path, None, &[])
+    }
+
+    /// [`Self::request`] with a JSON body (`Content-Type: application/json`). The body is never copied into an error.
+    pub(crate) fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Answer, Failure> {
+        self.exchange(method, path, Some("application/json"), body)
+    }
+
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<Answer, Failure> {
+        let late = || Failure::new(TIMEOUT, format!("{method} {path}: past the deadline"));
+        let io = |error: std::io::Error| io_failure(method, path, &error);
+        let mut stream = self.send(method, path, content_type, body)?;
+        let mut raw = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            stream
+                .set_read_timeout(Some(self.remaining().ok_or_else(late)?))
+                .map_err(io)?;
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(io(error)),
+            }
+            if raw.len() > MAX_ANSWER {
+                return Err(Failure::new(
+                    API_FAILED,
+                    format!("{method} {path}: an answer over {MAX_ANSWER} bytes"),
+                ));
+            }
+        }
+        if self.remaining().is_none() {
+            return Err(late());
+        }
+        parse(&raw).map_err(|detail| Failure::new(API_FAILED, format!("{method} {path}: {detail}")))
+    }
+
+    /// Sends one `GET` and reads only the fields of `T` from its body as it arrives, so an answer of any size within
+    /// `MAX_INSPECT` bytes keeps only those fields in memory: a container's labels or environment can make an inspect
+    /// larger than [`MAX_ANSWER`]. Answers Docker's status, and `T` for a 200.
+    pub(crate) fn read_fields<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<(u16, Option<T>), Failure> {
+        self.read_fields_when(path, |status| status == 200)
+    }
+
+    /// [`Self::read_fields`], reading `T` from the body of every answer whose status `carries` admits.
+    pub(crate) fn read_fields_when<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        carries: impl Fn(u16) -> bool,
+    ) -> Result<(u16, Option<T>), Failure> {
+        let fail = |detail: String| Failure::new(API_FAILED, format!("GET {path}: {detail}"));
+        let stream = self.send("GET", path, None, &[])?;
+        let mut body = std::io::BufReader::new(Within {
+            stream,
+            system: self,
+        })
+        .take(MAX_INSPECT);
+        let head = Self::head(&mut body, "GET", path)?;
+        let status = status(&head).map_err(|detail| fail(detail.to_owned()))?;
+        if !carries(status) {
+            return Ok((status, None));
+        }
+        let mut fields = serde_json::Deserializer::from_reader(&mut body);
+        let read = T::deserialize(&mut fields).and_then(|value| fields.end().map(|()| value));
+        let value = read.map_err(|error| match error.io_error_kind() {
+            Some(kind) => io_failure("GET", path, &std::io::Error::from(kind)),
+            None if body.limit() == 0 => fail(format!("an answer over {MAX_INSPECT} bytes")),
+            None => fail(format!(
+                "HTTP 200: an answer that is not the expected JSON: {error}"
+            )),
+        })?;
+        if self.remaining().is_none() {
+            return Err(Failure::new(
+                TIMEOUT,
+                format!("GET {path}: past the deadline"),
+            ));
+        }
+        Ok((status, Some(value)))
+    }
+
+    /// Pulls one image. Docker answers a stream of JSON objects; an object with `error` is a pull failure. The stream,
+    /// including that error text, is not copied into the detail or the receipt.
+    pub(crate) fn pull(&self, path: &str) -> Result<(), Failure> {
+        let fail = |detail: String| Failure::new("docker.pull_failed", detail);
+        let stream = self.send("POST", path, None, &[])?;
+        let mut body = std::io::BufReader::new(Within {
+            stream,
+            system: self,
+        })
+        .take(MAX_INSPECT);
+        let head = Self::head(&mut body, "POST", path).map_err(|failure| fail(failure.detail))?;
+        let code = status(&head).map_err(|detail| fail(detail.to_owned()))?;
+        if code != 200 {
+            return Err(fail(format!("HTTP {code}")));
+        }
+        let mut values = serde_json::Deserializer::from_reader(&mut body).into_iter::<Value>();
+        let mut saw = false;
+        loop {
+            match values.next() {
+                Some(Ok(value)) => {
+                    saw = true;
+                    if streamed_pull_error(&value) {
+                        return Err(fail("the pull failed".to_owned()));
+                    }
+                }
+                Some(Err(error)) if error.is_eof() && saw => break,
+                Some(Err(error)) => {
+                    return Err(fail(format!("an answer that is not JSON: {error}")))
+                }
+                None => break,
+            }
+        }
+        if !saw {
+            return Err(fail("an empty pull".to_owned()));
+        }
+        if self.remaining().is_none() {
+            return Err(Failure::new(
+                TIMEOUT,
+                format!("POST {path}: past the deadline"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads an answer's headers, up to and including the blank line that ends them, within the deadline.
+    fn head(answer: &mut impl std::io::Read, method: &str, path: &str) -> Result<Vec<u8>, Failure> {
+        let fail = |detail: &str| Failure::new(API_FAILED, format!("{method} {path}: {detail}"));
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0_u8; 1];
+            match answer.read(&mut byte) {
+                Ok(0) => return Err(fail("an answer without headers")),
+                Ok(_) if head.len() >= MAX_HEAD => return Err(fail("headers over the limit")),
+                Ok(_) => head.push(byte[0]),
+                Err(error) => return Err(io_failure(method, path, &error)),
+            }
+        }
+        Ok(head)
+    }
+
+    /// Connects and sends one request, within the deadline, and answers the open connection. `body` is sent after the
+    /// headers and is never copied into an error.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<UnixStream, Failure> {
+        let late = || Failure::new(TIMEOUT, format!("{method} {path}: past the deadline"));
+        let io = |error: std::io::Error| io_failure(method, path, &error);
+        let mut stream = self.connect().map_err(io)?;
+        let content_type =
+            content_type.map_or_else(String::new, |kind| format!("Content-Type: {kind}\r\n"));
+        let header = format!(
+            "{method} {path} HTTP/1.0\r\nHost: docker\r\n{content_type}Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut request = header.into_bytes();
+        request.extend_from_slice(body);
+        let mut sent = 0;
+        while sent < request.len() {
+            stream
+                .set_write_timeout(Some(self.remaining().ok_or_else(late)?))
+                .map_err(io)?;
+            match stream.write(&request[sent..]) {
+                Ok(0) => {
+                    return Err(Failure::new(
+                        API_FAILED,
+                        format!("{method} {path}: the socket closed"),
+                    ))
+                }
+                Ok(written) => sent += written,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(io(error)),
+            }
+        }
+        Ok(stream)
+    }
+
+    /// Connects within the time left. A unix connect blocks while the server's backlog is full, so it runs on its own thread,
+    /// which ends with the connect.
+    fn connect(&self) -> std::io::Result<UnixStream> {
+        let left = self.remaining().ok_or(std::io::ErrorKind::TimedOut)?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let socket = self.socket.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(UnixStream::connect(socket));
+        });
+        receiver
+            .recv_timeout(left)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+    }
+}
+
+/// A connection whose every read waits only for the time left before its deadline.
+struct Within<'system> {
+    stream: UnixStream,
+    system: &'system NodeSystem,
+}
+
+impl std::io::Read for Within<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let left = self
+            .system
+            .remaining()
+            .ok_or(std::io::ErrorKind::TimedOut)?;
+        self.stream.set_read_timeout(Some(left))?;
+        loop {
+            match self.stream.read(buffer) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                other => return other,
+            }
+        }
+    }
+}
+
+fn io_failure(method: &str, path: &str, error: &std::io::Error) -> Failure {
+    let code = if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ) {
+        TIMEOUT
+    } else {
+        API_FAILED
+    };
+    Failure::new(code, format!("{method} {path}: {error}"))
+}
+
+/// Whether one object of a pull stream reports a failure. The text itself is never kept: registry and proxy
+/// diagnostics can carry credentials.
+fn streamed_pull_error(value: &Value) -> bool {
+    let reported = |key: &str| matches!(value.get(key), Some(Value::String(_) | Value::Object(_)));
+    reported("error") || reported("errorDetail")
+}
+
+/// The status of an answer's headers, which must not announce a chunked body.
+fn status(head: &[u8]) -> Result<u16, &'static str> {
+    let head = std::str::from_utf8(head).map_err(|_| "headers that are not UTF-8")?;
+    let status: u16 = head
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or("an answer without a status")?;
+    if head
+        .lines()
+        .any(|line| line.to_ascii_lowercase().replace(' ', "") == "transfer-encoding:chunked")
+    {
+        return Err("a chunked answer");
+    }
+    Ok(status)
+}
+
+/// Parses one HTTP answer: its status, and its body as JSON when it has one.
+fn parse(raw: &[u8]) -> Result<Answer, String> {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("an answer without headers")?;
+    let status = status(&raw[..split])?;
+    let content = &raw[split + 4..];
+    let body = if content.iter().all(u8::is_ascii_whitespace) {
+        Value::Null
+    } else {
+        serde_json::from_slice(content)
+            .map_err(|error| format!("HTTP {status}: an answer that is not JSON: {error}"))?
+    };
+    Ok(Answer { status, body })
+}
+
+/// Encodes `text` for one path segment or query value.
+pub(crate) fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+            }
+        }
+    }
+    out
+}

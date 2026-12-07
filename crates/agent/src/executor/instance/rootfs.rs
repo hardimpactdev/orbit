@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use super::{Context, container_name, idmap, in_workspace, incus, project};
+use super::{Context, container_name, in_workspace, incus, project};
 
 /// Where Incus mounts its storage pools.
 const POOLS: &str = "/var/lib/incus/storage-pools";
@@ -23,8 +23,8 @@ pub fn container_root(
     }
     let project = project(&ctx.roles);
     let name = container_name(id);
-    let instance = incus::query(&incus::instance_path(&project, &name))?
-        .ok_or_else(|| format!("container {name} not found"))?;
+    let instance =
+        incus::read(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
     root_of(&instance, &project, &name)
 }
 
@@ -35,17 +35,36 @@ fn root_of(instance: &Value, project: &str, name: &str) -> Result<(String, Vec<u
         .filter(|p| !p.is_empty() && !p.contains(['/', '\0']) && *p != "..")
         .ok_or_else(|| format!("container {name} has no root pool"))?;
     let mut forbidden = vec![0];
-    if let Some(host) = idmap(instance)?
-        .iter()
-        .find(|r| r.isuid && r.nsid == 0)
-        .map(|r| r.hostid)
-    {
+    if let Some(host) = root_host_uid(instance)? {
         forbidden.push(host);
     }
     Ok((
         format!("{POOLS}/{pool}/containers/{project}_{name}/rootfs"),
         forbidden,
     ))
+}
+
+/// One range of an Incus ID map, as Incus records it in `volatile.last_state.idmap`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Range {
+    isuid: bool,
+    hostid: u32,
+    nsid: u32,
+}
+
+/// The node's uid of the container's `root`, from its recorded ID map; `None` on idmapped mounts, which record none.
+fn root_host_uid(instance: &Value) -> Result<Option<u32>, String> {
+    let text = instance
+        .pointer("/config/volatile.last_state.idmap")
+        .and_then(Value::as_str)
+        .unwrap_or("[]");
+    let ranges: Vec<Range> =
+        serde_json::from_str(text).map_err(|e| format!("invalid idmap: {e}"))?;
+    Ok(ranges
+        .iter()
+        .find(|r| r.isuid && r.nsid == 0)
+        .map(|r| r.hostid))
 }
 
 #[cfg(test)]

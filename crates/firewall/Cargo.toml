@@ -12,3 +12,6 @@ sha2 = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+# The stricter workspace lints are for the crates ported from the old Orbit agent.
+[lints]

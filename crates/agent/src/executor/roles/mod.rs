@@ -130,6 +130,15 @@ pub enum Step {
         restart_when: Vec<String>,
         reload: bool,
     },
+    /// The Incus side of a container host: pool, bridge, project and default profile ([`instances::converge`]).
+    InstanceHost(instances::Host),
+    /// The PostgreSQL server container, its image and its data volume ([`database::converge`]).
+    Postgres(database::Server),
+    /// Removes the PostgreSQL server container, and its data volume with `purge` ([`database::remove`]).
+    PostgresRemove {
+        server: database::Server,
+        purge: bool,
+    },
     /// Waits until `url` answers with any HTTP status.
     WaitHttp {
         url: String,
@@ -313,6 +322,12 @@ pub(crate) mod tests {
                 .collect(),
             // A service step starts a unit another step wrote (or a system unit such as docker).
             Step::Service { .. } => vec![],
+            Step::InstanceHost(h) => {
+                vec![h.project.clone(), h.pool.clone(), h.nested_source.clone()]
+            }
+            Step::Postgres(p) | Step::PostgresRemove { server: p, .. } => {
+                vec![p.container.clone(), p.volume.clone(), p.env_file.clone()]
+            }
             Step::RemoveUnit { unit } => vec![unit.clone()],
             Step::RemoveUser { name } => vec![name.clone()],
         }

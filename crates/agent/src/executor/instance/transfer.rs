@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt as _;
 
 use super::{
-    Context, address, container_name, incus, parse, power_discard, project, run, start_container,
+    Context, address, container_name, incus, parse, power_discard, project, start_container,
 };
 
 /// The largest export a transfer moves, as Orbit's archive relay allowed.
@@ -102,33 +102,21 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
         .ok_or("NATS is not available on this agent")?;
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
-    let instance = incus::query(&incus::instance_path(&project, &name))?
-        .ok_or_else(|| format!("container {name} not found"))?;
+    let instance =
+        incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
     // A sleeping container is woken by the stop; its power state and asleep marker go with the stop.
-    if instance["status"] != "Stopped" {
-        if instance["status"] == "Frozen" {
-            run(60, &["incus", "start", "--project", &project, &name], None)?;
+    if instance.status != "Stopped" {
+        if instance.status == "Frozen" {
+            incus::command(60, &["incus", "start", "--project", &project, &name])?;
         }
-        run(
-            120,
-            &[
-                "incus",
-                "stop",
-                "--project",
-                &project,
-                "--timeout",
-                "60",
-                &name,
-            ],
-            None,
-        )?;
+        incus::ensure(&project, &name, 120, json!({"state": "stopped"}))?;
     }
     power_discard(ctx, p.instance_id)?;
     let file = archive(ctx, &p.transfer)?;
     let _ = fs::remove_file(&file);
     let file_arg = file.to_string_lossy().into_owned();
     let result = (|| {
-        run(
+        incus::command(
             MOVE_SECONDS,
             &[
                 "incus",
@@ -141,7 +129,6 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
                 &name,
                 &file_arg,
             ],
-            None,
         )?;
         let (sha256, bytes) = digest(&file)?;
         if bytes > BYTE_LIMIT {
@@ -183,7 +170,7 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         .ok_or("NATS is not available on this agent")?;
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
-    if incus::query(&incus::instance_path(&project, &name))?.is_some() {
+    if incus::exists(&project, &name)? {
         return Err(format!(
             "instance.transfer_destination_exists: container {name} already exists"
         ));
@@ -202,7 +189,7 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         if sha256 != p.sha256 || bytes != p.bytes {
             return Err("instance.transfer_archive_mismatch: the received export is not the one that was sent".into());
         }
-        run(
+        incus::command(
             MOVE_SECONDS,
             &[
                 "incus",
@@ -214,17 +201,18 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
                 &file_arg,
                 &name,
             ],
-            None,
         )?;
-        let started = start_container(&project, &name).and_then(|()| address(&project, &name));
+        let started =
+            start_container(&project, &name, None).and_then(|()| address(&project, &name));
         match started {
             Ok(address) => Ok(json!({"container": name, "address": address})),
             Err(e) => {
                 // Only the container this import made goes; the export stays in the bucket for a retry.
-                let _ = run(
+                let _ = incus::ensure(
+                    &project,
+                    &name,
                     120,
-                    &["incus", "delete", "--force", "--project", &project, &name],
-                    None,
+                    json!({"state": "absent", "force": true}),
                 );
                 Err(e)
             }
@@ -246,10 +234,10 @@ pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> 
     }
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
-    let instance = incus::query(&incus::instance_path(&project, &name))?
-        .ok_or_else(|| format!("container {name} not found"))?;
-    if instance["status"] != "Running" {
-        start_container(&project, &name)?;
+    let instance =
+        incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
+    if instance.status != "Running" {
+        start_container(&project, &name, None)?;
     }
     let address = address(&project, &name)?;
     if let Some(nats) = &ctx.nats {

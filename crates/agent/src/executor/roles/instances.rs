@@ -4,12 +4,18 @@
 //! Incus comes from Orbit's pinned packages and is never upgraded in place. A node inside a container (a nested node) gets
 //! a btrfs pool at [`nested_pool_source`]; every other node must hold the ZFS pool its operator made. Containers get the
 //! shared development runtime folder read-only at the same path.
+//!
+//! The pool, bridge, project and profile go through `orbit-incus` ([`converge`]). The image build and the removal stay
+//! scripts: `orbit-incus` has no image primitives.
+
+use std::collections::BTreeMap;
+
+use serde_json::json;
 
 use super::{Settings, Step, fetch, pins, render, runtime, script};
 use runtime::Flavor;
 
 const INSTALL: &str = include_str!("../../../../../node/scripts/incus-install.sh");
-const HOST: &str = include_str!("../../../../../node/scripts/instance-host.sh");
 const IMAGE: &str = include_str!("../../../../../node/scripts/instance-image.sh");
 const REMOVE: &str = include_str!("../../../../../node/scripts/instance-host-remove.sh");
 const PREPARE: &str = include_str!("../../../../../node/instances/image-prepare.sh");
@@ -110,21 +116,17 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         fetch(&pins::INCUS_BASE_DEB, base.clone()),
         fetch(&pins::INCUS_CLIENT_DEB, client.clone()),
         script("incus-install", INSTALL, vec![base, client]),
-        // The Incus btrfs driver needs the btrfs tools; a ZFS node has its own.
-        Step::Packages(vec!["btrfs-progs".into()]),
-        script(
-            "instance-host",
-            HOST,
-            vec![
-                project(s, flavor),
-                bridge(s),
-                pool(s, flavor),
-                nested_pool_source(s, flavor),
-                runtime::root(s, flavor),
-                path(s, flavor),
-                s.instance_proxy.clone().unwrap_or_default(),
-            ],
-        ),
+        // The Incus btrfs driver needs the btrfs tools; a ZFS node has its own. Git keeps each Instance's mirror on the node.
+        Step::Packages(vec!["btrfs-progs".into(), "git".into()]),
+        Step::InstanceHost(Host {
+            project: project(s, flavor),
+            bridge: bridge(s),
+            pool: pool(s, flavor),
+            nested_source: nested_pool_source(s, flavor),
+            runtime: runtime::root(s, flavor),
+            path: path(s, flavor),
+            proxy: s.instance_proxy.clone(),
+        }),
         script(
             "instance-image",
             IMAGE,
@@ -145,6 +147,245 @@ pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
         REMOVE,
         vec![project(s, flavor), bridge(s)],
     )]
+}
+
+/// The Incus side of a container host, as Orbit's `instance-host.yml` and `task-container-host-prepare.yml` prepare it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub project: String,
+    pub bridge: String,
+    pub pool: String,
+    /// The btrfs filesystem a nested node's pool lives on.
+    pub nested_source: String,
+    /// The runtime folder every container mounts read-only at its own path.
+    pub runtime: String,
+    /// The `PATH` of every process a container session starts.
+    pub path: String,
+    /// The HTTP proxy containers reach the internet through.
+    pub proxy: Option<String>,
+}
+
+/// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs.
+pub fn project_config(host: &Host) -> BTreeMap<String, String> {
+    [
+        ("features.images", "true"),
+        ("features.profiles", "true"),
+        ("features.networks", "false"),
+        ("restricted", "true"),
+        ("restricted.networks.access", host.bridge.as_str()),
+        ("restricted.containers.privilege", "isolated"),
+        ("restricted.devices.disk", "allow"),
+        ("restricted.devices.proxy", "allow"),
+        ("restricted.snapshots", "allow"),
+        ("limits.virtual-machines", "0"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect()
+}
+
+/// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the other ports, and the
+/// runtime folder read-only at its own path, idmapped unless the node is nested (an idmapped mount fails below the host).
+/// Every session gets the runtime folder's `PATH` and, with a proxy, the proxy variables.
+pub fn profile(host: &Host, nested: bool) -> serde_json::Value {
+    let mut config = BTreeMap::from([("environment.PATH".to_owned(), host.path.clone())]);
+    if let Some(proxy) = &host.proxy {
+        for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            config.insert(format!("environment.{key}"), proxy.clone());
+        }
+        for key in ["no_proxy", "NO_PROXY"] {
+            config.insert(
+                format!("environment.{key}"),
+                "localhost,127.0.0.1".to_owned(),
+            );
+        }
+    }
+    json!({
+        "project": host.project, "name": "default", "state": "present", "timeout_ms": 60_000,
+        "config": config,
+        "devices": {
+            "root": {"type": "disk", "path": "/", "pool": host.pool},
+            "eth0": {"type": "nic", "name": "eth0", "network": host.bridge, "security.port_isolation": "true"},
+            "runtime": {"type": "disk", "source": host.runtime, "path": host.runtime, "readonly": "true",
+                "shift": if nested { "false" } else { "true" }},
+        },
+        "host_sources": [host.runtime],
+    })
+}
+
+/// The first `/24` of `10.253.0.0/16` that no address or route of the node touches, as `10.253.<n>`.
+pub fn free_subnet(used: &str) -> Option<String> {
+    (0..=254)
+        .map(|n| format!("10.253.{n}"))
+        .find(|subnet| !used.contains(&format!("{subnet}.")))
+}
+
+/// Converges the pool, the bridge, the project and its default profile. A real node must already hold its pool; a nested
+/// node gets a btrfs pool in [`Host::nested_source`], which must be a btrfs mount. Answers whether anything changed.
+pub fn converge(host: &Host) -> Result<bool, String> {
+    let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
+    let nested = std::process::Command::new("systemd-detect-virt")
+        .args(["--container", "--quiet"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let mut changes = 0;
+
+    let missing = match orbit_incus::pool_read(&json!({"pool": host.pool, "timeout_ms": 30_000})) {
+        Ok(_) => false,
+        Err(f) if f.code == "incus.pool_missing" => true,
+        Err(f) => return Err(incus(f)),
+    };
+    if missing && !nested {
+        return Err(format!(
+            "instance.host_unavailable: the node has no Incus pool {}; create a ZFS pool named {} first",
+            host.pool, host.pool
+        ));
+    }
+    if missing && filesystem(&host.nested_source).as_deref() != Some("btrfs") {
+        return Err(format!(
+            "instance.host_unavailable: {} must be a btrfs filesystem for the pool of a nested node",
+            host.nested_source
+        ));
+    }
+    // As Orbit's inner pool: a new folder inside the mount, so Incus makes the subvolume itself and never lists the
+    // mount's subvolumes, which an unprivileged nested node may not.
+    changes += orbit_incus::pool_ensure(&json!({
+        "pool": host.pool, "source": format!("{}/pool", host.nested_source), "timeout_ms": 60_000,
+    }))
+    .map_err(|f| match f.code {
+        "incus.pool_driver_unsupported" => format!(
+            "instance.pool_driver_unsupported: pool {} must use zfs or btrfs",
+            host.pool
+        ),
+        _ => incus(f),
+    })?;
+
+    let node = orbit_incus::Inner::node(None).map_err(incus)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let address = match node
+        .network_address(&host.bridge, deadline)
+        .map_err(incus)?
+    {
+        Some(address) => address,
+        None => {
+            let used = [
+                &["-4", "-o", "addr", "show"][..],
+                &["-4", "route", "show"][..],
+            ]
+            .iter()
+            .map(|args| {
+                std::process::Command::new("ip")
+                    .args(*args)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .map_err(|e| format!("ip: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+            let subnet = free_subnet(&used).ok_or_else(|| {
+                format!(
+                    "instance.host_unavailable: no free /24 in 10.253.0.0/16 for {}",
+                    host.bridge
+                )
+            })?;
+            format!("{subnet}.1/24")
+        }
+    };
+    changes += orbit_incus::network_ensure(&json!({
+        "project": "default", "name": host.bridge, "state": "present", "type": "bridge", "timeout_ms": 60_000,
+        "config": {"ipv4.address": address, "ipv4.nat": "true", "ipv6.address": "none"},
+    }))
+    .map_err(incus)?;
+    let gateway = address.split('/').next().unwrap_or_default();
+    if admit_bridge(&host.bridge, gateway, "ufw")? {
+        changes += 1;
+    }
+
+    changes += orbit_incus::project_ensure(&json!({
+        "name": host.project, "state": "present", "timeout_ms": 60_000, "config": project_config(host),
+    }))
+    .map_err(incus)?;
+    changes += orbit_incus::profile_ensure(&profile(host, nested)).map_err(incus)?;
+    Ok(changes > 0)
+}
+
+/// The ufw rules a container bridge needs, as Orbit's `task-container-host-prepare.yml` adds them: DHCP and DNS from
+/// the bridge, and forwarding of the bridge's traffic. Each is `(what, arguments)`; its comment is `<bridge>-<what>`.
+pub fn ufw_rules(bridge: &str, gateway: &str) -> Vec<(&'static str, Vec<String>)> {
+    let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    vec![
+        (
+            "dhcp",
+            args(&[
+                "allow", "in", "on", bridge, "proto", "udp", "from", "any", "port", "68", "to",
+                "any", "port", "67",
+            ]),
+        ),
+        (
+            "dns-udp",
+            args(&[
+                "allow", "in", "on", bridge, "to", gateway, "port", "53", "proto", "udp",
+            ]),
+        ),
+        (
+            "dns-tcp",
+            args(&[
+                "allow", "in", "on", bridge, "to", gateway, "port", "53", "proto", "tcp",
+            ]),
+        ),
+        ("forward", args(&["route", "allow", "in", "on", bridge])),
+    ]
+}
+
+/// On a node whose ufw is active (it denies incoming and routed traffic by default, as on a node shared with the running
+/// Orbit), adds each of [`ufw_rules`] that `ufw show added` lacks by its comment. Answers whether it added one. `ufw` is
+/// the program to run.
+pub fn admit_bridge(bridge: &str, gateway: &str, ufw: &str) -> Result<bool, String> {
+    let run = |args: &[&str]| -> Result<String, String> {
+        let out = std::process::Command::new(ufw)
+            .args(args)
+            .output()
+            .map_err(|e| format!("ufw: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(format!(
+                "ufw exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    };
+    let Ok(status) = run(&["status"]) else {
+        return Ok(false);
+    };
+    if !status.lines().any(|l| l.trim() == "Status: active") {
+        return Ok(false);
+    }
+    let added = run(&["show", "added"])?;
+    let mut changed = false;
+    for (what, rule) in ufw_rules(bridge, gateway) {
+        let comment = format!("{bridge}-{what}");
+        if added.contains(&format!("comment '{comment}'")) {
+            continue;
+        }
+        let mut args: Vec<&str> = rule.iter().map(String::as_str).collect();
+        args.extend(["comment", comment.as_str()]);
+        run(&args)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// The type of the filesystem at `path`, as `stat -f` names it.
+fn filesystem(path: &str) -> Option<String> {
+    let out = std::process::Command::new("stat")
+        .args(["-f", "-c", "%T", "--", path])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 #[cfg(test)]
@@ -248,18 +489,14 @@ esac
         std::fs::create_dir_all(&dir).unwrap();
         let s = settings("omega");
         let f = Flavor::Development;
-        let (project, bridge, pool) = (project(&s, f), bridge(&s), pool(&s, f));
-        let host_args = [
-            project.as_str(),
-            &bridge,
-            &pool,
-            "/unused",
-            "/opt/omega-runtime",
-            "/usr/bin",
-            "",
-        ];
-        let (out, log) = with_stubs(&dir, HOST, &host_args);
-        assert!(out.ends_with("changed\n"), "{out}");
+        let (project, bridge) = (project(&s, f), bridge(&s));
+        // The stubs alone; the host side runs in Rust against the stub `ufw`.
+        with_stubs(&dir, "true", &[]);
+        let ufw = dir.join("ufw");
+        let ufw = ufw.to_str().unwrap();
+        assert_eq!(admit_bridge(&bridge, "10.253.9.1", ufw), Ok(true));
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        std::fs::remove_file(dir.join("log")).ok();
         let added: Vec<&str> = log
             .lines()
             .filter(|l| l.starts_with("ufw ") && l.contains(" comment "))
@@ -274,7 +511,9 @@ esac
             ]
         );
         // A second run finds every rule by its comment and adds none.
-        let (_, log) = with_stubs(&dir, HOST, &host_args);
+        assert_eq!(admit_bridge(&bridge, "10.253.9.1", ufw), Ok(false));
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        std::fs::remove_file(dir.join("log")).ok();
         assert!(!log.contains(" comment "), "{log}");
         // Another rule of the node's stays when the bridge goes.
         let rules = dir.join("rules");
@@ -302,23 +541,79 @@ esac
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            names,
-            [
-                "fetch",
-                "fetch",
-                "incus-install",
-                "instance-host",
-                "instance-image"
-            ]
-        );
+        assert_eq!(names, ["fetch", "fetch", "incus-install", "instance-image"]);
+        assert!(steps.contains(&Step::Packages(vec!["btrfs-progs".into(), "git".into()])));
         let Some(Step::Script { args, .. }) = steps.last() else {
             panic!("{steps:?}")
         };
         assert_eq!(args[..3], ["orbit-releases", "orbit-instance", STOCK_IMAGE]);
-        let Some(Step::Script { args, .. }) = steps.get(steps.len() - 2) else {
+        let Some(Step::InstanceHost(host)) = steps.get(steps.len() - 2) else {
             panic!("{steps:?}")
         };
-        assert_eq!(args[4], "/opt/orbit-production-runtime");
+        assert_eq!(host.project, "orbit-releases");
+        assert_eq!(host.runtime, "/opt/orbit-production-runtime");
+    }
+
+    #[test]
+    fn the_project_admits_only_the_bridge_and_isolated_containers() {
+        let s = settings("orbit-omega");
+        let Some(Step::InstanceHost(host)) = install(&s, Flavor::Development)
+            .into_iter()
+            .find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("no host step")
+        };
+        let config = project_config(&host);
+        assert_eq!(config["restricted.networks.access"], "orbitomegainst0");
+        assert_eq!(config["restricted.containers.privilege"], "isolated");
+        assert_eq!(config["limits.virtual-machines"], "0");
+        assert_eq!(config["features.networks"], "false");
+    }
+
+    #[test]
+    fn the_profile_mounts_the_runtime_folder_shifted_unless_nested_and_sets_the_proxy() {
+        let s = settings("orbit");
+        let host = Host {
+            project: "orbit-instances".into(),
+            bridge: "orbitinst0".into(),
+            pool: "orbit-instances".into(),
+            nested_source: "/var/lib/orbit/instance-pool".into(),
+            runtime: "/opt/orbit-runtime".into(),
+            path: path(&s, Flavor::Development),
+            proxy: Some("http://10.253.0.1:3128".into()),
+        };
+        let real = profile(&host, false);
+        assert_eq!(real["devices"]["runtime"]["shift"], "true");
+        assert_eq!(real["devices"]["runtime"]["readonly"], "true");
+        assert_eq!(real["devices"]["eth0"]["security.port_isolation"], "true");
+        assert_eq!(real["devices"]["root"]["pool"], "orbit-instances");
+        assert_eq!(real["host_sources"], json!(["/opt/orbit-runtime"]));
+        assert_eq!(
+            real["config"]["environment.https_proxy"],
+            "http://10.253.0.1:3128"
+        );
+        assert_eq!(
+            real["config"]["environment.NO_PROXY"],
+            "localhost,127.0.0.1"
+        );
+        assert_eq!(profile(&host, true)["devices"]["runtime"]["shift"], "false");
+        let plain = profile(
+            &Host {
+                proxy: None,
+                ..host
+            },
+            false,
+        );
+        assert!(plain["config"].get("environment.http_proxy").is_none());
+    }
+
+    #[test]
+    fn the_bridge_takes_the_first_untouched_subnet() {
+        assert_eq!(free_subnet(""), Some("10.253.0".into()));
+        assert_eq!(
+            free_subnet("inet 10.253.0.1/24 brd\n10.253.1.0/24 dev x"),
+            Some("10.253.2".into())
+        );
+        assert_eq!(free_subnet("10.253.10.5"), Some("10.253.0".into()));
     }
 }

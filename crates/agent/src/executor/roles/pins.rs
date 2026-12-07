@@ -33,7 +33,11 @@ pub const COMPOSER: Artifact = Artifact {
     sha256: "c86ce603fe836bf0861a38c93ac566c8f1e69ac44b2445d9b7a6a17ea2e9972a",
 };
 
-pub const POSTGRES_IMAGE: &str = "postgres:18";
+/// PostgreSQL 18 (`postgres:18`), pinned to its multi-platform index digest.
+pub const POSTGRES_IMAGE: &str =
+    "postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328";
+/// The major version [`POSTGRES_IMAGE`] runs.
+pub const POSTGRES_MAJOR: &str = "18";
 
 pub const REVERB_REPOSITORY: &str = "https://github.com/hardimpactdev/orbit-reverb.git";
 pub const REVERB_REF: &str = "713bceace83d314cbafc707c341e4f8d5e19c3aa";

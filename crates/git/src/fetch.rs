@@ -1,0 +1,648 @@
+//! `git.fetch`: one ref of a source fetched into one ref of one repository.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    full_ref, invalid, parse, path, resolve, BlobRef, Failure, NodeSystem, REMOTE_SECONDS,
+};
+
+const CODE: &str = "git.fetch_failed";
+/// The fixed askpass program: it prints the environment entry named by the prompt Git passes it as its one argument.
+const ASKPASS: &str = "/usr/bin/printenv";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchInput {
+    repository: String,
+    source: Source,
+    /// The ref the source holds, such as `refs/heads/main`.
+    #[serde(rename = "ref")]
+    reference: String,
+    /// The ref it is stored as in the repository. Left out, a bundle's objects are imported and no ref is written.
+    #[serde(default, deserialize_with = "crate::given")]
+    into: Option<String>,
+    /// Makes a missing repository bare, in the source's object format, once the source is known to hold the ref.
+    #[serde(default)]
+    create: bool,
+    /// With `create`: `bare` is the default, and `worktree` makes a non-bare repository (feature `git.fetch.init`).
+    #[serde(default, deserialize_with = "crate::given")]
+    layout: Option<Layout>,
+    /// The instance and user Git runs as, instead of the Node; a bundle path is then read inside the instance.
+    #[serde(default, deserialize_with = "crate::given")]
+    at: Option<crate::At>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Source {
+    /// An https remote, with an optional `store` credential line (`https://<user>:<password>@<host>`) as a blob.
+    Url {
+        url: String,
+        #[serde(default)]
+        credential: Option<BlobRef>,
+    },
+    /// A bundle file on this host: the bundle transfer between two repositories.
+    Bundle { path: String },
+}
+
+/// How `create` lays out a missing repository. Left out, it is bare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Layout {
+    Bare,
+    Worktree,
+}
+
+/// A credential for one host: what askpass answers when, and only when, the server asks.
+#[derive(Debug)]
+pub(crate) struct Credential {
+    /// The environment entries askpass reads: `GIT_ASKPASS` and one answer per prompt Git asks for the host.
+    env: Vec<(String, String)>,
+    /// Every form of the secret, decoded and as the line encodes it, to mask in any detail.
+    masks: Vec<String>,
+}
+
+/// A source whose operands are checked and whose credential is read.
+enum Checked<'a> {
+    Url(&'a str, Option<Credential>),
+    Bundle(String),
+}
+
+/// What a fetch does with a missing repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    Create,
+    Refuse,
+}
+
+/// What a fetch answers: the commit the ref now names, `null` when the source lacks the ref, and the changes made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Fetched {
+    /// The object `into` names after the fetch (without `into`, the bundle's object for the ref), or `None` when the source
+    /// has no such ref.
+    pub commit: Option<String>,
+    /// 0 when `into` already named the source's object (without `into`, when the repository already held its commit),
+    /// else 1 (2 when the repository was made too).
+    pub changes: u32,
+}
+
+/// Fetches the source's ref into `into`, forced, so `into` mirrors the source. Without `into`, a bundle's objects are
+/// imported into an existing repository and no ref or `FETCH_HEAD` is written. The source's ref and object format are read
+/// first: a source without the ref changes nothing and makes no repository, and a repository is made in the source's format.
+/// Before the repository exists, the read and the init run in a private empty folder, never inside another repository.
+///
+/// # Errors
+///
+/// `git.input_invalid`, `git.credential_missing`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`
+/// or `git.fetch_failed`. No detail holds the credential, and a credentialed call keeps none of Git's own messages.
+pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
+    let input: FetchInput = parse(input)?;
+    let repository = path(&input.repository, "repository")?;
+    crate::trustable(input.at.as_ref(), &repository)?;
+    let reference = full_ref(&input.reference)?;
+    let into = input.into.as_deref().map(full_ref).transpose()?;
+    if into.is_none() && (input.create || !matches!(input.source, Source::Bundle { .. })) {
+        return Err(invalid(
+            "a fetch without into takes a bundle source and no create",
+        ));
+    }
+    if input.layout.is_some() && !input.create {
+        return Err(invalid("layout goes only with create"));
+    }
+    if input.at.is_some() && input.create {
+        return Err(invalid("create makes a repository on the Node only"));
+    }
+    if let (
+        Some(_),
+        Source::Url {
+            credential: Some(_),
+            ..
+        },
+    ) = (&input.at, &input.source)
+    {
+        return Err(invalid("a credential never goes into an instance"));
+    }
+    if let Some(at) = &input.at {
+        at.checked()?;
+    }
+    // Every operand and the credential are checked before anything runs.
+    let source = match &input.source {
+        Source::Url { url, credential } => {
+            let url = https(url)?;
+            let credential = credential
+                .as_ref()
+                .map(|credential| {
+                    askpass(&credential.bytes(system, "git.credential_missing")?, url)
+                })
+                .transpose()?;
+            Checked::Url(url, credential)
+        }
+        Source::Bundle { path: bundle } => {
+            let bundle = path(bundle, "bundle")?;
+            Checked::Bundle(bundle.display().to_string())
+        }
+    };
+    let masks: Vec<&str> = match &source {
+        Checked::Url(_, Some(credential)) => credential.masks.iter().map(String::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let system = &system.targeted(input.at.as_ref(), None)?;
+    if let (Checked::Bundle(bundle), false) = (&source, system.in_guest()) {
+        let plain = std::fs::symlink_metadata(bundle)
+            .map_err(|error| Failure::new(CODE, format!("bundle: {error}")))?
+            .is_file();
+        if !plain {
+            return Err(invalid("bundle is not a plain file"));
+        }
+    }
+    if let (Checked::Bundle(bundle), true) = (&source, system.in_guest()) {
+        // Inside the instance too the bundle must be a plain file itself: a final link is never followed.
+        match system.probe(CODE, Path::new(bundle))?.0 {
+            crate::Entry::Missing => {
+                return Err(Failure::new(CODE, "bundle: No such file or directory"))
+            }
+            crate::Entry::File => {}
+            crate::Entry::Folder | crate::Entry::Other => {
+                return Err(invalid("bundle is not a plain file"))
+            }
+        }
+    }
+    let missing = if input.create {
+        Missing::Create
+    } else {
+        Missing::Refuse
+    };
+    let Some(into) = into else {
+        return imported(system, &repository, &source, reference);
+    };
+    converge(
+        system,
+        &repository,
+        &source,
+        reference,
+        into,
+        missing,
+        input.layout.unwrap_or(Layout::Bare),
+    )
+    .map_err(|failure| failure.without(&masks))
+}
+
+/// A bundle's objects for `reference` imported into an existing repository, writing no ref, no `FETCH_HEAD`, and
+/// starting no automatic gc or maintenance. The fetch checks the bundle's prerequisites before it writes any object, so a
+/// repository that lacks one fails `git.fetch_failed` with no change.
+fn imported(
+    system: &NodeSystem,
+    repository: &Path,
+    source: &Checked<'_>,
+    reference: &str,
+) -> Result<Fetched, Failure> {
+    let Checked::Bundle(bundle) = source else {
+        return Err(invalid("a fetch without into takes a bundle source"));
+    };
+    if !system.exists(CODE, repository)? {
+        return Err(Failure::new(
+            "git.repository_missing",
+            repository.display().to_string(),
+        ));
+    }
+    crate::require_repository(system, CODE, repository, crate::Kind::Repository)?;
+    let (mut settings, _) = transport(source);
+    // The prerequisites are verified before every answer, so a repository that lacks one never reads as importable.
+    let verified = system.run(
+        REMOTE_SECONDS,
+        repository,
+        &settings,
+        &[],
+        &["bundle", "verify", "--quiet", "--", bundle.as_str()],
+    )?;
+    if verified.code != Some(0) {
+        return Err(transport_failure(source, "bundle verify", &verified));
+    }
+    let Some(object) = listed(system, repository, source, reference)? else {
+        return Ok(Fetched {
+            commit: None,
+            changes: 0,
+        });
+    };
+    let held = system.text(CODE, repository, &["rev-parse", "--show-object-format"])?;
+    if held.trim() != format(&object) {
+        return Err(Failure::new(
+            CODE,
+            format!(
+                "the repository is {}, the source {}",
+                held.trim(),
+                format(&object)
+            ),
+        ));
+    }
+    // The ref's object must peel to a commit (a commit, or a tag of one): a tree or blob is refused, before the fetch when
+    // the repository already holds it and after the fetch otherwise, so the answer never names an object it did not verify.
+    let had = peeled(system, repository, &object, "object")?.is_some();
+    if had && peeled(system, repository, &object, "commit")?.is_none() {
+        return Err(Failure::new(CODE, "the bundle's ref names no commit"));
+    }
+    settings.extend(["gc.auto=0".to_owned(), "maintenance.auto=false".to_owned()]);
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+        bundle.as_str(),
+        reference,
+    ];
+    let ran = system.run(REMOTE_SECONDS, repository, &settings, &[], &args)?;
+    if ran.code != Some(0) {
+        return Err(transport_failure(source, "fetch", &ran));
+    }
+    if peeled(system, repository, &object, "commit")?.is_none() {
+        return Err(Failure::new(CODE, "the bundle's ref names no commit"));
+    }
+    Ok(Fetched {
+        commit: Some(object),
+        changes: u32::from(!had),
+    })
+}
+
+/// The object `<object>^{<kind>}` names (`kind` is `object` or `commit`), or `None` when the repository lacks it:
+/// `rev-parse --verify --quiet` exits 0 with the id, and 1, silent, when nothing is there. Any other answer, such as an
+/// object that peels to no commit, fails.
+fn peeled(
+    system: &NodeSystem,
+    repository: &Path,
+    object: &str,
+    kind: &str,
+) -> Result<Option<String>, Failure> {
+    let peeled = format!("{object}^{{{kind}}}");
+    let ran = system.git(
+        crate::LOCAL_SECONDS,
+        repository,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &peeled,
+        ],
+    )?;
+    match ran.code {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&ran.stdout).trim().to_owned())),
+        Some(1) if ran.stderr.trim().is_empty() => Ok(None),
+        _ => Err(Failure::new(
+            CODE,
+            format!("rev-parse: {}", ran.stderr.trim()),
+        )),
+    }
+}
+
+fn converge(
+    system: &NodeSystem,
+    repository: &Path,
+    source: &Checked<'_>,
+    reference: &str,
+    into: &str,
+    missing: Missing,
+    layout: Layout,
+) -> Result<Fetched, Failure> {
+    // As `Path::exists`: a link is followed, so a dangling one, a loop or a path below a file is a missing repository.
+    let exists = system.exists(CODE, repository)?;
+    if !exists && missing == Missing::Refuse {
+        return Err(Failure::new(
+            "git.repository_missing",
+            repository.display().to_string(),
+        ));
+    }
+    if exists {
+        crate::require_repository(system, CODE, repository, crate::Kind::Repository)?;
+        let before = resolve(system, CODE, repository, into)?;
+        let Some(object) = listed(system, repository, source, reference)? else {
+            return Ok(Fetched {
+                commit: None,
+                changes: 0,
+            });
+        };
+        let held = system.text(CODE, repository, &["rev-parse", "--show-object-format"])?;
+        if held.trim() != format(&object) {
+            return Err(Failure::new(
+                CODE,
+                format!(
+                    "the repository is {}, the source {}",
+                    held.trim(),
+                    format(&object)
+                ),
+            ));
+        }
+        let after = fetched(system, repository, source, reference, into)?;
+        return Ok(Fetched {
+            changes: u32::from(before.as_deref() != Some(after.as_str())),
+            commit: Some(after),
+        });
+    }
+    let scratch = Scratch::new()?;
+    let Some(object) = listed(system, &scratch.0, source, reference)? else {
+        return Ok(Fetched {
+            commit: None,
+            changes: 0,
+        });
+    };
+    let name = repository.display().to_string();
+    let format_arg = format!("--object-format={}", format(&object));
+    let args: Vec<&str> = if layout == Layout::Worktree {
+        vec!["init", "--quiet", "--template=", &format_arg, "--", &name]
+    } else {
+        vec!["init", "--quiet", "--bare", &format_arg, "--", &name]
+    };
+    system.text(CODE, &scratch.0, &args)?;
+    match fetched(system, repository, source, reference, into) {
+        Ok(after) => Ok(Fetched {
+            commit: Some(after),
+            changes: 2,
+        }),
+        Err(failure) => {
+            // A repository this order made holds nothing worth keeping when its one fetch failed.
+            let _ = std::fs::remove_dir_all(repository);
+            Err(failure)
+        }
+    }
+}
+
+fn format(object: &str) -> &'static str {
+    if object.len() == 64 {
+        "sha256"
+    } else {
+        "sha1"
+    }
+}
+
+/// A private empty folder for the calls that run before the repository exists; removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, Failure> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |at| at.as_nanos());
+        let folder = std::env::temp_dir().join(format!(
+            "git-fetch-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .map_err(|error| Failure::new(CODE, format!("scratch: {error}")))?;
+        Ok(Self(folder))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+use std::os::unix::fs::DirBuilderExt as _;
+
+/// The settings and environment one source's calls take.
+fn transport<'a>(source: &'a Checked<'_>) -> (Vec<String>, &'a [(String, String)]) {
+    match source {
+        Checked::Url(_, credential) => (
+            fetching("protocol.https.allow=always"),
+            credential
+                .as_ref()
+                .map_or(&[][..], |credential| &credential.env),
+        ),
+        // A bundle is read through Git's file transport, and the file was checked to be a plain file.
+        Checked::Bundle(_) => (fetching("protocol.file.allow=always"), &[]),
+    }
+}
+
+/// The settings of a source's calls: no bundle URI, then the source's one transport. Git 2.53 downloads a configured
+/// `fetch.bundleURI` before it asks the remote, whatever `protocol.allow` and `transfer.bundleURI` say, so the empty value
+/// is what turns it off; `transfer.bundleURI=false` keeps a server from advertising one.
+fn fetching(transport: &str) -> Vec<String> {
+    ["transfer.bundleURI=false", "fetch.bundleURI=", transport]
+        .iter()
+        .map(|setting| (*setting).to_owned())
+        .collect()
+}
+
+/// A failure of one transport call: Git's own message only when no credential took part.
+fn transport_failure(source: &Checked<'_>, what: &str, ran: &crate::Ran) -> Failure {
+    match source {
+        Checked::Url(_, Some(_)) => Failure::new(
+            CODE,
+            format!(
+                "{what} failed with exit {:?}; a credentialed call keeps no message",
+                ran.code
+            ),
+        ),
+        _ => Failure::new(CODE, format!("{what}: {}", ran.stderr.trim())),
+    }
+}
+
+/// The object the source's ref names, or `None` when the source lacks it.
+fn listed(
+    system: &NodeSystem,
+    at: &Path,
+    source: &Checked<'_>,
+    reference: &str,
+) -> Result<Option<String>, Failure> {
+    let (settings, env) = transport(source);
+    let (args, separator): (Vec<&str>, char) = match source {
+        Checked::Url(url, _) => (vec!["ls-remote", "--refs", "--", url, reference], '\t'),
+        Checked::Bundle(bundle) => (vec!["bundle", "list-heads", "--", bundle], ' '),
+    };
+    let ran = system.run(REMOTE_SECONDS, at, &settings, env, &args)?;
+    if ran.code != Some(0) {
+        return Err(transport_failure(source, args[0], &ran));
+    }
+    let text = String::from_utf8_lossy(&ran.stdout);
+    let object = text.lines().find_map(|line| {
+        line.split_once(separator)
+            .filter(|(_, name)| *name == reference)
+            .map(|(object, _)| object.to_owned())
+    });
+    object
+        .map(|object| {
+            crate::commit(&object)
+                .map(str::to_owned)
+                .map_err(|_| Failure::new(CODE, "the source answered no object id"))
+        })
+        .transpose()
+}
+
+/// Fetches `+<ref>:<into>` and answers what `into` names afterwards.
+fn fetched(
+    system: &NodeSystem,
+    repository: &Path,
+    source: &Checked<'_>,
+    reference: &str,
+    into: &str,
+) -> Result<String, Failure> {
+    let (settings, env) = transport(source);
+    let from = match source {
+        Checked::Url(url, _) => *url,
+        Checked::Bundle(bundle) => bundle.as_str(),
+    };
+    let refspec = format!("+{reference}:{into}");
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+        from,
+        &refspec,
+    ];
+    let ran = system.run(REMOTE_SECONDS, repository, &settings, env, &args)?;
+    if ran.code != Some(0) {
+        return Err(transport_failure(source, "fetch", &ran));
+    }
+    resolve(system, CODE, repository, into)?
+        .ok_or_else(|| Failure::new(CODE, "the ref is missing after the fetch"))
+}
+
+/// An https URL with a host and nothing that can carry a secret or another meaning: no user information, query, fragment,
+/// percent sign, space or control byte.
+fn https(url: &str) -> Result<&str, Failure> {
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    if host.is_empty()
+        || url.contains(['@', '?', '#', '%'])
+        || url
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(invalid("url is not a plain https URL"));
+    }
+    Ok(url)
+}
+
+/// The askpass answers a `store` credential line gives for the URL's host. Git asks `Username for 'https://<host>': ` and
+/// `Password for 'https://<user>@<host>': ` only when the server asks for authentication, and the fixed askpass prints the
+/// environment entry of that exact name; nothing is sent before. The line must name the URL's own host over https.
+pub(crate) fn askpass(line: &[u8], url: &str) -> Result<Credential, Failure> {
+    let refused = || invalid("the credential is not a store line for the URL's host");
+    let line = std::str::from_utf8(line)
+        .map_err(|_| refused())?
+        .trim_end_matches(['\n', '\r']);
+    let rest = line.strip_prefix("https://").ok_or_else(refused)?;
+    let (userinfo, host) = rest.rsplit_once('@').ok_or_else(refused)?;
+    let host = host.trim_end_matches('/');
+    let wanted = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    if host != wanted {
+        return Err(refused());
+    }
+    let (encoded_user, encoded_password) = userinfo.split_once(':').ok_or_else(refused)?;
+    let (user, password) = (
+        decode(encoded_user).ok_or_else(refused)?,
+        decode(encoded_password).ok_or_else(refused)?,
+    );
+    if user.is_empty()
+        || password.is_empty()
+        || user.contains(['\0', '\n'])
+        || password.contains(['\0', '\n'])
+    {
+        return Err(refused());
+    }
+    let env = vec![
+        ("GIT_ASKPASS".to_owned(), ASKPASS.to_owned()),
+        (format!("Username for 'https://{host}': "), user.clone()),
+        (
+            format!("Password for 'https://{user}@{host}': "),
+            password.clone(),
+        ),
+    ];
+    Ok(Credential {
+        env,
+        masks: vec![password, encoded_password.to_owned(), userinfo.to_owned()],
+    })
+}
+
+/// Percent-decoding of a credential line's user or password.
+fn decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    /// Git's own credential prompt, through the fixed askpass and the environment the fetch would set: the answers arrive
+    /// only because Git asked, and no header or configuration carries them.
+    #[test]
+    fn git_asks_the_fixed_askpass_and_reads_the_answers_only_when_it_prompts() {
+        let credential = askpass(
+            b"https://x-access-token:s%40cret@example.com:8443\n",
+            "https://example.com:8443/r.git",
+        )
+        .expect("line");
+        assert!(credential
+            .env
+            .iter()
+            .all(|(key, _)| !key.to_ascii_lowercase().contains("header")
+                && !key.starts_with("GIT_CONFIG")));
+        let mut fill = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(
+                credential
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .args(["-c", "credential.helper=", "credential", "fill"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("git");
+        std::io::Write::write_all(
+            fill.stdin.as_mut().expect("stdin"),
+            b"protocol=https\nhost=example.com:8443\n\n",
+        )
+        .expect("ask");
+        let out = String::from_utf8(fill.wait_with_output().expect("answer").stdout).expect("text");
+        assert!(
+            out.contains("username=x-access-token\n") && out.contains("password=s@cret\n"),
+            "{out}"
+        );
+        assert_eq!(
+            credential.masks,
+            ["s@cret", "s%40cret", "x-access-token:s%40cret"]
+        );
+        assert!(
+            askpass(b"https://u:p@other.example/", "https://example.com/r.git").is_err(),
+            "another host refuses"
+        );
+        assert!(askpass(b"http://u:p@example.com", "https://example.com/r.git").is_err());
+    }
+}

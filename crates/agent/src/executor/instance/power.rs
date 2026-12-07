@@ -122,7 +122,7 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         Err(e) if e.to_string() == "instance.container_stopped" => {
             let project = project(&ctx.roles);
             let name = container_name(p.instance_id);
-            start_container(&project, &name)?;
+            start_container(&project, &name, None)?;
             address(&project, &name)?;
             let receipt = power.wake(&id, probe, ready).map_err(|e| e.to_string())?;
             ("booted", receipt)
