@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 2 `database` family: `database:destroy`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/destroy.cases.yaml.
 # Adapted to Orbit Omega: DELETE /api/v1/database-connections/{slug} over NATS -> agent;
-# drops MySQL/Valkey/legacy-Swamp-connection cases.
+# covers PostgreSQL and Valkey connections and drops legacy-Swamp-connection cases.
 command: database:destroy
 chart: database/destroy
 target: app-dev
@@ -74,4 +74,48 @@ cases:
       - api:
           method: GET
           path: database-connections/proof-drop
+          expect: {status: 404, code: not_found, request: none}
+
+  - id: valkey-destroy
+    batch: service-fleet
+    exclusive: true
+    covers: [valkey, succeeded]
+    timeout: 600
+    summary: Creating and destroying a Valkey ACL connection removes its ACL user on the node and deletes its Gateway record.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-vk-drop-srv, node: app-dev, driver: redis}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body:
+            slug: proof-vk-drop
+            server: proof-vk-drop-srv
+            patterns: ["drop:*"]
+            allow: ["@read", "@write", "ping"]
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/proof-vk-drop
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-connections/proof-vk-drop
           expect: {status: 404, code: not_found, request: none}

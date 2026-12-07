@@ -1669,7 +1669,7 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
             "port": server.port,
             "root_password": root_password.as_str(),
             "default_open": server.default_open,
-            "username": d.username,
+            "owner": d.username,
             "users": remaining,
         })
     } else {
@@ -3114,5 +3114,65 @@ mod tests {
             .rfind(|r| r.kind == action::DATABASE_DESTROY)
             .unwrap();
         assert_eq!(destroy2.params["drop_owner"], true);
+    }
+
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn valkey_destroy_sends_owner_param_and_excludes_destroyed_user(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let _pg_server = active_agent_pg_server(&agent).await;
+
+        let vk_server = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::root_password(vk_server, "vk-root-secret")
+            .await
+            .unwrap();
+        ddb::set_server_active(vk_server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+
+        for slug in ["vk-keep", "vk-drop"] {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/database-connections",
+                Some(json!({
+                    "slug": slug,
+                    "server": "vk",
+                    "patterns": [format!("{slug}:*")],
+                    "allow": ["@read", "@write"]
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        }
+
+        let (status, del) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/database-connections/vk-drop",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{del}");
+        let done = crate::api::tests::finished(&s, del["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let destroy = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::DATABASE_DESTROY)
+            .unwrap();
+        assert_eq!(destroy.params["driver"], "redis");
+        assert_eq!(destroy.params["server_slug"], "vk");
+        assert_eq!(destroy.params["owner"], "vk-drop");
+        assert!(destroy.params.get("username").is_none());
+        let users = destroy.params["users"].as_array().unwrap();
+        assert_eq!(users.len(), 1, "remaining users: {users:?}");
+        assert_eq!(users[0]["username"], "vk-keep");
     }
 }
