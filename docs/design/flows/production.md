@@ -276,3 +276,8 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
     pool need, and frees them when its release ends. Orbit re-measured preparation mid-build; Omega reserves once.
   - An interrupted `before_activation` build step runs again (off traffic), as the development deploy does; Orbit refused
     it. (`after_activation` steps tracked in `started_steps` are never repeated.)
+  - Deploy and rollback select only the Instance's `active` Routes (via `api::routes::published(..., &[])`, failing with
+    Orbit's `deployment.route_unavailable` before contacting the node when none are active). Readback and Process
+    updates commit in one transaction (`operations::processes::record_result`): when the new release serves (including a
+    failure after switching), planned Processes become `active` with their new specs and removed Project processes go;
+    when the previous release still serves, existing records stay untouched and only newly created `creating` rows go.

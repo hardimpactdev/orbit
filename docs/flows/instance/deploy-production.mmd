@@ -35,11 +35,12 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
-    Note over G: Resolve commit and refuse live or old<br/>source::head · deployment.selection_invalid
+    Note over G: Resolve commit and refuse live or old<br/>source::head · deployment.selection_invalid · active Routes
     %%> What it does:
     %%> - confirms the target node is online and records a Deployment history row
     %%> - resolves the deployment branch's remote head when `commit` is omitted after the first release
     %%> - refuses a commit already retained as `live` or `old` (`deployment.selection_invalid`)
+    %%> - takes only the Instance's `active` Routes for readiness and public checks; `failed`, `pending`, and `removing` Routes are left out, and with no active Route the deploy fails with `deployment.route_unavailable` before the node is asked
     G->>N: Read node capacity figures<br/>instance.capacity_read · orbit.agent.{node}.orders
     N->>A: Read memory, pool, and container cgroups
     A-->>N: Publish receipt<br/>mem_available · pool · preparation · live
@@ -67,7 +68,7 @@ sequenceDiagram
     end
     Note over A: Check candidate readiness<br/>HEAD · links · FrankenPHP · PHP extensions · 3x exact 200
     %%> What it does:
-    %%> - `ready`: verifies `HEAD` equals `commit`, checks `public/storage`, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the bridge IPv4 on `eth0`, and probes three consecutive exact `200` replies on `/up` (Laravel) or `/` for every Route `Host` within 60 s (`deployment.not_ready`)
+    %%> - `ready`: verifies `HEAD` equals `commit`, checks `public/storage`, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the bridge IPv4 on `eth0`, and probes three consecutive exact `200` replies on `/up` (Laravel) or `/` for every active Route `Host` within 60 s (`deployment.not_ready`)
     Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
     %%> What it does:
     %%> - `switch`: under the node routing lock, writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, clears `boot.autostart`, disables the previous live's Schedule timers and stops its Processes, and enables and starts the candidate's FrankenPHP, running Processes, enabled Schedule timers, and `boot.autostart=true` (an in-flight Schedule run finishes on its own)
@@ -78,7 +79,7 @@ sequenceDiagram
     end
     Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
     %%> What it does:
-    %%> - `public`: probes every Route over HTTPS through Caddy (`200`) and confirms desired units are active, then writes `<container>.json` and `inventory.json` (`live` and `old`)
+    %%> - `public`: probes every active Route over HTTPS through Caddy (`200`) and confirms desired units are active, then writes `<container>.json` and `inventory.json` (`live` and `old`)
     alt public check passes
       Note over A: Run after_activation steps in new live<br/>after phase · best-effort · never run twice
       %%> What it does:
@@ -106,9 +107,8 @@ sequenceDiagram
     N-->>G: Deliver receipt
     G->>D: Record release state, Deployment row, and finish Operation<br/>release_live · release_old · Processes
     %%> Result:
-    %%> - updates `container`, `address`, `release_live`, `release_old`, and `release_artifact` from the readback (a failed readback reports `deployment.selection_unconfirmed`)
-    %%> - settles the Deployment history row (a manual deploy pauses automatic deployment until re-enabled)
-    %%> - updates Process records and marks `instance.deploy` `succeeded` or `failed`
+    %%> - updates `container`, `address`, `release_live`, `release_old`, `release_artifact`, and Process records in one transaction from the agent's result and readback (a failed readback reports `deployment.selection_unconfirmed`): when the new release serves (including a failure after switching), planned Processes become `active` with their new specs and removed Project processes are deleted; when the previous release still serves, existing Process records stay as they were and only new `creating` rows inserted for this deploy are deleted
+    %%> - settles the Deployment history row (a manual deploy pauses automatic deployment until re-enabled) and marks `instance.deploy` `succeeded` or `failed`
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed

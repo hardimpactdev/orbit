@@ -36,9 +36,10 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.rollback` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
-    G->>D: Prepare production Processes<br/>removed Project processes marked removing
+    G->>D: Plan production Processes<br/>only new ones recorded creating
     G->>N: Publish instance.rollback order<br/>orbit.agent.{node}.orders
     %%> What it does:
+    %%> - takes only the Instance's `active` Routes (`deployment.route_unavailable` when none, before the node is asked); `failed`, `pending`, and `removing` Routes are left out
     %%> - confirms the node is online and publishes one sealed whole-action `instance.rollback` order (`<op>.instance.rollback.0`, 30 min timeout; no build steps; no capacity check; never restores database data; readback uses `<op>.instance.release-read.0`)
     N->>A: Deliver order<br/>journal check · .release/lock
     Note over A: Confirm live and old, then wake old<br/>record check · start old · .env · config:cache · units
@@ -47,7 +48,7 @@ sequenceDiagram
     %%> - `wake`: verifies `old`'s artifact matches `<container>.json`, starts `old`, writes the current `.env`, runs `php artisan config:cache` if `bootstrap/cache/config.php` exists, and installs current production Process units disabled
     Note over A: Check readiness<br/>HEAD · FrankenPHP · PHP extensions · 3x exact 200
     %%> What it does:
-    %%> - `ready`: verifies `HEAD` equals the retained commit, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, confirms the pinned bridge IPv4, and probes three consecutive exact `200` replies on `/up` or `/` per Route within 60 s (`deployment.not_ready`; skips `public/storage` link check)
+    %%> - `ready`: verifies `HEAD` equals the retained commit, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, confirms the pinned bridge IPv4, and probes three consecutive exact `200` replies on `/up` or `/` per active Route within 60 s (`deployment.not_ready`; skips `public/storage` link check)
     Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
     %%> What it does:
     %%> - `switch`: under the node routing lock, writes `upstream.caddy` and `live` link, validates and reloads Caddy, stops the current live's units and disables its autostart, and enables the rollback container's FrankenPHP, production Process units, and `boot.autostart=true`
@@ -57,7 +58,7 @@ sequenceDiagram
     end
     Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
     %%> What it does:
-    %%> - `public`: probes every Route over HTTPS through Caddy (`200`) and confirms desired units are active, then saves `inventory.json` (swapping `live` and `old`)
+    %%> - `public`: probes every active Route over HTTPS through Caddy (`200`) and confirms desired units are active, then saves `inventory.json` (swapping `live` and `old`)
     alt public check passes
       Note over A: Drain and stop rolled-away live<br/>becomes the new old · second rollback goes forward
       %%> What it does:
@@ -78,8 +79,8 @@ sequenceDiagram
     N-->>G: Deliver receipt
     G->>D: Record release state, Deployment row, and finish Operation<br/>release_live · release_old · Processes
     %%> Result:
-    %%> - records the verified `live`, `old`, `container`, `address`, and `artifact` from readback (`deployment.selection_unconfirmed` if readback fails), updates Process records, and finishes `instance.rollback`
-    %%> - records the rollback Deployment history row, pausing automatic deployment until re-enabled and blocking the commit rolled away from
+    %%> - records the verified `live`, `old`, `container`, `address`, `artifact`, and Process records in one transaction (`deployment.selection_unconfirmed` if readback fails): when `old` serves, planned Processes become `active` with their new specs and removed Project processes are deleted; when the previous live still serves, existing Process records stay as they were and only new `creating` rows inserted for this rollback are deleted
+    %%> - records the rollback Deployment history row, pausing automatic deployment until re-enabled and blocking the commit rolled away from, and finishes `instance.rollback`
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
