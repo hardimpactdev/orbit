@@ -173,7 +173,7 @@ Built Operation kinds below resume automatically when the Gateway starts again:
 | Projects | `project.detect` |
 | Instances | `instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`, `instance.setup`, `instance.sleep`, `instance.wake`, `instance.transfer`, `instance.sync_environment`, `env.sync` |
 | Instance attachments | `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
-| Processes | `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy` |
+| Processes | `process.create`, `process.update`, `process.start`, `process.stop`, `process.restart`, `process.destroy` |
 | Schedules | `schedule.create`, `schedule.enable`, `schedule.disable`, `schedule.run`, `schedule.destroy` |
 | Firewall | `firewall.allow`, `firewall.deny`, `firewall.remove` |
 | Databases | `database_server.create`, `database_server.destroy`, `database.create`, `database.destroy`, `database_user.create` |
@@ -184,12 +184,11 @@ Built Operation kinds below resume automatically when the Gateway starts again:
 
 ### Kinds that fail as interrupted
 
-These 7 built Operation kinds do not resume after Gateway downtime and are marked `failed` (`interrupted:`):
+These 6 built Operation kinds do not resume after Gateway downtime and are marked `failed` (`interrupted:`):
 
 | Family | Operation kinds | Why it does not resume |
 | --- | --- | --- |
 | Databases | `database.read`, `database.write`, `database.import` | **By design.** The Gateway never stores caller SQL or dump input; run the query or import again. |
-| Processes | `process.update` | **Not wired to resume yet.** Run [`process:update`](/api/process/update) again. |
 | Adopted Caddy | `caddy.adopt`, `caddy.site_update`, `caddy.restore` | **Not wired to resume yet.** Run the Caddy request again. |
 
 `database.update` and protected-port `firewall.allow` repeats complete synchronously during admission and are recorded already `succeeded`, so they are never in `running` state.
