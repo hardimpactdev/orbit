@@ -360,6 +360,91 @@ pub mod action {
     /// null}`. A node's own tunnel to the hub and its split DNS, as a phase of node converge. Makes a new key pair when
     /// the private key is missing and answers only the public key.
     pub const NODE_WIREGUARD_CONVERGE: &str = "node.wireguard_converge";
+
+    /// Every action kind the Gateway sends to an agent.
+    pub const ALL: &[&str] = &[
+        PING,
+        ROLE_ADD,
+        ROLE_REMOVE,
+        NODE_REMOVE,
+        NODE_SETUP,
+        NODE_CONVERGE,
+        ROUTE_CADDY_CONVERGE,
+        TLS_CERTIFICATE_REQUEST,
+        CLUSTER_ROUTER_PREPARE,
+        CLUSTER_ROUTER_PUBLISH,
+        CLUSTER_ROUTER_PROBE,
+        CLUSTER_ROUTER_WITHDRAW,
+        CADDY_ADOPT_INSPECT,
+        CADDY_ADOPT,
+        CADDY_ADOPTED_PUBLISH,
+        CADDY_ADOPT_RESTORE,
+        DATABASE_SERVER_CREATE,
+        DATABASE_CREATE,
+        DATABASE_DESTROY,
+        DATABASE_USER_CREATE,
+        DATABASE_SERVER_DESTROY,
+        DATABASE_IMPORT,
+        DATABASE_IMPORT_READ,
+        DATABASE_READ,
+        DATABASE_WRITE,
+        WEBSOCKET_APP_ROTATE,
+        WEBSOCKET_RUNTIME_READ,
+        WEBSOCKET_REGISTRY_APPLY,
+        INSTANCE_CREATE,
+        INSTANCE_MAILPIT_SETUP,
+        INSTANCE_DEPLOY,
+        INSTANCE_DESTROY,
+        INSTANCE_ROLLBACK,
+        INSTANCE_RELEASE_READ,
+        INSTANCE_RELEASE_ENVIRONMENT,
+        INSTANCE_CAPACITY_READ,
+        INSTANCE_SOURCE_READ,
+        INSTANCE_SETUP,
+        PROJECT_SOURCE,
+        PROCESS_CREATE,
+        PROCESS_UPDATE,
+        INSTANCE_SLEEP,
+        INSTANCE_WAKE,
+        INSTANCE_GITHUB_TOKEN,
+        INSTANCE_ACTIVITY,
+        INSTANCE_LOGS,
+        INSTANCE_TRANSFER_EXPORT,
+        INSTANCE_TRANSFER_IMPORT,
+        INSTANCE_TRANSFER_RESTORE,
+        LOG_STREAMS_APPLY,
+        PROCESS_START,
+        PROCESS_STOP,
+        PROCESS_RESTART,
+        PROCESS_DESTROY,
+        PROCESS_LOGS,
+        PROCESS_INSTALL_INSTANCE_DEFINITIONS,
+        SCHEDULE_CREATE,
+        SCHEDULE_ENABLE,
+        SCHEDULE_DISABLE,
+        SCHEDULE_RUN,
+        SCHEDULE_DESTROY,
+        SCHEDULE_LOGS,
+        SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
+        INSTANCE_CONNECTION_ENVIRONMENT,
+        INSTANCE_SYNC_ENVIRONMENT,
+        CONN_SESSION_ISSUE,
+        CONN_SESSION_REVOKE,
+        FIREWALL_ALLOW,
+        FIREWALL_DENY,
+        FIREWALL_REMOVE,
+        FIREWALL_LIST,
+        TOOL_INSTALL,
+        TOOL_UPDATE,
+        TOOL_REMOVE,
+        TOOL_CONVERGE,
+        TOOL_APT_REPOSITORY_ADD,
+        TOOL_APT_REPOSITORY_REMOVE,
+        TOOL_SCAN,
+        TOOL_MANAGER_LIST,
+        VPN_CONVERGE,
+        NODE_WIREGUARD_CONVERGE,
+    ];
 }
 
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.
@@ -961,6 +1046,17 @@ mod tests {
         let req: ActionRequest =
             serde_json::from_value(json!({"id": Uuid::nil(), "kind": "ping"})).unwrap();
         assert_eq!(req.params, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn action_all_has_unique_non_empty_kinds() {
+        let mut seen = std::collections::HashSet::new();
+        for kind in action::ALL {
+            assert!(!kind.is_empty());
+            assert!(seen.insert(*kind), "duplicate action kind {kind}");
+        }
+        assert!(!action::ALL.is_empty());
+        assert_eq!(seen.len(), action::ALL.len());
     }
 }
 

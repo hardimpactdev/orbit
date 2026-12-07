@@ -114,6 +114,13 @@ const IDEMPOTENCY_VERIFIER: Column = Column {
     update: "UPDATE operation_idempotency_keys SET secret_verifier = ?2 WHERE rowid = ?1",
 };
 
+/// Signed apt repository logins, added after the baseline.
+const APT_AUTH: Column = Column {
+    name: "apt_repositories.auth",
+    select: "SELECT rowid, auth FROM apt_repositories WHERE auth IS NOT NULL",
+    update: "UPDATE apt_repositories SET auth = ?2 WHERE rowid = ?1",
+};
+
 /// The JSON columns: Process and Project process specs, which hold environment values.
 const JSON: [Column; 2] = [
     Column {
@@ -136,6 +143,7 @@ pub async fn reencrypt() -> Result<usize> {
         written += IDEMPOTENCY_VERIFIER.reencrypt::<String>().await?;
         written += LATER_JSON.reencrypt::<Value>().await?;
         written += OPERATION.reencrypt::<Value>().await?;
+        written += APT_AUTH.reencrypt::<Value>().await?;
         for column in TEXT.iter().chain(&LATER_TEXT).chain(&GITHUB_APP) {
             written += column.reencrypt::<String>().await?;
         }
@@ -494,6 +502,54 @@ mod tests {
             assert_eq!(
                 db::operation_secret(op.id).await.unwrap(),
                 Some(json!({"password": "intent-plain"}))
+            );
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apt_repository_auth_moves_to_the_new_key() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-gateway-rotate-apt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+            db::tools::upsert_repository(
+                "n1",
+                "private-apt",
+                &json!({"uris": ["https://apt.example/deb"], "suites": ["stable"], "components": ["main"]}),
+                Some(json!({"login": "robot", "password": "apt-secret-plain"})),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+            let raw: String = sql(APT_AUTH.select).unwrap().select().await.unwrap()[0]
+                .try_get(1)
+                .unwrap();
+            assert!(!raw.contains("apt-secret-plain"));
+        }));
+
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert_eq!(reencrypt().await.unwrap(), 1);
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            let repo = db::tools::find_repository("n1", "private-apt")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                repo.agent_input()["auth"],
+                json!({"login": "robot", "password": "apt-secret-plain"})
             );
         }));
         std::fs::remove_dir_all(&dir).unwrap();

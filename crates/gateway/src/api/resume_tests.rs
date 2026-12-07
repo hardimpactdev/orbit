@@ -369,6 +369,7 @@ fn database_create_resumes_with_the_stored_owner_password() {
             let attempt = d.create_attempt.expect("a create attempt");
             assert_eq!(attempt.len(), 32);
             assert_eq!(sent[0]["attempt"], attempt);
+            assert_operations_hold_none_of(&[d.password.as_str()]).await;
         },
     );
 }
@@ -3277,6 +3278,287 @@ fn online_node_remove_deletes_first_role_and_fails_remaining_when_second_role_fa
         assert_eq!(roles, [("websocket", "failed")]);
         assert!(wdb::role_holders().await.unwrap().is_empty());
         assert!(!db::node_removal::claimed("n").await.unwrap());
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn assert_wire_order_is_sealed(order: &orbit_proto::Order, forbidden: &[&str]) {
+    let wire_value = serde_json::to_value(order).unwrap();
+    let mut keys: Vec<&str> = wire_value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["expires_at", "id", "kind", "sealed"],
+        "wire order for {} must hold only clear header fields and sealed box",
+        order.kind
+    );
+    let wire = serde_json::to_string(order).unwrap();
+    for secret in forbidden {
+        assert!(
+            !wire.contains(secret),
+            "wire order for {} leaked unsealed secret material",
+            order.kind
+        );
+    }
+    for field in [
+        "password",
+        "owner_password",
+        "root_password",
+        "secret",
+        "previous_secret",
+        "token",
+        "github_token",
+        "source_token",
+        "private_key",
+        "auth",
+        "environment",
+        "command",
+        "sql",
+    ] {
+        assert!(
+            !wire.contains(&format!("\"{field}\"")),
+            "wire order for {} exposed unsealed field {field}",
+            order.kind
+        );
+    }
+}
+
+#[test]
+fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-seal-db-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        fleet(&agent).await;
+
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({"slug": "blog", "server": "pg"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let d = ddb::get_database("blog").await.unwrap().unwrap();
+        assert_eq!(d.status, "active");
+        assert!(!d.password.is_empty());
+
+        let wire: Vec<_> = agent
+            .wire_orders()
+            .into_iter()
+            .filter(|w| w.order.kind == action::DATABASE_CREATE)
+            .collect();
+        assert_eq!(wire.len(), 1);
+        assert_wire_order_is_sealed(&wire[0].order, &[d.password.as_str()]);
+        // Another key cannot open the wire order.
+        let wrong = orbit_proto::seal::SealKey::generate();
+        assert_eq!(
+            wire[0].order.open("n", &wrong),
+            Err(orbit_proto::seal::SealError::Refused)
+        );
+        // The agent opened the order with its key and received the exact owner login to create.
+        let runs = of(&agent.runs(), action::DATABASE_CREATE);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["database"], "blog");
+        assert_eq!(runs[0]["username"], "blog");
+        assert_eq!(runs[0]["password"], d.password.as_str());
+        assert_eq!(
+            runs[0]["attempt"],
+            d.create_attempt.as_deref().expect("a create attempt")
+        );
+        assert_operations_hold_none_of(&[d.password.as_str()]).await;
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn every_order_kind_sent_by_the_gateway_seals_all_secret_fields_on_the_wire() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-seal-all-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|_, _| Ok(json!({})));
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        fleet(&agent).await;
+
+        let secret_fields = [
+            ("password", "owner-pw-canary-1111"),
+            ("owner_password", "owner-alt-canary-2222"),
+            ("root_password", "admin-pw-canary-3333"),
+            ("secret", "ws-secret-canary-4444"),
+            ("previous_secret", "ws-prev-canary-5555"),
+            ("token", "gh-token-canary-6666"),
+            ("github_token", "gh-inst-canary-6667"),
+            ("source_token", "gh-src-canary-6668"),
+            ("private_key", "priv-key-canary-7777"),
+            ("auth", "apt-auth-canary-8888"),
+            ("environment", "env-val-canary-9999"),
+            ("command", "cmd-secret-canary-aaaa"),
+            ("sql", "sql-secret-canary-bbbb"),
+        ];
+        let mut params = Map::new();
+        for (field, value) in secret_fields {
+            params.insert(field.into(), json!(value));
+        }
+        let params = Value::Object(params);
+        let forbidden: Vec<&str> = secret_fields.iter().map(|(_, v)| *v).collect();
+
+        for kind in action::ALL {
+            operations::send_action(&state, "n", kind, params.clone())
+                .await
+                .unwrap_or_else(|e| panic!("send {kind} failed: {e}"));
+        }
+
+        let wire = agent.wire_orders();
+        assert_eq!(wire.len(), action::ALL.len());
+        for w in &wire {
+            assert_wire_order_is_sealed(&w.order, &forbidden);
+        }
+        let runs = agent.runs();
+        assert_eq!(runs.len(), action::ALL.len());
+        for (kind, run) in action::ALL.iter().zip(runs.iter()) {
+            assert_eq!(run.kind, *kind);
+            assert_eq!(run.params, params);
+        }
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-gateway-seal-endpoints-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        let instance = fleet(&agent).await;
+
+        let calls: Vec<(Method, String, Option<Value>)> = vec![
+            (
+                Method::POST,
+                "/api/v1/database-servers".into(),
+                Some(json!({"slug": "pg2", "node": "db2"})),
+            ),
+            (
+                Method::POST,
+                "/api/v1/database-connections".into(),
+                Some(json!({"slug": "blog", "server": "pg"})),
+            ),
+            (
+                Method::POST,
+                "/api/v1/database-connections/shop/users".into(),
+                Some(json!({"username": "reader", "password": "reader-pw-canary"})),
+            ),
+            (
+                Method::GET,
+                "/api/v1/database-connections/shop/tables".into(),
+                None,
+            ),
+            (
+                Method::POST,
+                "/api/v1/database-connections/shop/query".into(),
+                Some(json!({"sql": "SELECT 'sql-read-canary'"})),
+            ),
+            (
+                Method::POST,
+                "/api/v1/database-connections/shop/query".into(),
+                Some(json!({"sql": "UPDATE t SET v = 'sql-write-canary'", "write": true})),
+            ),
+            (
+                Method::POST,
+                "/api/v1/websocket-apps".into(),
+                Some(json!({"name": "news"})),
+            ),
+            (
+                Method::POST,
+                "/api/v1/websocket-apps/chat/rotate".into(),
+                None,
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/instances/{instance}/database-connections/shop"),
+                None,
+            ),
+            (
+                Method::PUT,
+                format!("/api/v1/instances/{instance}/websocket-apps/chat"),
+                None,
+            ),
+            (
+                Method::POST,
+                "/api/v1/apt-repositories".into(),
+                Some(json!({
+                    "node": "n",
+                    "name": "private-apt",
+                    "definition": {
+                        "uris": ["https://apt.example/deb"],
+                        "suites": ["stable"],
+                        "components": ["main"],
+                        "signing_key": {
+                            "url": "https://apt.example/key.gpg",
+                            "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567"
+                        },
+                        "auth": {"login": "deploy", "password": "apt-pw-canary"}
+                    }
+                })),
+            ),
+        ];
+
+        for (method, uri, body) in calls {
+            let (status, res) = call(&state, method, &uri, body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {res}");
+            let id = res["data"]["id"].as_str().unwrap();
+            let done = finished(&state, id).await;
+            assert_eq!(done["status"], "succeeded", "{uri}: {done}");
+        }
+
+        let pg2_id = ddb::get_server("pg2").await.unwrap().unwrap().id;
+        let pg2_admin = ddb::admin_password(pg2_id).await.unwrap().unwrap();
+        let blog_owner = ddb::get_database("blog").await.unwrap().unwrap().password;
+        let news_secret = wdb::get("news").await.unwrap().unwrap().secret;
+        let rotated_chat = wdb::get("chat").await.unwrap().unwrap().secret;
+
+        let secrets = [
+            "admin-secret",
+            pg2_admin.as_str(),
+            "owner-secret",
+            blog_owner.as_str(),
+            "reader-pw-canary",
+            "sql-read-canary",
+            "sql-write-canary",
+            "chat-secret",
+            news_secret.as_str(),
+            rotated_chat.as_str(),
+            "apt-pw-canary",
+        ];
+
+        let wire = agent.wire_orders();
+        assert!(wire.len() >= 11, "expected wire orders for all endpoints");
+        for w in &wire {
+            assert_wire_order_is_sealed(&w.order, &secrets);
+        }
+        assert_operations_hold_none_of(&secrets).await;
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -198,7 +198,7 @@ fn check(input: &StartInput) -> Result<(), String> {
         return Err("params.username is not a valid login".into());
     }
     if !session::valid_password(&input.password) {
-        return Err("params.password must be one line of at most 1024 bytes".into());
+        return Err(session::PASSWORD_ERROR.into());
     }
     if !valid_bucket(&dump.bucket) || !valid_object(&dump.name) || !valid_sha256(&dump.sha256) {
         return Err("params.dump is not one object with its SHA-256".into());

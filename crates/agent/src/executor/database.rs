@@ -61,7 +61,7 @@ fn logical_wal(level: &str) -> Result<(), String> {
 /// The admin password goes into an env file, a psql login and a SCRAM verifier: 1 to 1024 printable ASCII characters
 /// without spaces, as the Gateway's hex password always is.
 fn admin_password_ok(password: &str) -> bool {
-    (1..=1024).contains(&password.len()) && password.bytes().all(|b| b.is_ascii_graphic())
+    session::valid_password(password) && !password.contains(' ')
 }
 
 fn str_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -175,7 +175,7 @@ fn as_login(
     // `IFS=` keeps a password's leading and trailing blanks.
     let script = "IFS= read -r PGPASSWORD && export PGPASSWORD && exec psql --no-psqlrc --host=127.0.0.1 \
                   --username=\"$1\" --dbname=\"$2\" --no-align --tuples-only --quiet --set=ON_ERROR_STOP=1";
-    let stdin = format!("{password}\n{sql}");
+    let stdin = zeroize::Zeroizing::new(format!("{password}\n{sql}"));
     process::run(
         &[
             "docker", "exec", "-i", &container, "sh", "-c", script, "sh", user, db,
@@ -231,7 +231,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         .ok_or("database.network_unavailable: params.address must be a private IPv4 address")?;
     let password = str_param(params, "password")?;
     if !admin_password_ok(password) {
-        return Err("params.password must be 1 to 1024 printable ASCII characters".into());
+        return Err(session::PASSWORD_ERROR.into());
     }
     let bridge = access::bridge_gateway(s)?;
     let mut binds = vec![address];
@@ -384,6 +384,9 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let database = name_param(params, "database")?;
     let user = name_param(params, "username")?;
     let password = str_param(params, "password")?;
+    if !session::valid_password(password) {
+        return Err(session::PASSWORD_ERROR.into());
+    }
     let attempt = str_param(params, "attempt")?;
     if !attempt_tag(attempt) {
         return Err("params.attempt must be 32 lower-case hex digits".into());
@@ -493,6 +496,9 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err("database.user_reserved: the login is the owner or a system role".into());
     }
     let password = str_param(params, "password")?;
+    if !session::valid_password(password) {
+        return Err(session::PASSWORD_ERROR.into());
+    }
     if spec.replication {
         // A replication login needs wal_level=logical; Orbit never changes server configuration.
         logical_wal(admin(ctx, "SHOW wal_level;\n")?.trim())?;
@@ -878,6 +884,73 @@ mod tests {
         assert!(valid_name("shop_dev"));
         for bad in ["", "a-b", "a\"b", "a b", &"a".repeat(64)] {
             assert!(!valid_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sealed_database_create_order_opens_and_rejects_bad_passwords_without_echo() {
+        let key = orbit_proto::seal::SealKey::generate();
+        let owner_password = "owner-secret-password-42";
+        let order = orbit_proto::Order::sealed(
+            "op-create.0".into(),
+            orbit_proto::action::DATABASE_CREATE.into(),
+            "db-node",
+            &json!({
+                "database": "shop_dev",
+                "username": "shop_dev",
+                "password": owner_password,
+                "locale": "C.UTF-8",
+                "attempt": ATTEMPT,
+            }),
+            chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+            &key.public(),
+        )
+        .unwrap();
+        let wire = serde_json::to_string(&order).unwrap();
+        assert!(!wire.contains(owner_password), "wire order leaked password");
+        assert!(
+            !wire.contains("\"password\""),
+            "wire order exposed password key"
+        );
+
+        let opened = order.open("db-node", &key).unwrap();
+        assert_eq!(opened["password"], owner_password);
+        let verifier = scram(opened["password"].as_str().unwrap(), &salt().unwrap());
+        let sql = create_sql(
+            opened["database"].as_str().unwrap(),
+            opened["username"].as_str().unwrap(),
+            &verifier,
+            opened["locale"].as_str(),
+            opened["attempt"].as_str().unwrap(),
+        );
+        assert!(
+            !sql.contains(owner_password),
+            "SQL leaked plaintext password"
+        );
+        assert!(sql.contains("SCRAM-SHA-256$4096:"));
+
+        let ctx = crate::executor::tests::ctx();
+        for bad in [
+            "",
+            "line1\nSELECT 1;",
+            "bad\0pw",
+            "tab\there",
+            "p\u{e4}ssword",
+            &"x".repeat(1025),
+        ] {
+            let err = create(
+                &ctx,
+                &json!({"database": "shop_dev", "username": "shop_dev", "password": bad, "attempt": ATTEMPT}),
+            )
+            .unwrap_err();
+            assert_eq!(err, session::PASSWORD_ERROR);
+            assert!(!err.contains("SELECT 1;"));
+            let err = user_create(
+                &ctx,
+                &json!({"database": "shop_dev", "owner": "shop_dev", "username": "reader", "password": bad}),
+            )
+            .unwrap_err();
+            assert_eq!(err, session::PASSWORD_ERROR);
         }
     }
 }

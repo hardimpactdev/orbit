@@ -17,9 +17,13 @@ use super::super::Context;
 /// The longest password Orbit accepts for a login.
 const PASSWORD_MAX: usize = 1024;
 
-/// A password Orbit sends to the server: present, bounded and one line.
+/// Error returned when a database password fails [`valid_password`].
+pub const PASSWORD_ERROR: &str = "params.password must be 1 to 1024 printable ASCII characters";
+
+/// A PostgreSQL password Orbit sends to the server: 1 to 1024 printable ASCII characters (`' '` through `'~'`).
 pub fn valid_password(password: &str) -> bool {
-    !password.is_empty() && password.len() <= PASSWORD_MAX && !password.contains(['\0', '\n', '\r'])
+    (1..=PASSWORD_MAX).contains(&password.len())
+        && password.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
 /// The server's address from `params.address`: the node's private IPv4 address the server publishes on, as the Gateway
@@ -82,9 +86,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn passwords_are_one_bounded_line() {
+    fn passwords_are_bounded_printable_ascii() {
         assert!(valid_password("s3cret"));
-        for bad in ["", "a\nb", "a\rb", "a\0b", &"x".repeat(PASSWORD_MAX + 1)] {
+        assert!(valid_password(" secret "));
+        for bad in [
+            "",
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\tb",
+            "caf\u{e9}",
+            &"x".repeat(PASSWORD_MAX + 1),
+        ] {
             assert!(!valid_password(bad), "{bad:?}");
         }
     }

@@ -14,6 +14,7 @@ use crypto_box::aead::OsRng;
 use crypto_box::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::Order;
 
@@ -70,12 +71,28 @@ impl SealKey {
     /// Opens a box [`seal`] made for this key's public half, such as a token an agent sealed to a key the Gateway named in
     /// an order.
     pub fn open_sealed(&self, sealed: &str) -> Result<Vec<u8>, SealError> {
-        self.unseal(sealed)
+        let mut plaintext = self.unseal(sealed)?;
+        Ok(std::mem::take(&mut *plaintext))
     }
 
-    fn unseal(&self, sealed: &str) -> Result<Vec<u8>, SealError> {
+    fn unseal(&self, sealed: &str) -> Result<Zeroizing<Vec<u8>>, SealError> {
         let bytes = STANDARD.decode(sealed).map_err(|_| SealError::Refused)?;
-        self.0.unseal(&bytes).map_err(|_| SealError::Refused)
+        let ephemeral: [u8; 32] = bytes
+            .get(..32)
+            .ok_or(SealError::Refused)?
+            .try_into()
+            .map_err(|_| SealError::Refused)?;
+        if curve25519_dalek::MontgomeryPoint(ephemeral)
+            .mul_clamped(self.0.to_bytes())
+            .to_bytes()
+            == [0; 32]
+        {
+            return Err(SealError::Refused);
+        }
+        self.0
+            .unseal(&bytes)
+            .map(Zeroizing::new)
+            .map_err(|_| SealError::Refused)
     }
 }
 
@@ -144,7 +161,8 @@ impl Order {
             },
             params: params.clone(),
         };
-        let plaintext = serde_json::to_vec(&envelope).map_err(|_| SealError::Refused)?;
+        let plaintext =
+            Zeroizing::new(serde_json::to_vec(&envelope).map_err(|_| SealError::Refused)?);
         Ok(Self {
             id,
             kind,
@@ -279,5 +297,101 @@ mod tests {
         }
         assert!(!contributory("short"));
         assert!(!contributory(&STANDARD.encode([1_u8; 31])));
+    }
+
+    #[test]
+    fn opening_rejects_noncontributory_ephemeral_points() {
+        let key = SealKey::generate();
+        let hex = |text: &str| -> [u8; 32] {
+            (0..32)
+                .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap()
+        };
+        let mut one = [0; 32];
+        one[0] = 1;
+        for point in [
+            [0; 32],
+            one,
+            hex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+            hex("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+        ] {
+            let mut forged = point.to_vec();
+            forged.extend_from_slice(&[0; 48]);
+            let order = Order {
+                id: "op.0".into(),
+                kind: crate::action::DATABASE_CREATE.into(),
+                sealed: STANDARD.encode(forged),
+                expires_at: "2026-12-07T12:00:00Z".parse().unwrap(),
+            };
+            assert_eq!(order.open("a", &key), Err(SealError::Refused), "{point:?}");
+        }
+    }
+
+    #[test]
+    fn every_order_kind_seals_every_known_secret_field_on_the_wire() {
+        let key = SealKey::generate();
+        let other_key = SealKey::generate();
+        let expires_at = "2026-12-07T12:00:00Z".parse().unwrap();
+        let secret_fields = [
+            ("password", "owner-pw-canary-9f8e7d"),
+            ("owner_password", "owner-alt-canary-8e7d6c"),
+            ("root_password", "admin-pw-canary-7d6c5b"),
+            ("secret", "ws-secret-canary-6c5b4a"),
+            ("previous_secret", "ws-prev-canary-5b4a39"),
+            ("token", "gh-token-canary-4a3928"),
+            ("github_token", "gh-inst-canary-4a3929"),
+            ("source_token", "gh-src-canary-4a392a"),
+            ("private_key", "priv-key-canary-392817"),
+            ("auth", "apt-auth-canary-281706"),
+            ("environment", "env-val-canary-1706f5"),
+            ("command", "cmd-secret-canary-06f5e4"),
+            ("sql", "sql-secret-canary-f5e4d3"),
+        ];
+        let mut params = serde_json::Map::new();
+        for (field, value) in secret_fields {
+            params.insert(field.into(), json!(value));
+        }
+        let params = Value::Object(params);
+
+        for kind in crate::action::ALL {
+            let order = Order::sealed(
+                format!("op-{kind}.0"),
+                (*kind).into(),
+                "node-a",
+                &params,
+                expires_at,
+                &key.public(),
+            )
+            .unwrap();
+            let wire_value = serde_json::to_value(&order).unwrap();
+            let mut keys: Vec<&str> = wire_value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["expires_at", "id", "kind", "sealed"],
+                "order {kind} must carry only clear header fields and sealed box"
+            );
+            let wire = serde_json::to_string(&order).unwrap();
+            for (field, value) in secret_fields {
+                assert!(
+                    !wire.contains(value),
+                    "order {kind} leaked plaintext {field} on the wire"
+                );
+                assert!(
+                    !wire.contains(&format!("\"{field}\"")),
+                    "order {kind} exposed unsealed field {field} on the wire"
+                );
+            }
+            assert_eq!(order.open("node-a", &key).unwrap(), params);
+            assert_eq!(order.open("node-a", &other_key), Err(SealError::Refused));
+            assert_eq!(order.open("node-b", &key), Err(SealError::Refused));
+        }
     }
 }

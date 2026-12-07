@@ -74,7 +74,7 @@ fn login(params: &Value) -> Result<Login, String> {
         return Err("params.username is not a valid login".into());
     }
     if !session::valid_password(&login.password) {
-        return Err("params.password must be one line of at most 1024 bytes".into());
+        return Err(session::PASSWORD_ERROR.into());
     }
     Ok(login)
 }

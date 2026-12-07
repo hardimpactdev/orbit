@@ -310,6 +310,13 @@ pub mod fake {
     use orbit_proto::{ActionResult, Order};
     use serde_json::Value;
 
+    /// One order as it travelled on the wire before the agent opened it.
+    #[derive(Debug, Clone)]
+    pub struct WireOrder {
+        pub node: String,
+        pub order: Order,
+    }
+
     /// One order the agent carried out.
     #[derive(Debug, Clone)]
     pub struct Run {
@@ -333,6 +340,7 @@ pub mod fake {
         hold_nth_kinds: Mutex<HashMap<String, usize>>,
         /// Each order's kind and result, by id.
         journal: Mutex<HashMap<String, (String, ActionResult)>>,
+        wire: Mutex<Vec<WireOrder>>,
         runs: Mutex<Vec<Run>>,
         resent: Mutex<Vec<String>>,
     }
@@ -346,6 +354,7 @@ pub mod fake {
                 hold_kinds: Mutex::default(),
                 hold_nth_kinds: Mutex::default(),
                 journal: Mutex::default(),
+                wire: Mutex::default(),
                 runs: Mutex::default(),
                 resent: Mutex::default(),
             })
@@ -383,6 +392,11 @@ pub mod fake {
                 .insert(kind.to_owned(), nth);
         }
 
+        /// Every wire order received, before opening.
+        pub fn wire_orders(&self) -> Vec<WireOrder> {
+            self.wire.lock().unwrap().clone()
+        }
+
         /// Every order carried out, once each.
         pub fn runs(&self) -> Vec<Run> {
             self.runs.lock().unwrap().clone()
@@ -395,6 +409,10 @@ pub mod fake {
 
         /// Takes one order; answers its result unless the agent holds receipts.
         pub(super) fn take(&self, node: &str, order: &Order) -> Option<ActionResult> {
+            self.wire.lock().unwrap().push(WireOrder {
+                node: node.to_owned(),
+                order: order.clone(),
+            });
             let mut journal = self.journal.lock().unwrap();
             let result = if let Some((kind, done)) = journal.get(&order.id) {
                 self.resent.lock().unwrap().push(order.id.clone());
