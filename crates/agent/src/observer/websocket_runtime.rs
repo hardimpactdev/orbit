@@ -224,9 +224,22 @@ fn parse(stream: &mut UnixStream) -> Option<(String, String, Vec<u8>)> {
     Some((method, path, body))
 }
 
+/// The path of a request target. A server must accept the absolute form (`http://host/path`, RFC 9112 section 3.2.2):
+/// Caddy sends it when its environment names an HTTP proxy, even to a Unix socket upstream.
+fn origin_path(target: &str) -> &str {
+    match target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        Some(rest) => rest.find('/').map_or("/", |at| &rest[at..]),
+        None => target,
+    }
+}
+
 /// Answers one request and, when the runtime changed, keeps and publishes it.
-fn handle(s: &Settings, runtime: &mut Runtime, method: &str, path: &str, body: &[u8]) -> Reply {
+fn handle(s: &Settings, runtime: &mut Runtime, method: &str, target: &str, body: &[u8]) -> Reply {
     let base = format!("/websocket-registry/processes/{}", process_id(s));
+    let path = origin_path(target);
     let Ok(body) = serde_json::from_slice::<Value>(body) else {
         return Reply::refuse(422, "validation.failed");
     };
@@ -402,6 +415,23 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         s
+    }
+
+    #[test]
+    fn a_request_in_absolute_form_is_routed_by_its_path() {
+        let s = settings();
+        let mut r = Runtime::default();
+        let boot_body = json!({"boot_id": BOOT}).to_string();
+        let reply = handle(
+            &s,
+            &mut r,
+            "POST",
+            "http://127.0.0.1:8791/websocket-registry/processes/orbit-omega-websocket/boots",
+            boot_body.as_bytes(),
+        );
+        assert_eq!(reply, Reply::ok(true));
+        assert_eq!(origin_path("https://h"), "/");
+        assert_eq!(origin_path("/a"), "/a");
     }
 
     #[test]
