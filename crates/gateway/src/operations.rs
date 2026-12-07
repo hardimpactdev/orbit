@@ -4,10 +4,15 @@
 pub mod attach;
 pub mod instances;
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{ActionRequest, ActionResult, ONLINE_WINDOW_SECS, action, subject};
+use orbit_proto::{ONLINE_WINDOW_SECS, Order, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -72,6 +77,28 @@ pub mod kind {
 
 pub type JobResult = Result<Value, String>;
 
+/// A job, boxed so a resumed Operation can pick its kind's job at run time.
+pub type Job = Pin<Box<dyn Future<Output = JobResult> + Send>>;
+
+/// The orders of the Operation a job runs for: the nth action it sends is order `<operation>.<n>`.
+/// A job that runs again after a Gateway restart sends the same ids, so the agent's journal answers
+/// what already ran and the action in flight is waited for, not run twice.
+struct Steps {
+    operation: Uuid,
+    next: AtomicU32,
+}
+
+tokio::task_local! {
+    static STEPS: Steps;
+}
+
+/// The id of the next order the current job sends; a random one outside an Operation.
+fn next_order_id() -> String {
+    STEPS
+        .try_with(|s| format!("{}.{}", s.operation, s.next.fetch_add(1, Ordering::SeqCst)))
+        .unwrap_or_else(|_| Uuid::new_v4().to_string())
+}
+
 pub mod processes;
 
 /// Records a running Operation and spawns `job` for it.
@@ -117,8 +144,13 @@ where
 }
 
 fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'static) {
+    let steps = Steps {
+        operation: op.id,
+        next: AtomicU32::new(0),
+    };
     // laravel's task carries the application context, so the job's queries reach the database.
-    laravel::task::spawn(async move {
+    // A stop does not wait for the job: the next start resumes it from the orders it sent.
+    laravel::task::spawn(STEPS.scope(steps, async move {
         let outcome = job.await;
         match outcome {
             Ok(result) => {
@@ -135,17 +167,63 @@ fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'stati
         if let Err(err) = db::finish_operation(&op).await {
             tracing::error!(%err, id = %op.id, "store operation outcome");
         }
-    });
+    }));
 }
 
-/// After a Gateway restart: resume node.add waits, fail every other running Operation.
+/// The job of a running Operation, rebuilt from what the Operation stored. None for a kind whose
+/// job needs more than its input holds.
+fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
+    let s = state.clone();
+    let int = |key: &str| op.input[key].as_i64();
+    Some(match op.kind.as_str() {
+        kind::NODE_ADD => {
+            let deadline = op.created_at + state.node_add_timeout;
+            Box::pin(node_add(s, op.node.clone(), deadline))
+        }
+        kind::NODE_REMOVE => Box::pin(node_remove(s, op.node.clone())),
+        kind::ACTION => Box::pin(node_action(
+            s,
+            op.node.clone(),
+            op.input["kind"].as_str()?.to_owned(),
+            op.input["params"].clone(),
+        )),
+        kind::ROLE_ADD => Box::pin(role_add(
+            s,
+            op.node.clone(),
+            op.input["role"].as_str()?.to_owned(),
+        )),
+        instances::CREATE => Box::pin(instances::create(s, int("instance_id")?)),
+        instances::DESTROY => Box::pin(instances::destroy(s, int("instance_id")?)),
+        kind::PROCESS_CREATE => Box::pin(processes::create(
+            s,
+            int("process")?,
+            op.input["start"].as_bool()?,
+        )),
+        kind::PROCESS_START => Box::pin(processes::control(
+            s,
+            int("process")?,
+            action::PROCESS_START,
+        )),
+        kind::PROCESS_STOP => {
+            Box::pin(processes::control(s, int("process")?, action::PROCESS_STOP))
+        }
+        kind::PROCESS_RESTART => Box::pin(processes::control(
+            s,
+            int("process")?,
+            action::PROCESS_RESTART,
+        )),
+        kind::PROCESS_DESTROY => Box::pin(processes::destroy(s, int("process")?)),
+        _ => return None,
+    })
+}
+
+/// After a Gateway restart: every running Operation whose job can be rebuilt runs again and waits
+/// for the orders it already sent; every other one fails.
 pub async fn resume(state: &AppState) -> crate::db::Result<()> {
     let running = db::running_operations().await?;
     for mut op in running {
-        if op.kind == kind::NODE_ADD {
-            let deadline = op.created_at + state.node_add_timeout;
-            tracing::info!(id = %op.id, node = %op.node, "resuming node.add");
-            let job = node_add(state.clone(), op.node.clone(), deadline);
+        if let Some(job) = resumable(state, &op) {
+            tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
             spawn(op, job);
         } else {
             op.status = Status::Failed;
@@ -264,39 +342,14 @@ pub(crate) async fn require_online(node: &str) -> Result<(), String> {
 
 /// Sends one action to a node over NATS and returns its output.
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
-    use async_nats::client::RequestErrorKind;
-
     let timeout = action_timeout(kind);
-    let req = ActionRequest {
-        id: Uuid::new_v4(),
+    let order = Order {
+        id: next_order_id(),
         kind: kind.into(),
         params,
+        expires_at: Utc::now() + timeout,
     };
-    let payload = serde_json::to_vec(&req).map_err(|e| format!("encode request: {e}"))?;
-    let msg = state
-        .nats
-        .send_request(
-            subject::action(&state.subject_prefix, node),
-            async_nats::Request::new()
-                .payload(payload.into())
-                .timeout(Some(timeout)),
-        )
-        .await
-        .map_err(|err| match err.kind() {
-            RequestErrorKind::TimedOut => {
-                format!("node {node} did not answer within {}s", timeout.as_secs())
-            }
-            RequestErrorKind::NoResponders => format!("node {node} is not connected"),
-            _ => format!("request failed: {err}"),
-        })?;
-    let res: ActionResult =
-        serde_json::from_slice(&msg.payload).map_err(|e| format!("invalid reply: {e}"))?;
-    if res.id != req.id {
-        return Err(format!(
-            "reply id {} does not match action {}",
-            res.id, req.id
-        ));
-    }
+    let res = state.bus.send(node, &order, timeout).await?;
     if res.ok {
         Ok(res.output)
     } else {
@@ -323,5 +376,65 @@ mod tests {
             PROCESS_ACTION_TIMEOUT
         );
         assert_eq!(action_timeout(action::PROCESS_LOGS), ACTION_TIMEOUT);
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn op(kind: &str, input: Value) -> Operation {
+        Operation {
+            id: Uuid::new_v4(),
+            node: "n1".into(),
+            kind: kind.into(),
+            input,
+            status: Status::Running,
+            result: None,
+            error: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_sends_the_same_order_ids_each_time_it_runs() {
+        let operation = Uuid::new_v4();
+        let ids = || async {
+            STEPS
+                .scope(
+                    Steps {
+                        operation,
+                        next: AtomicU32::new(0),
+                    },
+                    async { (next_order_id(), next_order_id()) },
+                )
+                .await
+        };
+        let first = ids().await;
+        assert_eq!(first, (format!("{operation}.0"), format!("{operation}.1")));
+        assert_eq!(ids().await, first);
+        // Outside an Operation every order is new.
+        assert_ne!(next_order_id(), next_order_id());
+    }
+
+    #[tokio::test]
+    async fn long_running_kinds_resume_and_the_rest_do_not() {
+        let state = AppState::offline().await;
+        for (kind, input) in [
+            (kind::NODE_ADD, json!({})),
+            (kind::NODE_REMOVE, json!({})),
+            (kind::ACTION, json!({"kind": "ping", "params": null})),
+            (kind::ROLE_ADD, json!({"role": "database"})),
+            (instances::CREATE, json!({"instance_id": 4})),
+            (instances::DESTROY, json!({"instance_id": 4})),
+            (kind::PROCESS_CREATE, json!({"process": 2, "start": true})),
+            (kind::PROCESS_STOP, json!({"process": 2})),
+            (kind::PROCESS_DESTROY, json!({"process": 2})),
+        ] {
+            assert!(resumable(&state, &op(kind, input)).is_some(), "{kind}");
+        }
+        assert!(resumable(&state, &op(kind::ROLE_ADD, json!({}))).is_none());
+        assert!(resumable(&state, &op("database.create", json!({}))).is_none());
     }
 }

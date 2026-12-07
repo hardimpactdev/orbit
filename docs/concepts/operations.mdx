@@ -75,7 +75,7 @@ An Operation moves through three states:
 | `succeeded` | timestamp | `null` | Completed cleanly; inspect `result` for structured output. |
 | `failed` | timestamp | `null` | Ended with an error; inspect `error` for why it stopped. |
 
-If the Gateway experiences downtime while Operations are in flight, startup recovery handles every `running` record automatically: pending `node.add` Operations resume waiting for their node's heartbeat up to their original deadline, and other interrupted Operations are marked `failed` cleanly so nothing remains stuck in `running`.
+If the Gateway experiences downtime while Operations are in flight, startup recovery handles every `running` record automatically. `node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.destroy` and the Process controls (`process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`) resume: their job runs again and sends the same order ids, so the agent answers what already ran from its results journal and the order in flight is waited for, not run twice. `node.add` keeps its original deadline. Every other kind is marked `failed` (`interrupted: the Gateway restarted`) so nothing remains stuck in `running`.
 
 ## Operation kinds
 

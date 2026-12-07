@@ -2,6 +2,7 @@
 
 mod api;
 mod app;
+mod bus;
 mod db;
 mod heartbeats;
 mod operations;
@@ -61,6 +62,8 @@ impl Config {
 #[derive(Clone)]
 pub struct AppState {
     pub nats: async_nats::Client,
+    /// The orders and receipts streams.
+    pub bus: Arc<bus::Bus>,
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
     pub token: Arc<str>,
@@ -78,6 +81,7 @@ impl AppState {
             .await
             .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
         Ok(Self {
+            bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
             nats,
             subject_prefix: config.subject_prefix.as_str().into(),
             token: config.token.as_str().into(),
@@ -99,6 +103,10 @@ impl AppState {
             .await
             .expect("a retrying client connects lazily");
         Self {
+            bus: Arc::new(bus::Bus::new(
+                nats.clone(),
+                orbit_proto::DEFAULT_SUBJECT_PREFIX,
+            )),
             nats,
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
             token: "t".into(),

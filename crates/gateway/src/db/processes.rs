@@ -162,7 +162,10 @@ pub async fn delete_process(id: i64) -> Result<()> {
 
 /// After a Gateway restart: a Process whose create was cut off is `failed`.
 pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE processes SET status = 'failed', updated_at = ?1 WHERE status = 'creating'")?
+    // A Process whose process.create resumed stays as it is: its job finishes it.
+    sql("UPDATE processes SET status = 'failed', updated_at = ?1 WHERE status = 'creating'
+         AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running' AND kind = 'process.create'
+                         AND json_extract(params, '$.process') = processes.id)")?
         .bind(ts(now))
         .update()
         .await?;

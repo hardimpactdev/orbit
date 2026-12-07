@@ -149,6 +149,28 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 );
             }
             let state = app.resolve::<AppState>().await?;
+            let receipts = state
+                .bus
+                .setup()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
+            let router = (*state).clone();
+            laravel::task::spawn(async move {
+                // Without receipts no Operation can finish; systemd restarts the Gateway.
+                let running = |order: String| async move {
+                    let Some(op) = order.split('.').next().and_then(|id| id.parse().ok()) else {
+                        return false;
+                    };
+                    matches!(
+                        crate::db::get_operation(op).await,
+                        Ok(Some(op)) if op.status == crate::db::Status::Running
+                    )
+                };
+                if let Err(err) = router.bus.route_receipts(receipts, running).await {
+                    tracing::error!(%err, "receipt consumer ended");
+                }
+                std::process::exit(1);
+            });
             operations::resume(&state).await?;
             let heartbeats = (*state).clone();
             laravel::task::spawn(async move {

@@ -147,9 +147,23 @@ async fn main() -> anyhow::Result<()> {
         logs,
     };
     executor::firewall::restore(&ctx);
-    let executor = tokio::spawn(executor::run(
-        client.clone(),
-        subject::action(&config.subject_prefix, &config.node),
+    // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
+    let journal_dir = std::env::var("ORBIT_AGENT_JOURNAL")
+        .unwrap_or_else(|_| format!("{}/journal", ctx.roles.state));
+    let journal = executor::journal::Journal::open(std::path::Path::new(&journal_dir))
+        .with_context(|| format!("open the results journal {journal_dir}"))?;
+    match journal.prune() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(results = n, "pruned old journal results"),
+        Err(err) => tracing::warn!(%err, "journal prune failed"),
+    }
+    let executor = tokio::spawn(executor::bus::run(
+        executor::bus::Bus {
+            client: client.clone(),
+            prefix: config.subject_prefix.clone(),
+            node: config.node.clone(),
+            journal,
+        },
         ctx,
     ));
 

@@ -188,9 +188,33 @@ pub mod subject {
         format!("{prefix}.agent.*.heartbeat")
     }
 
-    /// `<prefix>.agent.<node>.action` (request/reply).
-    pub fn action(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.action")
+    /// `<prefix>.agent.<node>.orders`: the node's orders, one per whole action, on the orders stream.
+    pub fn orders(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.orders")
+    }
+
+    /// Wildcard that matches every node's orders.
+    pub fn orders_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.orders")
+    }
+
+    /// `<prefix>.agent.<node>.receipts`: the node's receipts, one per order, on the receipts stream.
+    pub fn receipts(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.receipts")
+    }
+
+    /// Wildcard that matches every node's receipts.
+    pub fn receipts_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.receipts")
+    }
+
+    /// The node a receipt subject names, or None when the subject is not a receipt subject.
+    pub fn receipt_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
+        subject
+            .strip_prefix(prefix)?
+            .strip_prefix(".agent.")?
+            .strip_suffix(".receipts")
+            .filter(|node| super::is_subject_token(node))
     }
 
     /// `<prefix>.agent.<node>.websocket_runtime`: the node's Reverb runtime after each accepted boot or report.
@@ -212,6 +236,61 @@ pub mod subject {
     pub fn transfer_bucket(prefix: &str) -> String {
         format!("{prefix}-transfers")
     }
+}
+
+/// JetStream names (Orbit's ADR 0271): one orders stream and one receipts stream per subject prefix.
+pub mod stream {
+    fn name(prefix: &str, kind: &str) -> String {
+        format!("{}_{kind}", prefix.to_ascii_uppercase().replace('-', "_"))
+    }
+
+    /// The orders stream: work queue, kept until the node acknowledges each order.
+    pub fn orders(prefix: &str) -> String {
+        name(prefix, "ORDERS")
+    }
+
+    /// The receipts stream: work queue, kept until the Gateway acknowledges each receipt.
+    pub fn receipts(prefix: &str) -> String {
+        name(prefix, "RECEIPTS")
+    }
+
+    /// The durable consumer one node's agent pulls its orders from.
+    pub fn node_consumer(node: &str) -> String {
+        format!("node-{node}")
+    }
+
+    /// The durable consumer the Gateway reads every receipt from.
+    pub const GATEWAY_RECEIPTS: &str = "gateway-receipts";
+}
+
+/// One whole action for one node, as the Gateway publishes it on the orders stream. The id is the
+/// order's identity everywhere: the JetStream message id, the agent's journal key and the receipt's
+/// `order`. The same Operation step always has the same id, so a resent order is answered from the
+/// agent's journal and never runs twice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Order {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    /// The agent refuses the order after this time: the Gateway no longer waits for it.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The agent's answer to one order, on the receipts stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub order: String,
+    pub result: ActionResult,
+}
+
+/// Whether `id` can be an order id: letters, digits, `-` and `.`, at most 100. It names a journal file.
+pub fn is_order_id(id: &str) -> bool {
+    (1..=100).contains(&id.len())
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,9 +351,30 @@ mod tests {
             subject::heartbeat(p, "local"),
             "orbit.agent.local.heartbeat"
         );
-        assert_eq!(subject::action(p, "local"), "orbit.agent.local.action");
         assert_eq!(subject::heartbeat_all(p), "orbit.agent.*.heartbeat");
-        assert_eq!(subject::action("next", "local"), "next.agent.local.action");
+        assert_eq!(subject::orders(p, "local"), "orbit.agent.local.orders");
+        assert_eq!(
+            subject::receipts("next", "local"),
+            "next.agent.local.receipts"
+        );
+        assert_eq!(subject::receipts_all(p), "orbit.agent.*.receipts");
+        assert_eq!(
+            subject::receipt_node("omega", "omega.agent.beast.receipts"),
+            Some("beast")
+        );
+        assert_eq!(
+            subject::receipt_node("omega", "omega.agent.beast.orders"),
+            None
+        );
+        assert_eq!(
+            subject::receipt_node("omega", "orbit.agent.beast.receipts"),
+            None
+        );
+        assert_eq!(stream::orders("orbit-omega"), "ORBIT_OMEGA_ORDERS");
+        assert_eq!(stream::receipts(p), "ORBIT_RECEIPTS");
+        assert!(is_order_id("4c1f-0a.3"));
+        assert!(!is_order_id("../etc"));
+        assert!(!is_order_id(""));
         assert_eq!(
             subject::websocket_runtime("omega", "beast"),
             "omega.agent.beast.websocket_runtime"

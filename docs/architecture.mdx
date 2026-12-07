@@ -26,7 +26,7 @@ Every state change runs asynchronously as an [Operation](/concepts#operations). 
 
 Two NATS message patterns connect the Gateway and every agent:
 
-- **Actions (request/reply).** The Gateway sends a JSON `ActionRequest` to `<prefix>.agent.<node>.action` (default prefix `orbit`) with a 30-second timeout. The agent's `executor` runs the whole action on a blocking worker thread and replies with an `ActionResult`.
+- **Orders and receipts (JetStream).** Each action is one `Order` on `<prefix>.agent.<node>.orders` (default prefix `orbit`) in the `<PREFIX>_ORDERS` work-queue stream, with the Order's id as its message id and an expiry at the end of the action's wait. The agent's `executor` pulls its orders from the durable consumer `node-<node>`, runs each whole action on a blocking worker thread, sends progress acknowledgements while it runs, stores the result in its results journal, publishes a `Receipt` on `<prefix>.agent.<node>.receipts` (stream `<PREFIX>_RECEIPTS`), and acknowledges the order only after JetStream stored the receipt. A resent order is answered from the journal and never runs twice; an order to a node that is down waits in the stream until its agent returns, unless it expired. The Gateway reads receipts through the durable consumer `gateway-receipts` and hands each to the job that waits for its order.
 - **Heartbeats (publish/subscribe).** Every 5 seconds, each agent's `observer` publishes a `Heartbeat` to `<prefix>.agent.<node>.heartbeat`. The Gateway subscribes to `<prefix>.agent.*.heartbeat`, verifies that the payload node name matches the subject, and records `last_seen` using its own clock.
 
 ## Gateway

@@ -3,9 +3,11 @@
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
 
+pub mod bus;
 mod database;
 pub mod firewall;
 mod instance;
+pub mod journal;
 pub mod logs;
 mod node_remove;
 mod ping;
@@ -19,9 +21,7 @@ pub mod tools;
 mod websocket;
 
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
 use orbit_proto::{ActionRequest, ActionResult, action};
-use uuid::Uuid;
 
 pub(crate) use websocket::group_id;
 
@@ -118,57 +118,11 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     }
 }
 
-/// Answers action requests on `subject` until the subscription ends.
-pub async fn run(client: async_nats::Client, subject: String, ctx: Context) -> anyhow::Result<()> {
-    let ctx = std::sync::Arc::new(ctx);
-    let mut sub = client.subscribe(subject).await?;
-    while let Some(msg) = sub.next().await {
-        let Some(reply) = msg.reply.clone() else {
-            tracing::warn!("action request without reply subject, ignored");
-            continue;
-        };
-        let client = client.clone();
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            let mut kind = String::new();
-            let result = match serde_json::from_slice::<ActionRequest>(&msg.payload) {
-                Ok(req) => {
-                    tracing::info!(id = %req.id, kind = %req.kind, "action");
-                    kind = req.kind.clone();
-                    // Actions may block (commands, files); keep them off the async workers.
-                    let ctx = ctx.clone();
-                    tokio::task::spawn_blocking(move || dispatch(&ctx, &req))
-                        .await
-                        .unwrap_or_else(|err| {
-                            ActionResult::failure(Uuid::nil(), format!("action panicked: {err}"))
-                        })
-                }
-                Err(err) => {
-                    ActionResult::failure(Uuid::nil(), format!("invalid action request: {err}"))
-                }
-            };
-            match serde_json::to_vec(&result) {
-                Ok(body) => {
-                    if let Err(err) = client.publish(reply, body.into()).await {
-                        tracing::warn!(%err, "action reply failed");
-                    }
-                }
-                Err(err) => tracing::warn!(%err, "action reply encode failed"),
-            }
-            // Work that must happen after the Gateway has the answer.
-            if kind == action::NODE_REMOVE && result.ok {
-                let _ = client.flush().await;
-                let _ = tokio::task::spawn_blocking(move || node_remove::stop_self(&ctx)).await;
-            }
-        });
-    }
-    anyhow::bail!("action subscription ended")
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+    use uuid::Uuid;
 
     pub(crate) fn ctx() -> Context {
         Context {

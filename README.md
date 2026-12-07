@@ -20,7 +20,7 @@ The stage plan lives in the Orbit Omega panel (hardimpactdev/orbit-omega-panel).
 Put a `nats-server` binary (any recent release) in the git-ignored `.local/` folder. Start it and the Gateway:
 
 ```sh
-.local/nats-server -a 127.0.0.1 -p 4222 &
+.local/nats-server -js -sd .local/nats -a 127.0.0.1 -p 4222 &
 cargo build
 APP_KEY=base64:$(head -c 32 /dev/urandom | base64) ORBIT_TOKEN=devtoken ORBIT_DB=.local/orbit.db ORBIT_LISTEN=127.0.0.1:8080 ./target/debug/orbit-gateway &
 ```
@@ -39,8 +39,9 @@ Configuration comes from environment variables:
 | `ORBIT_NODE_ADD_TIMEOUT_SECS` | Gateway | `600` |
 | `ORBIT_NODE` | agent | required |
 | `ORBIT_AGENT_UNIT` | agent | `orbit-agent.service` |
+| `ORBIT_AGENT_JOURNAL` | agent | `/var/lib/<ORBIT_NAME_PREFIX>/agent/journal` |
 
-Agents publish heartbeats on `<prefix>.agent.<node>.heartbeat` and answer actions on `<prefix>.agent.<node>.action`.
+Agents publish heartbeats on `<prefix>.agent.<node>.heartbeat`. Actions travel over NATS JetStream (start `nats-server` with `-js`): the Gateway publishes one order per action on `<prefix>.agent.<node>.orders` and the agent answers with a receipt on `<prefix>.agent.<node>.receipts`. The agent keeps a results journal (`ORBIT_AGENT_JOURNAL`, default `journal` in its state folder), so a resent order never runs twice.
 
 Add the node first. The Gateway ignores heartbeats from node names it does not know. Then start its agent:
 
