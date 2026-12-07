@@ -9,10 +9,9 @@
 //! certificate Reverb trusts alone. The first snapshot is empty, so Reverb serves before the
 //! Gateway sends its registry.
 
-use super::{Owned, Settings, Step, caddy, pins, render, runtime, script};
+use super::{Owned, Settings, Step, caddy, pins, render, reverb_release, runtime, script};
 
 const UNIT: &str = include_str!("../../../../../node/systemd/websocket.service");
-const RELEASE: &str = include_str!("../../../../../node/scripts/reverb-release.sh");
 const REGISTRY_SITE: &str = include_str!("../../../../../node/caddy/websocket-registry.caddy");
 const REGISTRY_CERT: &str = include_str!("../../../../../node/scripts/registry-cert.sh");
 const CADDY_RELOAD: &str = include_str!("../../../../../node/scripts/caddy-reload.sh");
@@ -34,10 +33,6 @@ pub fn path(s: &Settings) -> String {
 
 fn releases(s: &Settings) -> String {
     format!("{}.releases", path(s))
-}
-
-fn release(s: &Settings) -> String {
-    format!("{}/{}", releases(s), pins::REVERB_REF)
 }
 
 fn conf(s: &Settings) -> String {
@@ -121,22 +116,23 @@ fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
         },
         Step::Dir(Owned::root(s.opt(), 0o755)),
         Step::Dir(Owned::new(releases(s), &user, &user, 0o755)),
-        Step::Script {
-            name: "reverb-release",
-            body: RELEASE,
-            args: vec![
-                release(s),
-                pins::REVERB_REPOSITORY.into(),
-                pins::REVERB_REF.into(),
-                php.clone(),
-                runtime::composer(s, flavor),
-            ],
-            user: Some(user.clone()),
-        },
-        Step::Link {
-            path: path(s),
-            target: release(s),
-        },
+        // Composer's home and cache for the builds.
+        Step::Dir(Owned::new(
+            format!("{}/.home", releases(s)),
+            &user,
+            &user,
+            0o755,
+        )),
+        Step::ReverbRelease(reverb_release::Release {
+            install: path(s),
+            user: user.clone(),
+            repository: pins::REVERB_REPOSITORY.into(),
+            reference: pins::REVERB_REF.into(),
+            php: php.clone(),
+            composer: runtime::composer(s, flavor),
+            unit: unit(s),
+            port: s.websocket_port,
+        }),
         Step::Dir(Owned::root(conf(s), 0o750)),
         Step::SecretFile {
             owned: Owned::new(env_file(s), "root", &user, 0o640),
@@ -350,8 +346,12 @@ mod tests {
         // orbit-reverb runs without a database: file cache and sessions, sync queue.
         assert!(unit.contains("CACHE_STORE=file SESSION_DRIVER=file QUEUE_CONNECTION=sync"));
         assert!(steps.iter().any(|st| matches!(st,
-            Step::Script { name: "reverb-release", user: Some(u), args, .. }
-                if u == "orbit-omega" && args[2] == pins::REVERB_REF)));
+            Step::ReverbRelease(r)
+                if r.user == "orbit-omega"
+                    && r.install == "/opt/orbit-omega/websocket"
+                    && r.reference == pins::REVERB_REF
+                    && r.unit == "orbit-omega-websocket.service"
+                    && r.port == 8791)));
         assert_eq!(
             steps.last(),
             Some(&Step::WaitHttp {
@@ -470,100 +470,6 @@ mod tests {
             .expect("the adopted Caddy reloads");
         assert!(dropin < reload);
         assert!(!format!("{steps:?}").contains("orbit-omega-caddy"));
-    }
-
-    /// Runs `reverb-release.sh` against a local repository, with a stand-in for PHP and Composer that writes the
-    /// autoloader.
-    struct ReleaseFixture {
-        dir: tempfile::TempDir,
-        rev: String,
-    }
-
-    impl ReleaseFixture {
-        fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let repo = dir.path().join("repo");
-            let git = |args: &[&str]| {
-                let out = std::process::Command::new("git")
-                    .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-                    .arg(&repo)
-                    .args(args)
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "{out:?}");
-                String::from_utf8(out.stdout).unwrap()
-            };
-            std::fs::create_dir(&repo).unwrap();
-            git(&["init", "--quiet"]);
-            std::fs::write(repo.join("artisan"), "<?php\n").unwrap();
-            git(&["add", "artisan"]);
-            git(&["commit", "--quiet", "-m", "one"]);
-            let rev = git(&["rev-parse", "HEAD"]).trim().to_owned();
-            std::fs::write(
-                dir.path().join("composer"),
-                "mkdir -p vendor && echo '<?php' > vendor/autoload.php\n",
-            )
-            .unwrap();
-            std::fs::create_dir(dir.path().join("releases")).unwrap();
-            Self { dir, rev }
-        }
-
-        fn release(&self) -> std::path::PathBuf {
-            self.dir.path().join("releases").join(&self.rev)
-        }
-
-        fn run(&self) -> std::process::Output {
-            let p = |name: &str| self.dir.path().join(name).to_string_lossy().into_owned();
-            std::process::Command::new("sh")
-                .arg("-c")
-                .arg(RELEASE)
-                .arg("reverb-release")
-                .args([
-                    self.release().to_string_lossy().as_ref(),
-                    &p("repo"),
-                    &self.rev,
-                    "sh",
-                    &p("composer"),
-                ])
-                .output()
-                .unwrap()
-        }
-    }
-
-    #[test]
-    fn a_release_cut_off_mid_clone_is_built_again() {
-        let fx = ReleaseFixture::new();
-        // A clone cut off before it fetched anything: the old script cloned straight to the release path and later
-        // skipped the clone because `.git` existed.
-        let cut = std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .arg(fx.release())
-            .status()
-            .unwrap();
-        assert!(cut.success());
-        let out = fx.run();
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-        assert!(fx.release().join("vendor/autoload.php").is_file());
-        assert!(fx.release().join("artisan").is_file());
-        // The staging folder is gone and a second run keeps the release.
-        let staged = fx
-            .dir
-            .path()
-            .join("releases")
-            .join(format!(".{}.stage", fx.rev));
-        assert!(!staged.exists());
-        let again = fx.run();
-        assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "unchanged");
-    }
-
-    #[test]
-    fn a_failed_build_never_shows_at_the_release_path() {
-        let fx = ReleaseFixture::new();
-        std::fs::write(fx.dir.path().join("composer"), "exit 7\n").unwrap();
-        let out = fx.run();
-        assert!(!out.status.success());
-        assert!(!fx.release().exists());
     }
 
     #[test]

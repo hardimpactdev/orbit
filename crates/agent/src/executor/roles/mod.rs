@@ -14,6 +14,7 @@ pub mod database;
 pub mod instances;
 pub mod mailpit;
 pub mod pins;
+pub mod reverb_release;
 pub(crate) mod runner;
 pub mod runtime;
 pub mod websocket;
@@ -162,6 +163,8 @@ pub enum Step {
         /// The binary's path in the tarball.
         source: String,
     },
+    /// The websocket role's Reverb release, built and checked before the link switches ([`reverb_release`]).
+    ReverbRelease(reverb_release::Release),
     /// Mailpit's settings file from the Instance bridge's address, and its ufw rule ([`mailpit::Bind`]).
     MailpitBind(mailpit::Bind),
     /// Waits until `url` answers with any HTTP status.
@@ -411,6 +414,7 @@ pub(crate) mod tests {
             } => vec![container.clone(), format!("{prefix}-*-data")],
             Step::RemoveUnit { unit } => vec![unit.clone()],
             Step::RemoveUser { name } => vec![name.clone()],
+            Step::ReverbRelease(r) => vec![r.install.clone(), format!("{}.releases", r.install)],
             Step::Release { package, .. } => {
                 vec![format!("{}/tools/{package}", s.opt())]
             }

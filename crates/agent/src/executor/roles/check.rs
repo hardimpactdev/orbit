@@ -201,6 +201,7 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
                 Some(o.path.clone())
             }
             Step::Link { path, .. } => Some(path.clone()),
+            Step::ReverbRelease(r) => Some(r.install.clone()),
             _ => None,
         })
         .collect()
@@ -253,6 +254,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         ),
         // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
         Step::MailpitBind(bind) => owned_as(&bind.file),
+        Step::ReverbRelease(r) => super::reverb_release::in_place(r),
         // Container hosts, the PostgreSQL server's removal, scripts and waits are not read: the
         // plan digest of the last apply covers them.
         Step::Script { .. }

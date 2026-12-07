@@ -40,6 +40,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Release {
             package, version, ..
         } => format!("release tool {package} {version}"),
+        Step::ReverbRelease(r) => format!("reverb release {} at {}", r.install, r.reference),
         Step::MailpitBind(b) => format!("mailpit settings {}", b.file.path),
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
         Step::Remove { path } => format!("remove {path}"),
@@ -160,6 +161,13 @@ impl Run {
                 let (link, changed) = release(prefix, package, version, artifact, source)?;
                 self.mark(&link, changed);
                 Ok(changed)
+            }
+            Step::ReverbRelease(release) => {
+                let out =
+                    super::reverb_release::converge(&mut super::reverb_release::Native, release)?;
+                // A Reverb that restarted on the new release needs no second restart from its Service step.
+                self.mark(&release.install, out.changed && !out.restarted);
+                Ok(out.changed)
             }
             Step::MailpitBind(bind) => {
                 let gateway = crate::executor::instance::incus::bridge_address(&bind.bridge)?
