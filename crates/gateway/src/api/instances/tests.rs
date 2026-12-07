@@ -161,7 +161,111 @@ async fn create_admits_the_default_and_keeps_its_env_secret(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(code(&again), "instance.exists");
+    assert_eq!(code(&again), "instance.placement_conflict");
+}
+
+/// Ported from `php:StartDevelopmentInstanceCreateAction::assertRetry`: retrying the same create returns the same
+/// Instance/Operation (or retries a failed create on the same Instance) instead of failing with `instance.exists`;
+/// differing placement is `instance.placement_conflict` and a removing Instance is `instance.removal_conflict`.
+#[laravel::test(app = crate::app::testing)]
+async fn create_retry_returns_same_instance_and_operation(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    db::insert_node("dev2", "10.44.0.6", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("dev2", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    project(&s, "shop", "laravel-app").await;
+
+    let req = json!({"project": "shop", "node": "dev", "name": "main", "domain": "shop.orbit"});
+    let (status, first) = create(&s, req.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let id = first["data"]["input"]["instance_id"].as_i64().unwrap();
+    let first_op = first["data"]["id"].as_str().unwrap().to_owned();
+    settle(&s, &first["data"]).await;
+    assert_eq!(idb::get(id).await.unwrap().unwrap().status, status::FAILED);
+    assert_eq!(
+        crate::db::routes::for_instance(id).await.unwrap()[0].status,
+        "failed"
+    );
+
+    // Retrying a failed create with a Route while Caddy publication is held on its node is refused cleanly.
+    let held = s.route_locks.claim(&["dev".into()]).unwrap();
+    let (status, blocked) = create(&s, req.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+    assert_eq!(code(&blocked), "route.publication_held");
+    assert_eq!(idb::get(id).await.unwrap().unwrap().status, status::FAILED);
+    assert_eq!(
+        crate::db::routes::for_instance(id).await.unwrap()[0].status,
+        "failed"
+    );
+    drop(held);
+
+    // Same placement on a failed create retries the same Instance and resets its failed Route to pending.
+    let (status, retried) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default", "domain": "shop.orbit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retried}");
+    assert_eq!(retried["data"]["input"]["instance_id"].as_i64(), Some(id));
+    assert_ne!(retried["data"]["id"].as_str().unwrap(), first_op);
+    settle(&s, &retried["data"]).await;
+
+    // While a create is in flight (creating + running Operation), retrying returns that exact same Operation.
+    let running = crate::operations::record(
+        "dev",
+        crate::operations::instances::CREATE,
+        json!({"instance_id": id, "project": "shop", "name": "default"}),
+    )
+    .await
+    .unwrap();
+    idb::set_status(id, status::CREATING, Utc::now())
+        .await
+        .unwrap();
+    let (status, replay) = create(&s, req.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], running.id.to_string());
+    assert_eq!(replay["data"]["input"]["instance_id"].as_i64(), Some(id));
+
+    // Once active, retrying returns the same succeeded Operation and Instance.
+    let mut done = running.clone();
+    done.status = db::Status::Succeeded;
+    done.finished_at = Some(Utc::now());
+    db::finish_operation(&done).await.unwrap();
+    idb::set_status(id, status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+    let (status, replay_active) = create(&s, req.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay_active}");
+    assert_eq!(replay_active["data"]["id"], running.id.to_string());
+    assert_eq!(replay_active["data"]["status"], "succeeded");
+    assert_eq!(
+        replay_active["data"]["input"]["instance_id"].as_i64(),
+        Some(id)
+    );
+
+    // Differing placement (node, branch, root, or domain) fails with instance.placement_conflict.
+    for changed in [
+        json!({"project": "shop", "node": "dev2", "name": "default", "domain": "shop.orbit"}),
+        json!({"project": "shop", "node": "dev", "name": "default", "branch": "other", "domain": "shop.orbit"}),
+        json!({"project": "shop", "node": "dev", "name": "default", "root": "app", "domain": "shop.orbit"}),
+        json!({"project": "shop", "node": "dev", "name": "default", "domain": "other.orbit"}),
+    ] {
+        let (status, res) = create(&s, changed.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{changed}: {res}");
+        assert_eq!(code(&res), "instance.placement_conflict", "{changed}");
+    }
+
+    // While destroying, retry fails with instance.removal_conflict.
+    idb::set_status(id, status::DESTROYING, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = create(&s, req).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.removal_conflict");
 }
 
 #[laravel::test(app = crate::app::testing)]

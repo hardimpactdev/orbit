@@ -415,7 +415,148 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Records the Instance as `creating` and starts instance.create.
+/// Ported from `php:StartDevelopmentInstanceCreateAction::assertRetry`: a retry of an existing development
+/// Instance must keep the same placement (`node`, `root`, `branch`, `domain`) and cannot run while it is being
+/// removed.
+fn assert_retry(existing: &Instance, p: &Project, node: &str, c: &Create) -> ApiResult<()> {
+    if existing.status == status::DESTROYING {
+        return Err(ApiError::conflict(
+            "instance.removal_conflict",
+            format!("Instance [{}] is being removed.", existing.name),
+        ));
+    }
+    let branch_matches = match (&c.branch, existing.name == DEFAULT) {
+        (Some(b), _) => existing.branch.as_deref() == Some(b.as_str()),
+        (None, true) => {
+            p.default_branch.is_none() || existing.branch.as_deref() == p.default_branch.as_deref()
+        }
+        (None, false) => existing.branch.as_deref() == Some(existing.name.as_str()),
+    };
+    if existing.is_production()
+        || existing.node != node
+        || existing.root != c.root
+        || !branch_matches
+        || existing.domain != c.domain
+    {
+        return Err(ApiError::conflict(
+            "instance.placement_conflict",
+            "Instance placement is immutable.",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that a copy's default exists, is active with a seed, is not deploying, and lives on `node`.
+async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<Instance>> {
+    if name == DEFAULT {
+        return Ok(None);
+    }
+    let d = idb::by_name(p.id, DEFAULT).await?.ok_or_else(|| {
+        ApiError::conflict(
+            "instance.default_missing",
+            format!(
+                "project {} has no default Instance; create it first",
+                p.slug
+            ),
+        )
+    })?;
+    if d.status != status::ACTIVE || d.seed_snapshot.is_none() {
+        return Err(ApiError::conflict(
+            "instance.default_seed_in_flight",
+            "the default Instance has no seed yet; wait for its create to finish",
+        ));
+    }
+    // Orbit's refusal: the seed is being retaken, so the snapshot this copy would take may go.
+    if idb::busy(d.id, &[ops::DEPLOY]).await? {
+        return Err(ApiError::conflict(
+            "instance.default_seed_in_flight",
+            "The Project's default is retaking its seed in a deployment; create the clone when that deployment ends.",
+        ));
+    }
+    if d.node != node {
+        return Err(ApiError::conflict(
+            "instance.default_elsewhere",
+            format!("copies of the default run on its node {}", d.node),
+        ));
+    }
+    Ok(Some(d))
+}
+
+async fn check_development_processes(project_id: i64) -> ApiResult<()> {
+    let all = pdb::list_project_processes(project_id, None, 10_000).await?;
+    if let Some(d) = all.iter().find(|d| {
+        d.environments.iter().any(|e| e == DEVELOPMENT)
+            && d.spec.get("runtime").and_then(Value::as_str) != Some("systemd")
+    }) {
+        return Err(ApiError::conflict(
+            "process.target_unsupported",
+            format!(
+                "project process {} must use systemd in an Instance container",
+                d.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn check_create_databases_reachable(
+    node_name: &str,
+    databases: &[AttachDatabase],
+) -> ApiResult<()> {
+    for spec in databases {
+        let d = ddb::get_database(&spec.slug)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("database {} not found", spec.slug)))?;
+        if d.status != "active" {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("database {} is {}", d.slug, d.status),
+            ));
+        }
+        let server = ddb::get_server_by_id(d.server_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
+        if attach::server_address(
+            node_name,
+            &server.node,
+            server.address.as_deref(),
+            server.bridge_address.as_deref(),
+        )
+        .is_none()
+        {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "database.network_unavailable",
+                format!(
+                    "database server {} records no address node {} can reach; run database:server:create again",
+                    server.slug, node_name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn claim_create_route(
+    state: &AppState,
+    node: &str,
+    holds_route: bool,
+) -> ApiResult<Option<crate::converge::Claim>> {
+    if !holds_route {
+        return Ok(None);
+    }
+    let claim = crate::api::routes::claim_publication(state, &[node.to_owned()])?;
+    crate::api::routes::ensure_no_running_publication(node).await?;
+    Ok(Some(claim))
+}
+
+enum CreateOutcome {
+    Start(i64, db::Operation, Option<crate::converge::Claim>),
+    Replay(db::Operation),
+}
+
+/// Records the Instance as `creating` and starts instance.create. A retry of the same create returns the same
+/// Instance/Operation (or retries a failed create on the same Instance) instead of failing with `instance.exists`.
 async fn create(
     state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
@@ -425,7 +566,7 @@ async fn create(
     if let Some(domain) = &c.domain {
         crate::api::routes::assert_domain_available(domain, &state.domain_suffix)?;
     }
-    let (instance, op, claim) = crate::api::transaction(async || {
+    let outcome = crate::api::transaction(async || {
         let p = pdb::get_project(&c.project).await?.ok_or_else(|| {
             ApiError::validation("project", format!("project {} not found", c.project))
         })?;
@@ -464,58 +605,101 @@ async fn create(
                 "only a Project's default comes from a seed archive",
             ));
         }
-        if idb::by_name(p.id, &name).await?.is_some() {
-            return Err(ApiError::conflict(
-                "instance.exists",
-                format!("project {} already has an Instance {name}", p.slug),
-            ));
-        }
-        let default = if name == DEFAULT {
-            None
-        } else {
-            let d = idb::by_name(p.id, DEFAULT).await?.ok_or_else(|| {
-                ApiError::conflict(
-                    "instance.default_missing",
-                    format!(
-                        "project {} has no default Instance; create it first",
-                        p.slug
-                    ),
-                )
-            })?;
-            if d.status != status::ACTIVE || d.seed_snapshot.is_none() {
-                return Err(ApiError::conflict(
-                    "instance.default_seed_in_flight",
-                    "the default Instance has no seed yet; wait for its create to finish",
-                ));
-            }
-            // Orbit's refusal: the seed is being retaken, so the snapshot this copy would take may go.
-            if idb::busy(d.id, &[ops::DEPLOY]).await? {
-                return Err(ApiError::conflict(
-                    "instance.default_seed_in_flight",
-                    "The Project's default is retaking its seed in a deployment; create the clone when that deployment ends.",
-                ));
-            }
-            if d.node != node.name {
-                return Err(ApiError::conflict(
-                    "instance.default_elsewhere",
-                    format!("copies of the default run on its node {}", d.node),
-                ));
-            }
-            Some(d)
-        };
-        let all = pdb::list_project_processes(p.id, None, 10_000).await?;
-        if let Some(d) = all.iter().find(|d| {
-            d.environments.iter().any(|e| e == DEVELOPMENT)
-                && d.spec.get("runtime").and_then(Value::as_str) != Some("systemd")
-        }) {
-            return Err(ApiError::conflict(
-                "process.target_unsupported",
+        if c.domain.is_some() && !ops::serves_web(&p) {
+            return Err(ApiError::validation(
+                "domain",
                 format!(
-                    "project process {} must use systemd in an Instance container",
-                    d.name
+                    "project {} serves no web pages, so its Instances have no Route",
+                    p.slug
                 ),
             ));
         }
+        if let Some(existing) = idb::by_name(p.id, &name).await? {
+            assert_retry(&existing, &p, &node.name, &c)?;
+            let mut input = json!({
+                "instance_id": existing.id,
+                "project": c.project,
+                "name": existing.name,
+                "seed_archive": c.seed_archive,
+            });
+            if !c.databases.is_empty() {
+                input["databases"] = json!(c.databases);
+            }
+            match existing.status.as_str() {
+                status::CREATING => {
+                    if let Some(op) =
+                        db::latest_instance_operation(existing.id, ops::CREATE).await?
+                        && op.status == db::Status::Running
+                    {
+                        return Ok(CreateOutcome::Replay(op));
+                    }
+                    ready_default(&p, &node.name, &name).await?;
+                    check_development_processes(p.id).await?;
+                    check_create_databases_reachable(&node.name, &c.databases).await?;
+                    let routes = rdb::for_instance(existing.id).await?;
+                    let claim = claim_create_route(
+                        &state,
+                        &existing.node,
+                        c.domain.is_some() || !routes.is_empty(),
+                    )
+                    .await?;
+                    let op = operations::record(&existing.node, ops::CREATE, input).await?;
+                    return Ok(CreateOutcome::Start(existing.id, op, claim));
+                }
+                status::ACTIVE => {
+                    if let Some(op) =
+                        db::latest_instance_operation(existing.id, ops::CREATE).await?
+                        && op.status == db::Status::Succeeded
+                    {
+                        return Ok(CreateOutcome::Replay(op));
+                    }
+                    let now = Utc::now();
+                    let op = db::Operation {
+                        id: uuid::Uuid::new_v4(),
+                        node: existing.node.clone(),
+                        kind: ops::CREATE.into(),
+                        input,
+                        status: db::Status::Succeeded,
+                        result: Some(json!({"instance_id": existing.id, "already_active": true})),
+                        error: None,
+                        created_at: now,
+                        finished_at: Some(now),
+                    };
+                    db::insert_operation(&op).await?;
+                    return Ok(CreateOutcome::Replay(op));
+                }
+                _ => {
+                    if idb::busy(existing.id, &ops::holding_kinds()).await? {
+                        return Err(ApiError::conflict(
+                            "operation.target_busy",
+                            format!("instance {} is busy", existing.id),
+                        ));
+                    }
+                    ready_default(&p, &node.name, &name).await?;
+                    check_development_processes(p.id).await?;
+                    check_create_databases_reachable(&node.name, &c.databases).await?;
+                    let routes = rdb::for_instance(existing.id).await?;
+                    let claim = claim_create_route(
+                        &state,
+                        &existing.node,
+                        c.domain.is_some() || !routes.is_empty(),
+                    )
+                    .await?;
+                    let now = Utc::now();
+                    idb::set_status(existing.id, status::CREATING, now).await?;
+                    for r in routes {
+                        if r.status == "failed" {
+                            rdb::set_status(r.id, "pending", now).await?;
+                        }
+                    }
+                    let op = operations::record(&existing.node, ops::CREATE, input).await?;
+                    return Ok(CreateOutcome::Start(existing.id, op, claim));
+                }
+            }
+        }
+        let default = ready_default(&p, &node.name, &name).await?;
+        check_development_processes(p.id).await?;
+        check_create_databases_reachable(&node.name, &c.databases).await?;
         let new = NewInstance {
             project_id: p.id,
             node: node.name.clone(),
@@ -537,54 +721,20 @@ async fn create(
                 c.seed_archive.is_some(),
             )?,
         };
-        if c.domain.is_some() && !ops::serves_web(&p) {
-            return Err(ApiError::validation(
-                "domain",
-                format!(
-                    "project {} serves no web pages, so its Instances have no Route",
-                    p.slug
-                ),
-            ));
-        }
-        for spec in &c.databases {
-            let d = ddb::get_database(&spec.slug).await?.ok_or_else(|| {
-                ApiError::not_found(format!("database {} not found", spec.slug))
-            })?;
-            if d.status != "active" {
-                return Err(ApiError::conflict(
-                    "operation.target_busy",
-                    format!("database {} is {}", d.slug, d.status),
-                ));
-            }
-            let server = ddb::get_server_by_id(d.server_id).await?.ok_or_else(|| {
-                ApiError::not_found(format!("database {} has no server", d.slug))
-            })?;
-            if attach::server_address(
-                &node.name,
-                &server.node,
-                server.address.as_deref(),
-                server.bridge_address.as_deref(),
-            )
-            .is_none()
-            {
-                return Err(ApiError::new(
-                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                    "database.network_unavailable",
-                    format!(
-                        "database server {} records no address node {} can reach; run database:server:create again",
-                        server.slug, node.name
-                    ),
-                ));
-            }
-        }
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
         let instance = idb::insert(&new, Utc::now()).await?;
         // Its Conn Server's node port is reserved with it, as Orbit's admission reserves the T3 port.
         let address = super::private_address(&node)?;
-        if cdb::reserve(instance.id, &node.name, &address.to_string(), state.conn_ports, Utc::now())
-            .await?
-            .is_none()
+        if cdb::reserve(
+            instance.id,
+            &node.name,
+            &address.to_string(),
+            state.conn_ports,
+            Utc::now(),
+        )
+        .await?
+        .is_none()
         {
             return Err(ApiError::conflict(
                 "conn.port_unavailable",
@@ -595,11 +745,7 @@ async fn create(
             ));
         }
         let claim = if let Some(domain) = &c.domain {
-            let claim = crate::api::routes::claim_publication(
-                &state,
-                std::slice::from_ref(&instance.node),
-            )?;
-            crate::api::routes::ensure_no_running_publication(&instance.node).await?;
+            let claim = claim_create_route(&state, &instance.node, true).await?;
             let suffix = format!(".{}", state.domain_suffix);
             let route = NewRoute {
                 domain: domain.clone(),
@@ -617,7 +763,7 @@ async fn create(
             if rdb::insert(&route, Utc::now()).await?.is_none() {
                 return Err(crate::api::routes::domain_conflict(domain));
             }
-            Some(claim)
+            claim
         } else {
             None
         };
@@ -631,18 +777,22 @@ async fn create(
             input["databases"] = json!(c.databases);
         }
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
-        Ok((instance, op, claim))
+        Ok(CreateOutcome::Start(instance.id, op, claim))
     })
     .await?;
-    let id = instance.id;
     let archive = c.seed_archive.clone();
     let databases = c.databases.clone();
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = ops::create(s, id, archive, databases).await;
-        drop(claim);
-        res
-    });
-    Ok(accepted(op))
+    match outcome {
+        CreateOutcome::Start(id, op, claim) => {
+            operations::run(&state, op.clone(), move |s| async move {
+                let res = ops::create(s, id, archive, databases).await;
+                drop(claim);
+                res
+            });
+            Ok(accepted(op))
+        }
+        CreateOutcome::Replay(op) => Ok(accepted(op)),
+    }
 }
 
 // ---- list and show ----

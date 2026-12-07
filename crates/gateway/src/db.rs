@@ -886,6 +886,23 @@ pub async fn running_operations() -> Result<Vec<Operation>> {
     .collect()
 }
 
+/// The newest Operation of `kind` for Instance `instance_id`, if any.
+pub async fn latest_instance_operation(instance_id: i64, kind: &str) -> Result<Option<Operation>> {
+    sql(
+        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at
+         FROM operations
+         WHERE kind = ?2 AND json_extract(params, '$.instance_id') = ?1
+         ORDER BY rowid DESC LIMIT 1",
+    )?
+    .bind(instance_id)
+    .bind(kind)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(|r| operation_row(r).map(|(_, op)| op))
+    .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
