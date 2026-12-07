@@ -248,6 +248,14 @@ Common HTTP statuses and error codes:
 | [`activity:list`](/api/activity/list) | `GET /api/v1/activities` | List Activity records newest first with filters and cursor pagination. |
 | [`activity:show`](/api/activity/show) | `GET /api/v1/activities/{activity}` | Show one Activity record in full, including redacted properties. |
 
+### Extensions
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`extension:list`](/api/extension/list) | `GET /api/v1/extensions` | List registered extensions in registration order with their switch state. |
+| [`extension:enable`](/api/extension/enable) | `POST /api/v1/extensions/{extension}/enable` | Enable one extension after checking its dependencies and enable check. |
+| [`extension:disable`](/api/extension/disable) | `POST /api/v1/extensions/{extension}/disable` | Disable one extension while keeping its data intact. |
+
 ### MCP
 
 | Endpoint | Method & Path | Summary |

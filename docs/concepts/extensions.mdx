@@ -1,0 +1,65 @@
+---
+title: "Extensions"
+description: "Optional Gateway features controlled by one runtime switch, with declared dependencies, enable checks, and Gateway-only gating."
+---
+
+An **extension** is an optional Gateway feature controlled by a single runtime switch. The Gateway stores every switch and enforces it for every client over both the HTTP API and MCP.
+
+<Note>
+  No extensions ship in Orbit yet. The switch, registry, HTTP API, MCP tools, and code boundary are built and ready for the first extensions.
+</Note>
+
+## The switch
+
+Each registered extension has one switch in the Gateway. Every new install starts with all extensions off.
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`extension:list`](/api/extension/list) | `extension-list` | List every registered extension in registration order with its description, dependencies, and switch state. |
+| [`extension:enable`](/api/extension/enable) | `extension-enable` | Check dependencies, run the extension's enable check, and turn the switch on. |
+| [`extension:disable`](/api/extension/disable) | `extension-disable` | Check dependents, turn the switch off, and run the extension's disable hook. |
+
+Turning on an extension that is already on succeeds. Turning off an extension that is already off succeeds and changes nothing. Calling `extension:enable` or `extension:disable` with an unknown slug returns HTTP `422` (`validation_failed`).
+
+## Dependencies
+
+An extension may declare other extensions that must be enabled before it:
+
+- **Enable order:** Enabling an extension while any dependency is off (or not registered) refuses with HTTP `409` (`extension.dependency_disabled`). The error envelope includes `details.extension` and `details.dependency`, and the switch stays off.
+- **Disable order:** Disabling an extension while any enabled extension depends on it refuses with HTTP `409` (`extension.required`). The error envelope includes `details.extension` and `details.required_by`, and the switch stays on.
+
+## Enable checks and disable hooks
+
+An extension may declare an **enable check** and a **disable hook**:
+
+- **Enable check:** Runs before the switch flips on, while the switch is still off. If the check refuses, the Gateway returns the check's HTTP status and error code, and the switch stays off. Because repeating `extension:enable` runs the check again, enable checks must be quick and repeatable. Setup that allocates or configures fleet resources belongs in the extension's own setup operation, not in the switch.
+- **Disable hook:** Runs after the switch turns off, inside the same database transaction, and must be safe to repeat.
+
+## What disabling does and does not do
+
+The switch only exposes or hides a feature; it never alters schemas or destroys data.
+
+| Surface | Behavior while off |
+| --- | --- |
+| **HTTP API** | Every extension route stays registered so the API schema never depends on runtime switches. Calling any route of a disabled extension refuses with HTTP `409` (`extension.disabled`) and changes nothing. Bearer authentication still runs first (`401 unauthorized`). |
+| **MCP** | [`mcp:tools`](/api/mcp/tools) omits a disabled extension's tools from `tools/list`. Calling one directly through `tools/call` returns an MCP tool error (`isError: true`) carrying status `409` and `extension.disabled`. |
+
+**Disabling is not teardown:**
+
+- Turning an extension off keeps its stored data and records intact.
+- Background cleanup, secret redaction, and already-running [Operations](/concepts/operations) continue to work; only the feature's operations pause.
+- Removing an extension's fleet resources or data is always its own explicit destroy call, never a side effect of `extension:disable`.
+
+## The Gateway is the only gate
+
+The Gateway is the sole authority for extension switches. Node agents (`orbit-agent`) never check whether an extension is enabled—they execute whatever orders the Gateway sends them.
+
+## Code isolation
+
+Each extension lives in its own isolated crate and connects to the Gateway through a single registration line, enforced by a build test so core never depends on an extension. See [Extension boundary](/architecture#extension-boundary) for how the crate layout and test work.
+
+## Next steps
+
+- Inspect available extensions with [`extension:list`](/api/extension/list), or toggle them with [`extension:enable`](/api/extension/enable) and [`extension:disable`](/api/extension/disable).
+- See how MCP filters extension tools in [`mcp:tools`](/api/mcp/tools).
+- Read how the crate boundary is enforced in [Architecture](/architecture#extension-boundary).

@@ -11,7 +11,8 @@ The control plane, node agent, and system libraries live in one Cargo workspace 
 
 | Crate | Binary or library | Purpose |
 | --- | --- | --- |
-| `crates/gateway` | `orbit-gateway` | HTTP API, MCP server (being built), bearer auth, `laravel-rust` SQLite data layer, encrypted secrets, and Operation orchestration. |
+| `crates/gateway` | `orbit-gateway` | HTTP API, MCP server, extension registry and switches, bearer auth, `laravel-rust` SQLite data layer, encrypted secrets, and Operation orchestration. |
+| `crates/extension` | `orbit-extension` | Extension trait, switch registry, store trait, MCP tool descriptors, and refusal types for optional `crates/ext-*` extension crates. |
 | `crates/agent` | `orbit-agent` | Node daemon containing the `observer` and `executor` modules, including self-update as a core Tool. |
 | `crates/proto` | `orbit-proto` | Shared message types, role list, and NATS subject and JetStream stream builders. |
 | `crates/incus` | `orbit-incus` | Incus REST API client over the Unix socket for containers, snapshots, devices, pools, projects, profiles, networks, and exec. |

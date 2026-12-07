@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% command: extension:disable
+  %% kind: extension.disable
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: extension:disable<br/>POST /api/v1/extensions/{extension}/disable
+  %%> Request:
+  %%> - `POST /api/v1/extensions/{extension}/disable` with a bearer token in `Authorization`
+  %%> - MCP: `tools/call` `extension-disable` with `{ "extension": "<slug>" }`
+  Note over G: Authenticate and validate slug<br/>bearer token · registry lookup
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - verifies `{extension}` is registered (`422 validation_failed`)
+  alt unauthorized or unknown slug
+    G--xC: Error reply<br/>401 · 422
+  else registered extension
+    G->>D: Begin transaction and check dependents<br/>extension_switches
+    %%> What it does:
+    %%> - verifies no enabled extension depends on `{extension}` (`409 extension.required` with `details.extension` and `details.required_by`)
+    alt required by an enabled extension
+      G--xC: 409 extension.required
+    else no enabled dependents
+      G->>D: Turn switch off, run disable hook, commit<br/>DELETE extension_switches
+      %%> What it does:
+      %%> - removes the switch row, then runs the extension's disable hook inside the transaction (a refusal rolls back)
+      %%> - keeps the extension's data; disabling is not teardown
+      %%> Not included:
+      %%> - no node contact, no Operation, no NATS order
+      D-->>G: Committed
+      G-->>C: 200 OK<br/>data.name · data.enabled
+      %%> Returns:
+      %%> - `{ data: { name, enabled: false } }`
+    end
+  end

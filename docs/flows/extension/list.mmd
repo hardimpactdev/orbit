@@ -1,0 +1,30 @@
+sequenceDiagram
+  %% command: extension:list
+  %% kind: extension.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: extension:list<br/>GET /api/v1/extensions
+  %%> Request:
+  %%> - `GET /api/v1/extensions` with a bearer token in `Authorization`
+  %%> - MCP: `tools/call` `extension-list`
+  Note over G: Authenticate request<br/>bearer token
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  alt unauthorized
+    G--xC: 401 unauthorized
+  else authenticated
+    G->>D: Read enabled slugs<br/>extension_switches
+    %%> What it does:
+    %%> - reads enabled slugs from `extension_switches` and pairs them with the Gateway's extension registry in registration order
+    %%> Not included:
+    %%> - no node contact, no Operation, no NATS order
+    D-->>G: Enabled slugs
+    G-->>C: 200 OK<br/>data[]
+    %%> Returns:
+    %%> - array of `{ name, description, dependencies, enabled }` in registration order
+  end

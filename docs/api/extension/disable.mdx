@@ -1,0 +1,45 @@
+---
+title: "extension:disable"
+sidebarTitle: "extension:disable"
+openapi: "/openapi.json POST /api/v1/extensions/{extension}/disable"
+description: "Disable one extension while keeping its data intact."
+---
+
+Turn one registered extension off for every HTTP API and MCP client.
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $TOKEN" "$GATEWAY/api/v1/extensions/{extension}/disable"
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized` if missing or invalid).
+- **Unknown slug**: If `{extension}` does not match a registered extension, the request fails with HTTP `422` (`validation_failed`).
+- **Dependents**: Checks every registered extension inside a database transaction. If any enabled extension depends on `{extension}`, returns HTTP `409` (`extension.required`) with `error.details` containing `extension` and `required_by`, leaving the switch on.
+- **Switch and disable hook**: Deletes the extension's row from `extension_switches` and then runs the extension's disable hook inside the same transaction. If the hook refuses, the transaction rolls back and the Gateway returns the hook's HTTP status and error code.
+- **Repeatable**: Disabling an extension that is already disabled succeeds and returns HTTP `200` with `data: { name, enabled: false }`.
+- **Not teardown**: Turning an extension off keeps its stored data and records. Background cleanup, secret redaction, and already-running Operations continue to work. Removing an extension's fleet resources is always its own explicit destroy call.
+- **Effect on callers**: The extension's HTTP routes stay registered and answer `409 extension.disabled`; its MCP tools leave `tools/list` and answer a `409 extension.disabled` tool error when called directly. Node agents never check extension switches.
+- **Gateway only**: Contacts no nodes and starts no Operation.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `extension-disable` with required argument `extension` (string).
+
+## Flow
+
+<div className="flow-at" data-chart="extension/disable"></div>
+
+<Accordion title="Changes from Orbit">
+- Uses bearer token authentication (`401 unauthorized`) instead of WireGuard peer identity and Node access grants (`403`).
+- Unknown slugs return `422 validation_failed` directly from the Gateway (there is no CLI pre-check returning `extension.unknown`).
+- Returns `{ data: { name, enabled: false } }` without a `meta` object and does not queue container agent-instruction updates.
+- Runs directly in the Rust Gateway inside one SQLite transaction with no PHP proxy layer.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `409` | `extension.required` | An enabled extension depends on this one (`error.details` names `extension` and `required_by`). |
+| `4xx` / `5xx` | Extension-defined | The extension's disable hook refused; the transaction rolls back and the switch stays on. |
+| `422` | `validation_failed` | Unknown extension slug. |
+| `500` | `internal` | Internal database error. |

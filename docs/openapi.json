@@ -8481,6 +8481,156 @@
           }
         }
       }
+    },
+    "/api/v1/extensions": {
+      "get": {
+        "operationId": "extension-list",
+        "summary": "List extensions",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Lists every registered extension in registration order with its description, dependencies, and switch state.",
+        "responses": {
+          "200": {
+            "description": "Registered extensions in registration order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ExtensionSummary"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/v1/extensions/{extension}/enable": {
+      "post": {
+        "operationId": "extension-enable",
+        "summary": "Enable an extension",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Checks that every declared dependency is enabled, runs the extension enable check while the switch is still off, and turns the extension on. Repeating on an enabled extension succeeds.",
+        "parameters": [
+          {
+            "name": "extension",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Extension slug."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Extension enabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ExtensionSwitchResult"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "A required dependency is off (`extension.dependency_disabled` with `details.extension` and `details.dependency`) or the extension enable check refused; the switch stays off.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/extensions/{extension}/disable": {
+      "post": {
+        "operationId": "extension-disable",
+        "summary": "Disable an extension",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Refuses while an enabled extension depends on this one, turns the switch off, and runs the extension disable hook inside the same transaction. Keeps stored data intact; repeating on a disabled extension succeeds.",
+        "parameters": [
+          {
+            "name": "extension",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Extension slug."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Extension disabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ExtensionSwitchResult"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "An enabled extension depends on this one (`extension.required` with `details.extension` and `details.required_by`) or the extension disable hook refused; the switch stays on.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -9240,6 +9390,11 @@
               "message": {
                 "type": "string",
                 "description": "Human-readable error description."
+              },
+              "details": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Optional structured fields describing a refusal (for example `extension` and `dependency` or `required_by`)."
               }
             }
           }
@@ -12295,6 +12450,53 @@
                 }
               }
             }
+          }
+        }
+      },
+      "ExtensionSummary": {
+        "type": "object",
+        "required": [
+          "name",
+          "description",
+          "dependencies",
+          "enabled"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Extension slug."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-sentence description of the extension."
+          },
+          "dependencies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Slugs of extensions that must be enabled before this one."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the extension switch is currently on."
+          }
+        }
+      },
+      "ExtensionSwitchResult": {
+        "type": "object",
+        "required": [
+          "name",
+          "enabled"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Extension slug."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Current switch state after the request."
           }
         }
       }

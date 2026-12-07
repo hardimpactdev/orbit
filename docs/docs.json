@@ -79,7 +79,8 @@
               "concepts/databases",
               "concepts/websockets",
               "concepts/vpn",
-              "concepts/operations"
+              "concepts/operations",
+              "concepts/extensions"
             ]
           },
           {
@@ -296,6 +297,14 @@
             "pages": [
               "api/activity/list",
               "api/activity/show"
+            ]
+          },
+          {
+            "group": "Extensions",
+            "pages": [
+              "api/extension/list",
+              "api/extension/enable",
+              "api/extension/disable"
             ]
           },
           {
