@@ -1,0 +1,127 @@
+---
+title: "Adopt a GitHub App"
+description: "Move an existing GitHub App from another Orbit Gateway or another owner into this Gateway using secret files, verify installations, and connect the webhook."
+---
+
+If you already run a GitHub App—on another Orbit Gateway or under another owner—you can adopt it into this Gateway with [`github:app:adopt`](/api/github/app-adopt) without creating a new App, re-installing it across repositories, or rotating its private key.
+
+`github:app:adopt` is intentionally HTTP-only (no MCP tool) so the App's private key and webhook secret never enter a chat or MCP transcript. Keep both secrets in private files throughout the process.
+
+## Before you start
+
+- A running Orbit Gateway reachable at `https://<gateway>` (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`.
+- No GitHub App currently stored on this Gateway (`GET /api/v1/github/app` returns `404 github.app_missing`; if one exists, remove it first with [`github:app:destroy`](/api/github/app-destroy)).
+- The existing App's numeric **App ID** and access to its current RSA private key (PKCS#1 or PKCS#8 PEM) and GitHub App settings page.
+- `jq` and `openssl` installed locally.
+
+<Steps>
+  <Step title="Export the private key to a private file" titleSize="h2">
+    Write the App's current RSA private key directly to a `0600` file without printing it to your terminal or copying it into a chat session.
+
+    ```bash
+    umask 077
+    # Example: copy or export the PEM directly into a private file (mode 0600)
+    # Replace the source command with how your current owner stores the PEM.
+    cp /path/to/exported-app.pem ./github-app.pem
+    chmod 600 ./github-app.pem
+    ```
+
+    Verify the file starts with `-----BEGIN RSA PRIVATE KEY-----` or `-----BEGIN PRIVATE KEY-----` using a non-printing check:
+
+    ```bash
+    head -n 1 ./github-app.pem
+    ```
+  </Step>
+
+  <Step title="Create a webhook secret in a file" titleSize="h2">
+    Generate a webhook secret (16–256 printable ASCII characters without spaces) directly into a `0600` file so it stays off your terminal history:
+
+    ```bash
+    umask 077
+    openssl rand -hex 32 > ./webhook-secret.txt
+    chmod 600 ./webhook-secret.txt
+    ```
+
+    Open the App's settings page on GitHub (**Settings → Developer settings → GitHub Apps → your App**, or the organization's **Settings → Developer settings → GitHub Apps**). Keep it open for step 5; if you want to keep the previous owner's webhook receiving events until after you verify installations, wait until step 5 to update the Webhook URL and secret on GitHub.
+  </Step>
+
+  <Step title="Adopt the App over HTTP from files" titleSize="h2">
+    Build the JSON payload directly from the two files with `jq --rawfile` and pipe it straight to `curl --data-binary @-`. Neither secret appears in command arguments or shell history.
+
+    ```bash
+    APP_ID=123456
+
+    jq -n \
+      --argjson app_id "$APP_ID" \
+      --rawfile private_key ./github-app.pem \
+      --rawfile webhook_secret ./webhook-secret.txt \
+      '{
+        app_id: $app_id,
+        private_key: $private_key,
+        webhook_secret: ($webhook_secret | rtrimstr("\n"))
+      }' \
+    | curl -sS -X POST "https://gateway.orbit/api/v1/github/app/adopt" \
+        -H "Authorization: Bearer $ORBIT_TOKEN" \
+        -H "Content-Type: application/json" \
+        --data-binary @-
+    ```
+
+    The Gateway signs an RS256 App JWT with the supplied key and calls GitHub (`GET /app`). Only when GitHub confirms the key signs for `app_id` does the Gateway encrypt `private_key` and `webhook_secret` with `APP_KEY` and store the App.
+
+    Confirm the `200 OK` response shows `"status": "registered"`, the expected `app_id`, `slug`, and `settings_url`, and `"webhook_configured": true`. The response never echoes the private key or webhook secret.
+  </Step>
+
+  <Step title="Sync and compare installations" titleSize="h2">
+    Call [`github:app:sync`](/api/github/app-sync) to read the App's installations from GitHub through this Gateway:
+
+    ```bash
+    curl -sS -X POST "https://gateway.orbit/api/v1/github/app/sync" \
+      -H "Authorization: Bearer $ORBIT_TOKEN"
+    ```
+
+    Check that `"installations_status"` is `"current"` and compare every entry in `data.installations` (`id`, `account`, `type`, `repositories`, `suspended`) against the installations recorded by the previous owner. Confirming this proves the adopted key signs valid App JWTs and sees the full installation list.
+  </Step>
+
+  <Step title="Point the App webhook at this Gateway and check ping" titleSize="h2">
+    On the App's GitHub settings page (`settings_url` from step 3):
+
+    1. Set **Webhook URL** to `https://<gateway>/api/v1/github/webhook`.
+    2. Ensure **Active** is checked.
+    3. Paste the value of `./webhook-secret.txt` into **Webhook secret** (for example via your clipboard tool, without printing it to a shared log) and click **Save changes**.
+    4. Open the **Advanced** tab on the App's GitHub settings page and inspect the `ping` delivery under **Recent Deliveries**. Confirm GitHub received HTTP `200` with:
+
+    ```json
+    {
+      "data": {
+        "event": "ping",
+        "handled": "pong"
+      }
+    }
+    ```
+
+    5. Remove the temporary local secret files once the `ping` delivery succeeds:
+
+    ```bash
+    rm -f ./github-app.pem ./webhook-secret.txt
+    ```
+  </Step>
+</Steps>
+
+## How to undo adoption
+
+If you need to revert and leave the App with its previous owner:
+
+1. On the App's GitHub settings page (`settings_url`), deactivate the webhook or point **Webhook URL** and **Webhook secret** back to the previous owner.
+2. Delete this Gateway's copy with [`github:app:destroy`](/api/github/app-destroy):
+
+```bash
+curl -sS -X DELETE "https://gateway.orbit/api/v1/github/app" \
+  -H "Authorization: Bearer $ORBIT_TOKEN"
+```
+
+`github:app:destroy` deletes only this Gateway's stored identity, encrypted key, webhook secret, and installation list. It does not delete the App on GitHub, revoke the key, or affect any other Gateway or owner.
+
+## Next steps
+
+- Read [GitHub App](/concepts/github-app) for permissions, Required checks, webhooks, and `APP_KEY` rotation.
+- See [`github:app:show`](/api/github/app-show), [`github:app:sync`](/api/github/app-sync), and [`github:webhook`](/api/github/webhook) for API details.

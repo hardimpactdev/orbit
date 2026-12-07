@@ -1,0 +1,54 @@
+---
+title: "github:app:adopt"
+sidebarTitle: "github:app:adopt"
+openapi: "/openapi.json POST /api/v1/github/app/adopt"
+description: "Adopt an existing GitHub App into this Gateway with its current RSA private key after GitHub confirms the key signs for that App ID."
+---
+
+Adopt an existing GitHub App with its current private key—without creating a new App or rotating the key. The Gateway verifies the key against GitHub (`GET /app`) before storing anything. See [Adopt a GitHub App](/guides/adopt-a-github-app) for the full file-based walkthrough.
+
+```bash
+jq -n --argjson app_id 123456 \
+  --rawfile private_key ./github-app.pem \
+  --rawfile webhook_secret ./webhook-secret.txt \
+  '{app_id: $app_id, private_key: $private_key, webhook_secret: ($webhook_secret | rtrimstr("\n"))}' \
+| curl -sS -X POST "https://gateway.orbit/api/v1/github/app/adopt" \
+    -H "Authorization: Bearer $ORBIT_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data-binary @-
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized`). **HTTP only—no MCP tool** is exposed, so private keys and webhook secrets never enter an MCP transcript.
+- **Activity**: Recorded as `github:app:adopt` with `private_key` and `webhook_secret` redacted. Makes no node contact and starts no Operation.
+- **Request body**: JSON object (`additionalProperties: false`). Malformed JSON returns a fixed error message without echoing the input.
+
+| Field | Required | Rules |
+| --- | --- | --- |
+| `app_id` | yes | Positive integer (`>= 1`). |
+| `private_key` | yes | RSA private key in PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`) or PKCS#8 (`-----BEGIN PRIVATE KEY-----`) PEM format (`writeOnly`). |
+| `webhook_secret` | no | 16–256 printable ASCII characters without spaces (`writeOnly`). Enables signature checks on [`github:webhook`](/api/github/webhook). |
+
+- **Single-App guard**: If the Gateway already has a GitHub App, returns `409 github.app_exists` before calling GitHub. Run [`github:app:destroy`](/api/github/app-destroy) first to replace it.
+- **GitHub verification**: Signs a 9-minute RS256 App JWT with `(app_id, private_key)` and calls `GET {ORBIT_GITHUB_API_URL}/app` (15-second timeout, 2 MiB limit). Stores the App only when GitHub returns a valid identity whose `id` matches `app_id`. If GitHub refuses the key, reports another App ID, or is unreachable, nothing is stored and the Gateway returns `503 github.unavailable`.
+- **Storage and response (`200 OK`)**: Encrypts `private_key` and optional `webhook_secret` with `APP_KEY`, inserts the App, and clears any pending registration. Returns `{ "data": ... }` with the same public view as [`github:app:show`](/api/github/app-show) (`webhook_configured`, `installations: []`, `installations_status: "unknown"`, `observed_at: null`, never any secrets). Call [`github:app:sync`](/api/github/app-sync) next to fetch the App's installations.
+
+## Flow
+
+<div className="flow-at" data-chart="github/app-adopt"></div>
+
+<Accordion title="Changes from Orbit">
+- New HTTP-only endpoint (no MCP tool) built on the App registration pattern so an existing GitHub App can be taken over with its current key and optional webhook secret without rotating the key.
+- Verifies the key against GitHub (`GET /app`) with a signed RS256 App JWT before writing to SQLite, refuses an existing App with `409 github.app_exists`, and never echoes input on validation errors.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `409` | `github.app_exists` | The Gateway already has a GitHub App. Run [`github:app:destroy`](/api/github/app-destroy) first. |
+| `422` | `validation_failed` | Malformed JSON, unknown field, non-positive `app_id`, invalid RSA PEM `private_key`, or invalid `webhook_secret`. |
+| `500` | `internal` | Internal database or encryption error. |
+| `503` | `github.unavailable` | GitHub refused the signed JWT, returned a different App ID, or could not be reached. Nothing was stored. |

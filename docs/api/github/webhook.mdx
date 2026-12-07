@@ -1,0 +1,42 @@
+---
+title: "github:webhook"
+sidebarTitle: "github:webhook"
+openapi: "/openapi.json POST /api/v1/github/webhook"
+description: "Receive signed GitHub App webhook deliveries to answer pings and re-sync installations on installation events."
+---
+
+Webhook endpoint that GitHub calls for the Gateway's GitHub App. Every delivery is verified with `X-Hub-Signature-256` against the stored encrypted webhook secret.
+
+## Behavior
+
+- **Authentication**: No bearer token (`security: []`). Guarded by `X-Hub-Signature-256: sha256=<hex>` computed as HMAC-SHA256 over the raw request body using the App's stored `webhook_secret` (verified in constant time). No MCP tool.
+- **Activity**: Not recorded in Activity (webhook route). Makes no node contact and starts no Operation.
+- **Headers**:
+  - `X-Hub-Signature-256` (required): `sha256=<hex>` HMAC-SHA256 digest of the raw request body.
+  - `X-GitHub-Event`: GitHub event name (`ping`, `installation`, `installation_repositories`, `installation_target`, or any other event).
+- **Signature checks**:
+  - If the Gateway has no App or no stored `webhook_secret` (`webhook_configured: false` in [`github:app:show`](/api/github/app-show)), returns `404 github.webhook_unconfigured`.
+  - If `X-Hub-Signature-256` is missing, malformed, or does not match the raw body, returns `401 github.signature_invalid` without contacting GitHub.
+- **Event handling**:
+  - **`ping`**: Returns `200 OK` with `{ "data": { "event": "ping", "handled": "pong" } }`.
+  - **`installation`, `installation_repositories`, `installation_target`**: Re-reads all App installations from GitHub (`GET /app/installations`) using the same logic as [`github:app:sync`](/api/github/app-sync), stores the updated list, and returns `200 OK` with `{ "data": { "event": "<event>", "handled": "synced", "installations": <count> } }`. If GitHub cannot be read, keeps the previous list and returns `503 github.unavailable` so GitHub records the delivery as failed and lets you redeliver it.
+  - **All other events**: Returns `202 Accepted` with `{ "data": { "event": "<event>", "handled": "ignored" } }` without calling GitHub, because the Gateway reads commits and checks on demand when it needs them.
+
+## Flow
+
+<div className="flow-at" data-chart="github/webhook"></div>
+
+<Accordion title="Changes from Orbit">
+- New endpoint (Orbit previously registered no webhooks for its GitHub App), reusing `github:app:sync`'s GitHub installation list sync on `installation`, `installation_repositories`, and `installation_target` events.
+- Verifies `X-Hub-Signature-256` against the App's encrypted `webhook_secret` (`404 github.webhook_unconfigured`, `401 github.signature_invalid`), answers `ping` with `200`, and returns `202` for all other events.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `github.signature_invalid` | Missing, malformed, or mismatched `X-Hub-Signature-256` header. |
+| `404` | `github.webhook_unconfigured` | No GitHub App or no webhook secret is stored on the Gateway. |
+| `500` | `github.key_invalid` | The stored GitHub App key is not a usable RSA key when syncing installations. |
+| `500` | `internal` | Internal database error. |
+| `503` | `github.unavailable` | GitHub could not be read during an installation event sync; the previous list stays stored. |

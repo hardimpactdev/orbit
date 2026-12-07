@@ -1,0 +1,35 @@
+%% source: panel-old:target:charts/target/github/app-show.mmd
+sequenceDiagram
+  %% command: github:app:show
+  %% kind: github.app.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Show the GitHub App<br/>GET /api/v1/github/app
+  %%> Request:
+  %%> - `GET /api/v1/github/app` with bearer token
+  %%> - MCP: `tools/call github-app-show` (read-only)
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and access checks (403)
+  Note over G: Authenticate<br/>Authorization bearer
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - records `github:app:show` in Activity (read-sampled on success)
+  alt allowed
+    G->>D: Read stored App or registration<br/>github_app · github_app_registration
+    %%> What it does:
+    %%> - returns `status: "registered"` with public identity, `settings_url`, `webhook_configured`, `installations`, `installations_status` (`unknown`, `current` for 5 minutes, then `stale`), and `observed_at`
+    %%> - returns `status: "pending"` with null identity fields when only a pending registration exists
+    %%> - returns `404 github.app_missing` when neither exists
+    %%> - never returns the private key, webhook secret, or a token
+    %%> Not included:
+    %%> - no GitHub API call, no node contact, no Operation, no NATS order
+    %% deviation: returns { "data": ... } without meta wrapper and 404 github.app_missing when unconfigured — standard single-record API envelope
+    G-->>C: 200 App or 404 missing<br/>registered · pending · app_missing
+  else unauthorized
+    G--xC: Error reply<br/>401 unauthorized
+  end

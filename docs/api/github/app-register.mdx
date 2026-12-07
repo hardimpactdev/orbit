@@ -1,0 +1,35 @@
+---
+title: "github:app:register"
+sidebarTitle: "github:app:register"
+openapi: "/openapi.json GET /api/v1/github/app/register"
+description: "Serve the HTML manifest page that submits the GitHub App definition from the operator's browser to GitHub."
+---
+
+Browser endpoint opened from the URL returned by [`github:app:install`](/api/github/app-install) when starting a first registration. It renders an auto-submitting HTML form that posts the App manifest to GitHub.
+
+## Behavior
+
+- **Authentication**: No bearer token (`security: []`). Guarded by the pending registration's single-use `state` parameter, checked in constant time against the stored SHA-256 digest. No MCP tool.
+- **Activity**: Not recorded in Activity (browser route). Makes no node contact and starts no Operation.
+- **Query parameter**: `state` (required, non-empty string).
+- **Guards**:
+  - Refuses with `422 github.registration_invalid` if `state` is missing or empty, if the Gateway already has a registered App, if no pending registration exists, if the registration has expired (1 hour), or if `SHA-256(state)` does not match.
+- **Response (`200 OK`)**: `Content-Type: text/html; charset=utf-8` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The HTML form posts `manifest` to `https://github.com/settings/apps/new?state={state}` (or `https://github.com/organizations/{owner}/settings/apps/new?state={state}` when `owner` was set) and submits automatically, with a fallback **Continue to GitHub** button.
+- **Manifest contents**: Sets `name`, `url` (`https://orbit.nckrtl.com`), `description`, `redirect_url` (`{gateway_url}/api/v1/github/app/callback`), `public: true`, `default_permissions` (`actions: read`, `administration: read`, `checks: read`, `contents: write`, `metadata: read`, `pull_requests: write`, `workflows: write`), and `hook_attributes: { "url": webhook_url, "active": true }` when `webhook_url` was passed to `github:app:install`.
+
+## Flow
+
+<div className="flow-at" data-chart="github/app-register"></div>
+
+<Accordion title="Changes from Orbit">
+- Browser-only route with no bearer token and no MCP tool, guarded by the SHA-256 digest of the pending single-use `state` (`422 github.registration_invalid`) instead of WireGuard peer verification (`403`) or a PHP passthrough.
+- Adds `Cache-Control: no-store` and `Referrer-Policy: no-referrer` headers and includes `hook_attributes` in the manifest when `webhook_url` is set.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `422` | `github.registration_invalid` | Missing, mismatched, or expired `state`, or the Gateway already has a GitHub App. Run [`github:app:install`](/api/github/app-install) again. |
+| `422` | `validation_failed` | Malformed query string. |
+| `500` | `internal` | Internal database error. |

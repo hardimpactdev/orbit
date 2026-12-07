@@ -1,0 +1,57 @@
+%% source: hardimpactdev/orbit:main:docs/cli/github/app-sync.mmd
+sequenceDiagram
+  %% deviation: new webhook endpoint (`POST /api/v1/github/webhook`) guarded by `X-Hub-Signature-256` instead of bearer-authenticated `github:app:sync`; reuses the same GitHub installation sync on installation events
+  %% command: github:webhook
+  %% kind: github.webhook
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane GH icon=server pill=target tone=purple
+  %% deviation: GitHub webhook delivery caller replaces CLI / MCP lane — no bearer token, no MCP tool, not recorded in Activity
+  participant C as GitHub<br/>Webhook delivery
+  %% deviation: plain orbit-gateway label replaces Laravel API — plain Orbit naming
+  participant GW as Gateway<br/>orbit-gateway
+  participant GH as GitHub<br/>REST API
+  C->>GW: Deliver App webhook<br/>POST /api/v1/github/webhook
+  %%> Request:
+  %%> - `POST /api/v1/github/webhook` with `X-Hub-Signature-256: sha256=<hex>` and `X-GitHub-Event`
+  %%> - no bearer token; not recorded in Activity
+  %% deviation: HMAC-SHA256 verification against stored encrypted webhook_secret (`404 github.webhook_unconfigured`, `401 github.signature_invalid`) replaces Node access check
+  Note over GW: Verify signature<br/>HMAC-SHA256 · constant time
+  %%> Checks:
+  %%> - loads stored App's `webhook_secret` (`404 github.webhook_unconfigured` if no App or no webhook secret is stored)
+  %%> - verifies `X-Hub-Signature-256` over the raw request body in constant time (`401 github.signature_invalid`)
+  alt missing secret or bad signature
+    GW--xC: Error reply<br/>401 · 404
+    %%> Result:
+    %%> - `404 github.webhook_unconfigured` or `401 github.signature_invalid`; does not contact GitHub
+  else event is ping
+    GW-->>C: 200 Pong<br/>handled: pong
+    %%> Result:
+    %%> - returns `{ "data": { "event": "ping", "handled": "pong" } }`
+  else event is installation, installation_repositories, or installation_target
+    Note over GW: Sign App JWT<br/>RS256 · 9 min
+    %%> What it does:
+    %%> - signs a 9-minute App JWT (`500 github.key_invalid` if the stored key is unusable)
+    GW->>GH: List installations<br/>GET /app/installations?per_page=100
+    %%> What it does:
+    %%> - reads up to 10 pages of 100 installations from `{ORBIT_GITHUB_API_URL}/app/installations`
+    alt GitHub answers
+      GH-->>GW: Installation rows
+      Note over GW: Store observation<br/>current · observed_at
+      %%> Result:
+      %%> - stores the installation list and `observed_at` in SQLite
+      GW-->>C: 200 Synced<br/>handled: synced · installations
+      %%> Result:
+      %%> - returns `{ "data": { "event", "handled": "synced", "installations": <count> } }`
+    else GitHub fails
+      GH--xGW: Refused or unreachable
+      GW--xC: 503 Error reply<br/>github.unavailable
+      %%> Result:
+      %%> - keeps the last stored installation list and answers `503` so GitHub marks the delivery failed for redelivery
+    end
+  else any other event
+    GW-->>C: 202 Ignored<br/>handled: ignored
+    %%> Result:
+    %%> - returns `202 Accepted` with `{ "data": { "event", "handled": "ignored" } }`; does not contact GitHub
+  end

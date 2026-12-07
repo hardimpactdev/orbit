@@ -1,0 +1,55 @@
+%% source: panel-old:target:charts/target/github/app-callback.mmd
+sequenceDiagram
+  %% command: github:app:callback
+  %% kind: github.app.callback
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  %% lane GH icon=server pill=target tone=purple
+  %% deviation: browser redirect caller only (no MCP tool, no bearer token) — opened by GitHub's redirect after manifest confirmation
+  participant C as Browser<br/>GitHub redirect
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  %% deviation: added GitHub lane to show the synchronous manifest code exchange (`POST /app-manifests/{code}/conversions`)
+  participant GH as GitHub<br/>REST API
+  C->>G: Finish registration<br/>GET /api/v1/github/app/callback?state=…&code=…
+  %%> Request:
+  %%> - `GET /api/v1/github/app/callback?state=<state>&code=<code>`
+  %%> - no bearer token; no MCP tool; not recorded in Activity
+  %% deviation: single-use SHA-256 state consumption and code format check (422 github.registration_invalid) replace WireGuard peer and access check (403)
+  Note over G: Validate and consume state<br/>SHA-256 · single-use · 1 h
+  %%> Checks:
+  %%> - `state` and `code` are present and `code` holds 1-4096 ASCII letters, digits, `-`, or `_`
+  %%> - consumes the pending registration atomically when no App exists, the state has not expired, and `SHA-256(state)` matches in constant time
+  alt invalid, expired, or replayed
+    G--xC: Error reply<br/>422 github.registration_invalid
+    %%> Result:
+    %%> - does not call GitHub; replayed redirects are refused
+  else pending state consumed
+    G->>GH: Exchange one-time code<br/>POST /app-manifests/{code}/conversions
+    %%> What it does:
+    %%> - calls `{ORBIT_GITHUB_API_URL}/app-manifests/{code}/conversions` (15 s timeout, 2 MiB limit)
+    %%> - validates the returned App identity and PKCS#1/PKCS#8 RSA private key
+    alt GitHub returns App
+      GH-->>G: App identity, key, webhook secret
+      %%> Returns:
+      %%> - App ID, slug, name, owner, URL, PEM private key, and optional webhook secret
+      G->>D: Store encrypted App<br/>APP_KEY · drop pending
+      %%> What it does:
+      %%> - encrypts `private_key` and optional `webhook_secret` with `APP_KEY` and inserts the App row in a transaction
+      %%> - returns `422 github.registration_invalid` if another App was stored concurrently
+      %%> Not included:
+      %%> - no node contact, no Operation, no NATS order
+      %% deviation: returns { "data": ... } with Cache-Control: no-store and no meta wrapper — standard single-record API envelope
+      G-->>C: 200 Registered App<br/>Cache-Control: no-store
+      %%> Result:
+      %%> - returns the public App view (`status: "registered"`, `webhook_configured`, `settings_url`, `installations: []`); never returns keys, secrets, or tokens
+    else GitHub refuses exchange
+      GH--xG: Refused or unreachable
+      G--xC: Error reply<br/>502 github.registration_failed
+      %%> Result:
+      %%> - state is already consumed and no App is stored; run `github:app:install` again
+    end
+  end

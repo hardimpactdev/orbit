@@ -79,6 +79,7 @@
               "concepts/databases",
               "concepts/websockets",
               "concepts/vpn",
+              "concepts/github-app",
               "concepts/operations",
               "concepts/live-events",
               "concepts/extensions"
@@ -91,6 +92,7 @@
               "guides/first-project-and-instance",
               "guides/follow-an-operation",
               "guides/import-project-instructions",
+              "guides/adopt-a-github-app",
               "guides/orbit-hud"
             ]
           },
@@ -350,6 +352,14 @@
           {
             "group": "GitHub",
             "pages": [
+              "api/github/app-install",
+              "api/github/app-register",
+              "api/github/app-callback",
+              "api/github/app-show",
+              "api/github/app-sync",
+              "api/github/app-adopt",
+              "api/github/app-destroy",
+              "api/github/webhook",
               "api/github/token"
             ]
           }

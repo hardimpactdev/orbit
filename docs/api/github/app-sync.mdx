@@ -1,0 +1,42 @@
+---
+title: "github:app:sync"
+sidebarTitle: "github:app:sync"
+openapi: "/openapi.json POST /api/v1/github/app/sync"
+description: "Read the GitHub App's installations from GitHub now, store them on the Gateway, and show the App."
+---
+
+Sign a short-lived App JWT on the Gateway, read the App's installations from GitHub, store the updated observation, and return the same public view as [`github:app:show`](/api/github/app-show).
+
+```bash
+curl -sS -X POST "https://gateway.orbit/api/v1/github/app/sync" \
+  -H "Authorization: Bearer $ORBIT_TOKEN"
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized`). Also available as MCP tool `github-app-sync`.
+- **Activity**: Recorded as `github:app:sync` without secrets. Makes no node contact and starts no Operation; safe to repeat.
+- **App JWT**: Loads the stored App's encrypted RSA key (`404 github.app_missing` if none) and signs an RS256 App JWT valid for 9 minutes (backdated 1 minute for clock skew; `500 github.key_invalid` if the key is not usable). Neither the key nor the JWT leaves the Gateway.
+- **GitHub read**: Requests `GET {ORBIT_GITHUB_API_URL}/app/installations?per_page=100` across up to 10 pages (15-second timeout per page, 2 MiB limit). Every row must belong to the stored `app_id`, carry a unique positive installation ID, have `account.type` (`User` or `Organization`), `repository_selection` (`all` or `selected`), and an explicit `suspended_at` (`null` or string).
+- **Failure handling**: Any GitHub error, malformed row, foreign `app_id`, duplicate ID, or list exceeding 10 full pages fails the entire read with `503 github.unavailable` and keeps the previous stored installation list and `observed_at` intact.
+- **Success (`200 OK`)**: Stores the installation list with the current UTC `observed_at` (if the App is still stored) and returns `{ "data": ... }` with `installations_status: "current"` and no secrets.
+
+## Flow
+
+<div className="flow-at" data-chart="github/app-sync"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller (`orbit github:app:sync`) and WireGuard node access grant with bearer-authenticated HTTP and MCP (`github-app-sync`).
+- Removed the Swamp run contrast and added explicit `500 github.key_invalid` reporting when the stored RSA key cannot sign an App JWT.
+- On `503 github.unavailable`, returns the standard error response while keeping the last known list in SQLite for `github:app:show` instead of embedding the stale list in the error body.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `github.app_missing` | The Gateway has no GitHub App. |
+| `500` | `github.key_invalid` | The stored GitHub App key is not a usable RSA key. |
+| `500` | `internal` | Internal database error. |
+| `503` | `github.unavailable` | GitHub could not be reached, refused the App JWT, or returned a malformed or oversized installation list. The previous list stays stored. |

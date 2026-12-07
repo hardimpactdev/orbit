@@ -278,4 +278,12 @@ Common HTTP statuses and error codes:
 
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
-| [`github:token`](/api/github/token) | `GET /api/v1/github/token` | Mint a short-lived GitHub App installation token for repository access. |
+| [`github:app:install`](/api/github/app-install) | `POST /api/v1/github/app/install` | Start a GitHub App registration or return the App's GitHub installation page URL. |
+| [`github:app:register`](/api/github/app-register) | `GET /api/v1/github/app/register` | Serve the HTML manifest page that posts the App definition from the browser to GitHub. |
+| [`github:app:callback`](/api/github/app-callback) | `GET /api/v1/github/app/callback` | Consume the registration state, exchange GitHub's one-time code, and store the App encrypted. |
+| [`github:app:show`](/api/github/app-show) | `GET /api/v1/github/app` | Show the Gateway's GitHub App identity, webhook status, and last observed installations. |
+| [`github:app:sync`](/api/github/app-sync) | `POST /api/v1/github/app/sync` | Read the App's installations from GitHub now and store the updated observation. |
+| [`github:app:adopt`](/api/github/app-adopt) | `POST /api/v1/github/app/adopt` | Adopt an existing GitHub App with its current RSA private key after GitHub confirms it (HTTP only). |
+| [`github:app:destroy`](/api/github/app-destroy) | `DELETE /api/v1/github/app` | Delete the Gateway's stored GitHub App credentials and installation list. |
+| [`github:webhook`](/api/github/webhook) | `POST /api/v1/github/webhook` | Receive signed GitHub App webhook deliveries to answer pings and re-sync installations. |
+| [`github:token`](/api/github/token) | `GET /api/v1/github/token` | Mint a short-lived GitHub App installation token for repository access (being built). |

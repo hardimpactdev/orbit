@@ -1,0 +1,51 @@
+%% source: hardimpactdev/orbit:main:docs/cli/github/app-sync.mmd
+sequenceDiagram
+  %% command: github:app:sync
+  %% kind: github.app_sync
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane GH icon=server pill=target tone=purple
+  %% deviation: HTTP / MCP caller replaces CLI lane (`orbit github:app:sync`) — API and MCP tools drive the Gateway directly
+  participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label replaces Laravel API — plain Orbit naming
+  participant GW as Gateway<br/>orbit-gateway
+  participant GH as GitHub<br/>App installations
+  C->>GW: github:app:sync<br/>POST /api/v1/github/app/sync
+  %%> Request:
+  %%> - `POST /api/v1/github/app/sync` with bearer token
+  %%> - MCP: `tools/call github-app-sync`
+  %%> - no request body; safe to repeat
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard Node access grant; adds 500 github.key_invalid when stored RSA key cannot sign
+  Note over GW: Authenticate and sign JWT<br/>bearer · RS256 · 9 min
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - stored GitHub App exists (`404 github.app_missing`)
+  %%> - stored RSA key signs a 9-minute RS256 App JWT backdated 1 minute (`500 github.key_invalid` if unusable); key and JWT never leave the Gateway
+  GW->>GH: List installations<br/>GET /app/installations?per_page=100
+  %%> What it does:
+  %%> - reads up to 10 pages of 100 installations from `{ORBIT_GITHUB_API_URL}/app/installations` (15 s timeout per page, 2 MiB limit)
+  %%> - validates every row belongs to this App ID with unique installation IDs and well-formed fields
+  %%> - answers within the request; no Operation, no node contact, no NATS order
+  alt GitHub answers
+    GH-->>GW: Installation rows<br/>account · type · repositories · suspended
+    %%> Returns:
+    %%> - per installation: `id`, `account`, `type` (`user` or `organization`), `repositories` (`all` or `selected`), and `suspended`
+    Note over GW: Store observation<br/>current · observed_at
+    %%> Result:
+    %%> - stores the installation list and `observed_at` in SQLite (`installations_status: "current"` for 5 minutes, then `"stale"`)
+    %%> - records `github:app:sync` in Activity without secrets
+    GW-->>C: 200 App and installations<br/>same view as github:app:show
+    %%> What you get:
+    %%> - `{ "data": { ... } }` with public App fields and updated installations
+  else GitHub fails or rejects row
+    GH--xGW: Refused, malformed, or no reply
+    %%> When:
+    %%> - GitHub is unreachable, refuses the JWT, returns a row for another App, duplicates an ID, or exceeds 10 pages
+    Note over GW: Keep last list<br/>503 github.unavailable
+    %%> Result:
+    %%> - the previous stored list and `observed_at` stay untouched in SQLite
+    %%> - call `github:app:show` to read the last known list, or retry `github:app:sync`
+    %% deviation: returns 503 ErrorResponse (`github.unavailable`) without embedding the previous installation list in the error body
+    GW--xC: 503 Error reply<br/>github.unavailable
+  end

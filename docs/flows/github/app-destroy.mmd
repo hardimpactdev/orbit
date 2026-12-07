@@ -1,0 +1,36 @@
+%% source: panel-old:target:charts/target/github/app-destroy.mmd
+sequenceDiagram
+  %% command: github:app:destroy
+  %% kind: github.app.destroy
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Forget the GitHub App<br/>DELETE /api/v1/github/app
+  %%> Request:
+  %%> - `DELETE /api/v1/github/app` with bearer token
+  %%> - MCP: `tools/call github-app-destroy`
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and access checks (403); no CLI confirmation prompt
+  Note over G: Authenticate<br/>Authorization bearer
+  %%> Checks:
+  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - records `github:app:destroy` in Activity without secrets
+  alt allowed
+    G->>D: Delete stored App and registration<br/>github_app · github_app_registration
+    %%> What it does:
+    %%> - deletes the App identity, encrypted private key, encrypted webhook secret, installation list, and any pending registration in one transaction
+    %%> - returns `404 github.app_missing` when no App is stored
+    %%> - does not delete the App on GitHub (GitHub has no delete API) or on any other Gateway
+    %%> Not included:
+    %%> - no GitHub API call, no node contact, no Operation, no NATS order
+    %% deviation: returns { "data": ... } without meta wrapper, including settings_url and cleared installation fields — standard single-record API envelope
+    G-->>C: 200 Forgotten App or 404 missing<br/>settings_url · no secrets
+    %%> Result:
+    %%> - returns the forgotten App's public identity and `settings_url` where the owner can delete it on GitHub, with `installations: []`, `installations_status: "unknown"`, and `observed_at: null`
+  else unauthorized
+    G--xC: Error reply<br/>401 unauthorized
+  end

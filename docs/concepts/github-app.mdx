@@ -1,0 +1,120 @@
+---
+title: "GitHub App"
+description: "How a Gateway owns a GitHub App through manifest registration or adoption, receives signed webhooks, checks Required checks, and stores and rotates App keys."
+---
+
+Each Orbit Gateway can own one GitHub App to authenticate with GitHub without putting personal access tokens or standing credentials onto workload nodes. Public repositories need no App.
+
+<Note>
+  **What is built vs. being built:** GitHub App registration and installation ([`github:app:install`](/api/github/app-install), [`github:app:register`](/api/github/app-register), [`github:app:callback`](/api/github/app-callback)), inspection and sync ([`github:app:show`](/api/github/app-show), [`github:app:sync`](/api/github/app-sync)), removal ([`github:app:destroy`](/api/github/app-destroy)), HTTP-only adoption ([`github:app:adopt`](/api/github/app-adopt)), signed webhooks ([`github:webhook`](/api/github/webhook)), encrypted key storage and rotation, and Required check verification (`checks: read`) are built. [`github:token`](/api/github/token), repository tokens for Tasks and the coding factory (publishing, reviewing, and merging pull requests), `gh_cli` source access, and the green-commit walk for automatic deploys are being built.
+</Note>
+
+## What the App is for
+
+A Gateway owns at most one public GitHub App. Its API calls go to `ORBIT_GITHUB_API_URL`, which defaults to `https://api.github.com` (and can point to another GitHub API origin when needed).
+
+When Orbit registers a new App through a manifest, it requests seven permissions:
+
+- `actions: read`
+- `administration: read`
+- `checks: read`
+- `contents: write`
+- `metadata: read`
+- `pull_requests: write`
+- `workflows: write`
+
+Rather than handing out broad credentials, the Gateway signs a 9-minute RS256 App JWT in memory and mints a short-lived installation token (at most 1 hour) narrowed to one repository and only the permissions that step needs. Any token GitHub returns with extra permissions, a write permission when read-only was requested, or a lifetime longer than 1 hour is rejected and never used.
+
+## Register and install vs. adopt
+
+You can connect a GitHub App to a Gateway in two ways: register a new App through GitHub's manifest flow, or adopt an existing App with its current key.
+
+### Register a new App
+
+1. Call [`github:app:install`](/api/github/app-install) (HTTP or MCP `github-app-install`) with an optional `name` (default `orbit`), optional organization `owner`, `gateway_url` (defaults to the request `Host` + `X-Forwarded-Proto`; required over MCP), and optional HTTPS `webhook_url`.
+2. The Gateway generates a 64-character random `state`, stores only its SHA-256 digest with a 1-hour expiry, and returns `step: "register"` with a link to [`github:app:register`](/api/github/app-register).
+3. Open that URL in a browser that can reach `gateway_url`. The page renders an auto-submitting form (`Cache-Control: no-store`, `Referrer-Policy: no-referrer`) that posts the App manifest to GitHub.
+4. After you confirm on GitHub, GitHub redirects your browser to [`github:app:callback`](/api/github/app-callback) with `state` and a one-time `code`. The Gateway consumes the pending registration once, exchanges `code` directly with GitHub, encrypts the private key and optional webhook secret, and returns the registered App's public state.
+5. Call [`github:app:install`](/api/github/app-install) again. Because the Gateway now owns an App, it returns `step: "install"` with the App's GitHub installation page (`https://github.com/apps/{slug}/installations/new`) and any previously observed accounts. Choose the accounts and repositories in your browser, then run [`github:app:sync`](/api/github/app-sync) (or rely on the webhook).
+
+### Adopt an existing App
+
+To move an existing GitHub App onto this Gateway without creating a new App or rotating its key, call [`github:app:adopt`](/api/github/app-adopt) with the App's `app_id`, RSA `private_key` (PKCS#1 or PKCS#8 PEM), and optional `webhook_secret`.
+
+- **Verified before storage:** The Gateway signs an App JWT with the supplied key and calls GitHub (`GET /app`). Nothing is stored unless GitHub accepts the signature and reports the same `app_id`.
+- **HTTP only:** `github:app:adopt` is intentionally not exposed as an MCP tool so a private key never enters an MCP transcript. See [Adopt a GitHub App](/guides/adopt-a-github-app) for the file-based workflow.
+- **No overwrite:** If the Gateway already holds an App, `adopt` returns `409 github.app_exists`. Call [`github:app:destroy`](/api/github/app-destroy) first to remove the stored copy.
+
+### Inspect, sync, and remove
+
+| Endpoint | MCP tool | Recorded in Activity | Purpose |
+| --- | --- | --- | --- |
+| [`github:app:install`](/api/github/app-install) | `github-app-install` | yes | Start a manifest registration or return the App's GitHub install URL. |
+| [`github:app:register`](/api/github/app-register) | — | no | Browser manifest form guarded by single-use `state`. |
+| [`github:app:callback`](/api/github/app-callback) | — | no | Browser redirect that exchanges GitHub's one-time `code` once. |
+| [`github:app:show`](/api/github/app-show) | `github-app-show` | yes (read-sampled) | Show stored public state (`registered` or `pending`), `webhook_configured`, and installations. |
+| [`github:app:sync`](/api/github/app-sync) | `github-app-sync` | yes | List up to 10 pages of 100 installations from GitHub and update `observed_at`. |
+| [`github:app:adopt`](/api/github/app-adopt) | — | yes (secrets redacted) | Adopt an existing App over HTTP with its current key. |
+| [`github:app:destroy`](/api/github/app-destroy) | `github-app-destroy` | yes | Forget this Gateway's copy of the App and return its GitHub `settings_url`. |
+| [`github:webhook`](/api/github/webhook) | — | no | Receive signed GitHub App webhooks. |
+
+None of these endpoints contact a node or start an Operation; each answers within the request.
+
+[`github:app:show`](/api/github/app-show) reports `installations_status` as `"unknown"` before the first sync, `"current"` for 5 minutes after `observed_at`, and `"stale"` after 5 minutes. When [`github:app:sync`](/api/github/app-sync) cannot reach GitHub or rejects a malformed installation row, it returns `503 github.unavailable` and keeps the previous stored list intact.
+
+[`github:app:destroy`](/api/github/app-destroy) deletes only this Gateway's copy of the App, its encrypted key and webhook secret, its installations, and any pending registration. GitHub offers no API to delete an App registration, so the response returns `settings_url` where the owner can delete it on GitHub when no longer needed.
+
+## Webhook
+
+[`github:webhook`](/api/github/webhook) (`POST /api/v1/github/webhook`) lets GitHub notify the Gateway when installations change, without requiring a bearer token.
+
+- **Signature verification:** Every delivery must carry `X-Hub-Signature-256: sha256=<hex>` matching the HMAC-SHA256 of the raw request body under the App's stored `webhook_secret`, compared in constant time. Missing or invalid signatures return `401 github.signature_invalid` without contacting GitHub. If no webhook secret is stored (`webhook_configured: false` in `github:app:show`), the endpoint returns `404 github.webhook_unconfigured`.
+- **Event routing:**
+  - `ping` returns `200 OK` with `handled: "pong"`.
+  - `installation`, `installation_repositories`, and `installation_target` re-read all installations from GitHub using the same check as `github:app:sync` and return `200 OK` with `handled: "synced"` and the installation count (or `503 github.unavailable` if GitHub fails, so GitHub marks the delivery failed for redelivery).
+  - All other events return `202 Accepted` with `handled: "ignored"` without contacting GitHub, because the Gateway reads checks and commits on demand.
+
+## Required checks
+
+The auto-deploy merge check reads a commit's Required check through the stored GitHub App:
+
+1. Looks up the App's installation on the target repository (`github.not_installed` if the App is not installed there).
+2. Mints an installation token scoped to that single repository with `checks: read` only (plus GitHub's implicit `metadata: read`).
+3. Reads every check run matching the required check name on the full 40-character lowercase commit SHA (across up to 10 pages of 100 runs, failing closed if `total_count` changes between pages or pagination runs out).
+
+Every check resolves to one of four states:
+
+| State | Meaning |
+| --- | --- |
+| `passed` | At least one run of the required name exists, every run comes from `github-actions` on that exact `head_sha`, and every run completed with `conclusion: "success"`. |
+| `pending` | All runs of the required name come from `github-actions` on that `head_sha`, and at least one is not yet `completed`. |
+| `missing` | No run with the required name exists on that commit. |
+| `failed` | A run of the required name came from any GitHub App other than `github-actions`, reported a different `head_sha`, or completed with any conclusion other than `success` (including `skipped` or `failure`). |
+
+Disqualifying runs from any App other than `github-actions` prevents another App with `checks: write` from marking a commit green. The green-commit walk for automatic deploys and repository tokens for Tasks and the coding factory are being built.
+
+## Key storage and rotation
+
+- **Encrypted at rest:** The App's `private_key` and optional `webhook_secret` are encrypted with the Gateway's `APP_KEY` before writing to SQLite. They never appear in API responses, error messages, Activity records, or Gateway logs.
+- **Single-use registration state:** Pending registrations store only a SHA-256 digest of the random `state`, compared in constant time and deleted atomically before exchanging the one-time code.
+- **Rotating `APP_KEY`:** Set a new `APP_KEY` and move the previous key into `APP_PREVIOUS_KEYS`. Existing secrets remain readable; on startup, the Gateway re-encrypts every secret column—including `github_app.private_key` and `github_app.webhook_secret`—under the current `APP_KEY`. After that start succeeds, remove the previous key from `APP_PREVIOUS_KEYS`.
+
+## Error codes
+
+| Code | HTTP | Meaning |
+| --- | --- | --- |
+| `github.app_missing` | `404` | The Gateway has no GitHub App (and no pending registration on `show`). |
+| `github.app_exists` | `409` | `github:app:adopt` called when the Gateway already has a GitHub App. |
+| `github.registration_invalid` | `422` | Registration `state` or `code` is invalid, expired (1 hour), or already used, or an App already exists. |
+| `github.registration_failed` | `502` | GitHub refused to exchange the one-time manifest code. |
+| `github.webhook_unconfigured` | `404` | Webhook received with no App or no stored webhook secret. |
+| `github.signature_invalid` | `401` | Webhook `X-Hub-Signature-256` header is missing, malformed, or does not match. |
+| `github.key_invalid` | `500` | The stored App private key cannot sign an RS256 JWT. |
+| `github.not_installed` | `409` | The App is not installed on the target repository. |
+| `github.unavailable` | `503` | GitHub could not be reached, rejected the App JWT, or returned a malformed or oversized response. |
+
+## Why it works this way
+
+One App per Gateway avoids a central multi-tenant token service and needs only one browser confirmation (or one verified `adopt` call). Minting 1-hour, single-repository, minimum-permission tokens on demand keeps standing secrets off workload nodes and bounds blast radius, while keeping `github:app:adopt` HTTP-only ensures private keys never enter agent transcripts.
+
+*Based on Orbit's GitHub App reference.*

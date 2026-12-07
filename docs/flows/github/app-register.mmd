@@ -1,0 +1,38 @@
+%% source: panel-old:target:charts/target/github/app-register.mmd
+sequenceDiagram
+  %% command: github:app:register
+  %% kind: github.app.register
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  %% deviation: browser caller only (no MCP tool, no bearer token) — opened from the URL returned by github:app:install
+  participant C as Browser<br/>operator session
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Serve the manifest page<br/>GET /api/v1/github/app/register?state=…
+  %%> Request:
+  %%> - `GET /api/v1/github/app/register?state=<state>`
+  %%> - no bearer token; no MCP tool; not recorded in Activity
+  %% deviation: single-use SHA-256 state and expiry check (422 github.registration_invalid) replaces WireGuard peer and access check (403)
+  Note over G: Check pending state<br/>no App · SHA-256 · 1 h
+  %%> Checks:
+  %%> - `state` query parameter is non-empty and no App is stored yet
+  %%> - compares `SHA-256(state)` in constant time against the pending registration and verifies it has not expired (1 hour)
+  alt valid pending registration
+    G->>D: Read pending registration<br/>name · owner · gateway_url · webhook_url
+    %%> What it does:
+    %%> - builds the App manifest JSON with seven permissions, `redirect_url`, and optional `hook_attributes` when `webhook_url` was set
+    %%> - targets `https://github.com/settings/apps/new?state=…` or `https://github.com/organizations/{owner}/settings/apps/new?state=…`
+    %%> Not included:
+    %%> - no node contact, no Operation, no NATS order
+    G-->>C: 200 HTML manifest form<br/>no-store · no-referrer
+    %%> Result:
+    %%> - `Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`
+    %%> - auto-submitting HTML form that posts the manifest to GitHub (with a fallback Continue to GitHub button)
+  else invalid or expired
+    G--xC: Error reply<br/>422 github.registration_invalid
+    %%> Result:
+    %%> - missing, unknown, or expired `state`, or an App is already registered (`422 github.registration_invalid`; malformed query returns `422 validation_failed`)
+  end

@@ -1,0 +1,56 @@
+%% source: panel-old:target:charts/target/github/app-install.mmd
+sequenceDiagram
+  %% deviation: new HTTP-only github:app:adopt endpoint (`POST /api/v1/github/app/adopt`) adopting an existing App with its current key after GitHub confirms it via `GET /app`, instead of starting a manifest registration
+  %% command: github:app:adopt
+  %% kind: github.app.adopt
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane GH icon=server pill=target tone=purple
+  %% lane D icon=database pill=target tone=amber
+  %% deviation: HTTP only (no MCP tool) so the RSA private key and webhook secret never land in an MCP transcript
+  participant C as HTTP caller<br/>API only · no MCP
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
+  participant G as Gateway<br/>orbit-gateway
+  %% deviation: added GitHub lane to verify the key signs for `app_id` (`GET /app`) before storing anything
+  participant GH as GitHub<br/>REST API
+  participant D as Database<br/>Gateway records
+  C->>G: Adopt existing App<br/>POST /api/v1/github/app/adopt
+  %%> Request:
+  %%> - `POST /api/v1/github/app/adopt` with bearer token
+  %%> - JSON body: `app_id` (> 0), `private_key` (PKCS#1 or PKCS#8 RSA PEM), optional `webhook_secret` (16-256 printable ASCII characters without spaces)
+  %%> - HTTP only; no MCP tool
+  %% deviation: bearer token auth (401), key/secret validation (422 without echoing input), and single-App conflict check (409 github.app_exists) replace WireGuard peer and access checks (403)
+  Note over G: Authenticate and validate<br/>bearer · PEM · no existing App
+  %%> Checks:
+  %%> - verifies bearer token (`401 unauthorized`)
+  %%> - validates `app_id`, RSA PEM `private_key`, optional `webhook_secret`, and rejects unknown fields (`422 validation_failed`, fixed message never echoes the key)
+  %%> - confirms no App is stored yet (`409 github.app_exists`)
+  alt refused
+    G--xC: Error reply<br/>401 · 409 · 422
+    %%> Result:
+    %%> - stores nothing and does not call GitHub
+  else valid and no App stored
+    G->>GH: Verify key signs for App<br/>GET /app · RS256 App JWT
+    %%> What it does:
+    %%> - signs a 9-minute RS256 App JWT with `(app_id, private_key)` and calls `{ORBIT_GITHUB_API_URL}/app`
+    %%> - verifies GitHub returns an identity whose `id` matches `app_id`
+    alt GitHub confirms App
+      GH-->>G: App identity<br/>id · slug · name · owner · html_url
+      G->>D: Store encrypted App<br/>APP_KEY · drop pending
+      %%> What it does:
+      %%> - encrypts `private_key` and optional `webhook_secret` with `APP_KEY`, inserts the App row, and clears any pending registration (`409 github.app_exists` on concurrent insert)
+      %%> - records `github:app:adopt` in Activity with `private_key` and `webhook_secret` redacted
+      %%> Not included:
+      %%> - no key rotation, no node contact, no Operation, no NATS order
+      %% deviation: returns { "data": ... } without meta wrapper — standard single-record API envelope
+      G-->>C: 200 Adopted App<br/>webhook_configured · no secrets
+      %%> Result:
+      %%> - returns the public App view (`installations: []`, `installations_status: "unknown"`); run `github:app:sync` next to fetch installations
+    else GitHub refuses or ID mismatch
+      GH--xG: Refused, mismatched ID, or unreachable
+      G--xC: 503 Error reply<br/>github.unavailable
+      %%> Result:
+      %%> - nothing is stored; key never appears in the error
+    end
+  end

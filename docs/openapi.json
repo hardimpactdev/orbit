@@ -5519,7 +5519,7 @@
         "description": "Answers the stored App and its last installation list; `pending` while a registration waits for GitHub's redirect.",
         "responses": {
           "200": {
-            "description": "The App's public state; never the key, the webhook secret or a token.",
+            "description": "The App's public state; never the key, the webhook secret, or a token.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5529,7 +5529,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "$ref": "#/components/schemas/GitHubApp"
                     }
                   }
                 }
@@ -5560,7 +5560,7 @@
         "description": "Deletes the App's identity, key, webhook secret and installation list from the Gateway, and answers the GitHub page where the owner deletes the App registration.",
         "responses": {
           "200": {
-            "description": "The App's public state; never the key, the webhook secret or a token.",
+            "description": "The App's public state; never the key, the webhook secret, or a token.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5570,7 +5570,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "$ref": "#/components/schemas/GitHubApp"
                     }
                   }
                 }
@@ -5610,16 +5610,20 @@
                 "additionalProperties": false,
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Proposed App name for a first registration (1-34 chars, default `orbit`)."
                   },
                   "owner": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "GitHub organization login that owns a first registration; omit for your personal account."
                   },
                   "gateway_url": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Gateway http(s) URL reachable from the operator's browser; defaults to request Host + X-Forwarded-Proto and is required over MCP."
                   },
                   "webhook_url": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Public https URL where GitHub delivers App webhooks."
                   }
                 }
               }
@@ -5638,7 +5642,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "$ref": "#/components/schemas/GitHubAppInstall"
                     }
                   }
                 }
@@ -5676,15 +5680,18 @@
                 "properties": {
                   "app_id": {
                     "type": "integer",
-                    "minimum": 1
+                    "minimum": 1,
+                    "description": "Positive numeric GitHub App ID."
                   },
                   "private_key": {
                     "type": "string",
-                    "writeOnly": true
+                    "writeOnly": true,
+                    "description": "RSA private key in PKCS#1 or PKCS#8 PEM format."
                   },
                   "webhook_secret": {
                     "type": "string",
-                    "writeOnly": true
+                    "writeOnly": true,
+                    "description": "Optional webhook secret (16-256 printable ASCII characters without spaces)."
                   }
                 }
               }
@@ -5693,7 +5700,7 @@
         },
         "responses": {
           "200": {
-            "description": "The App's public state; never the key, the webhook secret or a token.",
+            "description": "The App's public state; never the key, the webhook secret, or a token.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5703,7 +5710,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "$ref": "#/components/schemas/GitHubApp"
                     }
                   }
                 }
@@ -5749,7 +5756,7 @@
         "description": "Reads the App's installations from GitHub with an App JWT, stores them and answers like show. When GitHub fails the last list stays.",
         "responses": {
           "200": {
-            "description": "The App's public state; never the key, the webhook secret or a token.",
+            "description": "The App's public state; never the key, the webhook secret, or a token.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5759,7 +5766,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "$ref": "#/components/schemas/GitHubApp"
                     }
                   }
                 }
@@ -5771,6 +5778,16 @@
           },
           "404": {
             "description": "The Gateway has no GitHub App (`github.app_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The stored App key is not a usable RSA key (`github.key_invalid`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5813,7 +5830,7 @@
         ],
         "responses": {
           "200": {
-            "description": "An HTML page that posts the manifest (`Cache-Control: no-store`).",
+            "description": "An HTML page that posts the manifest (`Cache-Control: no-store`, `Referrer-Policy: no-referrer`).",
             "content": {
               "text/html": {
                 "schema": {
@@ -5874,7 +5891,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object"
+                      "$ref": "#/components/schemas/GitHubApp"
                     }
                   }
                 }
@@ -5919,7 +5936,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GitHubWebhookResult"
+                    }
+                  }
                 }
               }
             }
@@ -5929,7 +5954,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GitHubWebhookResult"
+                    }
+                  }
                 }
               }
             }
@@ -5954,6 +5987,16 @@
               }
             }
           },
+          "500": {
+            "description": "The stored App key is not a usable RSA key (`github.key_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "503": {
             "description": "GitHub could not be read (`github.unavailable`).",
             "content": {
@@ -5964,7 +6007,27 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "required": true,
+            "description": "HMAC-SHA256 signature of the raw request body (`sha256=<hex>`).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-GitHub-Event",
+            "in": "header",
+            "required": false,
+            "description": "GitHub event name (`ping`, `installation`, `installation_repositories`, `installation_target`, or other).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/v1/github/token": {
@@ -15381,6 +15444,216 @@
               "null"
             ],
             "format": "date-time"
+          }
+        }
+      },
+      "GitHubAppInstallation": {
+        "type": "object",
+        "required": [
+          "id",
+          "account",
+          "type",
+          "repositories",
+          "suspended"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "GitHub installation ID."
+          },
+          "account": {
+            "type": "string",
+            "description": "GitHub account or organization login that installed the App."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "user",
+              "organization"
+            ],
+            "description": "Account type."
+          },
+          "repositories": {
+            "type": "string",
+            "enum": [
+              "all",
+              "selected"
+            ],
+            "description": "Whether the installation covers all repositories or a selection."
+          },
+          "suspended": {
+            "type": "boolean",
+            "description": "Whether the account suspended the installation."
+          }
+        }
+      },
+      "GitHubApp": {
+        "type": "object",
+        "required": [
+          "status",
+          "name",
+          "slug",
+          "app_id",
+          "owner",
+          "url",
+          "settings_url",
+          "webhook_configured",
+          "installations",
+          "installations_status",
+          "observed_at"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "registered",
+              "pending"
+            ],
+            "description": "`registered` when an App is stored, or `pending` while a registration waits for GitHub's redirect."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "App display name on GitHub."
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "App slug on GitHub."
+          },
+          "app_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Numeric GitHub App ID."
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub user or organization login that owns the App."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public GitHub App page URL."
+          },
+          "settings_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub settings page where the owner manages or deletes the App."
+          },
+          "webhook_configured": {
+            "type": "boolean",
+            "description": "Whether the Gateway stores an encrypted webhook secret for verifying deliveries."
+          },
+          "installations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GitHubAppInstallation"
+            },
+            "description": "Installations from the last sync or installation webhook."
+          },
+          "installations_status": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "current",
+              "stale"
+            ],
+            "description": "`unknown` before the first sync, `current` for 5 minutes after `observed_at`, then `stale`."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp of the last installation sync, or null before the first sync."
+          }
+        }
+      },
+      "GitHubAppInstall": {
+        "type": "object",
+        "required": [
+          "step",
+          "url",
+          "accounts",
+          "accounts_status",
+          "observed_at"
+        ],
+        "properties": {
+          "step": {
+            "type": "string",
+            "enum": [
+              "register",
+              "install"
+            ],
+            "description": "`register` when starting a new App registration; `install` when the Gateway already owns an App."
+          },
+          "url": {
+            "type": "string",
+            "description": "URL to open in the operator's browser."
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Accounts that had installed the App at the last observation."
+          },
+          "accounts_status": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "current",
+              "stale"
+            ],
+            "description": "Status of the recorded `accounts` list."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp of the last installation sync, or null before the first sync."
+          }
+        }
+      },
+      "GitHubWebhookResult": {
+        "type": "object",
+        "required": [
+          "event",
+          "handled"
+        ],
+        "properties": {
+          "event": {
+            "type": "string",
+            "description": "Value of the `X-GitHub-Event` header."
+          },
+          "handled": {
+            "type": "string",
+            "enum": [
+              "pong",
+              "synced",
+              "ignored"
+            ],
+            "description": "How the Gateway handled the delivery."
+          },
+          "installations": {
+            "type": "integer",
+            "description": "Number of installations stored; present when `handled` is `synced`."
           }
         }
       }

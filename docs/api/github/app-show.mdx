@@ -1,0 +1,49 @@
+---
+title: "github:app:show"
+sidebarTitle: "github:app:show"
+openapi: "/openapi.json GET /api/v1/github/app"
+description: "Show the Gateway's GitHub App identity, settings URL, webhook status, and last observed installations."
+---
+
+Show the Gateway's stored GitHub App public state and the installations recorded by the last [`github:app:sync`](/api/github/app-sync) or installation webhook.
+
+```bash
+curl -sS "https://gateway.orbit/api/v1/github/app" \
+  -H "Authorization: Bearer $ORBIT_TOKEN"
+```
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized`). Also available as read-only MCP tool `github-app-show`.
+- **Activity**: Recorded as `github:app:show` (read-sampled on success). Makes no GitHub API call, no node contact, and starts no Operation.
+- **States**:
+  - **`registered`**: Returns `name`, `slug`, `app_id`, `owner`, `url`, `settings_url`, `webhook_configured` (whether an encrypted webhook secret is stored), `installations`, `installations_status`, and `observed_at`.
+  - **`pending`**: When no App is stored yet but a registration started by [`github:app:install`](/api/github/app-install) is waiting for GitHub's redirect, returns `status: "pending"`, null identity fields, `webhook_configured: false`, `installations: []`, `installations_status: "unknown"`, and `observed_at: null`.
+  - **Unconfigured**: When neither an App nor a pending registration exists, returns `404 github.app_missing`.
+- **Installation status**: `installations_status` is `"unknown"` before the first sync, `"current"` for 5 minutes after `observed_at`, and `"stale"` after 5 minutes. Call [`github:app:sync`](/api/github/app-sync) to re-read installations from GitHub.
+- **No secrets**: The response never contains the private key, the webhook secret, or any token.
+
+| Installation field | Meaning |
+| --- | --- |
+| `id` | GitHub installation ID. |
+| `account` | GitHub account or organization login that installed the App. |
+| `type` | `user` or `organization`. |
+| `repositories` | `all` or `selected`. |
+| `suspended` | Whether the account suspended the installation. |
+
+## Flow
+
+<div className="flow-at" data-chart="github/app-show"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and access checks (`403`) and the PHP passthrough with bearer token authentication (`401 unauthorized`).
+- Added `webhook_configured` and `settings_url` to the response, returned `{ "data": ... }` without a `meta` wrapper, and removed `github.unavailable` because `github:app:show` reads only SQLite.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `github.app_missing` | The Gateway has no GitHub App and no pending registration. Run [`github:app:install`](/api/github/app-install) or [`github:app:adopt`](/api/github/app-adopt). |
+| `500` | `internal` | Internal database error. |

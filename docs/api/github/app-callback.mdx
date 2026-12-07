@@ -1,0 +1,38 @@
+---
+title: "github:app:callback"
+sidebarTitle: "github:app:callback"
+openapi: "/openapi.json GET /api/v1/github/app/callback"
+description: "Receive GitHub's manifest redirect, exchange the one-time code for the App credentials, and store them encrypted on the Gateway."
+---
+
+Browser redirect target that GitHub opens after the operator confirms the App manifest from [`github:app:register`](/api/github/app-register). The Gateway consumes the pending registration once, exchanges GitHub's one-time `code` directly from the Gateway, encrypts the private key and optional webhook secret, and returns the registered App's public state.
+
+## Behavior
+
+- **Authentication**: No bearer token (`security: []`). Guarded by the pending registration's single-use `state` parameter. No MCP tool.
+- **Activity**: Not recorded in Activity (browser route). Makes no node contact and starts no Operation.
+- **Query parameters**:
+  - `state` (required string): must match the pending registration's stored SHA-256 digest in constant time and not be expired (1 hour).
+  - `code` (required string): GitHub's one-time manifest code (1–4096 ASCII letters, digits, `-`, or `_`).
+- **Single-use consumption**: The Gateway atomically verifies and deletes the pending registration before contacting GitHub. A replayed redirect, expired state, or invalid code returns `422 github.registration_invalid` without calling GitHub.
+- **Code exchange and storage**: Calls `POST {ORBIT_GITHUB_API_URL}/app-manifests/{code}/conversions` (15-second timeout, 2 MiB response limit), validates the returned App identity and PKCS#1 or PKCS#8 RSA private key (64–32768 bytes), encrypts the private key and optional webhook secret with `APP_KEY`, and inserts the App into SQLite. If another App was stored concurrently, returns `422 github.registration_invalid`.
+- **Response (`200 OK`)**: Returned with `Cache-Control: no-store` and the same public App object as [`github:app:show`](/api/github/app-show) (`status: "registered"`, `webhook_configured`, `settings_url`, `installations: []`, `installations_status: "unknown"`, `observed_at: null`). Never contains the private key, webhook secret, or a token.
+- **Exchange failure**: If GitHub refuses the code or cannot be reached, returns `502 github.registration_failed`. No App is stored and the `state` is already consumed; start over with [`github:app:install`](/api/github/app-install) (and delete any partial App registration on GitHub if one was created).
+
+## Flow
+
+<div className="flow-at" data-chart="github/app-callback"></div>
+
+<Accordion title="Changes from Orbit">
+- Browser-only route with no bearer token and no MCP tool, guarded by single-use SHA-256 `state` consumption (`422 github.registration_invalid`) instead of WireGuard peer verification (`403`) or a PHP passthrough.
+- Returns `{ "data": ... }` with `Cache-Control: no-store` and no `meta` wrapper, encrypts both the private key and optional webhook secret with `APP_KEY`, and drops the pending registration on exchange failure (`502 github.registration_failed`) instead of recording a `failed` status.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `422` | `github.registration_invalid` | Missing, malformed, expired, or already-used `state` or `code`, or the Gateway already has a GitHub App. |
+| `422` | `validation_failed` | Malformed query string. |
+| `500` | `internal` | Internal database or encryption error. |
+| `502` | `github.registration_failed` | GitHub refused to exchange the one-time code or returned an unusable answer. Run [`github:app:install`](/api/github/app-install) again. |
