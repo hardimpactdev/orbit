@@ -12,6 +12,7 @@ swamp/           proofs (Swamp does not operate the fleet)
 node/            files the agent installs on a node
 docs/            Mintlify docs site
 dev/             sync, build and restart scripts
+apps/hud         Orbit HUD: the live fleet panel (Conn panel and browser page), see apps/hud/README.md
 ```
 
 The stage plan lives in the Orbit Omega panel (hardimpactdev/orbit-omega-panel).

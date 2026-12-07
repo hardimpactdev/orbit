@@ -46,6 +46,15 @@ cargo build --workspace
 
 Commit `Cargo.lock` with dependency changes.
 
+From `apps/hud/` (Orbit HUD; Bun):
+
+```sh
+bun install --frozen-lockfile
+bun run typecheck
+bun test
+bun run build
+```
+
 From `docs/`:
 
 ```sh

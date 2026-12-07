@@ -1,0 +1,218 @@
+import { describe, expect, test } from "bun:test";
+import {
+  applyRealtimeEvent,
+  createRealtimeClient,
+  decodeEvent,
+  MAX_ACTIVITIES,
+  relayUrl,
+  type FleetCollections,
+} from "@/lib/realtime";
+import { fakeConnection } from "./fakeNats";
+import type { HudRealtimeEvent, OrbitNode, OrbitProcess, RealtimeLiveness } from "@/types";
+
+const node = (name: string, online = true): OrbitNode => ({
+  name,
+  host: `${name}.lan`,
+  roles: [{ role: "app-dev", status: "active", created_at: "2026-12-07T10:00:00Z" }],
+  online,
+  last_seen: "2026-12-07T10:00:00Z",
+  version: "0.1.0",
+  created_at: "2026-12-07T09:00:00Z",
+  health: "healthy",
+  platform: "linux",
+});
+
+const proc = (id: number, runtime_status: string): OrbitProcess => ({
+  id,
+  node: "app-dev",
+  instance_id: null,
+  name: `p${id}`,
+  runtime: "systemd",
+  desired_state: "running",
+  status: "active",
+  runtime_status,
+});
+
+const empty = (): FleetCollections => ({
+  nodes: [],
+  instances: [],
+  routes: [],
+  processes: [],
+  operations: [],
+  activities: [],
+});
+
+const ev = (type: string, id: number | string | null, data: Record<string, unknown>): HudRealtimeEvent => ({
+  type,
+  id,
+  at: "2026-12-07T15:00:00.123Z",
+  data,
+});
+
+describe("applyRealtimeEvent", () => {
+  test("node events are keyed by name: create, replace, delete", () => {
+    let s = empty();
+    s = { ...s, ...applyRealtimeEvent(s, ev("node.created", "app-dev", { ...node("app-dev") })) };
+    expect(s.nodes.map((n) => n.name)).toEqual(["app-dev"]);
+    s = { ...s, ...applyRealtimeEvent(s, ev("node.updated", "app-dev", { ...node("app-dev", false) })) };
+    expect(s.nodes).toHaveLength(1);
+    expect(s.nodes[0]!.online).toBe(false);
+    s = { ...s, ...applyRealtimeEvent(s, ev("node.deleted", "app-dev", { name: "app-dev" })) };
+    expect(s.nodes).toEqual([]);
+  });
+
+  test("an update replaces the record instead of merging it", () => {
+    const s = { ...empty(), processes: [{ ...proc(42, "running"), runtime_status: "running" }] };
+    const patch = applyRealtimeEvent(s, ev("process.updated", 42, { id: 42, name: "p42", runtime_status: "failed" }));
+    expect(patch.processes).toEqual([{ id: 42, name: "p42", runtime_status: "failed" } as never]);
+  });
+
+  test("the id falls back to data when the envelope has none", () => {
+    const patch = applyRealtimeEvent(empty(), ev("instance.created", null, { id: 7, name: "feature" }));
+    expect(patch.instances?.map((i) => i.id)).toEqual([7]);
+  });
+
+  test("operations keep their UUID and the newest comes first", () => {
+    let s: FleetCollections = {
+      ...empty(),
+      operations: [{ id: "old", node: "n", kind: "k", status: "succeeded", error: null, created_at: "", finished_at: "" }],
+    };
+    s = { ...s, ...applyRealtimeEvent(s, ev("operation.created", "new-uuid", { id: "new-uuid", status: "running" })) };
+    expect(s.operations.map((o) => o.id)).toEqual(["new-uuid", "old"]);
+    const progress = [{ phase: "unit", state: "done", seconds: 0.4 }];
+    s = { ...s, ...applyRealtimeEvent(s, ev("operation.updated", "new-uuid", { id: "new-uuid", status: "running", progress })) };
+    expect(s.operations[0]!.progress).toEqual(progress);
+  });
+
+  test("activity is prepended and capped", () => {
+    let s = empty();
+    for (let i = 1; i <= MAX_ACTIVITIES + 5; i++) {
+      s = { ...s, ...applyRealtimeEvent(s, ev("activity.created", i, { id: i, command: "process:restart" })) };
+    }
+    expect(s.activities).toHaveLength(MAX_ACTIVITIES);
+    expect(s.activities[0]!.id).toBe(MAX_ACTIVITIES + 5);
+  });
+
+  test("deleting an unknown record and unknown families change nothing", () => {
+    expect(applyRealtimeEvent(empty(), ev("route.deleted", 3, { id: 3 }))).toEqual({});
+    expect(applyRealtimeEvent(empty(), ev("cluster.updated", 1, { id: 1 }))).toEqual({});
+    expect(applyRealtimeEvent(empty(), ev("process.usage", 1, { id: 1 }))).toEqual({});
+  });
+});
+
+describe("decodeEvent", () => {
+  const enc = (v: unknown) => new TextEncoder().encode(typeof v === "string" ? v : JSON.stringify(v));
+  test("reads the envelope", () => {
+    expect(decodeEvent(enc({ type: "process.updated", id: 42, at: "t", data: { id: 42 } }))).toEqual({
+      type: "process.updated",
+      id: 42,
+      at: "t",
+      data: { id: 42 },
+    });
+  });
+  test("refuses what is not an event", () => {
+    expect(decodeEvent(enc("not json"))).toBeNull();
+    expect(decodeEvent(enc({ type: "x" }))).toBeNull();
+    expect(decodeEvent(enc({ data: {} }))).toBeNull();
+  });
+});
+
+test("relayUrl follows the page's scheme and path", () => {
+  expect(relayUrl("http://127.0.0.1:5207/#/nodes")).toBe("ws://127.0.0.1:5207/realtime");
+  expect(relayUrl("https://hud.example/orbit/index.html?x=1")).toBe("wss://hud.example/orbit/realtime");
+});
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+describe("createRealtimeClient", () => {
+  test("subscribes to the subject, delivers events, and reloads after a reconnect", async () => {
+    const fake = fakeConnection();
+    const statuses: RealtimeLiveness[] = [];
+    const subscribed: boolean[] = [];
+    const events: HudRealtimeEvent[] = [];
+    const servers: string[] = [];
+    const client = createRealtimeClient({
+      fetchConfig: async () => ({ url: "ws://gw:4223", subject: "omega.events.>", events: [] }),
+      connect: async (server) => {
+        servers.push(server);
+        return fake.conn;
+      },
+      server: () => "ws://hud/realtime",
+      onStatus: (s) => statuses.push(s),
+      onSubscribed: (r) => subscribed.push(r),
+      onEvent: (e) => events.push(e),
+    });
+    client.start();
+    await tick();
+    expect(servers).toEqual(["ws://hud/realtime"]);
+    expect(fake.subjects).toEqual(["omega.events.>"]);
+    expect(statuses.at(-1)).toBe("live");
+    expect(subscribed).toEqual([false]);
+
+    fake.message({ type: "process.updated", id: 42, at: "t", data: { id: 42 } });
+    await tick();
+    expect(events.map((e) => e.type)).toEqual(["process.updated"]);
+
+    fake.status("disconnect");
+    await tick();
+    expect(statuses.at(-1)).toBe("reconnecting");
+    fake.status("reconnect");
+    await tick();
+    expect(statuses.at(-1)).toBe("live");
+    expect(subscribed).toEqual([false, true]);
+    client.stop();
+  });
+
+  test("polls when the Gateway has no realtime URL, and retries later", async () => {
+    const timers: number[] = [];
+    const statuses: Array<[RealtimeLiveness, string | null | undefined]> = [];
+    let connects = 0;
+    const client = createRealtimeClient({
+      fetchConfig: async () => ({ url: null, subject: "orbit.events.>", events: [] }),
+      connect: async () => {
+        connects++;
+        return fakeConnection().conn;
+      },
+      server: () => "ws://hud/realtime",
+      onStatus: (s, d) => statuses.push([s, d]),
+      onSubscribed: () => {},
+      onEvent: () => {},
+      setTimer: (_fn, ms) => timers.push(ms),
+      clearTimer: () => {},
+    });
+    client.start();
+    await tick();
+    expect(connects).toBe(0);
+    expect(statuses.at(-1)?.[0]).toBe("polling");
+    expect(timers).toEqual([30_000]);
+    client.stop();
+  });
+
+  test("a closed connection is retried with backoff and the next subscription reloads", async () => {
+    const first = fakeConnection();
+    const second = fakeConnection();
+    const conns = [first.conn, second.conn];
+    const pending: Array<() => void> = [];
+    const subscribed: boolean[] = [];
+    const client = createRealtimeClient({
+      fetchConfig: async () => ({ url: "ws://gw:4223", subject: "orbit.events.>", events: [] }),
+      connect: async () => conns.shift()!,
+      server: () => "ws://hud/realtime",
+      onStatus: () => {},
+      onSubscribed: (r) => subscribed.push(r),
+      onEvent: () => {},
+      retryDelaysMs: [5],
+      setTimer: (fn) => pending.push(fn),
+      clearTimer: () => {},
+    });
+    client.start();
+    await tick();
+    first.drop(new Error("Authorization Violation"));
+    await tick();
+    expect(pending).toHaveLength(1);
+    pending.shift()!();
+    await tick();
+    expect(subscribed).toEqual([false, true]);
+    client.stop();
+  });
+});
