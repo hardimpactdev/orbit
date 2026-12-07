@@ -1,0 +1,448 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034 # the variables are the sourcing scripts' settings and results
+# Shared by omega-base.sh and omega-clone.sh: the stopped Omega fan-out base, its clones, and the steps both run inside a
+# container that holds Omega's inner fleet (gateway, app-dev, app-prod).
+#
+# Adapted from orbit-omega-panel-old scripts/migration-common.sh (the Orbit Rust Gateway migration weekend, 2026-12-05/06).
+# Dropped: the Swamp Club key, Reverb and Doctor checks of the PHP Gateway, the nested converge and firewall repair, the
+# composer and fixture steps, Orbit's idle-sweep watchdog (the base is not an Orbit Instance). Kept: the host profile, the
+# records and locks, the shared capacity count, the clean stop and the inner `base` snapshots.
+#
+# Run on Beast, Shark or Sabre as a user in incus-admin. Host records live in $FANOUT_STATE (default
+# /var/lib/orbit-migration/omega): base.json (the base snapshots, newest last, with the orbit-omega commit each holds) and
+# clones.json (the clones: name, address, base snapshot, created). fanout-state.py reads and writes them.
+
+set -euo pipefail
+
+FANOUT_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PROG=${PROG:-$(basename "$0")}
+# The host profile: FANOUT_HOST is beast, shark or sabre (default: this host's short name, else beast). Each host keeps its
+# own base, registry and clone addresses (the top of its own orbitinst0 /24). Sabre never builds (prebuilt runtime only).
+if [ -z "${FANOUT_HOST:-}" ]; then
+  case "$(hostname -s 2>/dev/null || hostname)" in
+    shark) FANOUT_HOST=shark ;;
+    sabre) FANOUT_HOST=sabre ;;
+    *) FANOUT_HOST=beast ;;
+  esac
+fi
+case "$FANOUT_HOST" in
+  beast) HOST_NO_BUILD=0 ;;
+  shark) HOST_NO_BUILD=0 ;;
+  sabre) HOST_NO_BUILD=1 ;;
+  *) echo "${PROG}: FANOUT_HOST=$FANOUT_HOST: use beast, shark or sabre" >&2; exit 1 ;;
+esac
+# The guard and the slots read the host's short name.
+MIGRATION_HOST=$FANOUT_HOST
+NO_BUILD="${FANOUT_NO_BUILD:-$HOST_NO_BUILD}"
+PROJECT="${FANOUT_PROJECT:-orbit-instances-nested}"
+POOL="${FANOUT_POOL:-orbit-instances}"
+NETWORK="${FANOUT_NETWORK:-orbitinst0}"
+STATE="${FANOUT_STATE:-/var/lib/orbit-migration/omega}"
+# The weekend's records: their clone addresses stay taken.
+MIG_STATE="${MIGRATION_STATE:-/var/lib/orbit-migration}"
+BASE="${FANOUT_BASE:-omega-base}"
+# The Orbit Instance the Beast base is seeded from. Read only: an export, never a snapshot, stop or config change.
+SOURCE_INSTANCE="${FANOUT_SOURCE:-instance-4401}"
+OMEGA_REPO="${FANOUT_OMEGA_REPO:-https://github.com/hardimpactdev/orbit-omega.git}"
+OMEGA_BRANCH="${FANOUT_OMEGA_BRANCH:-main}"
+WORKSPACE=/srv/workspace
+RUNTIME_DIR=/srv/omega-runtime
+RUNTIME_REFRESH=/usr/local/sbin/omega-runtime-refresh
+INNER_GUESTS=(gateway app-dev app-prod)
+INNER_GATEWAY=gateway
+GATEWAY_URL="${FANOUT_GATEWAY_URL:-http://10.232.2.11:8080}"
+# The base's own record, on its disk: a clone can say which base it came from.
+BASE_RECORD=/etc/orbit/omega-fanout-base.json
+TAG=user.fanout-clone
+# The Rust inputs of the runtime: a runtime built from another commit is stale when these differ.
+RUNTIME_SOURCES=(crates Cargo.toml Cargo.lock rust-toolchain.toml)
+DRY_RUN=${DRY_RUN:-0}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+say() { echo "[$PROG] $*"; }
+warn() { echo "[$PROG] WARNING: $*" >&2; }
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+# Every change goes through run (or run_in for stdin), so --dry-run prints it instead.
+show() { printf '+'; [ "$1" = inc ] && { printf ' incus --project %q' "$PROJECT"; shift; }; printf ' %q' "$@"; }
+run() {
+  if [ "$DRY_RUN" = 1 ]; then show "$@"; printf '\n'; else "$@"; fi
+}
+run_in() { # run_in <stdin-text> cmd...
+  local input=$1; shift
+  if [ "$DRY_RUN" = 1 ]; then show "$@"; printf ' <<<(%s lines)\n' "$(printf '%s\n' "$input" | wc -l)"; else printf '%s\n' "$input" | "$@"; fi
+}
+inc() { incus --project "$PROJECT" "$@"; }
+# A command in a container as root. Standard input is closed: `incus exec` reads it, and it would eat a caller's here-doc.
+cx() { local ct=$1; shift; inc exec --force-noninteractive "$ct" -- "$@" </dev/null; }
+# A command in a container as agent with its groups (runuser), a login shell (the runtime mount's PATH: cargo, rustc), in a
+# working directory. The command comes in as arguments, never spliced into text.
+# shellcheck disable=SC2016 # expanded by the container's bash
+AGENT_SCRIPT='cd "$1" || exit 1; shift; exec "$@"'
+as_agent() {
+  local ct=$1 cwd=$2; shift 2
+  inc exec --force-noninteractive "$ct" -- runuser -u agent -- bash -lc "$AGENT_SCRIPT" fanout "$cwd" "$@" </dev/null
+}
+# A command in an inner guest, as root.
+ig() { local ct=$1 guest=$2; shift 2; cx "$ct" incus exec "$guest" -- "$@"; }
+
+exists_container() { inc info "$1" >/dev/null 2>&1; }
+exists_volume() { inc storage volume show "$POOL" "$1" >/dev/null 2>&1; }
+exists_acl() { incus network acl show "$1" >/dev/null 2>&1; }
+status_of() { inc list "^$1\$" -c s -f csv 2>/dev/null | head -1; }
+inner_volume_of() { inc config device get "$1" inner-pool source; }
+
+gitx() {
+  if command -v gh >/dev/null 2>&1; then
+    GIT_TERMINAL_PROMPT=0 git -c "credential.helper=!gh auth git-credential" "$@"
+  else
+    GIT_TERMINAL_PROMPT=0 git "$@"
+  fi
+}
+remote_head() { gitx ls-remote "$1" "refs/heads/$2" 2>/dev/null | awk 'NR == 1 { print $1 }'; }
+
+# ---- host records --------------------------------------------------------------------------------------------------
+
+mstate() { python3 "$FANOUT_HERE/fanout-state.py" "$1" "$STATE" "${@:2}"; }
+
+# The state folder lives under the weekend's /var/lib/orbit-migration, which the host user owns: no sudo.
+state_ready() {
+  [ -d "$STATE" ] && [ -w "$STATE" ] && return 0
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would create $STATE"; return 0; fi
+  mkdir -p "$STATE" 2>/dev/null || die "cannot create $STATE: run 'sudo install -d -m 0775 -o $(id -un) $(dirname "$STATE")' once (the weekend's state folder)"
+  [ -w "$STATE" ] || die "$STATE is not writable by $(id -un)"
+}
+
+# One writer at a time for the records, snapshot publication and clone allocation. The weekend's lock file is the same one,
+# so an Omega clone and a migration clone never take the same slot or address at once.
+with_lock() {
+  [ "$DRY_RUN" = 1 ] && return 0
+  state_ready
+  if [ -d "$MIG_STATE" ] && [ -w "$MIG_STATE" ]; then exec 9>"$MIG_STATE/lock"; else exec 9>"$STATE/lock"; fi
+  command -v flock >/dev/null 2>&1 || return 0
+  flock -w "${1:-900}" 9 || die "another migration or fan-out script holds the host lock"
+}
+
+release_lock() { [ "$DRY_RUN" = 1 ] || exec 9>&-; }
+
+# The capacity rule (Recall migration-host-capacity-rules-v4): Beast 6, Shark 4, Sabre 2 running containers, counting every
+# running base (mig-base, omega-base) and every clone of either family, in every Incus project.
+clone_usage() {
+  local cap rows running count
+  case "$FANOUT_HOST" in
+    beast) cap=6 ;;
+    shark) cap=4 ;;
+    sabre) cap=2 ;;
+  esac
+  cap=${FANOUT_CLONE_CAP:-$cap}
+  rows=$(incus list --format csv --all-projects -c ns,user.migration-clone.base,user.fanout-clone.base) || return
+  running=$(awk -F, \
+    '$2 ~ /^(RUNNING|STARTING|FREEZING|FROZEN)$/ && ($1 ~ /^mig-/ || $1 == "omega-base" || $3 != "" || $4 != "") {print $1}' <<<"$rows")
+  count=$(printf '%s' "$running" | grep -c . || true)
+  printf '%s %s\n' "$count" "$cap"
+  printf '%s\n' "$running"
+}
+
+base_snapshots_at() {
+  incus query "/1.0/instances/$BASE/snapshots?recursion=1&project=$PROJECT" 2>/dev/null \
+    | python3 -c 'import json,sys; [print(s["name"] + "@" + s.get("created_at","")[:19] + "Z") for s in json.load(sys.stdin)]' \
+    || inc snapshot list "$BASE" -f csv -c n
+}
+base_snapshots() { base_snapshots_at | sed 's/@.*//' | grep '^base-' || true; }
+
+# The snapshots clones were made from: every clone container's key (stopped ones too) and the registry.
+snapshots_in_use() {
+  {
+    incus query "/1.0/instances?recursion=1&project=$PROJECT" | python3 -c '
+import json, sys
+for i in json.load(sys.stdin):
+    c = i.get("config", {})
+    if c.get("user.fanout-clone.base") == sys.argv[1] and c.get("user.fanout-clone.snapshot"):
+        print(c["user.fanout-clone.snapshot"])' "$BASE"
+    mstate registry-snapshots 2>/dev/null || true
+  } | sort -u
+}
+
+newest_snapshot() {
+  local snap
+  snap=$(mstate manifest-newest 2>/dev/null || true)
+  if [ -n "$snap" ] && inc snapshot show "$BASE" "$snap" >/dev/null 2>&1; then echo "$snap"; return; fi
+  base_snapshots | sort | tail -1
+}
+
+# ---- inside a container with Omega's inner fleet ------------------------------------------------------------------
+
+# The inner Gateway's health: /health answers 200 and the authenticated status reports the database and NATS. The token is
+# read into a variable inside the container and never printed.
+# shellcheck disable=SC2016 # expanded in the container
+GATEWAY_HEALTH_SH='set -e; url=$1
+h=$(curl -sS --noproxy "*" -m 5 -o /dev/null -w "%{http_code}" "$url/health") || h=none
+[ "$h" = 200 ] || { echo "health $h"; exit 1; }
+TOKEN=$(incus exec gateway -- sed -n "s/^ORBIT_TOKEN=//p" /etc/orbit/gateway.env)
+s=$(curl -sS --noproxy "*" -m 5 -H "Authorization: Bearer $TOKEN" "$url/api/v1/gateway/status") || { echo "status unreachable"; exit 1; }
+unset TOKEN
+printf "%s" "$s" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"data\"]; ok=d.get(\"database_ok\") and d.get(\"nats_connected\"); print(\"health 200, database_ok %s, nats_connected %s, version %s\" % (d.get(\"database_ok\"), d.get(\"nats_connected\"), d.get(\"version\"))); sys.exit(0 if ok else 1)"'
+gateway_health() { cx "$1" bash -c "$GATEWAY_HEALTH_SH" health "$GATEWAY_URL"; }
+
+# The inner orbit-gateway unit restarts every 2 s, but systemd's default start limit (5 starts in 10 s) gives up when NATS
+# needs longer on a cold boot (seen on the seed's first boot, 2026-12-07). A drop-in lifts the limit; a failed unit is
+# restarted once.
+# shellcheck disable=SC2016 # expanded in the inner guest
+GATEWAY_UNIT_FIX='set -e; d=/etc/systemd/system/orbit-gateway.service.d; f=$d/zz-fanout-start-limit.conf
+if [ ! -f "$f" ]; then mkdir -p "$d"; printf "[Unit]\nStartLimitIntervalSec=0\n" > "$f"; systemctl daemon-reload; echo "drop-in added"; fi
+if systemctl is-failed --quiet orbit-gateway; then systemctl reset-failed orbit-gateway; systemctl start orbit-gateway; echo "restarted"; fi'
+gateway_unit_fix() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_UNIT_FIX" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+
+# Waits for the container's systemd, the inner guests and a healthy inner Gateway.
+wait_fleet() {
+  local ct=$1 bound=${2:-240} i out="" started=$SECONDS fixed=0
+  say "waiting for systemd and the inner fleet in $ct"
+  for ((i = 0; i < 60; i++)); do
+    cx "$ct" systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break
+    sleep 2
+  done
+  while ((SECONDS - started < bound)); do
+    out=$(gateway_health "$ct" 2>&1) && break
+    if [ "$fixed" = 0 ] && ((SECONDS - started > 30)); then
+      gateway_env_ensure "$ct" || true
+      gateway_db_ready "$ct" || true
+      gateway_unit_fix "$ct" || true
+      fixed=1
+    fi
+    sleep 3
+  done
+  gateway_health "$ct" >/dev/null 2>&1 || die "the inner Gateway in $ct is not healthy within ${bound}s (last: ${out:-none})"
+  say "inner fleet ready in $((SECONDS - started))s: $out"
+}
+
+# Brings the container's orbit-omega checkout to <ref> from origin (default: main at origin/main). Refuses local changes to
+# tracked files unless DISCARD_LOCAL=1 (the seed: a copy of someone's checkout). Sets WS_OLD and WS_NEW.
+sync_workspace() { # sync_workspace <ct> [ref]
+  local ct=$1 ref=${2:-$OMEGA_BRANCH} dirty
+  as_agent "$ct" "$WORKSPACE" git remote get-url origin >/dev/null 2>&1 \
+    || run as_agent "$ct" "$WORKSPACE" git remote add origin "$OMEGA_REPO"
+  [ "$(as_agent "$ct" "$WORKSPACE" git remote get-url origin)" = "$OMEGA_REPO" ] \
+    || run as_agent "$ct" "$WORKSPACE" git remote set-url origin "$OMEGA_REPO"
+  WS_OLD=$(as_agent "$ct" "$WORKSPACE" git rev-parse HEAD) || die "cannot read $WORKSPACE HEAD in $ct"
+  dirty=$(as_agent "$ct" "$WORKSPACE" git status --porcelain --untracked-files=no)
+  if [ -n "$dirty" ]; then
+    [ "${DISCARD_LOCAL:-0}" = 1 ] || die "REFUSED: $ct:$WORKSPACE has local changes to tracked files:
+$dirty"
+    warn "$ct:$WORKSPACE: discarding local changes to tracked files (a copy; the source keeps them)"
+  fi
+  run as_agent "$ct" "$WORKSPACE" git fetch -q origin || die "cannot fetch origin in $ct (egress through the host proxy?)"
+  if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+    run as_agent "$ct" "$WORKSPACE" git checkout -q -f --detach "$ref" || die "cannot check out $ref in $ct"
+  else
+    run as_agent "$ct" "$WORKSPACE" git fetch -q origin "+refs/heads/$ref:refs/remotes/origin/$ref" || die "cannot fetch $ref in $ct"
+    run as_agent "$ct" "$WORKSPACE" git checkout -q -f -B "$ref" "origin/$ref" || die "cannot check out $ref in $ct"
+    run as_agent "$ct" "$WORKSPACE" git branch -q --set-upstream-to "origin/$ref" "$ref"
+  fi
+  WS_NEW=$(as_agent "$ct" "$WORKSPACE" git rev-parse HEAD)
+  say "$ct: $WORKSPACE at $ref ${WS_NEW:0:12} (was ${WS_OLD:0:12})"
+}
+
+# The commit the inner fleet's runtime was built from (VERSION in $RUNTIME_DIR/current).
+runtime_commit() { cx "$1" sed -n 's/^commit=//p' "$RUNTIME_DIR/current/VERSION" 2>/dev/null || true; }
+runtime_id() { cx "$1" readlink "$RUNTIME_DIR/current" 2>/dev/null || true; }
+
+# Whether the runtime fits HEAD: built from HEAD, or from a commit with the same Rust inputs. Prints the reason when not.
+runtime_stale_reason() { # runtime_stale_reason <ct>
+  local ct=$1 built head
+  built=$(runtime_commit "$ct")
+  head=$(as_agent "$ct" "$WORKSPACE" git rev-parse HEAD)
+  [ -n "$built" ] || { echo "no runtime VERSION in $ct"; return; }
+  [ "$built" = "$head" ] && return 0
+  as_agent "$ct" "$WORKSPACE" git cat-file -e "$built^{commit}" 2>/dev/null || { echo "runtime commit ${built:0:12} unknown to the checkout"; return; }
+  as_agent "$ct" "$WORKSPACE" git diff --quiet "$built" "$head" -- "${RUNTIME_SOURCES[@]}" \
+    || echo "runtime built from ${built:0:12}, HEAD ${head:0:12} changes ${RUNTIME_SOURCES[*]}"
+}
+
+# The release build of HEAD (gateway and agent) as agent in the container, under the host's cargo slots and guard, then the
+# runtime folder switched and the inner services restarted (omega-runtime-refresh). Skipped when the runtime fits HEAD.
+runtime_install() { # runtime_install <ct> [force]
+  local ct=$1 force=${2:-0} reason jobs
+  reason=$(runtime_stale_reason "$ct")
+  if [ -z "$reason" ] && [ "$force" != 1 ]; then
+    say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
+    return 0
+  fi
+  [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime with omega-clone.sh runtime-relay"
+  say "$ct: building the runtime (${reason:-forced})"
+  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" cargo build --release -p orbit-gateway -p orbit-agent; printf '\n'; return 0; }
+  # shellcheck source=dev/fanout/fanout-slots.sh
+  . "$FANOUT_HERE/fanout-slots.sh"
+  jobs=$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))
+  mig_slot_acquire_guarded "$FANOUT_HOST" "$ct: cargo build --release (runtime)"
+  as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 nice -n 10 \
+    cargo build --locked --release -p orbit-gateway -p orbit-agent || { mig_slot_release; die "the runtime build failed in $ct"; }
+  mig_slot_release
+  gateway_env_ensure "$ct"
+  cx "$ct" "$RUNTIME_REFRESH" || die "omega-runtime-refresh failed in $ct"
+  gateway_db_ready "$ct"
+  RUNTIME_CHANGED=1
+}
+
+# The inner Gateway's environment for the runtime on main: since the laravel-rust move (2026-12-07) the Gateway refuses to
+# start without APP_KEY (AES-256-CBC, Laravel's "base64:" form; crates/gateway/src/app.rs). One is generated in the inner
+# guest when missing, never printed. Clones share their base's key, as they share its database.
+# shellcheck disable=SC2016 # expanded in the inner guest
+GATEWAY_ENV_SH='set -e; f=/etc/orbit/gateway.env
+grep -q "^APP_KEY=" "$f" && exit 0
+umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"; echo "APP_KEY added to $f"'
+gateway_env_ensure() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+
+# The one-time step of dev/dev-instance.md for the laravel-rust Gateway: a gateway.db the rusqlite Gateway made has no
+# `migrations` table (or an empty one, left by a failed first start), and the baseline migration fails on it. Stop orbit-gateway, move gateway.db, -wal and -shm aside
+# (/var/lib/orbit/pre-laravel-rust-<time>/), and start it again: it builds a fresh database. Only for such a database.
+# shellcheck disable=SC2016 # expanded in the inner guest
+GATEWAY_DB_SH='set -e; d=/var/lib/orbit; db=$d/gateway.db
+[ -f "$db" ] || exit 0
+python3 - "$db" <<PY && exit 0
+import sqlite3, sys
+c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+tables = {r[0] for r in c.execute("select name from sqlite_master where type = \x27table\x27")}
+# A laravel-rust database records its baseline; a rusqlite one has the tables and no (or an empty) migrations table.
+rusqlite = "nodes" in tables and ("migrations" not in tables or not c.execute("select count(*) from migrations").fetchone()[0])
+sys.exit(1 if rusqlite else 0)
+PY
+systemctl stop orbit-gateway
+aside=$d/pre-laravel-rust-$(date -u +%Y%m%dT%H%M%SZ); mkdir -m 0700 "$aside"
+for f in "$db" "$db-wal" "$db-shm"; do [ ! -e "$f" ] || mv "$f" "$aside/"; done
+chown -R orbit-gateway:orbit-gateway "$aside"
+systemctl reset-failed orbit-gateway 2>/dev/null || true; systemctl start orbit-gateway
+echo "rusqlite gateway.db moved aside to $aside (dev/dev-instance.md one-time step)"'
+gateway_db_ready() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_DB_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+
+# The inner guests' `base` snapshots: what a proof's --reset restores. Taken with the guests stopped.
+inner_retake_base() { # inner_retake_base <ct>
+  local ct=$1 guest states running=()
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would stop ${INNER_GUESTS[*]} in $ct and retake their base snapshots"; return 0; fi
+  states=$(cx "$ct" incus list -c ns -f csv) || die "cannot list the inner guests in $ct"
+  for guest in "${INNER_GUESTS[@]}"; do
+    grep -q "^$guest," <<<"$states" || die "no inner guest $guest in $ct"
+    grep -qx "$guest,RUNNING" <<<"$states" && running+=("$guest")
+  done
+  [ "${#running[@]}" -eq 0 ] || cx "$ct" incus stop --timeout 90 "${running[@]}" || die "cannot stop the inner guests in $ct"
+  for guest in "${INNER_GUESTS[@]}"; do
+    if cx "$ct" incus snapshot show "$guest" base >/dev/null 2>&1; then
+      cx "$ct" incus snapshot delete "$guest" base || die "cannot delete the old base of $guest in $ct"
+    fi
+    cx "$ct" incus snapshot create "$guest" base || die "cannot take base of $guest in $ct"
+  done
+  INNER_BASE_AT=$(now_utc)
+  say "inner base retaken in $ct: ${INNER_GUESTS[*]} (stopped)"
+}
+
+inner_start() { # inner_start <ct>
+  local ct=$1
+  # shellcheck disable=SC2016 # awk's fields, in the container
+  cx "$ct" sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 == "STOPPED" { print $1 }'"'"' | xargs -r incus start' \
+    || die "cannot start the inner guests in $ct"
+}
+
+# Restores the inner guests to their `base` snapshots and starts them: a clean inner fleet for a proof.
+inner_reset() { # inner_reset <ct>
+  local ct=$1 guest
+  cx "$ct" incus snapshot show gateway base >/dev/null 2>&1 || die "$ct has no inner base snapshots (omega-base.sh refresh takes them)"
+  # shellcheck disable=SC2016
+  cx "$ct" sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 != "STOPPED" { print $1 }'"'"' | xargs -r incus stop --timeout 90' \
+    || die "cannot stop the inner guests in $ct"
+  for guest in "${INNER_GUESTS[@]}"; do cx "$ct" incus snapshot restore "$guest" base || die "cannot restore $guest/base in $ct"; done
+  inner_start "$ct"
+  say "inner fleet in $ct reset to its base snapshots"
+}
+
+# The scripts' EXIT trap: runs EXIT_HOOK <exit-code> (when a script set one), and keeps the exit code.
+EXIT_HOOK=""
+fanout_exit() {
+  local rc=$?
+  set +e
+  [ -n "$EXIT_HOOK" ] && "$EXIT_HOOK" "$rc"
+  exit "$rc"
+}
+
+# Stops a container after a failure, never failing itself: the running inner guests first, then the container cleanly, and
+# forced only when the clean stop fails.
+stop_after_failure() { # stop_after_failure <ct>
+  local ct=$1 state
+  [ "$(status_of "$ct")" = FROZEN ] && { inc resume "$ct" </dev/null || warn "cannot resume $ct"; }
+  if [ "$(status_of "$ct")" = RUNNING ]; then
+    # shellcheck disable=SC2016
+    inc exec --force-noninteractive "$ct" -- sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 != "STOPPED" { print $1 }'"'"' | xargs -r incus stop --timeout 120' </dev/null \
+      || warn "cannot stop the inner guests in $ct cleanly"
+    inc stop "$ct" --timeout 180 </dev/null || { warn "$ct did not stop cleanly; forcing"; inc stop "$ct" --force </dev/null; }
+  fi
+  state=$(status_of "$ct")
+  if [ "$state" = STOPPED ]; then say "$ct stopped"; else warn "$ct is ${state:-unknown} after the stop"; fi
+}
+
+# Stops the inner guests gracefully, then the container, and checks that it stopped.
+stop_clean() {
+  local ct=$1
+  [ "$(status_of "$ct")" = FROZEN ] && run inc resume "$ct"
+  if [ "$(status_of "$ct")" = RUNNING ]; then
+    # shellcheck disable=SC2016
+    run inc exec --force-noninteractive "$ct" -- sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 != "STOPPED" { print $1 }'"'"' | xargs -r incus stop --timeout 120'
+    run inc stop "$ct" --timeout 180
+  fi
+  [ "$DRY_RUN" = 1 ] || [ "$(status_of "$ct")" = STOPPED ] || die "$ct is $(status_of "$ct") after the stop, not STOPPED"
+}
+
+# Starts a container only within the capacity rule and the guard (start_base_admitted in the weekend's migration-base.sh).
+# Waits up to 30 minutes for room; a frozen container is resumed and does not take a second slot.
+start_admitted() { # start_admitted <ct>
+  local ct=$1 usage count cap guard_rc reason reported=0 started=$SECONDS state
+  state=$(status_of "$ct")
+  case "$state" in
+    RUNNING) say "$ct is running"; return 0 ;;
+    FROZEN) run inc resume "$ct"; return 0 ;;
+    STOPPED) ;;
+    *) die "$ct is in state '${state:-unknown}'" ;;
+  esac
+  [ "$DRY_RUN" = 1 ] && { run inc start "$ct"; return 0; }
+  while :; do
+    with_lock
+    usage=$(clone_usage | head -1) || die "cannot read capacity on $FANOUT_HOST"
+    read -r count cap <<<"$usage"
+    guard_rc=0 reason=""
+    if ((count >= cap)); then
+      reason="$FANOUT_HOST has $count of $cap running bases and clones"
+    elif [ "${FANOUT_GUARD_SKIP:-0}" != 1 ]; then
+      reason=$("$FANOUT_HERE/fanout-guard.sh" "$FANOUT_HOST") || guard_rc=$?
+      case "$guard_rc" in
+        0) reason="" ;;
+        1) ;;
+        *) die "cannot read the host guard: $reason" ;;
+      esac
+    fi
+    if [ -z "$reason" ]; then
+      run inc start "$ct"
+      release_lock
+      return 0
+    fi
+    release_lock
+    if ((SECONDS - started >= 1800)); then die "$reason after waiting 30 minutes to start $ct"; fi
+    [ "$reported" = 1 ] || { say "$reason. Waiting up to 30 minutes to start $ct."; reported=1; }
+    sleep 30
+  done
+}
+
+# The fence: a marker and drop-ins that keep T3 (the Conn server) and the GitHub token timer off. Both carry the source
+# Instance's Orbit identity (/etc/orbit still names it). Pushed into a stopped or running container.
+fence_text() { printf '# %s\nFANOUT_CONTAINER=%s\nFANOUT_BASE=%s\nFANOUT_FROM=%s\nFANOUT_HOST=%s\n' "$1" "$2" "$BASE" "$3" "$FANOUT_HOST"; }
+FENCE_UNITS=(t3.service orbit-github-token.service orbit-github-token.timer)
+push_fence() { # push_fence <ct> <marker-file> <comment> <from>
+  local ct=$1 marker=$2 tmp u
+  tmp=$(mktemp -d)
+  fence_text "$3" "$ct" "$4" >"$tmp/marker"
+  printf '[Unit]\nConditionPathExists=!%s\n' "$marker" >"$tmp/dropin"
+  run inc file push "$tmp/marker" "$ct$marker" --mode 0644 --uid 0 --gid 0
+  for u in "${FENCE_UNITS[@]}"; do
+    run inc file push "$tmp/dropin" "$ct/etc/systemd/system/$u.d/zz-omega-fanout.conf" --create-dirs --mode 0644 --uid 0 --gid 0
+  done
+  rm -rf "$tmp"
+}
+
+# The files of the fan-out tooling, for the idle check.
+TOOLING_FILES=(omega-base.sh omega-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh)
+tooling_digest() { (cd "$FANOUT_HERE" && cat "${TOOLING_FILES[@]}" | sha256sum | cut -c1-64); }

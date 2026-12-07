@@ -1,0 +1,122 @@
+# Omega fan-out: one base, LAN copies, clones
+
+The fan-out model from the Orbit Rust Gateway migration weekend (2026-12-05/06), adapted for Orbit Omega. One base on Beast,
+copies on Shark and Sabre over the LAN, and disposable clones on all three for workstreams and proofs. The scripts are copies of
+the weekend's (`orbit-omega-panel-old/scripts`), changed only where Omega differs. Recall procedures: `migration-clones-procedure-v4`,
+`migration-bases-shark-sabre-copy-and-builds-v2`, `migration-host-capacity-rules-v4`, `migration-host-sync-over-lan`.
+
+```
+Beast   instance-4401 (Orbit Instance, read only)
+          └─ full copies ─> omega-base (10.253.0.198) ─ snapshots base-<time>-<sha> ─> clones (.253 down)
+Beast ── zfs send over the LAN (192.168.6.x, never wg) ──> Shark omega-base (10.253.4.198) ─> clones
+                                                     └──> Sabre omega-base (10.253.1.198) ─> clones
+```
+
+A base or clone is a container in Incus project `orbit-instances-nested` with Omega's inner fleet: `gateway` (10.232.2.11,
+NATS and the Rust Gateway on :8080), `app-dev` (.12) and `app-prod` (.13), the runtime folder `/srv/omega-runtime`, and the
+orbit-omega checkout `/srv/workspace` (main at origin/main, remote `origin` = the public GitHub URL). None of them is an Orbit
+Instance: Orbit does not know them, and T3 (the Conn server) and the GitHub token timer are fenced off because `/etc/orbit` still
+names 4401.
+
+## Scripts
+
+Install on a host: `rsync -a dev/fanout/ <host>:omega-fanout/` (omega-host-copy.sh does it for Shark and Sabre).
+
+| Script | Weekend source | What it does |
+| --- | --- | --- |
+| `omega-base.sh seed\|refresh\|snapshot\|status\|prune` | `migration-base.sh` | Beast: seed `omega-base` from 4401 once; refresh = main's head, runtime build, health, inner `base` snapshots, snapshot |
+| `omega-host-copy.sh <shark\|sabre>` | `migration-host-copy.sh` | From the Mac: copy or refresh the base on Shark or Sabre with `zfs send` to the LAN address, incremental |
+| `omega-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | (new mode, same LAN rules) | Relay a built runtime to a clone on a host that never builds (Sabre) |
+| `omega-clone.sh create\|refresh\|runtime\|reset\|check\|destroy\|list\|capacity` | `migration-clone.sh` | Clones of the newest base snapshot, on the host |
+| `fanout-build.sh <host> --clone <name> -- <cargo args>` | `mig-build.sh` | cargo under the host's 2 cargo slots and the guard |
+| `fanout-proof.sh --host <host> <clone> <label> -- <command>` | `mig-proof.sh` | A proof in the foreground: guard, stale-runtime refusal, log and record on the Mac |
+| `fanout-x.sh --host <host> <clone> -- <command>` | `mig-x.sh`, `mig-common.sh` | Run a command in a clone as agent (or `--root`) |
+| `fanout-guard.sh <host>` | `migration-guard.sh` | ok or pause: memory floor, swap growth, load |
+| `fanout-slots.sh`, `fanout-slot-run.sh` | `mig-slots.sh`, `mig-slot-run.sh` | The per-host cargo semaphore |
+| `fanout-common.sh`, `fanout-state.py` | `migration-common.sh`, `migration-state.py` | Shared steps; base manifest and clone registry |
+
+Not copied: `mig-queue` (the weekend's proof dispatcher), `mig-publish.sh`, `migration-proof-*` and the fixture scripts. They
+served Orbit's PHP fleet and proof jobs.
+
+## Rules (from the weekend)
+
+- **Capacity:** at most 6 running bases and clones on Beast, 4 on Shark, 2 on Sabre. Running `mig-base`, `omega-base` and every
+  clone of either tool set count. `create` refuses at the cap (exit 12) and when the guard says pause (exit 11).
+- **Guard:** nothing new starts when available memory is below the floor (Beast 30 GB, Shark 12 GB, Sabre 4 GB), swap grew more
+  than 2 GB since the round's baseline, or load5 is above 2x the cores. A new round records a new baseline:
+  `fanout-guard.sh --baseline <host>`.
+- **Builds:** at most 2 cargo slots per host, shared with the weekend tooling. Sabre never builds: build on Beast or Shark, then
+  `omega-host-copy.sh --runtime`.
+- **LAN only:** every transfer between hosts goes to the LAN address (Beast 192.168.6.20, Shark .40, Sabre .30). A route over the
+  `orbit`/`wg` interface is refused. Each transfer prints bytes, seconds and MB/s.
+- **Protected:** 4401 (and 2454, 4321, CI runners, task copies) is never stopped, snapshotted or reconfigured. The seed copies it.
+
+## Use
+
+Refresh the base after main moves, then bring the copies along:
+
+```
+ssh beast '~/omega-fanout/omega-base.sh refresh'          # about 90 s; idle skip when nothing changed
+dev/fanout/omega-host-copy.sh shark                       # needs sudo on Beast and Shark (zfs)
+dev/fanout/omega-host-copy.sh sabre
+```
+
+A clone for a workstream or proof (on the host):
+
+```
+ssh beast '~/omega-fanout/omega-clone.sh create omega-<work>'                    # about 12 s
+ssh beast '~/omega-fanout/omega-clone.sh create --ref <branch> omega-<work>'     # a PR head, with its runtime
+ssh beast '~/omega-fanout/omega-clone.sh check omega-<work>'
+ssh beast '~/omega-fanout/omega-clone.sh destroy omega-<work>'
+```
+
+Clone names: lowercase, 3-42 characters, not `instance-*` or `mig-*`. A clone of an older base warns; `create --replace` rebuilds
+it from the newest base and keeps its address.
+
+## How an agent reaches a clone
+
+Clones are not Conn environments. Orbit's clone flow (`instance-create`) registers a Conn environment only for an Orbit Instance;
+these clones are manual Incus copies, and their T3 is fenced because it would serve with 4401's identity. An agent works in a
+clone over ssh to the host and `incus exec`:
+
+```
+# a shell as agent (passwordless sudo), in the checkout
+ssh -t beast incus exec --project orbit-instances-nested omega-beast-1 -- su - agent
+# one command as agent from the Mac (cwd /srv/workspace; runtime PATH with cargo and rustc 1.100.1)
+dev/fanout/fanout-x.sh --host beast omega-beast-1 -- git status --short
+# root in the clone, and the inner fleet
+ssh beast incus exec --project orbit-instances-nested omega-beast-1 -- incus list
+ssh beast incus exec --project orbit-instances-nested omega-beast-1 -- incus exec gateway -- journalctl -u orbit-gateway -n 50
+# cargo through the host's slots; a proof with its record
+dev/fanout/fanout-build.sh beast --clone omega-beast-1 -- test --locked -p orbit-gateway
+dev/fanout/fanout-proof.sh --host beast omega-beast-1 gateway-tests -- cargo test --locked -p orbit-gateway
+```
+
+Inside a clone: `/srv/workspace` is the checkout (push needs credentials the clone does not have: commit there, then push from a
+machine with GitHub access, or use `git format-patch`). The inner fleet's SSH key is `/home/agent/.ssh/omega-fleet`; the inner
+Gateway token is in `gateway:/etc/orbit/gateway.env` (read it into a variable, never print it). After new commits that touch
+`crates/` or `Cargo.*`, run `omega-clone.sh runtime <clone>` (Sabre: `omega-host-copy.sh --runtime`) before a proof.
+
+## What changed from the weekend
+
+- **Seed (new step, not in the weekend scripts):** the base is two full Incus copies of 4401 through a second pool
+  (`orbit-tasks`), its root file system and its inner volume separately. Inside one ZFS pool an Incus copy is a ZFS clone that
+  keeps a snapshot of 4401's datasets alive, and the project blocks exports (restricted backups). Incus takes and removes a
+  temporary snapshot for each copy. The base has no ZFS origin, as `mig-base` had none in 4321. The MAC and ID map keys are
+  unset, so the base gets its own.
+- **Refresh:** main at origin/main replaces the Orbit and omega branch sync. The runtime build (`cargo build --release -p
+  orbit-gateway -p orbit-agent` as agent, under a cargo slot) and `omega-runtime-refresh` replace the PHP migrate, converge,
+  firewall repair, fixture probe, Rust install and Doctor. Health is the inner Gateway's `/health` and authenticated status.
+- **Inner Gateway on main:** three idempotent steps keep the inner Gateway starting. They add `APP_KEY` to `gateway.env` when
+  it is missing (laravel-rust needs it; generated in the guest, never printed). They move a rusqlite-era `gateway.db` aside, the
+  one-time step from `dev/dev-instance.md`. They lift the `orbit-gateway` unit's start limit: the unit restarts every 2 s, and the
+  default limit of 5 starts in 10 s gave up when NATS needed longer on a cold boot.
+- **Inner `base` snapshots** of `gateway`, `app-dev` and `app-prod` are kept: `omega-clone.sh reset` and `fanout-proof.sh --reset`
+  restore them.
+- **Host copy:** the same zfs-to-LAN sync, holding datasets (`<zpool>/mig-sync/omega-base`), rsync of the root file system,
+  inner volume clone, rebind of 10.253.0.1 (outer files to the host bridge; inner guests to 10.232.2.1 with a DNAT unit to the
+  host's proxy), inner base retake and reboot. Dropped: Club key, Doctor, `--refresh` on the host.
+- **Dropped everywhere:** the Swamp Club key, Reverb and Doctor checks, t3 fencing at clone time (the base carries the fence),
+  the large ID map, the dispatcher owner, the CI clippy toolchain switch, Orbit's idle-sweep watchdog.
+- **State:** `/var/lib/orbit-migration/omega` on each host (base.json, clones.json). The host lock, cargo slots, guard baseline and
+  clone address space are shared with the weekend tooling, so both tool sets respect one cap.
