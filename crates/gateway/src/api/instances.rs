@@ -5,7 +5,7 @@
 //! default's seed on the default's node. Creates, deploys and destroys run as Operations (202). A deploy moves the
 //! default to its branch's new commit and retakes the seed; clones are refused while it runs.
 
-mod attachments;
+pub(crate) mod attachments;
 mod production;
 pub(crate) mod setup_steps;
 mod teardown_steps;

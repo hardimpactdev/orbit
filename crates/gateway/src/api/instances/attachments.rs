@@ -22,13 +22,14 @@ use super::find;
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted, data, websockets::GATEWAY_APP},
+    db::Operation,
     db::{
         databases::{self as ddb, Database, Server},
         instances::{self as idb, Instance, status},
         websockets as wdb,
     },
     operations::{
-        self,
+        self, Job, JobResult,
         attach::{self, Change, kind},
         instances::{self as ops, application},
     },
@@ -77,8 +78,14 @@ async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> {
             format!("another change of instance {} is running", i.id),
         ));
     }
-    let p = super::project_of(&i).await?;
-    let app = application(&i, &p);
+    let app = application(&i, &super::project_of(&i).await?);
+    Ok((i, app))
+}
+
+/// An Instance and its application folder, without the guards of [`settled_instance`].
+async fn instance(id: i64) -> ApiResult<(Instance, String)> {
+    let i = find(&id.to_string()).await?;
+    let app = application(&i, &super::project_of(&i).await?);
     Ok((i, app))
 }
 
@@ -210,14 +217,10 @@ async fn database_add(
         .await?
         .into_iter()
         .find(|t| t.prefix == prefix);
-    let summary = json!({
-        "instance_id": i.id, "slug": d.slug, "prefix": prefix, "keys": attach::database_keys(&prefix),
-        "host": host.to_string(), "port": server.port, "operation": "attach",
-    });
     if recorded.as_ref().is_some_and(|t| t.database.id == d.id)
         && attach::stored(&i.environment, &values)
     {
-        let mut s = summary;
+        let mut s = database_summary(&i, &d, &prefix, Some((host, server.port)));
         s["code"] = json!("database.attachment_unchanged");
         return Ok(unchanged(s, &i));
     }
@@ -231,13 +234,48 @@ async fn database_add(
             ),
         ));
     }
-    let mut after = prefixes(&i).await?;
-    if !after.contains(&prefix) {
-        after.push(prefix.clone());
+    let plan = database_add_change(&state, &i, application, &d, &server, host, &prefix).await?;
+    let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
+    let op = operations::start(&state, &i.node, kind::DATABASE_ADD, input, move |s| {
+        database_add_run(s, plan, d.id, prefix)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+/// What an attachment change reports beside the node's answer.
+fn database_summary(
+    i: &Instance,
+    d: &Database,
+    prefix: &str,
+    server: Option<(std::net::Ipv4Addr, i64)>,
+) -> Value {
+    json!({
+        "instance_id": i.id, "slug": d.slug, "prefix": prefix, "keys": attach::database_keys(prefix),
+        "host": server.map(|(host, _)| host.to_string()), "port": server.map(|(_, port)| port),
+        "operation": if server.is_some() { "attach" } else { "detach" },
+    })
+}
+
+/// The node's change for attaching `d` under `prefix`, and its summary. The handler and a resumed job both build it
+/// from the records, so the job holds no secret of its own.
+async fn database_add_change(
+    state: &AppState,
+    i: &Instance,
+    application: String,
+    d: &Database,
+    server: &Server,
+    host: std::net::Ipv4Addr,
+    prefix: &str,
+) -> ApiResult<(Change, Value)> {
+    let values = attach::database_values(prefix, d, server, host);
+    let mut after = prefixes(i).await?;
+    if !after.iter().any(|p| p == prefix) {
+        after.push(prefix.to_owned());
     }
     let websocket = wdb::target(i.id).await?.is_some();
     let access = access_after(
-        &i,
+        i,
         &after,
         &env_after(&i.environment, &values, &[]),
         websocket,
@@ -252,15 +290,23 @@ async fn database_add(
         forget: Vec::new(),
         access,
     };
-    let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
-    let (instance_id, connection_id) = (i.id, d.id);
-    let op = operations::start(&state, &i.node, kind::DATABASE_ADD, input, move |s| {
-        attach::run(s, change, summary, move || async move {
-            ddb::set_target(instance_id, &prefix, connection_id, Utc::now()).await
-        })
+    Ok((
+        change,
+        database_summary(i, d, prefix, Some((host, server.port))),
+    ))
+}
+
+async fn database_add_run(
+    state: AppState,
+    (change, summary): (Change, Value),
+    connection_id: i64,
+    prefix: String,
+) -> JobResult {
+    let instance_id = change.instance_id;
+    attach::run(state, change, summary, move || async move {
+        ddb::set_target(instance_id, &prefix, connection_id, Utc::now()).await
     })
-    .await?;
-    Ok(accepted(op))
+    .await
 }
 
 async fn database_remove(
@@ -271,9 +317,7 @@ async fn database_remove(
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let prefix = prefix(body.prefix.as_deref())?;
     let (i, application) = settled_instance(&id).await?;
-    let d = ddb::get_database(&slug)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
+    let d = database(&slug).await?;
     let attached = ddb::targets(i.id)
         .await?
         .iter()
@@ -288,16 +332,39 @@ async fn database_remove(
             ),
         ));
     }
-    let keys = attach::database_keys(&prefix);
+    let plan = database_remove_change(&state, &i, application, &d, &prefix).await?;
+    let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
+    let op = operations::start(&state, &i.node, kind::DATABASE_REMOVE, input, move |s| {
+        database_remove_run(s, plan, d.id, prefix)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+async fn database(slug: &str) -> ApiResult<Database> {
+    ddb::get_database(slug)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))
+}
+
+/// The node's change for detaching `d` from `prefix`, and its summary.
+async fn database_remove_change(
+    state: &AppState,
+    i: &Instance,
+    application: String,
+    d: &Database,
+    prefix: &str,
+) -> ApiResult<(Change, Value)> {
+    let keys = attach::database_keys(prefix);
     // The rule to the server stays while another attachment of the Instance uses the same server.
-    let after: Vec<String> = prefixes(&i)
+    let after: Vec<String> = prefixes(i)
         .await?
         .into_iter()
-        .filter(|p| *p != prefix)
+        .filter(|p| p != prefix)
         .collect();
     let websocket = wdb::target(i.id).await?.is_some();
     let access = access_after(
-        &i,
+        i,
         &after,
         &env_after(&i.environment, &Map::new(), &keys),
         websocket,
@@ -309,24 +376,25 @@ async fn database_remove(
         node: i.node.clone(),
         application,
         set: Default::default(),
-        forget: keys.clone(),
+        forget: keys,
         access,
     };
-    let summary = json!({
-        "instance_id": i.id, "slug": d.slug, "prefix": prefix, "keys": keys,
-        "host": null, "port": null, "operation": "detach",
-    });
-    let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
-    let (instance_id, connection_id) = (i.id, d.id);
-    let op = operations::start(&state, &i.node, kind::DATABASE_REMOVE, input, move |s| {
-        attach::run(s, change, summary, move || async move {
-            ddb::delete_target(instance_id, &prefix, connection_id)
-                .await
-                .map(|_| ())
-        })
+    Ok((change, database_summary(i, d, prefix, None)))
+}
+
+async fn database_remove_run(
+    state: AppState,
+    (change, summary): (Change, Value),
+    connection_id: i64,
+    prefix: String,
+) -> JobResult {
+    let instance_id = change.instance_id;
+    attach::run(state, change, summary, move || async move {
+        ddb::delete_target(instance_id, &prefix, connection_id)
+            .await
+            .map(|_| ())
     })
-    .await?;
-    Ok(accepted(op))
+    .await
 }
 
 // ---- websocket apps ----
@@ -335,6 +403,12 @@ async fn app(name: &str) -> ApiResult<wdb::App> {
     wdb::get(name)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))
+}
+
+fn websocket_summary(i: &Instance, a: &wdb::App, operation: &str) -> Value {
+    json!({
+        "instance_id": i.id, "name": a.name, "keys": attach::REVERB_KEYS, "operation": operation,
+    })
 }
 
 async fn websocket_add(
@@ -351,17 +425,31 @@ async fn websocket_add(
     let (i, application) = settled_instance(&id).await?;
     let values = attach::reverb_values(&a, &state.domain_suffix);
     let held = wdb::target(i.id).await?;
-    let summary = json!({
-        "instance_id": i.id, "name": a.name, "keys": attach::REVERB_KEYS, "operation": "attach",
-    });
     if held.as_ref().is_some_and(|h| h.id == a.id) && attach::stored(&i.environment, &values) {
-        let mut s = summary;
+        let mut s = websocket_summary(&i, &a, "attach");
         s["code"] = json!("websocket.attachment_unchanged");
         return Ok(unchanged(s, &i));
     }
+    let plan = websocket_add_change(&state, &i, application, &a).await?;
+    let input = json!({"instance_id": i.id, "name": a.name});
+    let op = operations::start(&state, &i.node, kind::WEBSOCKET_ADD, input, move |s| {
+        websocket_add_run(s, plan, a.id)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+/// The node's change for attaching app `a`, and its summary. The app's secret comes from its encrypted column.
+async fn websocket_add_change(
+    state: &AppState,
+    i: &Instance,
+    application: String,
+    a: &wdb::App,
+) -> ApiResult<(Change, Value)> {
+    let values = attach::reverb_values(a, &state.domain_suffix);
     let access = access_after(
-        &i,
-        &prefixes(&i).await?,
+        i,
+        &prefixes(i).await?,
         &env_after(&i.environment, &values, &[]),
         true,
         &state.domain_suffix,
@@ -375,15 +463,19 @@ async fn websocket_add(
         forget: Vec::new(),
         access,
     };
-    let input = json!({"instance_id": i.id, "name": a.name});
-    let (instance_id, app_id) = (i.id, a.id);
-    let op = operations::start(&state, &i.node, kind::WEBSOCKET_ADD, input, move |s| {
-        attach::run(s, change, summary, move || async move {
-            wdb::set_target(instance_id, app_id, Utc::now()).await
-        })
+    Ok((change, websocket_summary(i, a, "attach")))
+}
+
+async fn websocket_add_run(
+    state: AppState,
+    (change, summary): (Change, Value),
+    app_id: i64,
+) -> JobResult {
+    let instance_id = change.instance_id;
+    attach::run(state, change, summary, move || async move {
+        wdb::set_target(instance_id, app_id, Utc::now()).await
     })
-    .await?;
-    Ok(accepted(op))
+    .await
 }
 
 async fn websocket_remove(
@@ -400,10 +492,26 @@ async fn websocket_remove(
             format!("websocket app {name} is not on instance {}", i.id),
         ));
     }
+    let plan = websocket_remove_change(&state, &i, application, &a).await?;
+    let input = json!({"instance_id": i.id, "name": a.name});
+    let op = operations::start(&state, &i.node, kind::WEBSOCKET_REMOVE, input, move |s| {
+        websocket_remove_run(s, plan, a.id)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+/// The node's change for detaching app `a`, and its summary.
+async fn websocket_remove_change(
+    state: &AppState,
+    i: &Instance,
+    application: String,
+    a: &wdb::App,
+) -> ApiResult<(Change, Value)> {
     let forget = attach::REVERB_KEYS.map(str::to_owned).to_vec();
     let access = access_after(
-        &i,
-        &prefixes(&i).await?,
+        i,
+        &prefixes(i).await?,
         &env_after(&i.environment, &Map::new(), &forget),
         false,
         &state.domain_suffix,
@@ -417,18 +525,82 @@ async fn websocket_remove(
         forget,
         access,
     };
-    let summary = json!({
-        "instance_id": i.id, "name": a.name, "keys": attach::REVERB_KEYS, "operation": "detach",
-    });
-    let input = json!({"instance_id": i.id, "name": a.name});
-    let (instance_id, app_id) = (i.id, a.id);
-    let op = operations::start(&state, &i.node, kind::WEBSOCKET_REMOVE, input, move |s| {
-        attach::run(s, change, summary, move || async move {
-            wdb::delete_target(instance_id, app_id).await.map(|_| ())
-        })
+    Ok((change, websocket_summary(i, a, "detach")))
+}
+
+async fn websocket_remove_run(
+    state: AppState,
+    (change, summary): (Change, Value),
+    app_id: i64,
+) -> JobResult {
+    let instance_id = change.instance_id;
+    attach::run(state, change, summary, move || async move {
+        wdb::delete_target(instance_id, app_id).await.map(|_| ())
     })
-    .await?;
-    Ok(accepted(op))
+    .await
+}
+
+// ---- resume ----
+
+/// The attach Operations, run again after a Gateway restart: each one builds its change from the records, as its
+/// handler did, with the secrets (a database password, an app secret) from their encrypted columns. The handler's
+/// guards are not checked again: the Operation was admitted, and its own record may already be written.
+pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
+    let s = state.clone();
+    let instance_id = op.input["instance_id"].as_i64()?;
+    let text = |key: &str| op.input[key].as_str().map(str::to_owned);
+    Some(match op.kind.as_str() {
+        kind::DATABASE_ADD => {
+            let (slug, prefix) = (text("slug")?, text("prefix")?);
+            Box::pin(async move {
+                let (i, application) = instance(instance_id).await.map_err(refused)?;
+                let (d, server, host) = attachable(&i, &slug).await.map_err(refused)?;
+                let plan = database_add_change(&s, &i, application, &d, &server, host, &prefix)
+                    .await
+                    .map_err(refused)?;
+                database_add_run(s, plan, d.id, prefix).await
+            })
+        }
+        kind::DATABASE_REMOVE => {
+            let (slug, prefix) = (text("slug")?, text("prefix")?);
+            Box::pin(async move {
+                let (i, application) = instance(instance_id).await.map_err(refused)?;
+                let d = database(&slug).await.map_err(refused)?;
+                let plan = database_remove_change(&s, &i, application, &d, &prefix)
+                    .await
+                    .map_err(refused)?;
+                database_remove_run(s, plan, d.id, prefix).await
+            })
+        }
+        kind::WEBSOCKET_ADD => {
+            let name = text("name")?;
+            Box::pin(async move {
+                let (i, application) = instance(instance_id).await.map_err(refused)?;
+                let a = app(&name).await.map_err(refused)?;
+                let plan = websocket_add_change(&s, &i, application, &a)
+                    .await
+                    .map_err(refused)?;
+                websocket_add_run(s, plan, a.id).await
+            })
+        }
+        kind::WEBSOCKET_REMOVE => {
+            let name = text("name")?;
+            Box::pin(async move {
+                let (i, application) = instance(instance_id).await.map_err(refused)?;
+                let a = app(&name).await.map_err(refused)?;
+                let plan = websocket_remove_change(&s, &i, application, &a)
+                    .await
+                    .map_err(refused)?;
+                websocket_remove_run(s, plan, a.id).await
+            })
+        }
+        _ => return None,
+    })
+}
+
+/// A resumed job's Operation fails with what the handler would have answered.
+fn refused(err: ApiError) -> String {
+    err.message
 }
 
 #[cfg(test)]

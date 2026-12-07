@@ -240,6 +240,39 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
     .create()
 }
 
+/// A test Gateway on the SQLite file `path`, whose orders `agent` takes: two of them in turn on one file are a Gateway
+/// and the same Gateway after a restart.
+#[cfg(test)]
+pub fn testing_on(
+    path: &std::path::Path,
+    key: &str,
+    agent: Arc<crate::bus::fake::Agent>,
+) -> Application {
+    let env = Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", key.to_owned()),
+    ]);
+    configure(
+        "127.0.0.1:8080",
+        env,
+        sqlite(path.to_str().expect("a UTF-8 path")),
+    )
+    .with_services(move |services| {
+        services.singleton(move |_| {
+            let agent = Arc::clone(&agent);
+            async move {
+                let mut state = AppState::offline().await;
+                state.bus = Arc::new(
+                    crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                        .with_agent(agent),
+                );
+                Ok(state)
+            }
+        });
+    })
+    .create()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

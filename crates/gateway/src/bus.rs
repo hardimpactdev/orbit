@@ -37,6 +37,9 @@ pub struct Bus {
     prefix: String,
     waiters: Mutex<HashMap<String, Waiter>>,
     consumers: Mutex<HashSet<String>>,
+    /// Tests: the agent that takes every order in place of JetStream.
+    #[cfg(test)]
+    agent: Option<std::sync::Arc<fake::Agent>>,
 }
 
 impl Bus {
@@ -46,7 +49,16 @@ impl Bus {
             prefix: prefix.to_owned(),
             waiters: Mutex::default(),
             consumers: Mutex::default(),
+            #[cfg(test)]
+            agent: None,
         }
+    }
+
+    /// Tests: `agent` takes every order this bus stores and answers it at once.
+    #[cfg(test)]
+    pub fn with_agent(mut self, agent: std::sync::Arc<fake::Agent>) -> Self {
+        self.agent = Some(agent);
+        self
     }
 
     /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them.
@@ -155,6 +167,19 @@ impl Bus {
     /// Stores the order on the orders stream. Its id is the message id, so a second store of the
     /// same order within two minutes is dropped as a duplicate.
     async fn store(&self, node: &str, order: &Order) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(agent) = &self.agent {
+            if let Some(result) = agent.take(node, order) {
+                self.deliver(
+                    node,
+                    Receipt {
+                        order: order.id.clone(),
+                        result,
+                    },
+                );
+            }
+            return Ok(());
+        }
         self.ensure_node(node).await?;
         let body = serde_json::to_vec(order).map_err(|e| format!("encode order: {e}"))?;
         let mut headers = async_nats::HeaderMap::new();
@@ -254,6 +279,104 @@ struct Forget<'a>(&'a Bus, &'a str);
 impl Drop for Forget<'_> {
     fn drop(&mut self) {
         self.0.waiters.lock().expect("waiters").remove(self.1);
+    }
+}
+
+/// Tests: an agent that opens each order with the node's seal key and keeps a results journal, as the real agent
+/// does, so an order sent again is answered from the journal and never runs twice.
+#[cfg(test)]
+pub mod fake {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use orbit_proto::seal::SealKey;
+    use orbit_proto::{ActionResult, Order};
+    use serde_json::Value;
+
+    /// One order the agent carried out.
+    #[derive(Debug, Clone)]
+    pub struct Run {
+        pub node: String,
+        pub order: String,
+        pub kind: String,
+        pub params: Value,
+    }
+
+    pub struct Agent {
+        answer: fn(&str, &Value) -> Value,
+        keys: Mutex<HashMap<String, SealKey>>,
+        /// Carry orders out but send no receipt, as when the Gateway is gone before the receipt arrives.
+        hold: AtomicBool,
+        journal: Mutex<HashMap<String, ActionResult>>,
+        runs: Mutex<Vec<Run>>,
+        resent: Mutex<Vec<String>>,
+    }
+
+    impl Agent {
+        /// `answer` is each action's output.
+        pub fn new(answer: fn(&str, &Value) -> Value) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                keys: Mutex::default(),
+                hold: AtomicBool::new(false),
+                journal: Mutex::default(),
+                runs: Mutex::default(),
+                resent: Mutex::default(),
+            })
+        }
+
+        /// The node's public seal key, made on first use, as the agent's first start makes it.
+        pub fn seal_key(&self, node: &str) -> String {
+            self.keys
+                .lock()
+                .unwrap()
+                .entry(node.to_owned())
+                .or_insert_with(SealKey::generate)
+                .public()
+        }
+
+        pub fn hold(&self, hold: bool) {
+            self.hold.store(hold, Ordering::SeqCst);
+        }
+
+        /// Every order carried out, once each.
+        pub fn runs(&self) -> Vec<Run> {
+            self.runs.lock().unwrap().clone()
+        }
+
+        /// The orders that came again and were answered from the journal.
+        pub fn resent(&self) -> Vec<String> {
+            self.resent.lock().unwrap().clone()
+        }
+
+        /// Takes one order; answers its result unless the agent holds receipts.
+        pub(super) fn take(&self, node: &str, order: &Order) -> Option<ActionResult> {
+            let mut journal = self.journal.lock().unwrap();
+            let result = if let Some(done) = journal.get(&order.id) {
+                self.resent.lock().unwrap().push(order.id.clone());
+                done.clone()
+            } else {
+                let params = {
+                    let keys = self.keys.lock().unwrap();
+                    let key = keys.get(node).expect("the node has a seal key");
+                    order
+                        .open(node, key)
+                        .expect("the order opens with the node's key")
+                };
+                let output = (self.answer)(&order.kind, &params);
+                self.runs.lock().unwrap().push(Run {
+                    node: node.to_owned(),
+                    order: order.id.clone(),
+                    kind: order.kind.clone(),
+                    params,
+                });
+                let done = ActionResult::success(uuid::Uuid::nil(), output);
+                journal.insert(order.id.clone(), done.clone());
+                done
+            };
+            (!self.hold.load(Ordering::SeqCst)).then_some(result)
+        }
     }
 }
 

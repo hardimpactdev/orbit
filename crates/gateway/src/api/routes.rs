@@ -23,10 +23,10 @@ use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, p
 use crate::{
     AppState,
     db::{
-        self, OperationFilter, Status,
+        self, Operation, OperationFilter, Status,
         routes::{self as rdb, NewRoute, Route},
     },
-    operations::{self, JobResult, is_online},
+    operations::{self, Job, JobResult, is_online},
 };
 
 /// Operation kinds.
@@ -290,6 +290,32 @@ async fn create(
     Ok(accepted(op))
 }
 
+/// The Operations of this family that can run again after a Gateway restart. Routes hold no secret: each job renders
+/// the node's sites from the records when it starts.
+pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
+    let (s, node) = (state.clone(), op.node.clone());
+    let id = op.input["route_id"].as_i64();
+    Some(match op.kind.as_str() {
+        kind::CREATE => Box::pin(create_job(s, node, id?)),
+        kind::DESTROY => Box::pin(destroy_job(
+            s,
+            node,
+            id?,
+            op.input["previous"].as_str()?.to_owned(),
+            op.input["contact"].as_bool()?,
+        )),
+        kind::TARGET_SET => Box::pin(target_job(
+            s,
+            node,
+            id?,
+            op.input["instance_id"].as_i64()?,
+            !op.input["changed"].as_bool()?,
+        )),
+        kind::CADDY_CONVERGE => Box::pin(async move { converge(&s, &node, None).await }),
+        _ => return None,
+    })
+}
+
 async fn create_job(state: AppState, node: String, id: i64) -> JobResult {
     let res = converge(&state, &node, None).await;
     let status = if res.is_ok() { "active" } else { "failed" };
@@ -364,7 +390,8 @@ async fn destroy(
     };
     let previous = route.status.clone();
     rdb::set_status(route.id, "removing", Utc::now()).await?;
-    let input = json!({"route_id": route.id, "domain": route.domain, "force": force});
+    let input = json!({"route_id": route.id, "domain": route.domain, "force": force,
+        "previous": previous, "contact": contact});
     let node = route.node.clone();
     let op = operations::start(&state, &route.node, kind::DESTROY, input, move |s| {
         destroy_job(s, node, route.id, previous, contact)
@@ -414,9 +441,9 @@ async fn target_set(
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", body.instance_id)))?;
     check_target(&route, &target).await?;
     serving_node(&state, &route.node).await?;
-    let input = json!({"route_id": route.id, "instance_id": target.id});
-    let node = route.node.clone();
     let unchanged = route.instance_id == Some(target.id);
+    let input = json!({"route_id": route.id, "instance_id": target.id, "changed": !unchanged});
+    let node = route.node.clone();
     let op = operations::start(&state, &route.node, kind::TARGET_SET, input, move |s| {
         target_job(s, node, route.id, target.id, unchanged)
     })

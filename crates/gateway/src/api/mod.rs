@@ -1,7 +1,7 @@
 //! HTTP API. Each resource family lives in its own module and adds its routes in `routes`.
 
 mod converge;
-mod databases;
+pub(crate) mod databases;
 mod firewall_rules;
 mod gateway;
 pub(crate) mod instances;
@@ -15,6 +15,8 @@ pub(crate) mod schedules;
 mod tools;
 pub(crate) mod websockets;
 
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

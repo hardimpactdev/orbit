@@ -179,6 +179,38 @@ pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<O
     Ok(op)
 }
 
+/// Records a running Operation with the secret its job needs and no record holds, then spawns `job` with the
+/// Operation's id; the job reads the secret back with [`secret`], on its first run and after a Gateway restart alike.
+pub async fn start_with_secret<Fut>(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    input: Value,
+    payload: &Value,
+    job: impl FnOnce(AppState, Uuid) -> Fut,
+) -> crate::db::Result<Operation>
+where
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    let op = laravel::db::transaction(async |_| {
+        let op = record(node, kind, input).await?;
+        db::put_operation_secret(op.id, payload).await?;
+        Ok(op)
+    })
+    .await?;
+    let id = op.id;
+    run(state, op.clone(), move |s| job(s, id));
+    Ok(op)
+}
+
+/// The secret [`start_with_secret`] kept for a running Operation.
+pub(crate) async fn secret(operation: Uuid) -> Result<Value, String> {
+    db::operation_secret(operation)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("operation {operation} holds no secret"))
+}
+
 /// Spawns the job of an Operation [`record`] stored.
 pub fn run<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> Fut)
 where
@@ -237,6 +269,13 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.node.clone(),
             op.input["role"].as_str()?.to_owned(),
         )),
+        kind::ROLE_REMOVE => Box::pin(role_remove(
+            s,
+            op.node.clone(),
+            op.input["role"].as_str()?.to_owned(),
+            op.input["purge_data"].as_bool()?,
+            op.input["previous"].as_str()?.to_owned(),
+        )),
         instances::CREATE => Box::pin(instances::create(s, int("instance_id")?)),
         instances::DEPLOY => Box::pin(instances::deploy(
             s,
@@ -280,7 +319,12 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
         k if k.starts_with("schedule.") => {
             schedules::job(s, k, op.input["schedule_id"].as_str()?.to_owned())?
         }
-        _ => return None,
+        _ => {
+            return crate::api::databases::resume(state, op)
+                .or_else(|| crate::api::websockets::resume(state, op))
+                .or_else(|| crate::api::routes::resume(state, op))
+                .or_else(|| crate::api::instances::attachments::resume(state, op));
+        }
     })
 }
 
@@ -476,6 +520,36 @@ pub(crate) async fn require_online(node: &str) -> Result<(), String> {
 
 /// Sends one action to a node over NATS and returns its output.
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
+    send_order(state, node, kind, params, next_order_id()).await
+}
+
+/// Sends one action of `kind` to each node at once and answers in the same order. The order ids are taken in the
+/// list's order before anything is sent, so a job that runs again after a Gateway restart gives each node the order
+/// it had before.
+pub async fn send_actions(
+    state: &AppState,
+    kind: &str,
+    sends: Vec<(String, Value)>,
+) -> Vec<JobResult> {
+    let orders: Vec<_> = sends
+        .into_iter()
+        .map(|(node, params)| (node, params, next_order_id()))
+        .collect();
+    futures::future::join_all(
+        orders.into_iter().map(|(node, params, id)| async move {
+            send_order(state, &node, kind, params, id).await
+        }),
+    )
+    .await
+}
+
+async fn send_order(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+    id: String,
+) -> JobResult {
     let timeout = action_timeout(kind);
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
     let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
@@ -488,7 +562,7 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
         Some(Some(key)) => key,
     };
     let order = Order::sealed(
-        next_order_id(),
+        id,
         kind.into(),
         node,
         &params,
@@ -643,12 +717,95 @@ mod resume_tests {
             (firewall::DENY, json!({"rule_id": 3})),
             (firewall::REMOVE, json!({"rule_id": 3})),
             (relocate::KIND, json!({"role": "websocket", "from": "a"})),
+            (
+                kind::ROLE_REMOVE,
+                json!({"role": "vpn", "purge_data": false, "previous": "active"}),
+            ),
+            (
+                "database_server.create",
+                json!({"slug": "pg", "address": "10.0.0.7"}),
+            ),
+            ("database.create", json!({"slug": "shop"})),
+            (
+                "database.destroy",
+                json!({"slug": "shop", "previous": "active"}),
+            ),
+            (
+                "database_user.create",
+                json!({"database": "shop", "username": "r", "read_only": false, "replication": false}),
+            ),
+            (
+                "websocket.app_create",
+                json!({"name": "chat", "nodes": ["n1"]}),
+            ),
+            (
+                "websocket.app_destroy",
+                json!({"app_id": "a", "nodes": ["n1"]}),
+            ),
+            (
+                "websocket.app_rotate",
+                json!({"name": "chat", "nodes": ["n1"]}),
+            ),
+            (
+                "database_server.destroy",
+                json!({"slug": "pg", "previous": "active"}),
+            ),
+            ("route.create", json!({"route_id": 1})),
+            (
+                "route.destroy",
+                json!({"route_id": 1, "previous": "active", "contact": true}),
+            ),
+            (
+                "route.target_set",
+                json!({"route_id": 1, "instance_id": 2, "changed": true}),
+            ),
+            ("route.caddy_converge", json!({"node": "n1"})),
+            (
+                "instance.database_add",
+                json!({"instance_id": 4, "slug": "shop", "prefix": "DB"}),
+            ),
+            (
+                "instance.database_remove",
+                json!({"instance_id": 4, "slug": "shop", "prefix": "DB"}),
+            ),
+            (
+                "instance.websocket_add",
+                json!({"instance_id": 4, "name": "chat"}),
+            ),
+            (
+                "instance.websocket_remove",
+                json!({"instance_id": 4, "name": "chat"}),
+            ),
         ] {
             assert!(resumable(&state, &op(kind, input)).is_some(), "{kind}");
         }
+        // Without the input fields their job needs, as an Operation an older Gateway recorded.
         assert!(resumable(&state, &op(kind::ROLE_ADD, json!({}))).is_none());
         // A node.add from before the SSH step stored no target: it cannot run again.
         assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
         assert!(resumable(&state, &op("database.create", json!({}))).is_none());
+        assert!(
+            resumable(
+                &state,
+                &op(
+                    kind::ROLE_REMOVE,
+                    json!({"role": "vpn", "purge_data": false})
+                )
+            )
+            .is_none()
+        );
+        // As in Orbit, a read, a write or an import is the caller's to run again.
+        for kind in ["database.read", "database.write", "database.import"] {
+            let input = json!({"slug": "shop", "database": "shop", "mode": "query"});
+            assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
+        }
+        // A converge plans from the node reports a restart loses.
+        assert!(
+            resumable(
+                &state,
+                &op(kind::NODE_CONVERGE, json!({"roles": null, "full": false}))
+            )
+            .is_none()
+        );
     }
 }

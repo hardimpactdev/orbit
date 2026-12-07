@@ -561,7 +561,7 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(
         body["data"]["input"],
-        json!({"role": "database", "purge_data": true})
+        json!({"role": "database", "purge_data": true, "previous": "active"})
     );
     finished(&state, body["data"]["id"].as_str().unwrap()).await;
 
@@ -574,7 +574,7 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
     .await;
     assert_eq!(
         body["data"]["input"],
-        json!({"role": "database", "purge_data": false})
+        json!({"role": "database", "purge_data": false, "previous": "active"})
     );
     finished(&state, body["data"]["id"].as_str().unwrap()).await;
 }
@@ -615,7 +615,7 @@ async fn role_remove_purge_needs_force_with_orbits_error(app: Application) {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(
         body["data"]["input"],
-        json!({"role": "database", "purge_data": false})
+        json!({"role": "database", "purge_data": false, "previous": "active"})
     );
 }
 

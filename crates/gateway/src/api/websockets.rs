@@ -29,11 +29,12 @@ use super::{
 };
 use crate::{
     AppState,
+    db::Operation,
     db::{
         self,
         websockets::{self as wdb, App, CreateRefused},
     },
-    operations::{self, JobResult, is_online},
+    operations::{self, Job, JobResult, is_online},
     secret,
 };
 
@@ -178,15 +179,83 @@ async fn create(
                 ),
             ),
         })?;
-    let input = json!({"name": body.name, "app_id": app_id, "revision": version.revision});
-    let check = json!({"app_id": app_id, "key": key, "secret": secret, "present": true});
-    let first = nodes[0].node.clone();
-    let hostname = reverb_hostname(&state.domain_suffix);
+    let names = node_names(&nodes);
+    let input =
+        json!({"name": body.name, "app_id": app_id, "revision": version.revision, "nodes": names});
+    let first = names[0].clone();
     let op = operations::start(&state, &first, kind::APP_CREATE, input, move |s| {
-        apply(s, nodes, check, hostname)
+        apply_create(s, names, body.name)
     })
     .await?;
     Ok(accepted(op))
+}
+
+fn node_names(nodes: &[Runtime]) -> Vec<String> {
+    nodes.iter().map(|r| r.node.clone()).collect()
+}
+
+/// The Operations of this family that can run again after a Gateway restart: each job reads the app's credentials
+/// from the records (a created app's row, a removed app's Operation secret) and its nodes' addresses when it starts.
+pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
+    let s = state.clone();
+    let nodes: Vec<String> = op.input["nodes"]
+        .as_array()?
+        .iter()
+        .map(|n| n.as_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    let text = |key: &str| op.input[key].as_str().map(str::to_owned);
+    Some(match op.kind.as_str() {
+        kind::APP_CREATE => Box::pin(apply_create(s, nodes, text("name")?)),
+        kind::APP_DESTROY => Box::pin(apply_destroy(s, op.id, nodes, text("app_id")?)),
+        kind::APP_ROTATE => Box::pin(rotate_job(s, op.id, nodes, text("name")?)),
+        _ => return None,
+    })
+}
+
+/// The registry's nodes, in the order the Operation named them, with their private addresses.
+async fn runtimes_of(names: &[String]) -> Result<Vec<Runtime>, String> {
+    let mut nodes = Vec::with_capacity(names.len());
+    for name in names {
+        let n = db::get_node(name)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| format!("node {name} was removed"))?;
+        let address = private_address(&n).map_err(|e| e.message)?;
+        nodes.push(Runtime {
+            node: n.name,
+            address,
+        });
+    }
+    Ok(nodes)
+}
+
+/// The app's credentials come from its row; its secret from the encrypted column.
+async fn apply_create(state: AppState, nodes: Vec<String>, name: String) -> JobResult {
+    let app = wdb::get(&name)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("websocket app {name} was removed"))?;
+    let check = json!({"app_id": app.app_id, "key": app.key, "secret": app.secret.as_str(), "present": true});
+    let nodes = runtimes_of(&nodes).await?;
+    apply(state, nodes, check).await
+}
+
+/// The removed app's key and secret come from the Operation's encrypted secret.
+async fn apply_destroy(
+    state: AppState,
+    op: uuid::Uuid,
+    nodes: Vec<String>,
+    app_id: String,
+) -> JobResult {
+    let secret = operations::secret(op).await?;
+    let check = json!({"app_id": app_id, "key": secret["key"], "secret": secret["secret"], "present": false});
+    let nodes = runtimes_of(&nodes).await?;
+    apply(state, nodes, check).await
+}
+
+fn db_err(err: laravel::Error) -> String {
+    tracing::error!(%err, "database error in websocket operation");
+    "database error".into()
 }
 
 async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
@@ -207,13 +276,20 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
     let version = wdb::delete(&name)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))?;
-    let input = json!({"name": name, "app_id": app.app_id, "revision": version.revision});
-    let check = json!({"app_id": app.app_id, "key": app.key, "secret": app.secret.as_str(), "present": false});
-    let first = nodes[0].node.clone();
-    let hostname = reverb_hostname(&state.domain_suffix);
-    let op = operations::start(&state, &first, kind::APP_DESTROY, input, move |s| {
-        apply(s, nodes, check, hostname)
-    })
+    let names = node_names(&nodes);
+    let input =
+        json!({"name": name, "app_id": app.app_id, "revision": version.revision, "nodes": names});
+    // The row is gone; the nodes' check still needs the app's key and secret, so the Operation keeps them, encrypted.
+    let payload = json!({"key": app.key, "secret": app.secret.as_str()});
+    let first = names[0].clone();
+    let op = operations::start_with_secret(
+        &state,
+        &first,
+        kind::APP_DESTROY,
+        input,
+        &payload,
+        move |s, op| apply_destroy(s, op, names, app.app_id),
+    )
     .await?;
     Ok(accepted(op))
 }
@@ -239,51 +315,60 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
     let rotated = wdb::rotate(app.id, &secret, &values)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))?;
+    let names = node_names(&nodes);
     let input = json!({
         "name": name, "app_id": app.app_id, "revision": rotated.version.revision,
         "credential_generation": rotated.credential_generation, "instance_ids": rotated.instance_ids,
+        "nodes": names,
     });
-    let check = json!({
-        "app_id": app.app_id, "key": app.key, "secret": secret, "previous_secret": app.secret.as_str(),
-    });
-    let first = nodes[0].node.clone();
-    let op = operations::start(&state, &first, kind::APP_ROTATE, input, move |s| {
-        rotate_job(s, nodes, check)
-    })
+    // The row now holds the new secret; the nodes' check also needs the previous one, so the Operation keeps it.
+    let payload = json!({"previous_secret": app.secret.as_str()});
+    let first = names[0].clone();
+    let op = operations::start_with_secret(
+        &state,
+        &first,
+        kind::APP_ROTATE,
+        input,
+        &payload,
+        move |s, op| rotate_job(s, op, names, name),
+    )
     .await?;
     Ok(accepted(op))
 }
 
 /// Sends `websocket.app_rotate` with the current registry to every runtime at once. A node that took it holds the new
-/// revision, so its record follows.
-async fn rotate_job(state: AppState, nodes: Vec<Runtime>, check: Value) -> JobResult {
-    let snapshot = wdb::snapshot().await.map_err(|err| {
-        tracing::error!(%err, "read websocket registry");
-        "database error".to_string()
-    })?;
-    let revision = snapshot["revision"].clone();
-    let sends = nodes.iter().map(|runtime| {
-        let params = json!({"snapshot": snapshot, "check": check});
-        let state = state.clone();
-        async move {
-            let out = operations::send_action(
-                &state,
-                &runtime.node,
-                action::WEBSOCKET_APP_ROTATE,
-                params,
-            )
-            .await;
-            (runtime, out)
-        }
+/// revision, so its record follows. The new secret comes from the app's row, the previous one from the Operation's
+/// secret.
+async fn rotate_job(
+    state: AppState,
+    op: uuid::Uuid,
+    nodes: Vec<String>,
+    name: String,
+) -> JobResult {
+    let app = wdb::get(&name)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("websocket app {name} was removed"))?;
+    let previous = operations::secret(op).await?;
+    let check = json!({
+        "app_id": app.app_id, "key": app.key, "secret": app.secret.as_str(),
+        "previous_secret": previous["previous_secret"],
     });
-    let db_err = |err: laravel::Error| {
-        tracing::error!(%err, "record websocket node");
-        "database error".to_string()
-    };
+    let nodes = runtimes_of(&nodes).await?;
+    let snapshot = wdb::snapshot().await.map_err(db_err)?;
+    let revision = snapshot["revision"].clone();
+    let sends = nodes
+        .iter()
+        .map(|runtime| {
+            let params = json!({"snapshot": snapshot, "check": check});
+            (runtime.node.clone(), params)
+        })
+        .collect();
+    let outs = operations::send_actions(&state, action::WEBSOCKET_APP_ROTATE, sends).await;
     let records = wdb::node_records().await.map_err(db_err)?;
     let mut rotated = Vec::new();
     let mut failed = Vec::new();
-    for (runtime, out) in futures::future::join_all(sends).await {
+    for (runtime, out) in nodes.iter().zip(outs) {
         match out {
             Ok(out) => {
                 if let Some(mut record) = records.iter().find(|r| r.node == runtime.node).cloned() {
@@ -370,42 +455,30 @@ pub(crate) async fn apply_on(state: AppState, node: String) -> JobResult {
         .ok_or_else(|| format!("node {node} not found"))?;
     let address = private_address(&n).map_err(|e| e.text())?;
     let check = json!({"app_id": app.app_id, "key": app.key, "secret": app.secret.as_str(), "present": true});
-    let hostname = reverb_hostname(&state.domain_suffix);
-    apply(state, vec![Runtime { node, address }], check, hostname).await
+    apply(state, vec![Runtime { node, address }], check).await
 }
 
 /// Sends the current registry to every runtime at once; each checks that Reverb serves the change. Records each node
 /// that applied it. Fails when any node did not, with `websocket.registry_superseded` when a node holds a later one.
-async fn apply(state: AppState, nodes: Vec<Runtime>, check: Value, hostname: String) -> JobResult {
-    let snapshot = wdb::snapshot().await.map_err(|err| {
-        tracing::error!(%err, "read websocket registry");
-        "database error".to_string()
-    })?;
+async fn apply(state: AppState, nodes: Vec<Runtime>, check: Value) -> JobResult {
+    let snapshot = wdb::snapshot().await.map_err(db_err)?;
     let revision = snapshot["revision"].clone();
-    let sends = nodes.iter().map(|runtime| {
-        let params = json!({"snapshot": snapshot, "check": check,
-            "listener": {"hostname": hostname, "address": runtime.address.to_string()}});
-        let state = state.clone();
-        async move {
-            let out = operations::send_action(
-                &state,
-                &runtime.node,
-                action::WEBSOCKET_REGISTRY_APPLY,
-                params,
-            )
-            .await;
-            (runtime, node_outcome(runtime, out))
-        }
-    });
+    let hostname = reverb_hostname(&state.domain_suffix);
+    let sends = nodes
+        .iter()
+        .map(|runtime| {
+            let params = json!({"snapshot": snapshot, "check": check,
+                "listener": {"hostname": hostname, "address": runtime.address.to_string()}});
+            (runtime.node.clone(), params)
+        })
+        .collect();
+    let outs = operations::send_actions(&state, action::WEBSOCKET_REGISTRY_APPLY, sends).await;
     let mut applied = Vec::new();
     let mut failed = Vec::new();
-    for (runtime, outcome) in futures::future::join_all(sends).await {
-        match outcome {
+    for (runtime, out) in nodes.iter().zip(outs) {
+        match node_outcome(runtime, out) {
             Ok(record) => {
-                wdb::record_node(&record).await.map_err(|err| {
-                    tracing::error!(%err, "record websocket node");
-                    "database error".to_string()
-                })?;
+                wdb::record_node(&record).await.map_err(db_err)?;
                 applied.push(json!({"node": record.node, "revision": record.revision,
                     "addresses": [record.address, record.bridge_address]}));
             }

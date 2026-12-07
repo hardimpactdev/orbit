@@ -107,6 +107,17 @@ pub async fn root_password(id: i64, password: &str) -> Result<Encrypted<String>>
         .try_get::<Encrypted<String>>(0)
 }
 
+/// The server's admin password, once [`root_password`] set it.
+pub async fn admin_password(id: i64) -> Result<Option<Encrypted<String>>> {
+    sql("SELECT root_password FROM database_servers WHERE id = ?1")?
+        .bind(id)
+        .select_one()
+        .await?
+        .map(|r| r.try_get::<Option<Encrypted<String>>>(0))
+        .transpose()
+        .map(Option::flatten)
+}
+
 /// Records a running server and the addresses it publishes on.
 pub async fn set_server_active(
     id: i64,

@@ -423,7 +423,7 @@ async fn role_remove(
         &state,
         &node,
         kind::ROLE_REMOVE,
-        json!({"role": role, "purge_data": purge}),
+        json!({"role": role, "purge_data": purge, "previous": current.status}),
         move |s| async move {
             let res = operations::role_remove(s, n2, r2, purge, current.status).await;
             drop(claim);

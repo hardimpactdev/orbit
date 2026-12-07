@@ -75,6 +75,13 @@ const TEXT: [Column; 4] = [
     },
 ];
 
+/// The secrets of running Operations, added after the baseline too.
+const OPERATION: Column = Column {
+    name: "operation_secrets.payload",
+    select: "SELECT rowid, payload FROM operation_secrets",
+    update: "UPDATE operation_secrets SET payload = ?2 WHERE rowid = ?1",
+};
+
 /// The JSON columns: Process and Project process specs, which hold environment values.
 const JSON: [Column; 2] = [
     Column {
@@ -95,6 +102,7 @@ pub async fn reencrypt() -> Result<usize> {
     laravel::db::transaction(async |_| {
         let mut written = ADMIN.reencrypt::<String>().await?;
         written += LATER_JSON.reencrypt::<Value>().await?;
+        written += OPERATION.reencrypt::<Value>().await?;
         for column in TEXT.iter().chain(&LATER_TEXT) {
             written += column.reencrypt::<String>().await?;
         }
@@ -373,6 +381,16 @@ mod tests {
                 .try_get(1)
                 .unwrap();
             assert!(!raw.contains("admin-plain"));
+            let op = crate::operations::record("n1", "database_user.create", json!({}))
+                .await
+                .unwrap();
+            db::put_operation_secret(op.id, &json!({"password": "intent-plain"}))
+                .await
+                .unwrap();
+            let raw: String = sql(OPERATION.select).unwrap().select().await.unwrap()[0]
+                .try_get(1)
+                .unwrap();
+            assert!(!raw.contains("intent-plain"));
         }));
 
         // The new key alone cannot read what the old key wrote.
@@ -385,8 +403,8 @@ mod tests {
         let rotated = gateway(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
             assert_eq!(read_back().await, PLAIN);
-            // Every column, and the server's admin password.
-            assert_eq!(reencrypt().await.unwrap(), PLAIN.len() + 1);
+            // Every column, the server's admin password and the running Operation's secret.
+            assert_eq!(reencrypt().await.unwrap(), PLAIN.len() + 2);
             assert_eq!(reencrypt().await.unwrap(), 0);
         }));
 
@@ -400,6 +418,11 @@ mod tests {
                 "admin-plain"
             );
             assert_no_plaintext(&stored().await);
+            let op = db::running_operations().await.unwrap().remove(0);
+            assert_eq!(
+                db::operation_secret(op.id).await.unwrap(),
+                Some(json!({"password": "intent-plain"}))
+            );
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

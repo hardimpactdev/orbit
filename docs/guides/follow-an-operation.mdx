@@ -87,7 +87,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     Once `poll_after_seconds` is `null`, the Operation is final and will not change again.
 
-    If `orbit-gateway` experiences downtime while Operations are in flight, startup recovery handles every open record automatically: resumable kinds (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.deploy`, `instance.destroy`, and `process.*`) resume and send the same deterministic order IDs so the agent answers completed orders from its results journal without running them twice. Other kinds end as `failed` so nothing stays stuck in `running`.
+    If `orbit-gateway` experiences downtime while Operations are in flight, startup recovery handles every open record automatically: every kind resumes and sends the same deterministic order IDs, except `node.converge`, `fleet.converge`, `database.read`, `database.write`, `database.import` and the `tool.*` kinds. The agent answers completed orders from its results journal without running them twice. An Operation of the other kinds ends as `failed`; start it again.
   </Step>
 
   <Step title="Read result on success" titleSize="h2">

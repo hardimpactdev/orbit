@@ -33,6 +33,7 @@ use super::{
 };
 use crate::{
     AppState,
+    db::Operation,
     db::{
         self,
         databases::{
@@ -40,7 +41,7 @@ use crate::{
             ServerTaken, User,
         },
     },
-    operations::{self, JobResult, is_online},
+    operations::{self, Job, JobResult, is_online},
     secret,
 };
 
@@ -256,14 +257,12 @@ async fn server_create(
         ),
     })?;
     // A retry keeps the password the first start made the data with.
-    let password = ddb::root_password(id, &generated_password()?).await?;
+    ddb::root_password(id, &generated_password()?).await?;
     let input = json!({"slug": body.slug, "node": body.node, "driver": "pgsql", "tag": POSTGRES_TAG,
         "port": port, "address": address.to_string()});
-    let params = json!({"driver": "pgsql", "tag": POSTGRES_TAG, "port": port,
-        "address": address.to_string(), "password": password.as_str()});
     let op = operations::start(&state, &body.node, kind::SERVER_CREATE, input, {
-        let node = body.node.clone();
-        move |s| server_create_job(s, node, id, params)
+        let (node, address) = (body.node.clone(), address.to_string());
+        move |s| server_create_job(s, node, body.slug, address)
     })
     .await?;
     Ok(accepted(op))
@@ -280,18 +279,76 @@ fn generated_password() -> ApiResult<String> {
     })
 }
 
-async fn server_create_job(state: AppState, node: String, id: i64, params: Value) -> JobResult {
+/// The Operations of this family that can run again after a Gateway restart, from their input and the records: each
+/// job reads its params, the passwords included, from the database when it starts. As in Orbit, `database.read`,
+/// `database.write` and `database.import` do not: the SQL is never stored, and a read or import is the caller's to run
+/// again.
+pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
+    let (s, node) = (state.clone(), op.node.clone());
+    let text = |key: &str| op.input[key].as_str().map(str::to_owned);
+    Some(match op.kind.as_str() {
+        kind::SERVER_CREATE => {
+            Box::pin(server_create_job(s, node, text("slug")?, text("address")?))
+        }
+        kind::SERVER_DESTROY => Box::pin(server_destroy_job(
+            s,
+            node,
+            text("slug")?,
+            text("previous")?,
+        )),
+        kind::CREATE => Box::pin(create_job(s, node, text("slug")?)),
+        kind::DESTROY => Box::pin(destroy_job(s, node, text("slug")?, text("previous")?)),
+        kind::USER_CREATE => Box::pin(user_create_job(
+            s,
+            op.id,
+            node,
+            text("database")?,
+            NewUser {
+                username: text("username")?,
+                read_only: op.input["read_only"].as_bool()?,
+                replication: op.input["replication"].as_bool()?,
+            },
+        )),
+        _ => return None,
+    })
+}
+
+/// The admin password comes from the server's encrypted column.
+async fn server_create_job(
+    state: AppState,
+    node: String,
+    slug: String,
+    address: String,
+) -> JobResult {
+    let server = ddb::get_server(&slug)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {slug} was removed"))?;
+    let password = ddb::admin_password(server.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {slug} has no admin password"))?;
+    let params = json!({"driver": server.driver, "tag": server.tag, "port": server.port,
+        "address": address, "password": password.as_str()});
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_CREATE, params).await;
     let now = Utc::now();
     match &res {
         Ok(out) => {
             let address = out["addresses"][0].as_str().unwrap_or_default();
-            ddb::set_server_active(id, address, out["bridge_address"].as_str(), now).await
+            ddb::set_server_active(server.id, address, out["bridge_address"].as_str(), now).await
         }
-        Err(_) => ddb::set_server_status(id, "failed", None, now).await,
+        Err(_) => ddb::set_server_status(server.id, "failed", None, now).await,
     }
     .map_err(db_err)?;
     res
+}
+
+/// A database of this family, for its job.
+async fn load(slug: &str) -> Result<Database, String> {
+    ddb::get_database(slug)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database {slug} was removed"))
 }
 
 #[derive(Deserialize)]
@@ -369,27 +426,32 @@ async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> Ap
                 format!("database server {slug} is {status}"),
             ),
         })?;
-    let input = json!({"slug": server.slug, "node": server.node, "driver": server.driver});
-    let params = json!({"driver": server.driver});
+    let input = json!({"slug": server.slug, "node": server.node, "driver": server.driver,
+        "previous": previous});
     let op = operations::start(&state, &server.node, kind::SERVER_DESTROY, input, {
         let node = server.node.clone();
-        move |s| server_destroy_job(s, node, server.id, previous, params)
+        move |s| server_destroy_job(s, node, server.slug, previous)
     })
     .await?;
     Ok(accepted(op))
 }
 
+/// On failure the server gets back the status it had before.
 async fn server_destroy_job(
     state: AppState,
     node: String,
-    id: i64,
+    slug: String,
     previous: String,
-    params: Value,
 ) -> JobResult {
+    let server = ddb::get_server(&slug)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {slug} was removed"))?;
+    let params = json!({"driver": server.driver});
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_DESTROY, params).await;
     match &res {
-        Ok(_) => ddb::delete_server(id).await,
-        Err(_) => ddb::set_server_status(id, &previous, None, Utc::now()).await,
+        Ok(_) => ddb::delete_server(server.id).await,
+        Err(_) => ddb::set_server_status(server.id, &previous, None, Utc::now()).await,
     }
     .map_err(db_err)?;
     res
@@ -485,7 +547,7 @@ async fn create(
         return Err(reserved_error(&username));
     }
     let password = generated_password()?;
-    let id = ddb::insert_database(
+    ddb::insert_database(
         &NewDatabase {
             slug: &body.slug,
             driver: "pgsql",
@@ -512,19 +574,22 @@ async fn create(
         ),
     })?;
     let input = json!({"slug": body.slug, "server": server.slug, "database": database, "username": username, "locale": body.locale});
-    let params = json!({"database": database, "username": username, "password": password, "locale": body.locale});
     let op = operations::start(&state, &server.node, kind::CREATE, input, {
         let node = server.node.clone();
-        move |s| create_job(s, node, id, params)
+        move |s| create_job(s, node, body.slug)
     })
     .await?;
     Ok(accepted(op))
 }
 
-async fn create_job(state: AppState, node: String, id: i64, params: Value) -> JobResult {
+/// The owner's password comes from the database's encrypted column.
+async fn create_job(state: AppState, node: String, slug: String) -> JobResult {
+    let d = load(&slug).await?;
+    let params = json!({"database": d.database, "username": d.username,
+        "password": d.password.as_str(), "locale": d.locale});
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
     let status = if res.is_ok() { "active" } else { "failed" };
-    ddb::set_database_status(id, status, Utc::now())
+    ddb::set_database_status(d.id, status, Utc::now())
         .await
         .map_err(db_err)?;
     res
@@ -687,33 +752,37 @@ async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult
         ));
     }
     let server = settled(&state, &d).await?;
-    let users = ddb::list_users(d.id).await?;
-    let mut logins: Vec<String> = users.into_iter().map(|u| u.username).collect();
-    logins.push(d.username.clone());
-    let previous = d.status.clone();
+    let logins = logins(&d).await?;
     ddb::set_database_status(d.id, "removing", Utc::now()).await?;
-    let input =
-        json!({"slug": d.slug, "server": server.slug, "database": d.database, "users": logins});
-    let params = json!({"database": d.database, "users": logins});
+    let input = json!({"slug": d.slug, "server": server.slug, "database": d.database,
+        "users": logins, "previous": d.status});
     let op = operations::start(&state, &server.node, kind::DESTROY, input, {
         let node = server.node.clone();
-        move |s| destroy_job(s, node, d.id, previous, params)
+        move |s| destroy_job(s, node, d.slug, d.status)
     })
     .await?;
     Ok(accepted(op))
 }
 
-async fn destroy_job(
-    state: AppState,
-    node: String,
-    id: i64,
-    previous: String,
-    params: Value,
-) -> JobResult {
+/// Every login of a database: its users and its owner.
+async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
+    let mut logins: Vec<String> = ddb::list_users(d.id)
+        .await?
+        .into_iter()
+        .map(|u| u.username)
+        .collect();
+    logins.push(d.username.clone());
+    Ok(logins)
+}
+
+/// On failure the database gets back the status it had before.
+async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
+    let d = load(&slug).await?;
+    let params = json!({"database": d.database, "users": logins(&d).await.map_err(db_err)?});
     let res = operations::send_action(&state, &node, action::DATABASE_DESTROY, params).await;
     match &res {
-        Ok(_) => ddb::delete_database(id).await,
-        Err(_) => ddb::set_database_status(id, &previous, Utc::now()).await,
+        Ok(_) => ddb::delete_database(d.id).await,
+        Err(_) => ddb::set_database_status(d.id, &previous, Utc::now()).await,
     }
     .map_err(db_err)?;
     res
@@ -773,40 +842,67 @@ async fn user_create(
             ),
         ));
     }
-    let known = ddb::list_users(d.id)
-        .await?
-        .iter()
-        .any(|u| u.username == body.username);
     let input = json!({"database": slug, "username": body.username, "read_only": body.read_only, "replication": body.replication});
-    let params = json!({
-        "database": d.database, "owner": d.username, "username": body.username,
-        "password": body.password, "read_only": body.read_only, "replication": body.replication,
-        "known_user": known,
-    });
-    let user = User {
+    // No record holds the password until the node made the login: the Operation keeps it, encrypted.
+    let payload = json!({"password": body.password});
+    let user = NewUser {
         username: body.username,
-        password: crate::db::encrypt(body.password).await?,
         read_only: body.read_only,
         replication: body.replication,
-        created_at: Utc::now(),
     };
-    let op = operations::start(&state, &server.node, kind::USER_CREATE, input, {
-        let node = server.node.clone();
-        move |s| user_create_job(s, node, d.id, user, params)
-    })
+    let node = server.node.clone();
+    let op = operations::start_with_secret(
+        &state,
+        &server.node,
+        kind::USER_CREATE,
+        input,
+        &payload,
+        move |s, op| user_create_job(s, op, node, slug, user),
+    )
     .await?;
     Ok(accepted(op))
 }
 
+/// A database user to make, without its password, which its Operation keeps.
+struct NewUser {
+    username: String,
+    read_only: bool,
+    replication: bool,
+}
+
+/// The password comes from the Operation's encrypted secret; once the node made the login, the user's own encrypted
+/// column holds it.
 async fn user_create_job(
     state: AppState,
+    op: uuid::Uuid,
     node: String,
-    id: i64,
-    user: User,
-    params: Value,
+    slug: String,
+    user: NewUser,
 ) -> JobResult {
+    let password = operations::secret(op).await?["password"]
+        .as_str()
+        .ok_or("the operation's secret holds no password")?
+        .to_owned();
+    let d = load(&slug).await?;
+    let known = ddb::list_users(d.id)
+        .await
+        .map_err(db_err)?
+        .iter()
+        .any(|u| u.username == user.username);
+    let params = json!({
+        "database": d.database, "owner": d.username, "username": user.username,
+        "password": password, "read_only": user.read_only, "replication": user.replication,
+        "known_user": known,
+    });
     let out = operations::send_action(&state, &node, action::DATABASE_USER_CREATE, params).await?;
-    ddb::upsert_user(id, &user).await.map_err(db_err)?;
+    let user = User {
+        username: user.username,
+        password: crate::db::encrypt(password).await.map_err(db_err)?,
+        read_only: user.read_only,
+        replication: user.replication,
+        created_at: Utc::now(),
+    };
+    ddb::upsert_user(d.id, &user).await.map_err(db_err)?;
     Ok(out)
 }
 

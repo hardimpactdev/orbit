@@ -176,6 +176,9 @@ WebSocket app secrets, Instance `.env` values and Process and Project process sp
 laravel-rust `Encrypted<T>` columns: AES-256-CBC with a MAC, encrypted with `APP_KEY`, in Laravel's format. A token the
 Gateway only checks is not stored at all (`ORBIT_TOKEN` lives in the environment); a stored token would be kept as a
 SHA-256 hash. Operations never hold a secret: their input, result and error leave passwords and `.env` values out.
+A secret that a running Operation needs and no record holds yet (a new database user's password, a removed websocket
+app's secret, a rotated app's previous secret) sits in `operation_secrets`, encrypted the same way, until the Operation ends, as Orbit's execution
+intent keeps it.
 
 - **Where it lives.** `APP_KEY` is `base64:` followed by 32 random bytes, generated once
   (`echo "base64:$(head -c 32 /dev/urandom | base64)"`). It sits in the Gateway's environment file next to `ORBIT_TOKEN`
@@ -196,6 +199,7 @@ Ported from Orbit's ADR 0271 auth callout, with per-node nkeys in place of the W
 - **Admission.** `nats.conf` lists only the Gateway's nkey user and hands every other connection to the Gateway's auth callout (`crates/gateway/src/nats_auth.rs`). The callout admits a plain NATS client only when it signs the server's nonce with the nkey node add issued to a node that still exists, and answers with a user JWT valid for one hour. Anonymous clients, unknown keys, WebSocket and leaf connections are refused. Node add issues the node's key and installs the seed over its SSH session; `POST /nodes/{node}/credentials` issues a new one and answers its seed once. The Gateway stores only the public key (`nodes.nats_key`).
 - **Permissions.** A node's user may publish only `$JS.API.CONSUMER.INFO` and `MSG.NEXT` of its own `node-<node>` consumer, `$JS.ACK` of that consumer (acks and progress), and its own `receipts`, `heartbeat`, `state`, `progress`, `websocket_runtime` and `logs.<node>.>` subjects. It may subscribe only to its own inbox `_INBOX.<node>.>` (the agent sets that inbox prefix). Only the Gateway publishes orders.
 - **Sealed orders.** An order carries `id`, `kind`, `expires_at` and `sealed`: its params as a libsodium sealed box to the node's X25519 seal key, bound to the id, kind, node and expiry (`crates/proto/src/seal.rs`). The agent makes the key on first start (`<state>/seal.key`, mode 0600) and sends the public half in every heartbeat; the Gateway records the first one and never changes it (`nodes.seal_key`). New credentials clear it, so the next heartbeat records the node's current key. An order whose box does not open is refused and never runs.
+- **Restart.** The Gateway resumes every running Operation except `node.converge` and `fleet.converge` (they plan from node reports it keeps in memory), `database.read`, `database.write` and `database.import` (as in Orbit: the SQL is never stored, and the caller runs a read or import again) and the `tool.*` kinds. Each job builds its params from the database again, secrets from their encrypted columns, seals them for the node and sends the same order ids, so the agent's journal answers what already ran.
 - **Not covered yet.** The agent's object store use (Instance transfers, database imports) has no permission yet; the Gateway sends none of those actions today. Receipts are not sealed.
 
 ## Running next to the current Orbit

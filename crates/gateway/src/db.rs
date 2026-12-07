@@ -415,16 +415,51 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     Ok(())
 }
 
+/// Records an Operation's outcome and forgets its secret ([`put_operation_secret`]).
 pub async fn finish_operation(op: &Operation) -> Result<()> {
-    sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
-        .bind(op.id.to_string())
-        .bind(op.status.as_str())
-        .bind(op.result.as_ref().map(|v| v.to_string()))
-        .bind(&op.error)
-        .bind(op.finished_at.map(ts))
-        .update()
-        .await?;
+    laravel::db::transaction(async |_| {
+        sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
+            .bind(op.id.to_string())
+            .bind(op.status.as_str())
+            .bind(op.result.as_ref().map(|v| v.to_string()))
+            .bind(&op.error)
+            .bind(op.finished_at.map(ts))
+            .update()
+            .await?;
+        sql("DELETE FROM operation_secrets WHERE operation = ?1")?
+            .bind(op.id.to_string())
+            .delete()
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Keeps, encrypted, the secret a running Operation needs and no record holds (Orbit's execution intent). It goes when
+/// the Operation finishes.
+pub async fn put_operation_secret(operation: Uuid, payload: &serde_json::Value) -> Result<()> {
+    sql(
+        "INSERT INTO operation_secrets (operation, payload) VALUES (?1, ?2)
+         ON CONFLICT (operation) DO UPDATE SET payload = excluded.payload",
+    )?
+    .bind(operation.to_string())
+    .bind(&encrypt(payload.clone()).await?)
+    .insert()
+    .await?;
     Ok(())
+}
+
+/// The secret [`put_operation_secret`] kept for a running Operation.
+pub async fn operation_secret(operation: Uuid) -> Result<Option<serde_json::Value>> {
+    sql("SELECT payload FROM operation_secrets WHERE operation = ?1")?
+        .bind(operation.to_string())
+        .select_one()
+        .await?
+        .map(|r| {
+            r.try_get::<Encrypted<serde_json::Value>>(0)
+                .map(Encrypted::into_inner)
+        })
+        .transpose()
 }
 
 /// Returns (rowid, operation); the rowid orders operations and backs list cursors.
