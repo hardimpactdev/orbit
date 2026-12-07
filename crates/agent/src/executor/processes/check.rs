@@ -196,12 +196,15 @@ pub fn run_health<P: Programs>(programs: &mut P, command: &[String]) -> Result<(
     }
 }
 
-/// A Process the Gateway names as a user of a Tool: its systemd unit on the node or in an Instance container.
+/// A Process the Gateway names as a user of a Tool: its systemd unit on the node, in a
+/// development Instance container, or in a production Instance's live release (`flavor: "production"`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dependent {
     #[serde(default)]
     pub instance_id: Option<u64>,
+    #[serde(default)]
+    pub flavor: Option<String>,
     pub process_id: u64,
     pub name: String,
     #[serde(default)]
@@ -209,8 +212,19 @@ pub struct Dependent {
 }
 
 impl Dependent {
+    pub fn is_production(&self) -> bool {
+        self.flavor.as_deref() == Some("production")
+    }
+
     pub fn validate(&self, prefix: &str) -> Result<(), String> {
         unit_name(prefix, self.process_id, &self.name).map_err(|e| e.to_string())?;
+        match (self.flavor.as_deref(), self.instance_id) {
+            (None, _) | (Some("production"), Some(_)) => {}
+            (Some("production"), None) => {
+                return Err("a production Process names its instance_id".into());
+            }
+            (Some(_), _) => return Err("flavor must be production".into()),
+        }
         if let Some(check) = &self.health_check {
             check.validate().map_err(|e| e.to_string())?;
         }
@@ -498,5 +512,22 @@ mod tests {
         let bad: Dependent =
             serde_json::from_value(serde_json::json!({"process_id": 0, "name": "web"})).unwrap();
         assert!(bad.validate("orbit").is_err());
+
+        // Production dependents carry `flavor: "production"` with an `instance_id`.
+        let prod: Dependent = serde_json::from_value(serde_json::json!({
+            "process_id": 3, "name": "web", "instance_id": 9, "flavor": "production"
+        }))
+        .unwrap();
+        assert!(prod.validate("orbit").is_ok());
+        let no_instance: Dependent = serde_json::from_value(serde_json::json!({
+            "process_id": 3, "name": "web", "flavor": "production"
+        }))
+        .unwrap();
+        assert!(no_instance.validate("orbit").is_err());
+        let bad_flavor: Dependent = serde_json::from_value(serde_json::json!({
+            "process_id": 3, "name": "web", "instance_id": 9, "flavor": "development"
+        }))
+        .unwrap();
+        assert!(bad_flavor.validate("orbit").is_err());
     }
 }

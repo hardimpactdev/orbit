@@ -324,7 +324,9 @@ pub async fn dependents(id: i64) -> Result<Vec<i64>> {
 }
 
 /// The Processes that run this Tool's program, as the agent's `processes` input takes them: each
-/// with its `health_check` when its record has one.
+/// with its placement (`instance_id`, and `flavor: "production"` for a live production release)
+/// and `health_check` when its record has one. A production Instance Process waiting for its
+/// first release has no container yet and is omitted.
 pub async fn dependent_processes(id: i64) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for process in dependents(id).await? {
@@ -333,6 +335,15 @@ pub async fn dependent_processes(id: i64) -> Result<Vec<Value>> {
         };
         let mut entry = serde_json::json!({"process_id": p.id, "name": p.name});
         if let Some(instance) = p.instance_id {
+            let Some(inst) = super::instances::get(instance).await? else {
+                continue;
+            };
+            if inst.is_production() {
+                if inst.release_live.is_none() {
+                    continue;
+                }
+                entry["flavor"] = "production".into();
+            }
             entry["instance_id"] = instance.into();
         }
         if let Some(check) = p.spec.get("health_check").filter(|c| !c.is_null()) {

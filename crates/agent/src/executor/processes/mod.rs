@@ -596,31 +596,85 @@ pub fn owned_unit(ctx: &Context, process_id: u64, name: &str) -> Result<String, 
     Ok(unit)
 }
 
-/// The restart-and-check targets of the Processes that use a Tool: each one's unit on the node or in its Instance's
-/// container.
+/// A production release container's unit target, holding its release lock while `check::verify` runs.
+struct ReleaseUnit {
+    unit: check::Unit<Container, Container>,
+    _live: std::sync::Arc<instance::Live>,
+}
+
+impl check::Checked for ReleaseUnit {
+    fn label(&self) -> String {
+        self.unit.label()
+    }
+    fn restart(&mut self) -> Result<(), String> {
+        self.unit.restart()
+    }
+    fn read(&mut self) -> Result<check::Run, String> {
+        self.unit.read()
+    }
+    fn health(&mut self) -> Option<Result<(), String>> {
+        self.unit.health()
+    }
+    fn health_within(&self) -> std::time::Duration {
+        self.unit.health_within()
+    }
+}
+
+/// The placement of a Tool's dependent Process: on the node, in a development Instance container,
+/// or in a production Instance's live release container.
+fn dependent_where(p: &check::Dependent) -> Result<Where, String> {
+    Where::of(p.instance_id, p.is_production())
+}
+
+/// The restart-and-check targets of the Processes that use a Tool: each one's unit on the node,
+/// in its development Instance's container, or in its production Instance's live release container.
 pub fn dependent_targets(
     ctx: &Context,
     processes: &[check::Dependent],
 ) -> Result<Vec<Box<dyn check::Checked>>, String> {
     let mut targets: Vec<Box<dyn check::Checked>> = Vec::new();
+    let mut releases: std::collections::HashMap<u64, std::sync::Arc<instance::Live>> =
+        std::collections::HashMap::new();
     for p in processes {
         p.validate(&ctx.roles.prefix)?;
         let unit =
             unit_name(&ctx.roles.prefix, p.process_id, &p.name).map_err(|e| e.to_string())?;
         let health_check = p.health_check.clone();
-        match p.instance_id {
-            None => targets.push(Box::new(check::Unit {
+        match dependent_where(p)? {
+            Where::Node => targets.push(Box::new(check::Unit {
                 node: node_with(ctx, System, Local),
                 process_id: p.process_id,
                 unit,
                 health_check,
             })),
-            Some(id) => targets.push(Box::new(check::Unit {
+            Where::Instance(id) => targets.push(Box::new(check::Unit {
                 node: in_container(ctx, id)?,
                 process_id: p.process_id,
                 unit,
                 health_check,
             })),
+            Where::Release(id) => {
+                let live = match releases.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let (_, live) = in_release(ctx, id)?;
+                        e.insert(std::sync::Arc::new(live)).clone()
+                    }
+                };
+                let c = Container {
+                    project: live.project.clone(),
+                    name: live.name.clone(),
+                };
+                targets.push(Box::new(ReleaseUnit {
+                    unit: check::Unit {
+                        node: node_with(ctx, c.clone(), c),
+                        process_id: p.process_id,
+                        unit,
+                        health_check,
+                    },
+                    _live: live,
+                }));
+            }
         }
     }
     Ok(targets)
@@ -1181,6 +1235,22 @@ mod tests {
             control_on(&mut s.node, &missing, Control::Start),
             Err(ProcessError::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn dependent_where_routes_production_dependents_to_live_release() {
+        let node: check::Dependent =
+            serde_json::from_value(json!({"process_id": 1, "name": "svc"})).unwrap();
+        let dev: check::Dependent =
+            serde_json::from_value(json!({"process_id": 2, "name": "worker", "instance_id": 5}))
+                .unwrap();
+        let prod: check::Dependent = serde_json::from_value(
+            json!({"process_id": 3, "name": "queue", "instance_id": 9, "flavor": "production"}),
+        )
+        .unwrap();
+        assert_eq!(dependent_where(&node).unwrap(), Where::Node);
+        assert_eq!(dependent_where(&dev).unwrap(), Where::Instance(5));
+        assert_eq!(dependent_where(&prod).unwrap(), Where::Release(9));
     }
 
     #[test]

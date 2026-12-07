@@ -971,3 +971,114 @@ async fn a_tool_write_sends_each_process_health_check(app: Application) {
             "health_check": {"command": ["/usr/bin/true"], "timeout_seconds": 5}}])
     );
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn dependent_processes_carry_production_flavor_and_skip_pending_releases(app: Application) {
+    let _state = state(&app).await;
+    node("n1").await;
+    let jq = owned("n1", "jq", None).await;
+    let project = crate::db::instances::tests::project("shop").await;
+    let now = Utc::now();
+
+    let dev = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: "n1".into(),
+            name: "dev".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let prod_live = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: "n1".into(),
+            name: "prod-live".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let sha = "a".repeat(40);
+    db::instances::set_production(prod_live.id, dev.id, "main", &sha, now)
+        .await
+        .unwrap();
+    db::instances::set_release(
+        prod_live.id,
+        &db::instances::Release {
+            container: Some("instance-2-aaaaaaaaaaaa"),
+            address: Some("10.253.0.9"),
+            live: Some(&sha),
+            old: None,
+            artifact: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let prod_pending = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: "n1".into(),
+            name: "prod-pending".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_production(prod_pending.id, dev.id, "main", &sha, now)
+        .await
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for (name, instance_id) in [
+        ("dev-worker", Some(dev.id)),
+        ("prod-live-worker", Some(prod_live.id)),
+        ("prod-pending-worker", Some(prod_pending.id)),
+    ] {
+        let p = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "n1".into(),
+                instance_id,
+                project_process_id: None,
+                name: name.into(),
+                runtime: "systemd".into(),
+                spec: json!({"command": ["/usr/bin/jq"]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        tdb::set_process_tool(p.id, Some(jq.id)).await.unwrap();
+        ids.push(p.id);
+    }
+
+    let input = crate::operations::tools::input(&jq, false).await.unwrap();
+    assert_eq!(
+        input["processes"],
+        json!([
+            {"process_id": ids[0], "name": "dev-worker", "instance_id": dev.id},
+            {"process_id": ids[1], "name": "prod-live-worker", "instance_id": prod_live.id, "flavor": "production"},
+        ])
+    );
+}
