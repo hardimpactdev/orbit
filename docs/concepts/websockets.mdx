@@ -59,7 +59,7 @@ Websocket apps connect to [Instances](/concepts/projects-and-instances#instances
 
 - **Detach:** Call [`instance:websocket:remove`](/api/instance/websocket-remove) (`DELETE /api/v1/instances/{instance}/websocket-apps/{app}`) to start an `instance.websocket_remove` Operation (`202 Accepted`) that clears only the `.env` lines Orbit wrote (by fingerprint) and deletes the attachment while leaving the rest of `.env` untouched.
 
-An Instance attaches at most one websocket app at a time (attaching a different app replaces the previous values).
+An Instance attaches at most one websocket app at a time (attaching a different app replaces the previous values). Both endpoints also work on [production Instances](/concepts/production-instances#attachments): they update the live release under the release lock, or only store or remove the keys when no release serves yet, and every release and cloned candidate keeps the attachment's network access, hosts line, and certificate trust.
 
 ## Next steps
 

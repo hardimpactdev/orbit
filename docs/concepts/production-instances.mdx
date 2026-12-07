@@ -15,7 +15,7 @@ Production differs from development in four ways:
 Each release runs as an unprivileged Incus container in the node's `orbit-releases` project, sharing the default unprivileged ID map so every release container mounts the Instance's shared custom volume at `/srv/shared`. **FrankenPHP** serves port `8080` from the node's static PHP runtime with no PCOV or PHP Data Bridge.
 
 <Note>
-  **What is built vs. being built:** Creating production Instances with [`instance:clone`](/api/instance/clone), release deploys with [`instance:deploy`](/api/instance/deploy) (including capacity checks, best-effort build steps, private readiness checks, zero-downtime Route switching, handover of production Project processes, public checks, 600-second drain and retirement, and phase resume after stops), [`instance:rollback`](/api/instance/rollback), and [`instance:destroy`](/api/instance/destroy) are built. Standalone [`process:*`](/concepts/processes) operations on production Instances, `after_activation` steps, [Schedule](/concepts/schedules) handover on switch, guest-loopback SQL listeners, capacity reservations across parallel deploys, automatic deploys, and production sleep and wake (freezing preparation to swap and sleeping idle live containers) are being built.
+  **What is built vs. being built:** Creating production Instances with [`instance:clone`](/api/instance/clone), release deploys with [`instance:deploy`](/api/instance/deploy) (including capacity checks, best-effort build steps, private readiness checks, zero-downtime Route switching, handover of production Project processes, public checks, 600-second drain and retirement, and phase resume after stops), [`instance:rollback`](/api/instance/rollback), [`instance:destroy`](/api/instance/destroy), and database and websocket attachments ([`instance:database:add`](/api/instance/database-add), [`instance:database:remove`](/api/instance/database-remove), [`instance:websocket:add`](/api/instance/websocket-add), [`instance:websocket:remove`](/api/instance/websocket-remove)) are built. Standalone [`process:*`](/concepts/processes) operations on production Instances, `after_activation` steps, [Schedule](/concepts/schedules) handover on switch, guest-loopback SQL listeners, capacity reservations across parallel deploys, automatic deploys, and production sleep and wake (freezing preparation to swap and sleeping idle live containers) are being built.
 </Note>
 
 ## Release states and records
@@ -82,6 +82,14 @@ Every phase records its completion in `.release/operation.json`, so an interrupt
 3. Runs the readiness check (skipping the `public/storage` link check), switches Routes under the routing lock, checks the public site, and drains and stops the rolled-away live as the new `old`.
 
 A second rollback goes forward again. Rollback runs no build steps, runs no capacity check, and never restores database data. A failure before verification keeps the current live serving and drains and stops `old` again.
+
+## Attachments
+
+Database attachments ([`instance:database:add`](/api/instance/database-add), [`instance:database:remove`](/api/instance/database-remove)) and websocket app attachments ([`instance:websocket:add`](/api/instance/websocket-add), [`instance:websocket:remove`](/api/instance/websocket-remove)) work on production Instances:
+
+- **Live release vs. no release yet:** When a live release serves, `orbit-agent` holds the release lock and changes the live release container (`instance-<id>-<sha12>`) in place—network ACL rules, managed `/etc/hosts` lines, certificate authority trust, and `{application}/.env`—clears cached Laravel config, and reloads active units. When no release serves yet (between `instance:clone` and the first `instance:deploy`), the node changes nothing (`status: deferred`) and the Gateway only stores or removes the attachment record and encrypted keys.
+- **Carried into every release:** Every `instance:deploy` and `instance:rollback` plan carries the Instance's stored keys and current attachment network access. `orbit-agent` applies access to preparation before writing `.env`, restores the attachments' hosts lines on each cloned candidate after the digest check (cloning rewrites `/etc/hosts`), and applies access to a rolled-back release before its `.env`.
+- **Waits for clone or rollback:** Attachment calls refuse with `409 instance.lifecycle_busy` while `instance.clone`, `instance.rollback`, `instance.deploy`, `instance.destroy`, or another attachment Operation runs on the Instance.
 
 ## Shared storage and database rules
 

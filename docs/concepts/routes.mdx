@@ -39,6 +39,8 @@ Whenever a Route is created, retargeted, or removed—or when you call [`route:c
 
 A converge publishes `active` Routes, plus the `pending` Route its own Operation makes live. While `instance:create` or `instance:clone` runs, its `pending` Route stays out of every other converge on the node. A production Route whose Instance has no `upstream.caddy` on the node yet is skipped, and the node's other Routes are served. A create or clone that fails marks its Routes `failed`, also when the node is offline; the next converge leaves them out.
 
+Route upstreams always live on the node or inside the fleet, so the web proxy connects to them directly and never sends upstream requests through the node's egress proxy (such as the proxy set via [`node:add`](/api/node/add) `instance_proxy` or host proxy environment variables).
+
 If rendering or validation fails, the live proxy keeps serving its previous valid configuration and the [Operation](/concepts/operations) reports the error. Running convergence again produces the exact same configuration.
 
 ## Serving a Cluster through its Router

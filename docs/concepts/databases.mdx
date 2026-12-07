@@ -67,6 +67,8 @@ Rather than copying connection strings by hand, you link a database to an [Insta
 - **Attach:** Call [`instance:database:add`](/api/instance/database-add) (`PUT /api/v1/instances/{instance}/database-connections/{database}`) with optional `prefix` (default `DB`) and `replace` (`false` by default). When the attachment changes the Instance, the Gateway starts an `instance.database_add` Operation (`202 Accepted`), opens the container's path to the database server, updates `<PREFIX>_CONNECTION`, `<PREFIX>_HOST`, `<PREFIX>_PORT`, `<PREFIX>_DATABASE`, `<PREFIX>_USERNAME`, and `<PREFIX>_PASSWORD` in `.env` in place, clears cached Laravel config, cycles running units, and records the attachment and encrypted keys only after `.env` is written. Repeating an unchanged attach returns `200 OK` with `changed: false`.
 - **Detach:** Call [`instance:database:remove`](/api/instance/database-remove) (`DELETE /api/v1/instances/{instance}/database-connections/{database}`) to start an `instance.database_remove` Operation (`202 Accepted`) that clears only the `.env` lines Orbit wrote (matched by SHA-256 fingerprint), closes the path when no other attachment uses that port, and deletes the attachment without dropping the underlying database.
 
+Both endpoints also work on [production Instances](/concepts/production-instances#attachments): they update the live release under the release lock, or only store or remove the keys when no release serves yet, and every release carries the attachment's network access.
+
 Tracking attachments in the Gateway gives coding agents a safe workflow: an agent can provision a database and wire it into an Instance through API calls without ever reading or pasting raw database passwords.
 
 ## Next steps
