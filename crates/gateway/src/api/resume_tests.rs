@@ -11,11 +11,16 @@ use laravel::crypt::{Cipher, Encrypter};
 use orbit_proto::{ONLINE_WINDOW_SECS, action};
 use serde_json::{Map, Value, json};
 
-use crate::api::tests::{assert_operations_hold_none_of, call, finished, state};
+use crate::api::tests::{TestState, assert_operations_hold_none_of, call, finished, state};
 use crate::bus::fake::{Agent, Run};
-use crate::db::{self, databases as ddb, instances as idb, routes as rdb, websockets as wdb};
+use crate::db::{
+    self, databases as ddb, instances as idb, routes as rdb, tools as tdb, websockets as wdb,
+};
 use crate::heartbeats::Agents;
 use crate::operations;
+
+/// The install id of every agent swap the fake agent starts.
+const SWAP: &str = "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b";
 
 /// The agent's answer to each action, as far as the Gateway reads it.
 fn answer(kind: &str, params: &Value) -> Result<Value, String> {
@@ -31,6 +36,32 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             json!({"environment": {"status": "changed"}, "access": {"changed": true}})
         }
+        action::NODE_CONVERGE => {
+            let roles: Map<String, Value> = params["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    (
+                        r.as_str().unwrap().to_owned(),
+                        json!({"status": "converged"}),
+                    )
+                })
+                .collect();
+            json!({"roles": roles})
+        }
+        action::TOOL_INSTALL | action::TOOL_UPDATE if params["manager"] == "agent" => {
+            json!({"status": "swapping", "install_id": SWAP})
+        }
+        action::TOOL_INSTALL | action::TOOL_UPDATE => {
+            json!({"status": "installed", "installed_version": "1.0"})
+        }
+        action::TOOL_CONVERGE => json!({"tools": params["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| json!({"id": t["id"], "status": "installed", "installed_version": "1.0"}))
+            .collect::<Vec<_>>()}),
         _ => json!({}),
     })
 }
@@ -42,7 +73,12 @@ fn restart_during(
     setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
     check: impl AsyncFnOnce(Value, Vec<Run>),
 ) {
-    restart(false, setup, check);
+    restart(
+        false,
+        async |agent, _| setup(agent).await,
+        async |_| {},
+        check,
+    );
 }
 
 /// [`restart_during`] with a Gateway that stays down longer than the online window: every node's `last_seen` is from
@@ -52,12 +88,28 @@ fn restart_after_gap_during(
     setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
     check: impl AsyncFnOnce(Value, Vec<Run>),
 ) {
-    restart(true, setup, check);
+    restart(
+        true,
+        async |agent, _| setup(agent).await,
+        async |_| {},
+        check,
+    );
+}
+
+/// [`restart_during`], where `setup` also sees the first Gateway's state and `between` the second one's before it
+/// resumes: the node reports and heartbeats each Gateway holds in memory.
+fn restart_with(
+    setup: impl AsyncFnOnce(&Agent, &TestState) -> (Method, String, Option<Value>),
+    between: impl AsyncFnOnce(&TestState),
+    check: impl AsyncFnOnce(Value, Vec<Run>),
+) {
+    restart(false, setup, between, check);
 }
 
 fn restart(
     gap: bool,
-    setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
+    setup: impl AsyncFnOnce(&Agent, &TestState) -> (Method, String, Option<Value>),
+    between: impl AsyncFnOnce(&TestState),
     check: impl AsyncFnOnce(Value, Vec<Run>),
 ) {
     let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
@@ -70,7 +122,7 @@ fn restart(
     let id = laravel::testing::__run(first.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = state(&first).await;
-        let (method, uri, body) = setup(&agent).await;
+        let (method, uri, body) = setup(&agent, &state).await;
         agent.hold(true);
         let (status, res) = call(&state, method, &uri, body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
@@ -120,6 +172,7 @@ fn restart(
                 }
             });
         }
+        between(&state).await;
         crate::operations::resume(&live).await.unwrap();
         let done = finished(&state, &id).await;
         assert_eq!(done["status"], "succeeded", "{done}");
@@ -138,6 +191,13 @@ fn restart(
                 .unwrap()
                 .is_none(),
             "the finished Operation kept its secret"
+        );
+        assert!(
+            db::operation_plan(id.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "the finished Operation kept its plan"
         );
         check(done, runs).await;
     }));
@@ -755,4 +815,311 @@ async fn a_silent_node_is_offline_once_heartbeat_intake_has_run_its_window(app: 
     let out = operations::node_remove(live, "lone".into()).await.unwrap();
     assert_eq!(out["contacted"], false);
     assert!(db::get_node("lone").await.unwrap().is_none());
+}
+
+/// Node `n` reports its roles in sync and the apt packages `installed`, now.
+fn report(state: &TestState, installed: &[&str]) {
+    use orbit_proto::state::{NodeState, RoleState};
+    let in_sync = RoleState {
+        planned: "p".into(),
+        applied: Some("p".into()),
+        drift: Vec::new(),
+    };
+    state.node_states.record(
+        NodeState {
+            node: "n".into(),
+            observed_at: Utc::now(),
+            roles: ["app-dev", "database", "websocket", "vpn"]
+                .map(|r| (r.to_owned(), in_sync.clone()))
+                .into(),
+            tools: [(
+                "apt".to_owned(),
+                installed
+                    .iter()
+                    .map(|p| (p.to_string(), "1.0".to_owned()))
+                    .collect(),
+            )]
+            .into(),
+            settings: "s".into(),
+            reserved: Default::default(),
+        },
+        Utc::now(),
+    );
+}
+
+/// An apt Tool on `n` that should be installed, at any version.
+async fn wanted(package: &str) -> i64 {
+    tdb::insert(
+        &tdb::NewTool {
+            node: "n",
+            manager: "apt",
+            package,
+            desired_version: None,
+            version_constraint: None,
+            apt_repository_id: None,
+            release: None,
+            status: "installing",
+            installed_version: None,
+            owned: false,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+#[test]
+fn node_converge_resumes_with_the_plan_it_stored() {
+    restart_with(
+        async |agent, state| {
+            fleet(agent).await;
+            wanted("jq").await;
+            wanted("ripgrep").await;
+            // Roles in sync, neither Tool installed: the converge sends both Tools.
+            report(state, &[]);
+            (Method::POST, "/api/v1/nodes/n/converge".into(), None)
+        },
+        // The new Gateway hears ripgrep installed (by the order in flight). A plan made now would send jq alone, and
+        // the agent's journal would answer for both: ripgrep would never be recorded.
+        async |state| report(state, &["ripgrep"]),
+        async |done, runs| {
+            assert!(of(&runs, action::NODE_CONVERGE).is_empty());
+            let sent = of(&runs, action::TOOL_CONVERGE);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["tools"].as_array().unwrap().len(), 2);
+            for tool in tdb::list("n").await.unwrap() {
+                assert_eq!(tool.status, "installed", "{tool:?}");
+            }
+            assert_eq!(done["result"]["nodes"]["n"]["status"], "converged");
+        },
+    );
+}
+
+#[test]
+fn converge_of_several_nodes_resumes_and_each_node_converges_once() {
+    restart_during(
+        async |agent| {
+            fleet(agent).await;
+            let body = json!({"nodes": ["n", "db2"]});
+            (Method::POST, "/api/v1/nodes/converge".into(), Some(body))
+        },
+        async |done, runs| {
+            let mut nodes: Vec<_> = runs
+                .iter()
+                .filter(|r| r.kind == action::NODE_CONVERGE)
+                .map(|r| r.node.as_str())
+                .collect();
+            nodes.sort();
+            assert_eq!(nodes, ["db2", "n"]);
+            assert_eq!(done["result"]["nodes"]["db2"]["status"], "converged");
+            assert_eq!(done["result"]["nodes"]["n"]["status"], "converged");
+            assert_eq!(
+                db::get_role("db2", "database")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        fleet(&agent).await;
+        // A Gateway that stopped right after it recorded the Operation.
+        let op = crate::operations::record(
+            "n",
+            crate::operations::kind::NODE_CONVERGE,
+            json!({"roles": null, "full": false}),
+        )
+        .await
+        .unwrap();
+        report(&state, &[]);
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op.id.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["nodes"]["n"]["status"], "unchanged");
+        assert!(agent.runs().is_empty());
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tool_install_resumes_and_installs_the_tool() {
+    restart_during(
+        async |agent| {
+            fleet(agent).await;
+            let body = json!({"node": "n", "manager": "apt", "package": "jq"});
+            (Method::POST, "/api/v1/tools".into(), Some(body))
+        },
+        async |done, runs| {
+            let id = done["input"]["tool_id"].as_i64().unwrap();
+            assert_eq!(of(&runs, action::TOOL_INSTALL)[0]["package"], "jq");
+            let tool = tdb::get(id).await.unwrap().unwrap();
+            assert_eq!(tool.status, "installed");
+            assert_eq!(tool.installed_version.as_deref(), Some("1.0"));
+        },
+    );
+}
+
+#[test]
+fn an_agent_tool_update_resumes_and_waits_for_the_swap_again() {
+    let release = json!({"url": "https://example.com/orbit-agent.tar.gz", "sha256": "a".repeat(64),
+        "source": "orbit-agent/orbit-agent"});
+    restart_with(
+        async |agent, _| {
+            fleet(agent).await;
+            let id = tdb::find("n", "agent", "orbit-agent")
+                .await
+                .unwrap()
+                .unwrap()
+                .id;
+            let body = json!({"desired_version": "v2", "release": release});
+            (
+                Method::POST,
+                format!("/api/v1/tools/{id}/update"),
+                Some(body),
+            )
+        },
+        // The heartbeat after the swap reaches only the new Gateway.
+        async |state| {
+            state.agents.record(orbit_proto::Heartbeat {
+                node: "n".into(),
+                version: "0.1.0".into(),
+                started_at: Utc::now(),
+                sent_at: Utc::now(),
+                runtime_version: Some("v2".into()),
+                sha256: None,
+                install: Some(orbit_proto::InstallRecord {
+                    id: SWAP.parse().unwrap(),
+                    version: "v2".into(),
+                    previous: "v1".into(),
+                    outcome: orbit_proto::InstallOutcome::Installed,
+                    error: None,
+                    at: Utc::now(),
+                }),
+                seal_key: String::new(),
+            })
+        },
+        async |done, runs| {
+            assert_eq!(of(&runs, action::TOOL_UPDATE).len(), 1);
+            assert_eq!(done["result"]["installed_version"], "v2");
+            let tool = tdb::find("n", "agent", "orbit-agent")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(tool.status, "installed");
+            assert_eq!(tool.installed_version.as_deref(), Some("v2"));
+        },
+    );
+}
+
+#[test]
+fn tool_remove_resumes_and_deletes_the_tool() {
+    restart_during(
+        async |agent| {
+            fleet(agent).await;
+            let id = wanted("jq").await;
+            tdb::set_installed(id, Some("1.0"), Utc::now())
+                .await
+                .unwrap();
+            (Method::DELETE, format!("/api/v1/tools/{id}"), None)
+        },
+        async |done, runs| {
+            let id = done["input"]["tool_id"].as_i64().unwrap();
+            assert_eq!(of(&runs, action::TOOL_REMOVE)[0]["package"], "jq");
+            assert!(tdb::get(id).await.unwrap().is_none());
+        },
+    );
+}
+
+#[test]
+fn tool_converge_resumes() {
+    restart_during(
+        async |agent| {
+            fleet(agent).await;
+            wanted("jq").await;
+            (Method::POST, "/api/v1/nodes/n/tools/converge".into(), None)
+        },
+        async |_, runs| {
+            assert_eq!(of(&runs, action::TOOL_CONVERGE).len(), 1);
+            let jq = tdb::find("n", "apt", "jq").await.unwrap().unwrap();
+            assert_eq!(jq.status, "installed");
+        },
+    );
+}
+
+#[test]
+fn apt_repository_add_resumes_with_the_stored_login() {
+    restart_during(
+        async |agent| {
+            fleet(agent).await;
+            let definition = json!({
+                "uris": ["https://cli.github.com/packages"],
+                "suites": ["stable"],
+                "components": ["main"],
+                "signing_key": {"url": "https://cli.github.com/packages/githubcli-archive-keyring.gpg",
+                    "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567"},
+                "auth": {"login": "deploy", "password": "repo-secret"},
+            });
+            let body = json!({"node": "n", "name": "github-cli", "definition": definition});
+            (Method::POST, "/api/v1/apt-repositories".into(), Some(body))
+        },
+        async |_, runs| {
+            let sent = of(&runs, action::TOOL_APT_REPOSITORY_ADD);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["repository"]["auth"]["password"], "repo-secret");
+            let repo = tdb::find_repository("n", "github-cli")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(repo.status, "ready");
+            assert_operations_hold_none_of(&["repo-secret"]).await;
+        },
+    );
+}
+
+#[test]
+fn apt_repository_remove_resumes_and_deletes_the_repository() {
+    restart_during(
+        async |agent| {
+            fleet(agent).await;
+            let definition =
+                json!({"uris": ["https://cli.github.com/packages"], "suites": ["stable"]});
+            let repo = tdb::upsert_repository("n", "github-cli", &definition, None, Utc::now())
+                .await
+                .unwrap();
+            tdb::set_repository_status(repo.id, "ready", None, Utc::now())
+                .await
+                .unwrap();
+            (
+                Method::DELETE,
+                format!("/api/v1/apt-repositories/{}", repo.id),
+                None,
+            )
+        },
+        async |_, runs| {
+            assert_eq!(
+                of(&runs, action::TOOL_APT_REPOSITORY_REMOVE)[0]["name"],
+                "github-cli"
+            );
+            assert!(
+                tdb::find_repository("n", "github-cli")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        },
+    );
 }

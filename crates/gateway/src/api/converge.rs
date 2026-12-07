@@ -74,16 +74,7 @@ fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
             }
         }
     }
-    Ok(Target {
-        node: node.name.clone(),
-        roles: node
-            .roles
-            .iter()
-            .filter(|r| scope.is_none_or(|s| s.contains(&r.role)))
-            .map(|r| (r.role.clone(), r.status.clone()))
-            .collect(),
-        tools: scope.is_none(),
-    })
+    Ok(Target::of(node, scope))
 }
 
 async fn start(
@@ -99,7 +90,7 @@ async fn start(
         ApiError::conflict("node.busy", format!("another Operation holds node {busy}"))
     })?;
     let op = operations::start(state, op_node, op_kind, input, move |s| {
-        operations::converge::run(s, targets, full, claim)
+        operations::converge::run(s, targets, full, false, claim)
     })
     .await?;
     Ok(accepted(op))

@@ -704,9 +704,14 @@ async fn a_rolled_back_upgrade_keeps_the_previous_intent(app: Application) {
     )
     .await
     .unwrap();
-    tdb::restore(&tool, crate::operations::tools::ROLLED_BACK, Utc::now())
-        .await
-        .unwrap();
+    tdb::restore(
+        tool.id,
+        &tool.intent(),
+        crate::operations::tools::ROLLED_BACK,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     let back = tdb::get(tool.id).await.unwrap().unwrap();
     assert_eq!(back.status, "installed");
     assert_eq!(back.desired_version.as_deref(), Some("1.0"));

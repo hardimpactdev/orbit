@@ -3,7 +3,7 @@
 pub(crate) mod activity;
 mod audit;
 pub(crate) mod caddy;
-mod converge;
+pub(crate) mod converge;
 pub(crate) mod databases;
 pub(crate) mod extensions;
 mod firewall_rules;

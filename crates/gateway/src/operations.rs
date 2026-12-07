@@ -148,6 +148,13 @@ fn next_order_id() -> String {
         .unwrap_or_else(|_| Uuid::new_v4().to_string())
 }
 
+/// The ids of the next `n` orders the current job sends, taken now. A job whose sends run concurrently, or depend on
+/// what earlier sends answered, takes its ids up front in a fixed order, so it gives each send the id it had before a
+/// restart.
+pub(crate) fn next_orders(n: usize) -> Vec<String> {
+    (0..n).map(|_| next_order_id()).collect()
+}
+
 pub mod processes;
 
 /// Records a running Operation and spawns `job` for it.
@@ -329,6 +336,8 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
         k if k.starts_with("schedule.") => {
             schedules::job(s, k, op.input["schedule_id"].as_str()?.to_owned())?
         }
+        kind::NODE_CONVERGE => return converge::resume(state, op),
+        k if k.starts_with("tool.") => return tools::resume(state, op),
         _ => {
             return crate::api::databases::resume(state, op)
                 .or_else(|| crate::api::websockets::resume(state, op))
@@ -573,7 +582,8 @@ pub async fn send_actions(
     .await
 }
 
-async fn send_order(
+/// Sends one action as order `id` ([`next_orders`]) and returns its output.
+pub(crate) async fn send_order(
     state: &AppState,
     node: &str,
     kind: &str,
@@ -829,7 +839,8 @@ mod resume_tests {
             let input = json!({"slug": "shop", "database": "shop", "mode": "query"});
             assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
         }
-        // A converge plans from the node reports a restart loses.
+        // A converge and a Tool write hold their node; a held node cannot resume beside them.
+        let held = state.node_locks.claim(&["n1".into()]).unwrap();
         assert!(
             resumable(
                 &state,
@@ -837,5 +848,30 @@ mod resume_tests {
             )
             .is_none()
         );
+        assert!(resumable(&state, &op(tools::REMOVE, json!({"tool_id": 1}))).is_none());
+        drop(held);
+        for (kind, input) in [
+            (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
+            (
+                kind::NODE_CONVERGE,
+                json!({"roles": ["websocket"], "full": true}),
+            ),
+            (
+                tools::INSTALL,
+                json!({"tool_id": 1, "previous": {"desired_version": "1.0", "apt_repository_id": null,
+                    "release": null, "installed_version": "1.0"}}),
+            ),
+            (tools::UPDATE, json!({"tool_id": 1, "previous": null})),
+            (tools::REMOVE, json!({"tool_id": 1})),
+            (tools::CONVERGE, json!({"tool_ids": [1, 2]})),
+            (tools::APT_REPOSITORY_ADD, json!({"repository_id": 1})),
+            (tools::APT_REPOSITORY_REMOVE, json!({"repository_id": 1})),
+        ] {
+            // Each resumed job holds its node until it ends.
+            let job = resumable(&state, &op(kind, input));
+            assert!(job.is_some(), "{kind}");
+            drop(job);
+        }
+        assert!(resumable(&state, &op(tools::REMOVE, json!({}))).is_none());
     }
 }

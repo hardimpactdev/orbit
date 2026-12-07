@@ -21,7 +21,7 @@ use orbit_proto::{
     state::{DesiredTool, NodeState, STATE_FRESH_SECS},
     subject,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{AppState, db};
@@ -248,7 +248,7 @@ pub fn health(online: bool, items: &[Item]) -> &'static str {
 }
 
 /// The work a node still needs.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     /// Roles to send, in [`ROLES`] order.
     pub roles: Vec<String>,

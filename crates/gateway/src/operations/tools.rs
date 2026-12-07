@@ -5,6 +5,11 @@
 //! The agent Tool answers an install or update that changes its version with `status: swapping`
 //! and an `install_id`; the swap runs after the answer. The job then waits for the heartbeat that
 //! reports that swap's outcome ([`wait_for_swap`], `dev/agent-tool-contract.md`).
+//!
+//! Every job reads its Tool or repository record when it starts, on its first run and after a Gateway restart alike
+//! ([`resume`]): the agent input comes from the records (a repository login from its encrypted column), the Gateway
+//! seals it for the node again, and the job sends the same order id, so the agent answers an order it already ran from
+//! its journal. A resumed agent swap waits for its heartbeat again.
 
 use std::time::Duration;
 
@@ -13,13 +18,13 @@ use orbit_proto::{Heartbeat, InstallOutcome, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{JobResult, db_err, send_action};
+use super::{Job, JobResult, db_err, next_orders, send_action, send_order};
 use crate::{
     AppState,
     converge::Claim,
     db::{
-        self,
-        tools::{self as tdb, Tool},
+        self, Operation,
+        tools::{self as tdb, Intent, Tool},
     },
 };
 
@@ -97,14 +102,14 @@ async fn load(id: i64) -> Result<Tool, String> {
 }
 
 /// tool.install and tool.update: sends the Tool and records the answer. `claim` holds the node.
-/// `previous` is the installed Tool before this write changed its intent: when a Process that runs
-/// the Tool fails its check and the agent rolls the Tool back (`tool.upgrade_rolled_back`), the
+/// `previous` is the installed Tool's intent before this write changed it (the Operation's input keeps it): when a
+/// Process that runs the Tool fails its check and the agent rolls the Tool back (`tool.upgrade_rolled_back`), the
 /// previous version runs again, so its intent comes back too (`dev/upgrade-contract.md`).
 pub async fn write(
     state: AppState,
     id: i64,
     verb: &'static str,
-    previous: Option<Tool>,
+    previous: Option<Intent>,
     claim: Claim,
 ) -> JobResult {
     let tool = load(id).await?;
@@ -124,7 +129,7 @@ pub async fn write(
     drop(claim);
     match (&res, previous) {
         (Err(e), Some(before)) if error_code(e) == ROLLED_BACK => {
-            tdb::restore(&before, ROLLED_BACK, Utc::now())
+            tdb::restore(tool.id, &before, ROLLED_BACK, Utc::now())
                 .await
                 .map_err(db_err)?;
         }
@@ -264,9 +269,14 @@ pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
     Ok(json!({"repositories": repositories, "tools": inputs}))
 }
 
-/// Sends `tool.converge` for `tools` on `node`, records each Tool's result and waits for an agent
+/// Sends `tool.converge` for `tools` on `node` as order `order`, records each Tool's result and waits for an agent
 /// swap. Fails when any Tool failed.
-pub async fn converge_tools(state: &AppState, node: &str, tools: &[Tool]) -> JobResult {
+pub async fn converge_tools(
+    state: &AppState,
+    node: &str,
+    tools: &[Tool],
+    order: String,
+) -> JobResult {
     for t in tools {
         tdb::set_status(
             t.id,
@@ -280,11 +290,12 @@ pub async fn converge_tools(state: &AppState, node: &str, tools: &[Tool]) -> Job
         .await
         .map_err(db_err)?;
     }
-    let sent = send_action(
+    let sent = send_order(
         state,
         node,
         action::TOOL_CONVERGE,
         converge_params(tools).await?,
+        order,
     )
     .await;
     let mut out = match sent {
@@ -344,13 +355,14 @@ fn verb_of(tool: &Tool) -> &'static str {
 
 /// tool.converge (`tool:converge`): every chosen Tool, whatever the node reports.
 pub async fn converge(state: AppState, node: String, ids: Vec<i64>, claim: Claim) -> JobResult {
+    let order = next_orders(1).remove(0);
     let mut tools = Vec::new();
     for id in ids {
         tools.push(load(id).await?);
     }
     let res = match require_online(&state, &node).await {
         Ok(()) if tools.is_empty() => Ok(json!({"repositories": [], "tools": [], "changed": 0})),
-        Ok(()) => converge_tools(&state, &node, &tools).await,
+        Ok(()) => converge_tools(&state, &node, &tools, order).await,
         Err(e) => Err(e),
     };
     drop(claim);
@@ -407,6 +419,54 @@ pub async fn apt_repository_remove(state: AppState, id: i64, claim: Claim) -> Jo
     }
     .map_err(db_err)?;
     res
+}
+
+/// The job of a running Tool Operation, rebuilt from its input after a Gateway restart; none for another kind, or when
+/// its node is held (no Tool write runs beside another). The job holds the node again until it ends.
+pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
+    let s = state.clone();
+    let int = |key: &str| op.input[key].as_i64();
+    let previous = || -> Option<Option<Intent>> {
+        match &op.input["previous"] {
+            Value::Null => Some(None),
+            v => serde_json::from_value(v.clone()).ok().map(Some),
+        }
+    };
+    let job: Box<dyn FnOnce(Claim) -> Job> = match op.kind.as_str() {
+        INSTALL | UPDATE => {
+            let id = int("tool_id")?;
+            let verb = if op.kind == INSTALL {
+                "install"
+            } else {
+                "update"
+            };
+            let previous = previous()?;
+            Box::new(move |claim| Box::pin(write(s, id, verb, previous, claim)))
+        }
+        REMOVE => {
+            let id = int("tool_id")?;
+            Box::new(move |claim| Box::pin(remove(s, id, claim)))
+        }
+        CONVERGE => {
+            let ids: Vec<i64> = serde_json::from_value(op.input["tool_ids"].clone()).ok()?;
+            let node = op.node.clone();
+            Box::new(move |claim| Box::pin(converge(s, node, ids, claim)))
+        }
+        APT_REPOSITORY_ADD => {
+            let id = int("repository_id")?;
+            Box::new(move |claim| Box::pin(apt_repository_add(s, id, claim)))
+        }
+        APT_REPOSITORY_REMOVE => {
+            let id = int("repository_id")?;
+            Box::new(move |claim| Box::pin(apt_repository_remove(s, id, claim)))
+        }
+        _ => return None,
+    };
+    let claim = state
+        .node_locks
+        .claim(std::slice::from_ref(&op.node))
+        .ok()?;
+    Some(job(claim))
 }
 
 /// A node's Tools that converge sends, by id.

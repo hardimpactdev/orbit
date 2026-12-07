@@ -47,7 +47,26 @@ pub struct Tool {
     pub updated_at: DateTime<Utc>,
 }
 
+/// What an installed Tool should be and is: what a write puts back when the agent rolls the Tool back to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intent {
+    pub desired_version: Option<String>,
+    pub apt_repository_id: Option<i64>,
+    pub release: Option<Release>,
+    pub installed_version: Option<String>,
+}
+
 impl Tool {
+    /// The Tool's [`Intent`] now.
+    pub fn intent(&self) -> Intent {
+        Intent {
+            desired_version: self.desired_version.clone(),
+            apt_repository_id: self.apt_repository_id,
+            release: self.release.clone(),
+            installed_version: self.installed_version.clone(),
+        }
+    }
+
     /// The agent Tool: every node has it, and it cannot be removed.
     pub fn is_core(&self) -> bool {
         self.manager == AGENT_MANAGER
@@ -236,12 +255,12 @@ pub async fn set_installed(id: i64, version: Option<&str>, now: DateTime<Utc>) -
     Ok(())
 }
 
-/// Puts back the intent of `before` after the agent rolled the Tool back to it: installed, with
-/// `code` kept as the last error.
-pub async fn restore(before: &Tool, code: &str, now: DateTime<Utc>) -> Result<()> {
+/// Puts back the intent `before` of Tool `id` after the agent rolled the Tool back to it: installed, with `code` kept as
+/// the last error.
+pub async fn restore(id: i64, before: &Intent, code: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE tools SET desired_version = ?2, apt_repository_id = ?3, release = ?4, status = 'installed',
              installed_version = ?5, failed_operation = NULL, error_code = ?6, updated_at = ?7 WHERE id = ?1")?
-    .bind(before.id)
+    .bind(id)
     .bind(&before.desired_version)
     .bind(before.apt_repository_id)
     .bind(release_text(before.release.as_ref()))

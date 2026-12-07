@@ -441,7 +441,8 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     // An installed Tool installed again comes back to this when a Process check rolls it back.
     let previous = tdb::find(&b.node, &b.manager, &b.package)
         .await?
-        .filter(|t| t.status == "installed" && t.owned);
+        .filter(|t| t.status == "installed" && t.owned)
+        .map(|t| t.intent());
     let now = Utc::now();
     let tool = super::transaction(async || {
         let id = match tdb::find(&b.node, &b.manager, &b.package).await? {
@@ -493,7 +494,8 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     })
     .await?;
     let input = json!({"tool_id": tool, "manager": b.manager, "package": b.package,
-        "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository});
+        "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository,
+        "previous": previous});
     let op = operations::start(&state, &b.node, jobs::INSTALL, input, move |s| {
         jobs::write(s, tool, "install", previous, claim)
     })
@@ -553,7 +555,7 @@ async fn update(
         ));
     }
     let claim = hold(&state, &tool.node)?;
-    let previous = tool.clone();
+    let previous = tool.intent();
     tdb::set_intent(
         tool.id,
         desired.as_deref(),
@@ -564,7 +566,7 @@ async fn update(
     )
     .await?;
     let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package,
-        "desired_version": desired, "repository": repository_name});
+        "desired_version": desired, "repository": repository_name, "previous": previous});
     let id = tool.id;
     let op = operations::start(&state, &tool.node, jobs::UPDATE, input, move |s| {
         jobs::write(s, id, "update", Some(previous), claim)

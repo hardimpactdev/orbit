@@ -6,20 +6,36 @@
 //! match gets no request. Nodes run concurrently, except that a change of the agent Tool goes to
 //! one node first: the rest follow only when that node runs the new agent and passed its checks.
 //! Each request has the role action timeout as its deadline, so the gather ends within it.
+//!
+//! The plans come from node reports the Gateway keeps only in memory, so the job stores them with its Operation before
+//! it sends anything ([`db::put_operation_plan`]), and takes two order ids per node up front, in node order. After a
+//! Gateway restart the job ([`resume`]) sends the stored work under the same ids: the agent answers an order it already
+//! ran from its journal. A resumed job that stored no plan yet waits for the nodes' next reports first.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use orbit_proto::{action, state::NodeState};
+use orbit_proto::{
+    action,
+    state::{NodeState, STATE_INTERVAL_SECS},
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{JobResult, db_err, online, send_action, tools};
+use super::{
+    Job, JobResult, current_operation, db_err, kind, next_orders, online, send_order, tools,
+};
 use crate::{
     AppState,
     converge::{Claim, Desired, Plan, desired_tool, plan},
-    db,
+    db::{self, Operation},
 };
+
+/// How long a resumed converge without a stored plan waits for each node's next report: one report interval and a
+/// little more. A node that sends none is planned as one without a fresh report: every item gets work.
+const REPORT_WAIT: Duration = Duration::from_secs(STATE_INTERVAL_SECS + 5);
+const REPORT_POLL: Duration = Duration::from_secs(1);
 
 /// One node to converge: its desired roles with the status each had at admission, and whether its
 /// Tools converge.
@@ -31,6 +47,23 @@ pub struct Target {
     pub tools: bool,
 }
 
+impl Target {
+    /// What converging `node` converges now: its roles (only those in `scope` when given) with their status, and its
+    /// Tools unless the caller named roles.
+    pub fn of(node: &db::Node, scope: Option<&[String]>) -> Self {
+        Self {
+            node: node.name.clone(),
+            roles: node
+                .roles
+                .iter()
+                .filter(|r| scope.is_none_or(|s| s.contains(&r.role)))
+                .map(|r| (r.role.clone(), r.status.clone()))
+                .collect(),
+            tools: scope.is_none(),
+        }
+    }
+}
+
 /// Whether a node's work changes its agent Tool.
 fn changes_agent(work: &Plan) -> bool {
     work.tools
@@ -38,10 +71,25 @@ fn changes_agent(work: &Plan) -> bool {
         .any(|t| t["manager"] == db::tools::AGENT_MANAGER)
 }
 
-/// Converges `targets`. `claim` holds the nodes until the job ends.
-pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim) -> JobResult {
+/// Converges `targets`. `claim` holds the nodes until the job ends. `resumed` is a run after a Gateway restart.
+pub async fn run(
+    state: AppState,
+    targets: Vec<Target>,
+    full: bool,
+    resumed: bool,
+    claim: Claim,
+) -> JobResult {
     let started = Instant::now();
-    let prepared = join_all(targets.iter().map(|t| prepare(&state, t, full))).await;
+    // Each node's `node.converge` and `tool.converge` orders, whether it needs them or not.
+    let mut orders = next_orders(2 * targets.len()).into_iter();
+    let orders: Vec<Orders> = targets
+        .iter()
+        .map(|_| Orders {
+            roles: orders.next().expect("two per node"),
+            tools: orders.next().expect("two per node"),
+        })
+        .collect();
+    let prepared = plans(&state, &targets, full, resumed).await?;
     let mut results: Vec<Option<Result<Value, String>>> = vec![None; targets.len()];
     let mut ready = Vec::new();
     for (i, p) in prepared.into_iter().enumerate() {
@@ -58,7 +106,7 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
             .position(|(_, p)| changes_agent(&p.work))
             .expect("counted above");
         let (i, first) = ready.remove(at);
-        let out = apply(&state, &targets[i], first, full).await;
+        let out = apply(&state, &targets[i], first, full, orders[i].clone()).await;
         let canary_failed = out.is_err();
         results[i] = Some(out);
         if canary_failed {
@@ -77,7 +125,8 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
     let rest = join_all(ready.into_iter().map(|(i, p)| {
         let target = &targets[i];
         let state = &state;
-        async move { (i, apply(state, target, p, full).await) }
+        let orders = orders[i].clone();
+        async move { (i, apply(state, target, p, full, orders).await) }
     }))
     .await;
     for (i, out) in rest {
@@ -103,15 +152,97 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
     }))
 }
 
+/// The ids of a node's two orders.
+#[derive(Clone)]
+struct Orders {
+    roles: String,
+    tools: String,
+}
+
 /// A node's work, decided before anything is sent.
 struct Prepared {
     started: Instant,
     work: Plan,
-    observed_at: Option<chrono::DateTime<Utc>>,
+    observed_at: Option<DateTime<Utc>>,
+}
+
+/// A node's plan as its Operation stores it.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    work: Plan,
+    observed_at: Option<DateTime<Utc>>,
+}
+
+/// Each target's work: the plan the Operation stored, or a new one, stored before anything is sent. A node without a
+/// stored plan failed to plan and got nothing, so it plans again.
+async fn plans(
+    state: &AppState,
+    targets: &[Target],
+    full: bool,
+    resumed: bool,
+) -> Result<Vec<Result<Prepared, String>>, String> {
+    let operation = current_operation();
+    let stored = match operation {
+        Some(id) => db::operation_plan(id).await.map_err(db_err)?,
+        None => None,
+    };
+    if let Some(stored) = stored {
+        let mut out = Vec::new();
+        for target in targets {
+            out.push(
+                match serde_json::from_value::<Stored>(stored["nodes"][&target.node].clone()) {
+                    Ok(s) => Ok(Prepared {
+                        started: Instant::now(),
+                        work: s.work,
+                        observed_at: s.observed_at,
+                    }),
+                    Err(_) => prepare(state, target, full).await,
+                },
+            );
+        }
+        return Ok(out);
+    }
+    if resumed {
+        wait_for_reports(state, targets).await;
+    }
+    let prepared = join_all(targets.iter().map(|t| prepare(state, t, full))).await;
+    if let Some(id) = operation {
+        let nodes: Map<String, Value> = targets
+            .iter()
+            .zip(&prepared)
+            .filter_map(|(t, p)| {
+                let p = p.as_ref().ok()?;
+                let stored = Stored {
+                    work: p.work.clone(),
+                    observed_at: p.observed_at,
+                };
+                Some((t.node.clone(), serde_json::to_value(stored).ok()?))
+            })
+            .collect();
+        db::put_operation_plan(id, &json!({"nodes": nodes}))
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(prepared)
+}
+
+/// Waits until every target has a fresh report, or [`REPORT_WAIT`] passed.
+async fn wait_for_reports(state: &AppState, targets: &[Target]) {
+    let deadline = tokio::time::Instant::now() + REPORT_WAIT;
+    while targets
+        .iter()
+        .any(|t| state.node_states.fresh(&t.node, Utc::now()).is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(REPORT_POLL).await;
+    }
 }
 
 async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepared, String> {
     let started = Instant::now();
+    if db::get_node(&target.node).await.map_err(db_err)?.is_none() {
+        return Err("node was removed".into());
+    }
     let tools = if target.tools {
         db::tools::list(&target.node).await.map_err(db_err)?
     } else {
@@ -137,6 +268,7 @@ async fn apply(
     target: &Target,
     p: Prepared,
     full: bool,
+    orders: Orders,
 ) -> Result<Value, String> {
     let Prepared {
         started,
@@ -160,11 +292,12 @@ async fn apply(
     }
     out["status"] = json!("converged");
     if !work.roles.is_empty() {
-        let res = send_action(
+        let res = send_order(
             state,
             &target.node,
             action::NODE_CONVERGE,
             json!({"roles": work.roles, "full": full}),
+            orders.roles,
         )
         .await?;
         if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
@@ -181,10 +314,48 @@ async fn apply(
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().filter_map(|t| t["id"].as_i64()).collect();
         let tools = tools::tools_by_id(&target.node, &ids).await?;
-        out["tools"] = tools::converge_tools(state, &target.node, &tools).await?;
+        out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
     }
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// The job of a running `node.converge`, rebuilt after a Gateway restart: its nodes and roles from the records, its plans
+/// from the Operation ([`plans`]). It holds the nodes again until it ends; none when one is held.
+pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
+    if op.kind != kind::NODE_CONVERGE {
+        return None;
+    }
+    let full = op.input["full"].as_bool()?;
+    let (names, scope): (Vec<String>, Option<Vec<String>>) =
+        if op.node == crate::api::converge::MANY {
+            (
+                serde_json::from_value(op.input["nodes"].clone()).ok()?,
+                None,
+            )
+        } else {
+            (
+                vec![op.node.clone()],
+                serde_json::from_value(op.input["roles"].clone()).ok()?,
+            )
+        };
+    let claim = state.node_locks.claim(&names).ok()?;
+    let state = state.clone();
+    Some(Box::pin(async move {
+        let mut targets = Vec::new();
+        for name in names {
+            targets.push(match db::get_node(&name).await.map_err(db_err)? {
+                Some(node) => Target::of(&node, scope.as_deref()),
+                // Its plan fails: the node was removed.
+                None => Target {
+                    node: name,
+                    roles: Vec::new(),
+                    tools: false,
+                },
+            });
+        }
+        run(state, targets, full, true, claim).await
+    }))
 }
 
 /// Records each role's status after a converge: a role that is in sync or converged is active;
