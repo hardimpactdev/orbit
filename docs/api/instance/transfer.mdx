@@ -36,6 +36,13 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 
 <div className="flow-at" data-chart="instance/transfer"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced CLI downtime confirmation (`--force`) and WireGuard access grants with HTTP / MCP bearer token authentication and a `{node}` JSON body.
+- Replaced Swamp, pinned SSH, host-checkout tar/worktree checks, `.env` vault push, and setup-step reruns with Incus container export/import through the NATS JetStream object store (`<prefix>-transfers`): the container carries its checkout, `.env`, Processes, and installed dependencies.
+- Replaced Swamp child workflows and CSR signing with whole-action NATS JetStream orders (`instance.transfer_export`, `instance.transfer_import`, `instance.wake`, `route.caddy_converge`, `instance.destroy`, `instance.transfer_restore`) and journaled receipts; signed orders and NATS authentication are being built.
+- Destination rename (`--name`), `--sqlite-source-path`, `--idempotency-key`, pausing and re-registering Instance Schedules across transfer, and Route-node publication holds across concurrent Route writes are kept in the flow as not built yet.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

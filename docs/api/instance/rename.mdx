@@ -32,6 +32,12 @@ Send at least one field.
 
 <div className="flow-at" data-chart="instance/rename"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced CLI and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`).
+- Implemented `domain` rename via [`route:update`](/api/route/update) (`202 Accepted` and `route.caddy_converge` over NATS JetStream orders and receipts) instead of refusing `--domain` with `operation.kind_unavailable`; signed orders and NATS authentication are being built.
+- Node agent continuous Git checkout observation and live `HEAD` verification before recording `branch` (`instance.branch_not_checked_out`) are kept in the flow as not built yet.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

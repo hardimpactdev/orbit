@@ -1,6 +1,11 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/instance/rename.mmd
   %% command: instance:rename
   %% kind: route.update
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: domain rename is implemented via route.update (202 Accepted + route.caddy_converge) instead of returning operation.kind_unavailable
+  %% not built yet: node agent Git checkout observation loop and live HEAD verification before recording branch (instance.branch_not_checked_out)
+  %% not built yet: signed orders and NATS authentication
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -10,24 +15,35 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
   participant N as Target node<br/>Instance container · Caddy
+  %% not built yet: continuous Git checkout observation loop from orbit-agent
+  opt Observe checkouts continuously (not built yet)
+    A->>GW: Report checkout HEAD · identity · observed_at
+    Note over GW: Store latest checkout facts
+  end
   C->>GW: instance:rename<br/>POST /api/v1/instances/{instance}/rename {branch, domain}
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/rename` with `branch`, `domain`, or both
+  %%> - empty body or unsupported fields return `422 validation_failed`
   Note over GW: Validate and admit<br/>branch name · domain · active · settled
   %%> Requirements:
   %%> - at least one of `branch` and `domain` (`422 validation_failed`)
-  %%> - an `active` Instance (`instance.rename_inactive`) that no lifecycle Operation holds (`instance.lifecycle_busy`)
-  %%> - a new domain needs the Instance's own Route (`instance.rename_unsupported`) and a free domain (`route.target_conflict`)
+  %%> - `active` Instance (`409 instance.rename_inactive`) with no lifecycle Operation (`409 instance.lifecycle_busy`)
+  %%> - a new `domain` needs the Instance's own Route (`409 instance.rename_unsupported`) and a free domain (`409 route.target_conflict`)
+  %%> Not built yet:
+  %%> - checking symbolic `HEAD`, checkout identity, and report recency from the agent (`instance.branch_not_checked_out`)
   alt refused
-    GW--xC: Error reply<br/>404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
   else branch only
-    Note over GW: Record the branch
+    Note over GW: Record the branch<br/>without changing Git HEAD
     GW-->>C: 200 OK<br/>the Instance
-  else new domain
+  else new domain (with optional branch)
+    Note over GW: Start route.update<br/>record branch when provided
     GW-->>C: 202 Accepted<br/>route.update Operation
-    Note over GW: Record branch, Route domain<br/>and the Instance's domain
-    GW->>A: route.caddy_converge<br/>every Route of the node
+    GW->>A: route.caddy_converge order<br/>orbit.agent.{node}.orders
     A->>N: Validate and swap Caddy's configuration
+    A-->>GW: Journaled receipt<br/>orbit.agent.{node}.receipts
     alt rendered
-      Note over GW: Operation succeeded
+      Note over GW: Route and Instance keep the new domain<br/>Operation succeeded
     else failed
       Note over GW: Route and Instance keep the old domain<br/>Operation failed
     end

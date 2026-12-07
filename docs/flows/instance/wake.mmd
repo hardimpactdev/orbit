@@ -1,6 +1,14 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/wake.mmd
   %% command: instance:wake
   %% kind: instance.wake
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; Caddy visits use the separate runtime-activation endpoint
+  %% deviation: Whole-action instance.wake over NATS JetStream orders and receipts replaces signed WebSocket wake plus Swamp fallback for stopped containers — the agent boots a stopped container itself
+  %% not built yet: container ldconfig -X and update-ca-certificates updates on wake
+  %% not built yet: wait up to 30 s for T3 server environment endpoint (instance.t3_unready)
+  %% not built yet: post-wake Conn session renewal (conn.environment_renew), held session renewals/revokes, and dated session extension
+  %% not built yet: production Instance live release container wake
+  %% not built yet: signed orders and NATS authentication
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -9,22 +17,37 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · Caddy
+  participant N as app-dev Node<br/>Instance container · Caddy
   C->>GW: instance:wake<br/>POST /api/v1/instances/{instance}/wake
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/wake` with a bearer token
+  %%> - a visitor hitting a sleeping Route uses `GET /api/v1/runtime-activations/app-instance/{instance}` instead
   Note over GW: Admit<br/>active · no lifecycle Operation
-  %%> Requirements:
-  %%> - the Instance exists (`404 not_found`), is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
+  %%> Guards:
+  %%> - bearer token (`401 unauthorized`), Instance exists (`404 not_found`)
+  %%> - Instance is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409
   else admitted
     GW-->>C: 202 Accepted<br/>instance.wake Operation
-    GW->>A: instance.wake order<br/>web · ready_seconds 30
-    A->>N: Resume or boot<br/>restore pages · wait for the web
+    GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · web · 30 s
+    A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · probe web · drop marker
+    %%> What it does:
+    %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores pages through the restore pool, unfreezes, and closes swap limits
+    %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake
+    %%> - waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), then removes the asleep marker
+    %%> Not built yet:
+    %%> - `ldconfig -X`, `update-ca-certificates`, and waiting up to 30 s for T3 (`instance.t3_unready`)
     alt awake
-      A-->>GW: receipt<br/>resumed or booted · restore
-      Note over GW: power: awake<br/>Operation succeeded
+      A-->>GW: Journaled receipt<br/>resumed or booted · restore
+      Note over GW: Record power: awake<br/>Operation succeeded
+      %% not built yet: post-wake Conn session renewal, held session renewals/revokes, and dated session extension
+      opt Conn session renewal and extension (not built yet)
+        Note over GW: Renew Gateway and held sessions<br/>extend dated sessions
+      end
     else instance.web_unready or failure
-      Note over GW: Operation failed<br/>the marker stays
+      A-->>GW: Failed receipt<br/>marker stays
+      Note over GW: Operation failed<br/>power stays asleep
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

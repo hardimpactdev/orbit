@@ -1,39 +1,68 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/sleep.mmd
   %% command: instance:sleep
   %% kind: instance.sleep
+  %% deviation: HTTP/MCP bearer auth replaces CLI, idle sweep, Conn callers, and WireGuard node access checks — idle sweep and Conn callers are not built yet
+  %% deviation: No pre-admission signed live-guest read or 409 instance.executor_unavailable — admission checks Gateway records only, and the Operation verifies node online and container presence on execution
+  %% deviation: Whole-action instance.sleep over NATS JetStream orders and receipts replaces signed executor attempts and explicit journal-read RPC — resent orders are answered from the agent's journal
+  %% deviation: On instance.sleep_route_unready, the Gateway runs route.caddy_converge and retries instance.sleep once; on instance.container_sleep_incomplete, it sends instance.wake so the container is not left unavailable
+  %% not built yet: automatic idle sleep sweep and Conn-triggered sleep
+  %% not built yet: task liveness guard and last read of T3 threads before sleep
+  %% not built yet: quiesce container systemd schedule timers before sleep
+  %% not built yet: production Instance live release container sleep
+  %% not built yet: signed orders and NATS authentication
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
+  %% lane DB icon=database pill=state tone=purple
   %% lane A icon=workflow pill=executes tone=green
-  %% lane N icon=server pill=target tone=amber
+  %% lane I icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
+  participant DB as Database<br/>Gateway records
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · Caddy
-  C->>GW: instance:sleep<br/>POST /api/v1/instances/{instance}/sleep
-  Note over GW: Admit<br/>active · no lifecycle Operation
-  %%> Requirements:
-  %%> - the Instance exists (`404 not_found`) and is `active` (`409 instance.lifecycle_conflict`)
-  %%> - no create, deploy, destroy, sleep, wake, transfer or attachment change holds it (`409 instance.lifecycle_busy`)
+  participant I as Target node<br/>Incus · cgroups · Caddy
+  C->>GW: Request sleep<br/>POST /api/v1/instances/{instance}/sleep
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/sleep` with a bearer token
+  %%> Not built yet:
+  %%> - automatic idle sweep and Conn callers
+  GW->>DB: Check access and state<br/>active · no lifecycle Operation
+  %%> Guards:
+  %%> - bearer token (`401 unauthorized`), Instance exists (`404 not_found`)
+  %%> - Instance is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
+  %%> Not built yet:
+  %%> - task liveness guard and last read of T3 threads before sleep
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409
   else admitted
-    GW-->>C: 202 Accepted<br/>instance.sleep Operation
-    GW->>A: instance.sleep order<br/>orbit.agent.{node}.orders
-    A->>N: Check the wake handler<br/>marker · freeze or stop · reclaim
-    %%> The agent refuses with `instance.sleep_route_unready` while Caddy's loaded configuration has no wake handler for the Instance.
+    GW->>DB: Record Operation<br/>instance.sleep
+    GW-->>C: 202 Accepted<br/>Operation handle
+    %% not built yet: quiesce container systemd schedule timers before sleep
+    opt Container schedules (not built yet)
+      GW->>A: Quiesce container timers
+    end
+    GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders
+    A->>I: Lock target · check wake route<br/>marker · freeze or stop · reclaim memory
+    %%> What it does:
+    %%> - checks Caddy's loaded configuration for the wake handler (`instance.sleep_route_unready` if missing)
+    %%> - writes the asleep marker, opens swap limits, freezes via Incus (or stops when memory does not fit in swap), records memory plan and reclaims into swap
+    I-->>A: Report state and counters
+    A-->>GW: Journal and send receipt<br/>orbit.agent.{node}.receipts
     opt instance.sleep_route_unready
-      GW->>A: route.caddy_converge<br/>every Route of the node, with wake
-      GW->>A: instance.sleep again
+      GW->>A: route.caddy_converge<br/>render every Route of the node with wake
+      A-->>GW: Receipt
+      GW->>A: Retry instance.sleep order once
+      A-->>GW: Receipt
     end
     alt slept
-      A-->>GW: receipt<br/>frozen or stopped · memory plan
-      Note over GW: power: asleep<br/>Operation succeeded
+      GW->>DB: Record power: asleep<br/>Operation succeeded
     else instance.container_sleep_incomplete
-      GW->>A: instance.wake<br/>the container must not stay unavailable
-      Note over GW: Operation failed<br/>power stays awake
-    else other failure or timeout
-      Note over GW: Operation failed<br/>power stays awake
+      GW->>A: instance.wake order<br/>do not leave container unavailable
+      A-->>GW: Receipt
+      GW->>DB: Operation failed<br/>power stays awake
+    else other failure or offline
+      GW->>DB: Operation failed<br/>power stays awake
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

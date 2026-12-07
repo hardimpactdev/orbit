@@ -22,6 +22,14 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 
 <div className="flow-at" data-chart="instance/sleep"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced CLI, idle sweep, Conn callers, and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`).
+- Removed the pre-admission signed live-guest read and `409 instance.executor_unavailable`: admission checks Gateway records only, and the Operation checks node liveness and container presence on execution.
+- Replaced signed executor attempts and explicit journal-read RPC with whole-action `instance.sleep` orders on NATS JetStream (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); signed orders and NATS authentication are being built.
+- Added automatic recovery inside the Operation: `instance.sleep_route_unready` triggers `route.caddy_converge` and one retry, and `instance.container_sleep_incomplete` triggers `instance.wake` so the container is not left unavailable.
+- Automatic idle sleep sweep, Conn-triggered sleep, task liveness guard (and last read of T3 threads), container schedule timer quiescing, and production Instance sleep are kept in the flow as not built yet.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

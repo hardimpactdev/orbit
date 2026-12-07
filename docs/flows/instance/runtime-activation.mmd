@@ -1,31 +1,50 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/runtime-activation/app-instance.mmd
   %% command: runtime-activation
   %% kind: instance.wake
+  %% deviation: Visitor and Node Caddy lanes added instead of HTTP / MCP — Caddy calls this endpoint via forward_auth when an asleep marker is present; no MCP tool
+  %% deviation: Peer check verifies caller IP against the Instance's node addresses and returns 503 text/plain instead of 403 — Caddy returns the 503 text directly to the visitor
+  %% deviation: Sends instance.wake over NATS JetStream orders and receipts (node agent lane added) and answers 204 No Content instead of 307 Location — forward_auth lets Caddy proxy the original visit without a redirect
+  %% not built yet: production Instance live release container wake on visit (development Instances only today)
+  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane V icon=terminal pill=caller tone=gray
-  %% lane N icon=server pill=target tone=amber
+  %% lane N icon=server pill=route tone=amber
   %% lane GW icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
   %% lane A icon=workflow pill=executes tone=green
   participant V as Visitor<br/>browser
   participant N as Node Caddy<br/>the Instance's Route
   participant GW as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
   participant A as Node agent<br/>orbit-agent
   V->>N: GET https://{domain}/
   alt no asleep marker, or X-Orbit-Probe: 1
-    N-->>V: proxied to the Instance
+    N-->>V: Proxied to the Instance
   else asleep marker exists
-    N->>GW: forward_auth<br/>GET /api/v1/runtime-activations/app-instance/{id}
-    %%> No bearer token: the Gateway accepts only the address of the Instance's own node.
-    alt caller is not the Instance's node, or Instance not active
-      GW--xN: 503 text/plain
+    N->>GW: Wake an Instance<br/>GET /api/v1/runtime-activations/app-instance/{instance}
+    %%> Request:
+    %%> - `GET /api/v1/runtime-activations/app-instance/{instance}` called by Caddy `forward_auth`
+    %%> - no bearer token; only the Instance's own node address is accepted
+    GW->>D: Read Instance and node<br/>check peer IP · status active
+    %%> Guards:
+    %%> - peer IP must match an address of the Instance's node `host`
+    %%> - the Instance must be `active`
+    D-->>GW: Instance · node addresses
+    alt refused (wrong peer or not active)
+      GW--xN: 503 text/plain<br/>no-store, private · noindex
       N--xV: 503 with the reason
-    else the Instance's node
-      GW->>A: instance.wake<br/>web · ready_seconds 30
-      A-->>GW: receipt
+    else allowed
+      GW->>A: instance.wake order<br/>orbit.agent.{node}.orders · web · 30 s
+      %%> What it does:
+      %%> - wakes the development container and waits up to 30 s for FrankenPHP; starts no Operation
+      %%> Not built yet:
+      %%> - production Instance live release container wake on visit
+      A-->>GW: Journaled receipt<br/>orbit.agent.{node}.receipts
       alt awake
-        Note over GW: power: awake
-        GW-->>N: 204 No Content
-        N-->>V: proxied to the woken Instance
+        GW->>D: Record power: awake
+        GW-->>N: 204 No Content<br/>Cache-Control: no-store
+        N-->>V: Proxied to the woken Instance
       else wake failed
         GW--xN: 503 The wake failed (code)
         N--xV: 503 with the reason

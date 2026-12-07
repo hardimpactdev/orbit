@@ -21,6 +21,12 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 
 <div className="flow-at" data-chart="instance/wake"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced CLI and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`); Caddy visits wake through the separate [runtime activation](/api/instance/runtime-activation) endpoint.
+- Replaced signed WebSocket wake plus Swamp fallback for stopped containers with a whole-action `instance.wake` order on NATS JetStream (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); `orbit-agent` boots a stopped container itself when `instance.container_stopped` occurs. Signed orders and NATS authentication are being built.
+- Container `ldconfig -X` and `update-ca-certificates` updates on wake, waiting up to 30 s for a T3 server (`instance.t3_unready`), post-wake Conn session renewal and extension, and production Instance wake are kept in the flow as not built yet.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

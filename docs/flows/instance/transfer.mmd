@@ -1,6 +1,14 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/instance/transfer.mmd
   %% command: instance:transfer
   %% kind: instance.transfer
+  %% deviation: HTTP/MCP caller with {node} body replaces CLI downtime confirmation (--force) and WireGuard access grants
+  %% deviation: Incus container export/import over NATS JetStream object store (<prefix>-transfers) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
+  %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
+  %% not built yet: --name destination rename, --sqlite-source-path, and --idempotency-key on transfer
+  %% not built yet: pause and re-register Instance Schedules across transfer
+  %% not built yet: coordinate Route publication hold across concurrent Route writes on source and destination nodes
+  %% not built yet: signed orders and NATS authentication
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -11,35 +19,56 @@ sequenceDiagram
   participant S as Source node<br/>orbit-agent
   participant D as Destination node<br/>orbit-agent
   C->>GW: instance:transfer<br/>POST /api/v1/instances/{instance}/transfer {node}
-  Note over GW: Admit<br/>both nodes online app-dev · distinct · settled
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/transfer` with `{node}` and a bearer token
+  %%> Not built yet:
+  %%> - `--name`, `--sqlite-source-path`, and `--idempotency-key`
+  Note over GW: Preflight and admit<br/>both nodes online app-dev · distinct · settled
   %%> Requirements:
-  %%> - distinct nodes (`instance.same_node`), each with an active app-dev role (`instance.node_not_app_dev`) and online (`instance.node_inactive`)
-  %%> - an `active` Instance with a container, no lifecycle Operation (`instance.lifecycle_busy`), and no copies when it is a default (`instance.default_has_copies`)
+  %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`)
+  %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), and no copies when it is a default (`409 instance.default_has_copies`)
   alt refused
-    GW--xC: Error reply<br/>404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
   else admitted
+    %% not built yet: pause Instance Schedules before transfer and hold Route-serving nodes
+    opt Pause Schedules & hold Route nodes (not built yet)
+      Note over GW: Pause Schedule triggers<br/>hold source and destination Route writes
+    end
     GW-->>C: 202 Accepted<br/>instance.transfer Operation
-    GW->>S: instance.transfer_export<br/>container stops · export to the transfer store
-    S-->>GW: sha256 · bytes
-    GW->>D: instance.transfer_import<br/>check digest and size · start
-    D-->>GW: container · address
-    GW->>D: instance.wake<br/>wait until it serves
-    Note over GW: Move the records<br/>Instance · Processes · Routes to the destination
-    GW->>D: route.caddy_converge<br/>serve the Routes with wake
-    GW->>S: route.caddy_converge<br/>drop the Routes
-    GW->>S: instance.destroy<br/>old container
+    GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders
+    %%> What it does:
+    %%> - wakes if frozen, stops container (downtime starts), discards power plan and marker
+    %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) to JetStream object store `<prefix>-transfers`
+    S-->>GW: Receipt · sha256 · bytes
+    GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders
+    %%> What it does:
+    %%> - reads object from `<prefix>-transfers`, verifies SHA-256 and byte length, imports and starts container
+    D-->>GW: Receipt · container · address
+    GW->>D: instance.wake order<br/>wait up to 120 s until it serves
+    D-->>GW: Receipt · ready
+    Note over GW: Move records<br/>Instance · Processes · Routes to destination
+    GW->>D: route.caddy_converge<br/>publish Routes on destination with wake
+    D-->>GW: Receipt
+    GW->>S: route.caddy_converge<br/>withdraw Routes on source
+    S-->>GW: Receipt
+    GW->>S: instance.destroy order<br/>retire old container
+    S-->>GW: Receipt
     alt every step succeeded
       Note over GW: Operation succeeded
-    else a step before the cleanup failed
-      Note over GW: Move the records back<br/>render both nodes' Routes
-      opt the import made a container
-        GW->>D: instance.destroy
+      %% not built yet: re-register Instance Schedules on destination
+      opt Re-register Schedules (not built yet)
+        Note over GW: Restore Schedule triggers on destination
       end
-      GW->>S: instance.transfer_restore<br/>start the source container
-      GW->>S: instance.wake<br/>wait until it serves
-      Note over GW: Operation failed<br/>Instance on the source
-    else only the cleanup failed
-      Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on the destination
+    else a step before cleanup failed
+      Note over GW: Move records back<br/>render both nodes' Routes
+      opt the import made a container
+        GW->>D: instance.destroy order
+      end
+      GW->>S: instance.transfer_restore order<br/>start source container
+      GW->>S: instance.wake order<br/>wait until source serves
+      Note over GW: Operation failed<br/>Instance stays on source
+    else only cleanup failed
+      Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

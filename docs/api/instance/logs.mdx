@@ -40,6 +40,12 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 
 <div className="flow-at" data-chart="instance/logs"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced CLI and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`).
+- Bounded snapshot reads (`follow=false`) go over NATS JetStream (`instance.logs` order and journaled receipt), redact stored `.env` values and shared secret patterns, and return `id`, `name`, `lines`, and `logs` without a request ID.
+- Replaced Reverb WebSocket channels and the three viewer-lease endpoints with one streaming HTTP response (`application/x-ndjson`) backed by NATS JetStream `log.streams_apply` orders and `orbit.logs.{node}.{stream}` frames; the open HTTP response is the lease, renewed by the Gateway every 15 s. Signed orders and NATS authentication are being built.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

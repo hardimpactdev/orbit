@@ -25,3 +25,10 @@ The Gateway tells each node where to send these calls with `ORBIT_GATEWAY_URL`, 
 ## Flow
 
 <div className="flow-at" data-chart="instance/runtime-activation"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the HTTP / MCP caller lane with Visitor and Node Caddy lanes: Caddy calls this endpoint via `forward_auth` when an asleep marker exists, and there is no MCP tool.
+- Peer check matches the caller IP against the Instance's node addresses and returns `503 text/plain` (never `403`), which Caddy returns straight to the visitor.
+- Sends `instance.wake` over NATS JetStream orders (`orbit.agent.{node}.orders`) and receipts (`orbit.agent.{node}.receipts`) and answers `204 No Content` instead of `307 Location`, so Caddy proxies the original visit without a redirect; NATS authentication is being built.
+- Production Instance live release container wake on visit is not built yet (development Instances only today).
+</Accordion>

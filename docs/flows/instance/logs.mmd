@@ -1,6 +1,11 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/instance/logs.mmd
   %% command: instance:logs
   %% kind: instance.logs
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: Bounded snapshot reads laravel.log over NATS JetStream instance.logs order and receipt, redacts secrets, and returns id, name, lines, and logs without a request ID
+  %% deviation: Streaming HTTP response (application/x-ndjson) over NATS JetStream log.streams_apply and orbit.logs.{node}.{stream} replaces Reverb WebSocket channels and three viewer-lease endpoints — the open HTTP response is the lease, renewed by the Gateway every 15 s
+  %% not built yet: signed orders and NATS authentication
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -9,27 +14,32 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance container · Caddy
+  participant N as Target node<br/>Instance container
   C->>GW: instance:logs<br/>GET /api/v1/instances/{instance}/logs?lines&follow
-  Note over GW: Check lines 1 to 1000<br/>container · node online
+  %%> Request:
+  %%> - `lines` 1 to 1000 (default 100), `follow` true or false (default false)
+  Note over GW: Check lines · container · node online
   alt refused
-    GW--xC: Error reply<br/>404 · 409 · 422 · 503
-  else one read
-    GW->>A: instance.logs<br/>application · lines
-    A->>N: Tail laravel.log in the container's root folder
-    A-->>GW: lines
-    Note over GW: Redact stored .env values<br/>and the shared secret patterns
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+  else bounded snapshot (follow=false)
+    GW->>A: instance.logs order<br/>orbit.agent.{node}.orders · application · lines
+    A->>N: Tail laravel.log (last 256 KiB, 8 KiB/line)
+    A-->>GW: Journaled receipt<br/>orbit.agent.{node}.receipts
+    Note over GW: Redact stored .env values<br/>and shared secret patterns
     GW-->>C: 200 OK<br/>id · name · lines · logs
   else follow=true
-    GW->>A: log.streams_apply<br/>the node's whole list with the new stream
-    GW-->>C: 200 application/x-ndjson
-    loop until the client closes or log.ended
-      A-->>GW: log.lines frames<br/>orbit.logs.{node}.{stream}
-      Note over GW: Redact each line again
-      GW-->>C: one JSON frame per line
-      opt every 15 s
-        GW->>A: log.streams_apply<br/>renew the list
+    Note over GW: Subscribe to orbit.logs.{node}.{stream}<br/>add stream to node's open list
+    GW->>A: log.streams_apply order<br/>whole open stream list for the node
+    A-->>GW: Receipt (or refused reason)
+    GW-->>C: 200 OK<br/>application/x-ndjson
+    loop new lines until client closes or log.ended
+      A->>N: Read-only tail of laravel.log
+      A-->>GW: log.lines / log.ended frames<br/>orbit.logs.{node}.{stream}
+      Note over GW: Redact log lines<br/>keep dropped and skipped counts
+      GW-->>C: One JSON frame per line
+      opt every 15 s (agent expires after 60 s)
+        GW->>A: log.streams_apply order<br/>renew open stream list
       end
     end
-    GW->>A: log.streams_apply<br/>the list without the stream
+    GW->>A: log.streams_apply order<br/>list without closed stream
   end
