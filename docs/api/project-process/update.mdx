@@ -18,7 +18,7 @@ description: "Update a Project process template."
   - Omitted `read_only` fields on `spec.volumes` items are normalized to `false`.
 - **Redacted secrets**: Sending `"[REDACTED]"` as the exact value of an existing key in `spec.environment` keeps the stored secret for that key. Sending `"[REDACTED]"` for an unknown environment key, as part of a longer string, or anywhere else in `spec` fails validation (`422`).
 - **Presets**: An existing preset (`vite` or `vp-dev`) must keep its stored `preset`, `preset_version`, and canonical command; `preset_version` cannot be set to `null`. The canonical commands are `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]` for `vite` and `["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"]` for `vp-dev`. Other fields, such as `environment` or `restart_on_deploy`, can change. A new Project process cannot name `vp-dev`.
-- **Renaming**: Changing `name` renames the Project process immediately; its `id` stays. Duplicate names on the same Project return `409`.
+- **Renaming**: Changing `name` renames the Project process immediately; its `id` stays. On the next deploy, each Instance matches its existing copy by `project_process_id`, so renaming a template and reusing its old name or swapping two names updates the Instance's Processes without `process.name_taken`. Duplicate names on the same Project return `409`.
 
 ## Flow
 

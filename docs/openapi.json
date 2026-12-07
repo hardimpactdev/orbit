@@ -1149,7 +1149,7 @@
                   "default_branch": {
                     "type": "string",
                     "maxLength": 255,
-                    "description": "Optional default Git branch name. Disallowed for `generic`.",
+                    "description": "Optional default Git branch name (`git check-ref-format --branch` rules, at most 255 bytes, shared by the Gateway and the agent). Disallowed for `generic`.",
                     "example": "main"
                   },
                   "root": {
@@ -13922,7 +13922,7 @@
               "vite",
               "vp-dev"
             ],
-            "description": "Optional development preset (`vite` on create, keeping an existing `vite` or `vp-dev` preset on update with its canonical command and `preset_version`)."
+            "description": "Optional development preset (`vite` on create, keeping an existing `vite` or `vp-dev` preset on update with its canonical command and `preset_version`). `vite` installs only on non-default development Instances (skipped on defaults); `vp-dev` runs on both defaults and copies. Both receive dev-server environment projection and `/__orbit/vite` Route proxying."
           },
           "preset_version": {
             "type": "integer",

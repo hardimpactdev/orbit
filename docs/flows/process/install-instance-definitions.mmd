@@ -14,8 +14,8 @@ sequenceDiagram
   %%> When:
   %%> - runs as the `processes` phase inside whole-action `instance.create`, `instance.deploy`, and production release deploys (and is also available as the `process.install_instance_definitions` agent action)
   %%> Requirements:
-  %%> - selects Project processes whose `environments` include the Instance's environment (`development` or `production`), in name order; a Docker one refuses (`process.target_unsupported`) before anything changes
-  %%> - during planning, reserves only new Project-process records as `creating` (so their IDs name their units), keeps existing records untouched, applies preset container commands (`vite`/`vp-dev`), defaults `working_directory` to the application folder and `environment_file` to `{application}/.env`, keeps Instance-owned Processes (`process:create`), and schedules deleted or non-matching Project-process copies for removal (a re-created name takes the record over)
+  %%> - selects Project processes whose `environments` include the Instance's environment (`development` or `production`), in name order, skipping the `vite` preset on default development Instances (while keeping `vp-dev`); a Docker one refuses (`process.target_unsupported`) before anything changes
+  %%> - planning runs atomically in one transaction: matches existing copies by `project_process_id` first (supporting renames, reused names, and swaps), checks conflicts only against own Processes, reserves `creating` rows only for new templates, applies preset container commands (`vite`/`vp-dev`) and dev-server environment projection, defaults `working_directory` to the application folder and `environment_file` to `{application}/.env`, keeps Instance-owned Processes (`process:create`), and schedules unclaimed retired copies for removal
   %% deviation: whole-action NATS JetStream orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp and cfgmgmt steps
   GW->>A: Publish whole-action order<br/>orbit.agent.{node}.orders
   %%> Inputs:
@@ -36,7 +36,7 @@ sequenceDiagram
     A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
     Note over GW: Apply plan in one transaction<br/>Processes active · removed deleted
     %%> Result:
-    %%> - in one transaction, writes planned specs, marks each planned Process `active` with its observed `runtime_status`, and deletes removed Project-process records (including on a deploy with `deployed: false`)
+    %%> - in one transaction, deletes removed Project-process records, applies planned names and specs cleanly, marks each planned Process `active` with its observed `runtime_status` (including on a deploy with `deployed: false`), and re-converges Routes when dev-server preset presence changed
   else node offline or a step fails
     N--xA: Install failed
     A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts

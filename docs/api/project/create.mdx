@@ -19,7 +19,7 @@ description: "Create a Project record in the Gateway."
     - `repository_url`: required https Git origin (`https://host[:port]/path`), at most 2048 characters, with no user information, whitespace, control characters, `?`, `#`, or `%`. Instances fetch over https only, so a `github.com` SSH origin (`git@github.com:owner/repo` or `ssh://git@github.com/owner/repo`) is stored as `https://github.com/owner/repo`, and any other SSH origin is refused.
     - `root`: required normalized relative path, at most 255 characters, with no `.` or `..` segments. `.` is allowed only for `laravel-package` and `node-package`.
     - `source_access`: optional, `github_app` (default) or `gh_cli`. `gh_cli` requires a `github.com` repository URL.
-    - `default_branch`: optional valid Git branch name, at most 255 bytes. Defaults to `null`.
+    - `default_branch`: optional valid Git branch name (`git check-ref-format --branch` rules, at most 255 bytes; shared by the Gateway and the agent, accepting characters such as `+`, `#`, `@`, and UTF-8 while refusing `HEAD`, bare `@`, `.lock` path segments, `..`, `//`, `@{`, control characters, spaces, and `~^:?*[\`). Defaults to `null`.
     - `node` is not allowed.
   - **`generic` Projects**:
     - `node`: optional name of an existing registered node (at most one generic Project per node).
