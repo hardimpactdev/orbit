@@ -9,7 +9,7 @@ The Gateway owns intent: which Tools exist, which packages Orbit owns, and which
 
 ## Tool records
 
-Each Tool record holds its node, `manager`, `package`, an optional exact `desired_version`, the apt `repository` it comes from, and for a release or agent Tool the `release` pin (`url`, `sha256`, `source`, and an optional `unit`). [`tool:list`](/api/tool/list#response) describes every field.
+Each Tool record holds its node, `manager`, `package`, an optional exact `desired_version`, an optional apt `version_constraint`, the apt `repository` it comes from, and for a release or agent Tool the `release` pin (`url`, `sha256`, `source`, and an optional `unit`). [`tool:list`](/api/tool/list#response) describes every field.
 
 A Tool's `status` follows its last action:
 
@@ -21,7 +21,7 @@ A Tool's `status` follows its last action:
 | `removing` | A removal is running. The record is deleted when it succeeds. |
 | `failed` | The last action failed. `failed_operation` says which (`install`, `update`, or `remove`) and `error_code` why. |
 
-A Tool whose removal failed stays `failed` with `failed_operation: "remove"`. Converge leaves it out, and [`tool:install`](/api/tool/install) refuses it until [`tool:remove`](/api/tool/remove) succeeds. A [Process](/concepts/processes) may name the Tool it runs; such a Tool cannot be removed (`tool.in_use`).
+A Tool whose removal failed stays `failed` with `failed_operation: "remove"`. Converge leaves it out, and [`tool:install`](/api/tool/install) refuses it until [`tool:remove`](/api/tool/remove) succeeds. A systemd [Process](/concepts/processes) may name the Tool it runs with `tool` on [`process:create`](/api/process/create); such a Tool cannot be removed (`tool.in_use`). A write that changes the Tool restarts and checks each such Process, with the Process's `health_check` when its record has one.
 
 An apt repository record has its own `status`: `adding` while it is published, `ready` once the agent has published it, `removing` while its files are deleted, and `failed` with an `error_code` when the last add or remove failed. An apt Tool can name only a `ready` repository.
 
@@ -57,6 +57,31 @@ A Tool owns its package only when Orbit installed it or you adopted it with [`to
 - An install or converge never takes over a present package Orbit does not own (`tool.package_already_installed`). Adopt it first.
 - An update needs ownership (`tool.state_invalid`).
 - A removal of a package Orbit does not own changes only its repository preference (`outcome: record_only`).
+
+## Reserved packages
+
+Some apt packages belong to the Node itself, and no Tool may install, update, adopt, or remove them. The agent reports them in its node state, and the Gateway refuses a write to one before it records anything. The agent refuses it again on the Node.
+
+| Code | Packages |
+| --- | --- |
+| `tool.package_role_owned` | Every package a Node role installs, read from the role definitions: for example `caddy`, `incus-base` and `incus-client` (app-dev, app-prod), `docker.io` and `docker-ce` (database), `wireguard-tools` (vpn), and the helpers the roles need, such as `curl`, `git`, `zstd` and `openssl`. Every role counts, whichever roles the Node holds. |
+| `tool.package_protected` | The other packages Orbit protects on its hosts: the bootstrap packages (`sudo`, `ufw`, `gnupg`, `openssh-client`, `libnss-resolve`, `wireguard`), `openssh-server`, `conn-server`, `valkey-server`, `dpkg-repack`, `incus`, and the packages of Orbit's other roles, such as `jq` and `logrotate`. |
+
+[`tool:adopt`](/api/tool/adopt) of a protected package answers `tool.adoption_unsupported`. Removing a Tool for a reserved package, made before the package became reserved, gives up the record only: the package stays.
+
+## Version constraints
+
+An apt Tool can carry a `version_constraint`, a Composer range such as `^1.7`, `~2.4`, `>=1.2 <2`, `1.2.*`, `1.0 - 2.0`, or `^1 || ^3`. The installed version and apt's candidate must be inside it. An apt version compares by its upstream part: the epoch and the Debian revision go, so `1:2.43.0-1ubuntu7` is `2.43.0`. A version whose upstream part is not SemVer, such as `9.6p1`, cannot be compared.
+
+The agent checks apt's own candidate against the constraint; it never picks an older version to fit it. Pin an exact `desired_version` inside the range to install another version.
+
+| Write | Candidate outside the constraint |
+| --- | --- |
+| Install or converge | Refused: `tool.version_constraint_blocked`. Nothing changes. |
+| Update without a `desired_version` | Succeeds with `outcome: blocked_by_constraint`. The installed version stays. |
+| Any write with a `desired_version` | The Gateway refuses a `desired_version` outside the range (`422 tool.version_constraint_blocked`). |
+
+An installed version outside the constraint fails the write with `tool.installed_version_constraint_violated`, and one that cannot be compared with `tool.installed_version_unparseable`. A Tool keeps its constraint: an install or adoption that names another one is refused (`tool.constraint_conflict`). Release and agent Tools install their pinned version and take no constraint (`tool.constraint_invalid`). [`node:converge`](/api/node/converge) counts a Tool with a constraint as matching when the installed version is inside it.
 
 ## apt Tools
 

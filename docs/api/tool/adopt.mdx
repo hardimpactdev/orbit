@@ -23,6 +23,7 @@ Unknown fields are refused (`422 validation_failed`).
 | `manager` | yes | `apt`. A `release` package cannot be adopted (`tool.adoption_unsupported`); install it instead. |
 | `package` | yes | The package name, with the rules of [`tool:install`](/api/tool/install#request-body). |
 | `desired_version` | no | An exact version. It must equal the installed version (`tool.installed_version_mismatch`). |
+| `version_constraint` | no | A [version constraint](/concepts/tools#version-constraints) the installed version must meet. A Tool that already has one keeps it. |
 | `repository` | no | The name of a `ready` apt repository on the same node that the package comes from. |
 
 ## What Orbit checks
@@ -32,6 +33,8 @@ The node's agent reports its installed packages at least every 30 seconds. Adopt
 - The report must cover apt (`409 tool.not_observed`). Wait for the next report when the node has just started.
 - The package must be in it (`409 tool.package_absent`).
 - With `desired_version`, the reported version must match (`409 tool.installed_version_mismatch`).
+- With `version_constraint`, the reported version must be inside it (`409 tool.installed_version_constraint_violated`) and comparable (`409 tool.installed_version_unparseable`).
+- The package must not be [reserved](/concepts/tools#reserved-packages): a role's package answers `409 tool.package_role_owned`, a protected one `409 tool.adoption_unsupported`.
 
 ## Response
 
@@ -52,8 +55,7 @@ When the node already has a Tool for this package, adopt updates that record and
 <Accordion title="Changes from Orbit">
 - Orbit took `node_id`; this endpoint takes the node name in `node`.
 - Orbit read the package and repository files on the node; this endpoint reads the agent's newest state report and checks no repository file.
-- Removed Orbit's checks for role-owned and host-protected packages.
-- Removed `version_constraint`.
+- The role-owned packages come from Orbit Omega's own role definitions, which the agent reports with its packages.
 </Accordion>
 
 ## Error codes
@@ -63,7 +65,11 @@ When the node already has a Tool for this package, adopt updates that record and
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `tool.core` | `manager` is `agent`. |
-| `409` | `tool.adoption_unsupported` | `manager` is `release`. |
+| `409` | `tool.adoption_unsupported` | `manager` is `release`, or the package is protected. |
+| `409` | `tool.package_role_owned` | A Node role installs this package. |
+| `409` | `tool.installed_version_constraint_violated` | The installed version is outside `version_constraint`. |
+| `409` | `tool.installed_version_unparseable` | The installed version cannot be compared with `version_constraint`. |
+| `409` | `tool.constraint_conflict` | The Tool already has another `version_constraint`. |
 | `409` | `tool.not_observed` | No recent report covers the node's apt packages. |
 | `409` | `tool.package_absent` | The report does not list the package. |
 | `409` | `tool.installed_version_mismatch` | The package is installed at another version than `desired_version`. |
@@ -73,5 +79,7 @@ When the node already has a Tool for this package, adopt updates that record and
 | `422` | `validation_failed` | The body is invalid or has an unknown field. |
 | `422` | `tool.manager_unsupported` | `manager` is not `apt` or `release`. |
 | `422` | `tool.package_invalid` | `package` or `desired_version` is invalid. |
+| `422` | `tool.constraint_invalid` | `version_constraint` is not a valid range. |
+| `422` | `tool.version_constraint_blocked` | `desired_version` is outside `version_constraint`. |
 | `422` | `tool.repository_missing` | The node has no repository with this name. |
 | `500` | `internal` | Internal database error. |

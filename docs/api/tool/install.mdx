@@ -34,6 +34,7 @@ The body is a JSON object. Unknown fields are refused (`422 validation_failed`).
 | `manager` | yes | `apt` or `release`. `agent` is refused with `tool.core`: every node already has the agent Tool, and [`tool:update`](/api/tool/update) sets its version. |
 | `package` | yes | 2 to 128 characters: lowercase letters, digits, `+`, `.`, or `-`, starting with a letter or digit and holding at least one letter. |
 | `desired_version` | apt: no; release: yes | apt: an exact version (printable, no spaces, at most 255 characters), or left out for the candidate apt picks. Release: 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit, and not `current`. It names the version folder on the node. |
+| `version_constraint` | no | apt only. A Composer range, at most 255 characters, that the installed version and apt's candidate must meet. See [Version constraints](/concepts/tools#version-constraints). A `desired_version` must be inside it. A Tool that already has a constraint keeps it; leave the field out or send the same one. |
 | `repository` | no | apt only. The name of a `ready` apt repository on the same node. |
 | `release` | release: yes | The release pin, described below. Refused for apt (`tool.package_invalid`). |
 
@@ -48,9 +49,9 @@ The body is a JSON object. Unknown fields are refused (`422 validation_failed`).
 
 ## What happens
 
-1. The Gateway validates the body, checks the node and any named repository, and holds the node.
+1. The Gateway validates the body, refuses a [reserved package](/concepts/tools#reserved-packages) the node's agent reports, checks the constraint, the node and any named repository, and holds the node.
 2. It records the Tool as `installing`. When the node already has a Tool with this manager and package, it stores the new intent on that record instead; an `installed` Tool becomes `updating`.
-3. It records a `tool.install` Operation and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, `package`, `desired_version`, and `repository`.
+3. It records a `tool.install` Operation and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, `package`, `desired_version`, `version_constraint`, and `repository`.
 4. The Gateway checks that the node is online and publishes a `tool.install` order on NATS JetStream (`orbit.agent.{node}.orders`), with its params sealed to the node's key. The order carries the Tool, its repository with the login, the repository's owned packages, and the Processes that run the Tool (`processes`).
 5. The agent installs the package as described in [apt Tools](/concepts/tools#apt-tools) or [Release Tools](/concepts/tools#release-tools), cycles and checks any dependent Processes after a change, and answers with a receipt on `orbit.agent.{node}.receipts`.
 6. On success the Tool becomes `installed` with its `installed_version`, and Orbit owns the package. On failure it becomes `failed` with `failed_operation: "install"` and the `error_code`. When installing over an already `installed` owned Tool and a Process check rolls it back (`tool.upgrade_rolled_back`), the Gateway restores the previous intent: the Tool stays `installed` at its old version and pin, with `error_code: "tool.upgrade_rolled_back"`. Run `tool:install` again to retry.
@@ -65,8 +66,8 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 
 <Accordion title="Changes from Orbit">
 - Orbit took `node_id`; this endpoint takes the node name in `node`.
-- Removed `version_constraint`; a Tool pins one exact `desired_version` or none.
-- Removed Orbit's checks for role-owned and host-protected packages.
+- The role-owned packages come from Orbit Omega's own role definitions, so the list differs from Orbit's (no PHP packages; Orbit Omega runs a static PHP build).
+- `version_constraint` is apt only. Orbit's file mode and its `tool.file_override` and `tool.not_in_catalog` codes are gone with `tool:mode`.
 - Replaced Swamp and SSH steps with one whole-action `tool.install` order over NATS JetStream and a journaled receipt.
 - The agent Tool is not installed through this endpoint: every node has it, and `manager: "agent"` answers `409 tool.core`.
 </Accordion>
@@ -79,12 +80,17 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 | `404` | `not_found` | No node has this name. |
 | `409` | `tool.core` | `manager` is `agent`. |
 | `409` | `tool.repository_not_ready` | The named repository is not `ready`. |
+| `409` | `tool.package_role_owned` | A Node role installs this package. |
+| `409` | `tool.package_protected` | Orbit protects this package on its hosts. |
+| `409` | `tool.constraint_conflict` | The Tool already has another `version_constraint`. |
 | `409` | `tool.state_invalid` | The Tool's removal failed; run [`tool:remove`](/api/tool/remove) again first. |
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | The body is not a JSON object, or has a missing or unknown field. |
 | `422` | `tool.manager_unsupported` | `manager` is not `apt` or `release`. |
 | `422` | `tool.package_invalid` | `package` or an apt `desired_version` is invalid, or an apt Tool has a `release`. |
 | `422` | `tool.release_invalid` | A release Tool lacks a valid `desired_version` or `release`. |
+| `422` | `tool.constraint_invalid` | `version_constraint` is not a valid range, or the Tool is not an apt Tool. |
+| `422` | `tool.version_constraint_blocked` | `desired_version` is outside `version_constraint`. |
 | `422` | `tool.repository_invalid` | A `repository` is named for a non-apt Tool. |
 | `422` | `tool.repository_missing` | The node has no repository with this name. |
 | `500` | `internal` | Internal database error. |
@@ -98,6 +104,10 @@ The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored
 | `tool.package_held` | The package is held at another version. |
 | `tool.desired_version_unavailable` | apt does not list the desired version. |
 | `tool.candidate_version_unavailable` | apt offers no candidate for the package. |
+| `tool.version_constraint_blocked` | apt's candidate is outside the constraint. Nothing changed. |
+| `tool.candidate_version_unparseable` | apt's candidate cannot be compared with the constraint. |
+| `tool.installed_version_constraint_violated` | The installed version is outside the constraint. |
+| `tool.package_role_owned`, `tool.package_protected` | The agent refused a reserved package. |
 | `tool.transaction_unsafe` | The install would upgrade or remove another package. |
 | `tool.release_download_failed` | The release tarball could not be downloaded. |
 | `tool.release_checksum_mismatch` | The tarball is not the pinned digest. Nothing changed. |

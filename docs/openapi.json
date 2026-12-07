@@ -2694,6 +2694,23 @@
                     ],
                     "default": "always",
                     "description": "systemd `restart_policy` (`unless-stopped` behaves like `always`)."
+                  },
+                  "tool": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Tool ID"
+                      },
+                      {
+                        "type": "string",
+                        "description": "Package of a Tool on the Process's node"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Tool this Process runs, on the same node. A Tool write restarts and checks the Process. systemd only."
                   }
                 },
                 "additionalProperties": false
@@ -5141,6 +5158,15 @@
                     ],
                     "description": "Must equal the installed version."
                   },
+                  "version_constraint": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 255,
+                    "description": "apt only. A Composer range the installed version and apt's candidate must meet, such as `^1.7`. See [Version constraints](/concepts/tools#version-constraints).",
+                    "example": "^1.7"
+                  },
                   "repository": {
                     "type": [
                       "string",
@@ -5703,6 +5729,15 @@
                       "null"
                     ],
                     "description": "apt: exact version (printable, no spaces, at most 255 characters). Release: 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit, not `current`. Required for `release`."
+                  },
+                  "version_constraint": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 255,
+                    "description": "apt only. A Composer range the installed version and apt's candidate must meet, such as `^1.7`. See [Version constraints](/concepts/tools#version-constraints).",
+                    "example": "^1.7"
                   },
                   "repository": {
                     "type": [
@@ -10985,6 +11020,7 @@
           "error_code",
           "repository",
           "desired_version",
+          "version_constraint",
           "release",
           "owned",
           "core",
@@ -11064,6 +11100,13 @@
               "null"
             ],
             "description": "Pinned version, or null for any version."
+          },
+          "version_constraint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An apt Tool's version constraint, or `null`."
           },
           "release": {
             "oneOf": [

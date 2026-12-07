@@ -32,6 +32,7 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation_fai
 | `required_mount_paths` | no | Up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
 | `user` | no | Existing non-root account the unit runs as. Defaults to the agent's account on a node. Refused for an Instance, whose Processes run as `www-data`. |
 | `start` | no | `true` (default) starts and enables the unit. `false` installs it stopped and disabled. |
+| `tool` | no | The [Tool](/concepts/tools) this Process runs: its numeric ID, or its package name when the node has one Tool with that package. The Tool must be on the Process's node and cannot be the agent Tool. A write that changes the Tool restarts and checks this Process, and [`tool:remove`](/api/tool/remove) refuses the Tool while the Process names it. Only a systemd Process takes a Tool: a docker Process upgrades through its image. |
 
 `image`, `ports`, and `volumes` belong to Docker Processes and are refused for `systemd`.
 

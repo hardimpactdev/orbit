@@ -29,13 +29,13 @@ The body is optional. A field you leave out keeps its stored value, so an empty 
 
 | Field | Description |
 | --- | --- |
-| `desired_version` | The new version, with the rules of [`tool:install`](/api/tool/install#request-body). `null` clears an apt pin, so any version matches. `release` and `agent` Tools always need one. |
+| `desired_version` | The new version, with the rules of [`tool:install`](/api/tool/install#request-body). It must be inside the Tool's `version_constraint`. `null` clears an apt pin, so any version matches. `release` and `agent` Tools always need one. |
 | `repository` | apt only. The name of a `ready` apt repository on the Tool's node, or `null` to take the package from the node's other sources. |
 | `release` | A new [release pin](/api/tool/install#release-pin) for a `release` or `agent` Tool. It replaces the stored pin. Omitting it or passing `null` keeps the stored pin. The agent Tool's pin has no `unit`. |
 
 ## When an update is allowed
 
-An update moves a package Orbit owns and has installed. It is refused with `409 tool.state_invalid` when Orbit does not own the package, when the Tool is still `installing`, when its first install failed (run [`tool:install`](/api/tool/install) again), or when its removal failed.
+An update moves a package Orbit owns and has installed. The Tool keeps its `version_constraint`; update takes no constraint. Without a `desired_version`, an apt candidate outside the constraint leaves the package as it is and the update succeeds with `outcome: blocked_by_constraint` (see [Version constraints](/concepts/tools#version-constraints)). A [reserved package](/concepts/tools#reserved-packages) is never updated. It is refused with `409 tool.state_invalid` when Orbit does not own the package, when the Tool is still `installing`, when its first install failed (run [`tool:install`](/api/tool/install) again), or when its removal failed.
 
 ## What happens
 
@@ -58,7 +58,6 @@ To roll a new agent out to many nodes, set each node's version with `tool:update
 <div className="flow-at" data-chart="tool/update"></div>
 
 <Accordion title="Changes from Orbit">
-- Removed `version_constraint`; a Tool pins one exact `desired_version` or none.
 - Removed `tool:mode` and `tool:mode:set`. Tool versions, including the agent's, live only in the Gateway database, and `tool:update` changes them.
 - The agent is a core Tool on every node. Its version is set here instead of through a fleet rollout.
 - Replaced Swamp and SSH steps with one whole-action `tool.update` order over NATS JetStream; an agent swap is confirmed by the node's heartbeat.
@@ -71,11 +70,14 @@ To roll a new agent out to many nodes, set each node's version with `tool:update
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Tool has this ID. |
 | `409` | `tool.state_invalid` | Orbit does not own an installed package for this Tool. |
+| `409` | `tool.package_role_owned` | A Node role installs this package. |
+| `409` | `tool.package_protected` | Orbit protects this package on its hosts. |
 | `409` | `tool.repository_not_ready` | The named repository is not `ready`. |
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | `tool` is not a positive integer, or the body is invalid or has an unknown field. |
 | `422` | `tool.package_invalid` | An apt `desired_version` is invalid, or an apt Tool has a `release`. |
 | `422` | `tool.release_invalid` | A `release` or `agent` Tool lacks a valid `desired_version` or `release`, or the agent's pin has a `unit`. |
+| `422` | `tool.version_constraint_blocked` | `desired_version` is outside the Tool's `version_constraint`. |
 | `422` | `tool.repository_invalid` | A `repository` is named for a non-apt Tool. |
 | `422` | `tool.repository_missing` | The node has no repository with this name. |
 | `500` | `internal` | Internal database error. |
