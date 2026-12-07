@@ -9,6 +9,7 @@ mod db;
 mod extensions;
 mod firewall;
 mod heartbeats;
+mod import;
 mod mcp;
 mod nats_auth;
 mod operations;
@@ -204,6 +205,18 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `orbit-gateway import-project-instructions <url>` copies each Project's agent instructions
+    // from the Orbit Gateway at <url> (read calls only) into ORBIT_DB, and prints one JSON line
+    // per source Project.
+    if std::env::args().nth(1).as_deref() == Some("import-project-instructions") {
+        return match import_project_instructions() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match Config::from_env().and_then(|c| c.validate().map(|()| c)) {
         Ok(config) => config,
         Err(err) => {
@@ -212,4 +225,28 @@ fn main() -> ExitCode {
         }
     };
     app::serve(config).run()
+}
+
+fn import_project_instructions() -> anyhow::Result<()> {
+    let source = std::env::args()
+        .nth(2)
+        .context("usage: orbit-gateway import-project-instructions <source Gateway URL>")?;
+    anyhow::ensure!(
+        source.starts_with("https://") || source.starts_with("http://"),
+        "the source Gateway URL must be an http or https URL"
+    );
+    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
+    let app = app::tool(&db_path);
+    let reports = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(app.scope(async || {
+            app::check_key()?;
+            import::project_instructions(&source).await
+        }))
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    for report in reports {
+        println!("{}", serde_json::to_string(&report)?);
+    }
+    Ok(())
 }

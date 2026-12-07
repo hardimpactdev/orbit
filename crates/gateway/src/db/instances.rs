@@ -425,6 +425,7 @@ pub(crate) mod tests {
             default_branch: Some("main".into()),
             root: Some("public".into()),
             node: None,
+            instructions: None,
         };
         insert_project(&f, Utc::now()).await.unwrap().id
     }

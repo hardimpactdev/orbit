@@ -528,6 +528,7 @@ mod tests {
             default_branch: Some("main".into()),
             root: root.map(str::to_owned),
             node: None,
+            instructions: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

@@ -81,6 +81,8 @@ struct CreateBody {
     root: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     node: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    instructions: Option<Value>,
 }
 
 /// Validates a create body into the Project's fields (code still optional).
@@ -107,6 +109,10 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
     {
         e.add("code", "must be exactly three uppercase letters");
     }
+    let instructions = e
+        .nullable_str("instructions", &b.instructions)
+        .flatten()
+        .filter(|i| rules::check_instructions(&mut e, i));
     let generic = kind == Some(ProjectType::Generic);
     let mut repository_url = None;
     let mut source_access = rules::GITHUB_APP;
@@ -170,6 +176,7 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
             default_branch: default_branch.map(str::to_owned),
             root: root.map(str::to_owned),
             node: node.map(str::to_owned),
+            instructions: instructions.map(str::to_owned),
         },
         code.is_some(),
     ))
@@ -186,9 +193,12 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
             if !code_given {
                 fields.code.clone_from(&same.code);
             }
-            // An omitted default branch matches whatever is stored.
+            // An omitted default branch or instructions match whatever is stored.
             if fields.default_branch.is_none() {
                 same.default_branch = None;
+            }
+            if fields.instructions.is_none() {
+                same.instructions = None;
             }
             if same != fields {
                 return Err(ApiError::conflict(
@@ -327,6 +337,8 @@ struct UpdateBody {
     default_branch: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     root: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    instructions: Option<Value>,
 }
 
 impl UpdateBody {
@@ -345,7 +357,10 @@ impl UpdateBody {
     }
 
     fn is_empty(&self) -> bool {
-        !self.source_members() && self.code.is_none() && self.name.is_none()
+        !self.source_members()
+            && self.code.is_none()
+            && self.name.is_none()
+            && self.instructions.is_none()
     }
 }
 
@@ -375,6 +390,14 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
         } else {
             e.add("name", "must be 1 to 255 characters");
         }
+    }
+    // `null` clears the instructions.
+    match e.nullable_str("instructions", &b.instructions) {
+        Some(None) => f.instructions = None,
+        Some(Some(i)) if rules::check_instructions(&mut e, i) => {
+            f.instructions = Some(i.to_owned())
+        }
+        _ => {}
     }
     let mut kind = stored_kind;
     if let Some(t) = e

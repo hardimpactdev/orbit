@@ -10,7 +10,7 @@ mod node_settings;
 mod nodes;
 mod operations;
 mod processes;
-mod projects;
+pub(crate) mod projects;
 pub(crate) mod routes;
 pub(crate) mod schedules;
 mod tools;

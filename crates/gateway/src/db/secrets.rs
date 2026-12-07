@@ -213,6 +213,7 @@ mod tests {
                 default_branch: Some("main".into()),
                 root: Some("public".into()),
                 node: None,
+                instructions: None,
             },
             Utc::now(),
         )

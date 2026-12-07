@@ -116,6 +116,17 @@ pub(crate) async fn migrate() -> laravel::Result<()> {
     Ok(())
 }
 
+/// The application without the serving parts, for a one-off command on the Gateway's database
+/// at `db_path`. It runs no migration: the serving Gateway owns the schema.
+pub fn tool(db_path: &str) -> Application {
+    let env = Env::from_iter(
+        PASSED_THROUGH
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
+    );
+    configure("127.0.0.1:0", env, sqlite(db_path)).create()
+}
+
 /// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
 /// the heartbeat listener.
 pub fn serve(config: Config) -> ApplicationBuilder {

@@ -1,0 +1,538 @@
+{
+ "_note": "Recorded shape of Orbit's Gateway answers (project-list, project-document-list, project-document-read), keyed by request path and query. Content is made up.",
+ "responses": {
+  "/api/v1/projects": {
+   "data": [
+    {
+     "id": 86,
+     "name": "Shop",
+     "slug": "shop",
+     "code": "SHO",
+     "type": "laravel-app",
+     "repository_url": "https://github.com/acme/shop.git",
+     "source_access": "github_app",
+     "default_branch": "main",
+     "root": "public",
+     "task_check": "composer check",
+     "task_workspace_routed": true,
+     "review_and_merge": false,
+     "merge_check": null,
+     "php_version": null,
+     "is_laravel": null,
+     "maintenance": false,
+     "nested_fleet": false,
+     "engine_composed": [],
+     "task_implementer_provider": null,
+     "task_implementer_model": null,
+     "task_implementer_effort": null,
+     "task_reviewer_provider": null,
+     "task_reviewer_model": null,
+     "task_reviewer_effort": null,
+     "task_pr_mode": null,
+     "default_auto_deploy": true,
+     "container_server": "conn",
+     "node_id": null,
+     "repository": "github.com/acme/shop",
+     "node_name": "beast",
+     "icon": null,
+     "color": null,
+     "instance_count": 2
+    },
+    {
+     "id": 51,
+     "name": "Blog",
+     "slug": "blog",
+     "code": "BLO",
+     "type": "laravel-app",
+     "repository_url": "https://github.com/acme/blog.git",
+     "source_access": "github_app",
+     "default_branch": "main",
+     "root": "public",
+     "task_check": "composer check",
+     "task_workspace_routed": true,
+     "review_and_merge": false,
+     "merge_check": null,
+     "php_version": null,
+     "is_laravel": null,
+     "maintenance": false,
+     "nested_fleet": false,
+     "engine_composed": [],
+     "task_implementer_provider": null,
+     "task_implementer_model": null,
+     "task_implementer_effort": null,
+     "task_reviewer_provider": null,
+     "task_reviewer_model": null,
+     "task_reviewer_effort": null,
+     "task_pr_mode": null,
+     "default_auto_deploy": true,
+     "container_server": "conn",
+     "node_id": null,
+     "repository": "github.com/acme/blog",
+     "node_name": "beast",
+     "icon": null,
+     "color": null,
+     "instance_count": 2
+    },
+    {
+     "id": 94,
+     "name": "Panel",
+     "slug": "panel",
+     "code": "PAN",
+     "type": "laravel-app",
+     "repository_url": "https://github.com/acme/panel.git",
+     "source_access": "github_app",
+     "default_branch": "main",
+     "root": "public",
+     "task_check": "composer check",
+     "task_workspace_routed": true,
+     "review_and_merge": false,
+     "merge_check": null,
+     "php_version": null,
+     "is_laravel": null,
+     "maintenance": false,
+     "nested_fleet": false,
+     "engine_composed": [],
+     "task_implementer_provider": null,
+     "task_implementer_model": null,
+     "task_implementer_effort": null,
+     "task_reviewer_provider": null,
+     "task_reviewer_model": null,
+     "task_reviewer_effort": null,
+     "task_pr_mode": null,
+     "default_auto_deploy": true,
+     "container_server": "conn",
+     "node_id": null,
+     "repository": "github.com/acme/panel",
+     "node_name": "beast",
+     "icon": null,
+     "color": null,
+     "instance_count": 2
+    },
+    {
+     "id": 7,
+     "name": "Docs",
+     "slug": "docs",
+     "code": "DOC",
+     "type": "laravel-app",
+     "repository_url": "https://github.com/acme/docs.git",
+     "source_access": "github_app",
+     "default_branch": "main",
+     "root": "public",
+     "task_check": "composer check",
+     "task_workspace_routed": true,
+     "review_and_merge": false,
+     "merge_check": null,
+     "php_version": null,
+     "is_laravel": null,
+     "maintenance": false,
+     "nested_fleet": false,
+     "engine_composed": [],
+     "task_implementer_provider": null,
+     "task_implementer_model": null,
+     "task_implementer_effort": null,
+     "task_reviewer_provider": null,
+     "task_reviewer_model": null,
+     "task_reviewer_effort": null,
+     "task_pr_mode": null,
+     "default_auto_deploy": true,
+     "container_server": "conn",
+     "node_id": null,
+     "repository": "github.com/acme/docs",
+     "node_name": "beast",
+     "icon": null,
+     "color": null,
+     "instance_count": 2
+    },
+    {
+     "id": 12,
+     "name": "CLI",
+     "slug": "cli",
+     "code": "CLI",
+     "type": "laravel-app",
+     "repository_url": "https://github.com/acme/cli.git",
+     "source_access": "github_app",
+     "default_branch": "main",
+     "root": "public",
+     "task_check": "composer check",
+     "task_workspace_routed": true,
+     "review_and_merge": false,
+     "merge_check": null,
+     "php_version": null,
+     "is_laravel": null,
+     "maintenance": false,
+     "nested_fleet": false,
+     "engine_composed": [],
+     "task_implementer_provider": null,
+     "task_implementer_model": null,
+     "task_implementer_effort": null,
+     "task_reviewer_provider": null,
+     "task_reviewer_model": null,
+     "task_reviewer_effort": null,
+     "task_pr_mode": null,
+     "default_auto_deploy": true,
+     "container_server": "conn",
+     "node_id": null,
+     "repository": "github.com/acme/cli",
+     "node_name": "beast",
+     "icon": null,
+     "color": null,
+     "instance_count": 2
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000002"
+   }
+  },
+  "/api/v1/projects/86/documents?limit=100": {
+   "data": [
+    {
+     "id": 30,
+     "project_id": 86,
+     "kind": "folder",
+     "parent_id": null,
+     "name": "notes",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "notes",
+     "is_archived": false,
+     "current_version": null
+    },
+    {
+     "id": 40,
+     "project_id": 86,
+     "kind": "folder",
+     "parent_id": null,
+     "name": "agent",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent",
+     "is_archived": false,
+     "current_version": null
+    },
+    {
+     "id": 29,
+     "project_id": 86,
+     "kind": "file",
+     "parent_id": null,
+     "name": "routing.md",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "routing.md",
+     "is_archived": false,
+     "current_version": {
+      "id": 290,
+      "number": 1,
+      "media_type": "text/markdown",
+      "size_bytes": 18908,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "created_at": "2026-11-30T08:55:50.000000Z",
+      "created_by_node_id": 17
+     }
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": null
+   }
+  },
+  "/api/v1/projects/86/documents?limit=100&parent_id=40": {
+   "data": [
+    {
+     "id": 41,
+     "project_id": 86,
+     "kind": "folder",
+     "parent_id": 40,
+     "name": ".skills",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent/.skills",
+     "is_archived": false,
+     "current_version": null
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": "cursor-page-2"
+   }
+  },
+  "/api/v1/projects/86/documents?limit=100&parent_id=40&cursor=cursor-page-2": {
+   "data": [
+    {
+     "id": 42,
+     "project_id": 86,
+     "kind": "file",
+     "parent_id": 40,
+     "name": "AGENTS.md",
+     "revision": 3,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent/AGENTS.md",
+     "is_archived": false,
+     "current_version": {
+      "id": 420,
+      "number": 3,
+      "media_type": "text/markdown",
+      "size_bytes": 94,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "created_at": "2026-11-30T08:55:50.000000Z",
+      "created_by_node_id": 17
+     }
+    },
+    {
+     "id": 43,
+     "project_id": 86,
+     "kind": "file",
+     "parent_id": 40,
+     "name": "notes.md",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent/notes.md",
+     "is_archived": false,
+     "current_version": {
+      "id": 430,
+      "number": 1,
+      "media_type": "text/markdown",
+      "size_bytes": 100,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "created_at": "2026-11-30T08:55:50.000000Z",
+      "created_by_node_id": 17
+     }
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": null
+   }
+  },
+  "/api/v1/projects/86/documents?limit=100&parent_id=41": {
+   "data": [
+    {
+     "id": 45,
+     "project_id": 86,
+     "kind": "folder",
+     "parent_id": 41,
+     "name": "review",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent/.skills/review",
+     "is_archived": false,
+     "current_version": null
+    },
+    {
+     "id": 44,
+     "project_id": 86,
+     "kind": "folder",
+     "parent_id": 41,
+     "name": "deploy",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent/.skills/deploy",
+     "is_archived": false,
+     "current_version": null
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": null
+   }
+  },
+  "/api/v1/projects/86/documents/42/content": {
+   "data": {
+    "entry_id": 42,
+    "revision": 3,
+    "version": {
+     "id": 420,
+     "number": 3,
+     "media_type": "text/markdown",
+     "size_bytes": 94,
+     "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "created_by_node_id": 17
+    },
+    "content_text": "# Shop\n\n- Run `composer check` before you push.\n- Money is stored in cents; never use floats.\n"
+   },
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000001"
+   }
+  },
+  "/api/v1/projects/51/documents?limit=100": {
+   "data": [
+    {
+     "id": 60,
+     "project_id": 51,
+     "kind": "folder",
+     "parent_id": null,
+     "name": "notes",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "notes",
+     "is_archived": false,
+     "current_version": null
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": null
+   }
+  },
+  "/api/v1/projects/7/documents?limit=100": {
+   "data": [
+    {
+     "id": 70,
+     "project_id": 7,
+     "kind": "folder",
+     "parent_id": null,
+     "name": "agent",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent",
+     "is_archived": false,
+     "current_version": null
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": null
+   }
+  },
+  "/api/v1/projects/7/documents?limit=100&parent_id=70": {
+   "data": [
+    {
+     "id": 71,
+     "project_id": 7,
+     "kind": "file",
+     "parent_id": 70,
+     "name": "AGENTS.md",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent/AGENTS.md",
+     "is_archived": false,
+     "current_version": {
+      "id": 710,
+      "number": 1,
+      "media_type": "text/markdown",
+      "size_bytes": 100,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "created_at": "2026-11-30T08:55:50.000000Z",
+      "created_by_node_id": 17
+     }
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": null
+   }
+  },
+  "/api/v1/projects/7/documents/71/content": {
+   "data": {
+    "entry_id": 71,
+    "revision": 3,
+    "version": {
+     "id": 710,
+     "number": 3,
+     "media_type": "text/markdown",
+     "size_bytes": 22,
+     "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "created_by_node_id": 17
+    },
+    "content_text": "# Docs\n\nUse Mintlify.\n"
+   },
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000001"
+   }
+  },
+  "/api/v1/projects/12/documents?limit=100": {
+   "data": [
+    {
+     "id": 80,
+     "project_id": 12,
+     "kind": "folder",
+     "parent_id": null,
+     "name": "agent",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent",
+     "is_archived": false,
+     "current_version": null
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": null
+   }
+  },
+  "/api/v1/projects/12/documents?limit=100&parent_id=80": {
+   "data": [
+    {
+     "id": 81,
+     "project_id": 12,
+     "kind": "file",
+     "parent_id": 80,
+     "name": "AGENTS.md",
+     "revision": 1,
+     "archived_at": null,
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "updated_at": "2026-11-30T08:55:50.000000Z",
+     "path": "agent/AGENTS.md",
+     "is_archived": false,
+     "current_version": {
+      "id": 810,
+      "number": 1,
+      "media_type": "text/markdown",
+      "size_bytes": 100,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "created_at": "2026-11-30T08:55:50.000000Z",
+      "created_by_node_id": 17
+     }
+    }
+   ],
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "next_cursor": null
+   }
+  },
+  "/api/v1/projects/12/documents/81/content": {
+   "data": {
+    "entry_id": 81,
+    "revision": 3,
+    "version": {
+     "id": 810,
+     "number": 3,
+     "media_type": "text/markdown",
+     "size_bytes": 7,
+     "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+     "created_at": "2026-11-30T08:55:50.000000Z",
+     "created_by_node_id": 17
+    },
+    "content_text": "# CLI\u0007\n"
+   },
+   "meta": {
+    "request_id": "00000000-0000-4000-8000-000000000001"
+   }
+  }
+ }
+}

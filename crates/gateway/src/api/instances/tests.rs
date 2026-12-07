@@ -60,6 +60,7 @@ pub(crate) async fn instance_on(node: &str, slug: &str, kind: &str, status: &str
         default_branch: Some("main".into()),
         root: Some("public".into()),
         node: None,
+        instructions: None,
     };
     let p = crate::db::projects::insert_project(&f, Utc::now())
         .await
@@ -428,6 +429,7 @@ fn default_names_resolve() {
         default_branch: Some("trunk".into()),
         root: None,
         node: None,
+        instructions: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };

@@ -246,6 +246,108 @@ async fn update_changes_fields_and_keeps_rules(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn instructions_are_created_shown_listed_updated_and_cleared(app: Application) {
+    let s = state(&app).await;
+    let text = "# Orbit\n\nRun `cargo test` before you push.\n";
+    let mut body = laravel("orbit");
+    body["instructions"] = json!(text);
+    let (status, created) = create(&s, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["instructions"], text);
+
+    // A retry that leaves them out still matches; one with other text is another identity.
+    assert_eq!(create(&s, laravel("orbit")).await.0, StatusCode::OK);
+    body["instructions"] = json!("other");
+    let (status, refused) = create(&s, body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&refused), "project.identity_conflict");
+
+    let (_, shown) = call(&s, Method::GET, &format!("{P}/orbit"), None).await;
+    assert_eq!(shown["data"]["instructions"], text);
+    let (_, listed) = call(&s, Method::GET, P, None).await;
+    assert_eq!(listed["data"][0]["instructions"], text);
+
+    let patch = |body: Value| {
+        let s = s.clone();
+        async move { call(&s, Method::PATCH, &format!("{P}/orbit"), Some(body)).await }
+    };
+    // Instructions alone are an update, and they may change with source fields or the code.
+    let (status, updated) = patch(json!({"instructions": "Use `just check`."})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["instructions"], "Use `just check`.");
+    let (status, updated) = patch(json!({"instructions": "Two.", "code": "ORX"})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["instructions"], "Two.");
+
+    // Leaving them out keeps them; null clears them.
+    let (_, updated) = patch(json!({"name": "Orbit"})).await;
+    assert_eq!(updated["data"]["instructions"], "Two.");
+    let (status, updated) = patch(json!({"instructions": null})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["instructions"], Value::Null);
+    let (_, shown) = call(&s, Method::GET, &format!("{P}/orbit"), None).await;
+    assert_eq!(shown["data"]["instructions"], Value::Null);
+
+    // A generic Project takes them too, and null on create means none.
+    let (status, generic) = create(
+        &s,
+        json!({"slug": "box", "type": "generic", "instructions": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{generic}");
+    assert_eq!(generic["data"]["instructions"], Value::Null);
+    let (status, generic) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/box"),
+        Some(json!({"instructions": "Generic."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{generic}");
+    assert_eq!(generic["data"]["instructions"], "Generic.");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn instructions_are_validated(app: Application) {
+    let s = state(&app).await;
+    let limit = super::rules::INSTRUCTIONS_MAX_BYTES;
+    for bad in [
+        json!(""),
+        json!("a".repeat(limit + 1)),
+        json!("bell\u{7}"),
+        json!(42),
+        json!(["a"]),
+    ] {
+        let mut body = laravel("orbit");
+        body["instructions"] = bad.clone();
+        let (status, refused) = create(&s, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {refused}");
+        assert_eq!(code(&refused), "validation_failed");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("instructions"),
+            "{refused}"
+        );
+    }
+    let mut body = laravel("orbit");
+    body["instructions"] = json!("a".repeat(limit));
+    assert_eq!(create(&s, body).await.0, StatusCode::CREATED);
+
+    let (status, refused) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/orbit"),
+        Some(json!({"instructions": "a".repeat(limit + 1)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let (_, shown) = call(&s, Method::GET, &format!("{P}/orbit"), None).await;
+    assert_eq!(shown["data"]["instructions"], json!("a".repeat(limit)));
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn generic_update_takes_no_repository_fields(app: Application) {
     let s = state(&app).await;
     create(&s, json!({"slug": "box", "type": "generic"})).await;

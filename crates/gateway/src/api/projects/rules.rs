@@ -31,6 +31,20 @@ impl Errors {
         }
     }
 
+    /// The member as a string, or `Some(None)` for `null`, when present; adds an error when it
+    /// is neither.
+    pub fn nullable_str<'a>(
+        &mut self,
+        field: &str,
+        v: &'a Option<Value>,
+    ) -> Option<Option<&'a str>> {
+        match v {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(v) => self.string(field, v).map(Some),
+        }
+    }
+
     /// The member as a string when present; adds an error when it is not a string.
     pub fn optional_str<'a>(&mut self, field: &str, v: &'a Option<Value>) -> Option<&'a str> {
         v.as_ref().and_then(|v| self.string(field, v))
@@ -58,6 +72,39 @@ impl Errors {
             let _ = write!(message, "{sep}{field}: {m}");
         }
         Err(ApiError::validation(message))
+    }
+}
+
+/// The most bytes a Project's instructions hold: Orbit's limit for a Project's agent
+/// instructions (32 KiB), which keeps them small enough to carry to every copy of the Project.
+pub const INSTRUCTIONS_MAX_BYTES: usize = 32 * 1024;
+
+/// Why `instructions` are refused, or `None` when they are 1 to 32 KiB of text with no control
+/// character other than a tab or a line end.
+pub fn instructions_problem(s: &str) -> Option<String> {
+    if s.is_empty() || s.len() > INSTRUCTIONS_MAX_BYTES {
+        return Some(format!(
+            "must be 1 to {INSTRUCTIONS_MAX_BYTES} bytes; send null to clear them"
+        ));
+    }
+    if s.chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Some(
+            "must be text without control characters other than tabs and line ends".into(),
+        );
+    }
+    None
+}
+
+/// Adds an error when `instructions` break [`instructions_problem`]'s rules.
+pub fn check_instructions(e: &mut Errors, s: &str) -> bool {
+    match instructions_problem(s) {
+        Some(m) => {
+            e.add("instructions", m);
+            false
+        }
+        None => true,
     }
 }
 
@@ -321,6 +368,28 @@ pub fn check_root(e: &mut Errors, r: &str, kind: ProjectType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instructions() {
+        for ok in [
+            "# Orbit\n\nRun `cargo test`.\r\n\tIndented.",
+            "ü",
+            &"a".repeat(INSTRUCTIONS_MAX_BYTES),
+        ] {
+            assert_eq!(instructions_problem(ok), None, "{ok}");
+        }
+        for bad in [
+            String::new(),
+            "a".repeat(INSTRUCTIONS_MAX_BYTES + 1),
+            // Counted in bytes: 16 Ki two-byte characters plus one.
+            "ü".repeat(INSTRUCTIONS_MAX_BYTES / 2 + 1),
+            "bell\u{7}".into(),
+            "nul\0".into(),
+            "escape\u{1b}[0m".into(),
+        ] {
+            assert!(instructions_problem(&bad).is_some(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn origins() {
