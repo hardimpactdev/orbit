@@ -91,6 +91,7 @@ Orbit: `operation:list --kind=node.converge` on the running fleet (100 newest). 
 | One item changed, 1 node | 70 s (only its tools phase ran, Operation 55221) | 0.27 s | 0.39 s; drift shown after 1 to 5 s |
 | One item on n1, fleet of 3 | | | 0.44 s; n2 and n3 got no request |
 | One item on each of 3 nodes | | 0.53 s | 0.52 s; drift shown after 4.6 s |
+| New agent changed a role's steps, 3 nodes | | | 2.6 s; only the changed steps ran (runtime build, link, service) |
 | `full: true` on installed nodes | median succeeded converge 161 s | (same as no-op) | 0.36 s (1 node), 0.47 s (3 nodes) |
 | Full install from fresh, 1 node | role converge 49 to 750 s | 21.3 s | 21.6 s (before the rebase onto JetStream) |
 | Full install from fresh, 3 nodes | | 42.6 s | 47.2 s |
