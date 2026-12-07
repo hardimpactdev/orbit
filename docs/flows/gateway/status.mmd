@@ -3,35 +3,31 @@ sequenceDiagram
   %% kind: gateway.status
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Show Gateway status<br/>GET /api/v1/gateway/status
   %%> Request:
-  %%> - `GET /api/v1/gateway/status` with a bearer token in `Authorization`
+  %%> - `GET /api/v1/gateway/status`
+  %%> - MCP: `tools/call gateway-status`
   Note over G: Check bearer token
   %%> Authentication:
-  %%> - compares the `Authorization` bearer token against the configured Gateway token
-  alt token valid
-    G->>D: Ping and count nodes<br/>last_seen within 15 s
+  %%> - requires a valid bearer token in `Authorization`
+  alt allowed
+    G->>D: Read the records<br/>ping · node counts
     %%> What it does:
-    %%> - pings SQLite and counts total nodes and online nodes (`last_seen` within 15 seconds)
-    %%> - if the database check fails, `database_ok` is `false` and `nodes` is `null`
-    D-->>G: Ping result and counts<br/>database_ok · nodes
-    %%> Returns:
-    %%> - `database_ok` and `nodes` (`total`, `online`), or `null` if the database check failed
-    Note over G: Read NATS state and uptime<br/>version · uptime_secs · nats_connected
-    %%> What it does:
-    %%> - reads the local NATS connection state and computes uptime from `started_at`
+    %%> - pings SQLite and counts total and online nodes (`last_seen` within 15 seconds)
+    %%> - reads local `version`, `started_at`, `uptime_secs`, and `nats_connected` state
+    %%> - if SQLite fails, returns `200` with `database_ok: false` and `nodes: null`
     %%> Not included:
-    %%> - no node contact, no NATS action, and no Operation
+    %%> - no node contact, no Operation, no NATS action
     G-->>C: 200 Status<br/>data
     %%> Returns:
-    %%> - HTTP `200 OK` with `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes`
-  else token missing or invalid
-    G--xC: 401 unauthorized
+    %%> - `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes`
+  else refused
+    G--xC: Error reply<br/>401 unauthorized
     %%> Result:
-    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+    %%> - returns `401` (`unauthorized`) on missing or invalid bearer token
   end
