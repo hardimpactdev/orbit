@@ -20,6 +20,11 @@ description: "Mint a short-lived GitHub App installation token for repository ac
 
 <div className="flow-at" data-chart="github/token"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer verification (`403 github_token.peer_mismatch`) and container-only key lookup with bearer token authentication (`401 unauthorized`) and removed the PHP/Rust handler contrast.
+- Expanded token minting scope from public-repo `metadata: read` to GitHub App installation tokens used for cloning, pushing branches, opening PRs, and listing branches and PRs.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |
