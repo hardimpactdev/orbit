@@ -67,7 +67,9 @@ served Orbit's PHP fleet and proof jobs.
   LRU cap, 6h max age), `~/omega-builds` (20 GB cap, 24h mirror age) and dead `/tmp/*-target` dirs bounded without touching active builds.
 - **Tests:** `bash dev/fanout/tests/hosts.test.sh` checks the host table and the WireGuard refusal; `bash
   dev/fanout/tests/inner.test.sh` checks the inner guests' limits and the inner `gateway.env`; `bash
-  dev/fanout/tests/disk-guard.test.sh` checks the disk/tmpfs guard, stale-target pruner and `dev/cargo.sh` tmpfs check.
+  dev/fanout/tests/disk-guard.test.sh` checks the disk/tmpfs guard, stale-target pruner and `dev/cargo.sh` tmpfs check;
+  `bash dev/fanout/tests/fleet.test.sh` checks `fanout-fleet.py`'s `node:remove` request bodies, Operation polling and
+  guard refusal handling.
 - **Builds:** at most 2 cargo slots per host, shared with the weekend tooling. Sabre never builds: build on Beast or Shark, then
   `omega-host-copy.sh --runtime`.
 - **LAN only:** every script reaches a host by its LAN address from one table in `fanout-common.sh` (Beast 192.168.6.20, Shark

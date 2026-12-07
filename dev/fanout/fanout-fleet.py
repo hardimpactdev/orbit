@@ -4,9 +4,9 @@ holds the inner fleet), where `incus` reaches the inner guests. The bearer token
 gateway.env and never printed.
 
   fanout-fleet.py join    brings every app node to the joined state: node:add when the Gateway does not know it (or when
-                          it stays offline: node:remove, then node:add again), the Gateway's agent on the node, and each of
-                          its roles active (node:role:add for every role that is not). Idempotent: a joined fleet changes
-                          nothing.
+                          it stays offline: offline+force node:remove, then node:add again), the Gateway's agent on the
+                          node, and each of its roles active (node:role:add for every role that is not). Idempotent: a
+                          joined fleet changes nothing.
   fanout-fleet.py agents  puts the Gateway's agent on every joined node (a new version in its agent folder, `current`
                           flipped, the unit restarted) and waits until each is online. omega-clone.sh runtime and refresh
                           run it after a new runtime.
@@ -35,10 +35,20 @@ NODES = {
     "app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]},
 }
 ONLINE_WAIT = 90
+REMOVE_WAIT = 5 * 60
 ROLE_WAIT = 45 * 60
+POLL_INTERVAL = 2
+REMOVAL_RECORD_GUARDS = frozenset({
+    "node.has_instances",
+    "node.has_database_servers",
+    "node.has_routes",
+    "node.has_firewall_rules",
+    "node.has_processes",
+})
 
 # The fleet is local: never send these calls through the proxy in the environment.
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+_TOKEN = None
 
 
 def say(text):
@@ -50,34 +60,77 @@ def guest(name, *argv, check=True):
                           stdin=subprocess.DEVNULL)
 
 
-TOKEN = guest(GATEWAY, "sed", "-n", "s/^ORBIT_TOKEN=//p", "/etc/orbit/gateway.env").stdout.strip()
-if not TOKEN:
-    sys.exit("no ORBIT_TOKEN in the inner gateway's gateway.env")
+def token():
+    global _TOKEN
+    if _TOKEN is None:
+        _TOKEN = guest(GATEWAY, "sed", "-n", "s/^ORBIT_TOKEN=//p", "/etc/orbit/gateway.env").stdout.strip()
+        if not _TOKEN:
+            sys.exit("no ORBIT_TOKEN in the inner gateway's gateway.env")
+    return _TOKEN
+
+
+def _read_json(stream):
+    raw = stream.read()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode())
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return raw.decode(errors="replace")
 
 
 def api(method, path, body=None):
-    req = urllib.request.Request(API + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+    headers = {"Authorization": "Bearer " + token()}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(API + path, method=method, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, json.load(r)
+            return r.status, _read_json(r)
     except urllib.error.HTTPError as e:
-        return e.code, json.load(e)
+        try:
+            return e.code, _read_json(e)
+        finally:
+            e.close()
+
+
+def api_error_summary(res):
+    if isinstance(res, dict) and isinstance(res.get("error"), dict):
+        err = res["error"]
+        code = err.get("code") or "error"
+        msg = err.get("message") or ""
+        details = err.get("details")
+        text = f"{code}: {msg}" if msg else code
+        if details:
+            text += f" ({details})"
+        return code, text
+    return None, str(res)
 
 
 def follow(op, bound, what):
     started = time.monotonic()
-    while time.monotonic() - started < bound:
-        _, body = api("GET", f"/operations/{op}")
+    while True:
+        status, body = api("GET", f"/operations/{op}")
+        if status != 200 or not isinstance(body, dict) or not isinstance(body.get("data"), dict):
+            _, summary = api_error_summary(body)
+            sys.exit(f"{what}: GET /operations/{op} answered {status}: {summary}")
         data = body["data"]
         if data["status"] not in ("running", "pending"):
             secs = time.monotonic() - started
             if data["status"] != "succeeded":
-                sys.exit(f"{what}: {data['kind']} {data['status']} after {secs:.0f}s: {data.get('error_code')} {data.get('error')}")
+                detail = " ".join(str(x) for x in (data.get("error_code"), data.get("error")) if x) or "no error detail"
+                sys.exit(f"{what}: {data['kind']} {data['status']} after {secs:.0f}s: {detail}")
             say(f"{what}: {data['kind']} succeeded in {secs:.0f}s")
             return data
-        time.sleep(2)
-    sys.exit(f"{what}: Operation {op} still running after {bound}s")
+        remaining = bound - (time.monotonic() - started)
+        if remaining <= 0:
+            sys.exit(f"{what}: Operation {op} still running after {bound}s")
+        poll = data.get("poll_after_seconds")
+        delay = POLL_INTERVAL if poll is None else poll
+        if delay > 0:
+            time.sleep(min(delay, remaining))
 
 
 def node(name):
@@ -120,12 +173,43 @@ def add(name):
     follow(res["data"]["id"], 15 * 60, f"{name} node:add")
 
 
-def remove(name):
-    status, res = api("DELETE", f"/nodes/{name}")
+def remove_body(node_state, *, offline=None, force=None):
+    """Request body DELETE /nodes/{name} needs for this node state.
+
+    Offline removal requires {"offline": True, "force": True}; online removal of a node with roles
+    requires {"force": True}; an online node without roles needs no flags.
+    """
+    if offline is None:
+        offline = not bool(node_state and node_state.get("online"))
+    if offline:
+        return {"offline": True, "force": True}
+    if force is None:
+        force = bool(node_state and node_state.get("roles"))
+    if force:
+        return {"force": True}
+    return None
+
+
+def remove(name, node_state=None, *, offline=None, force=None):
+    if node_state is None and (offline is None or (not offline and force is None)):
+        node_state = node(name)
+        if node_state is None:
+            return
+    body = remove_body(node_state, offline=offline, force=force)
+    flags = ", ".join(k for k, v in (body or {}).items() if v) or "none"
+    say(f"{name}: node:remove ({flags})")
+    status, res = api("DELETE", f"/nodes/{name}", body)
     if status == 202:
-        follow(res["data"]["id"], 5 * 60, f"{name} node:remove")
-    elif status not in (200, 204, 404):
-        sys.exit(f"{name}: node:remove answered {status}: {res}")
+        if not isinstance(res, dict) or not isinstance(res.get("data"), dict) or not res["data"].get("id"):
+            sys.exit(f"{name}: node:remove answered 202 without an Operation id: {res}")
+        follow(res["data"]["id"], REMOVE_WAIT, f"{name} node:remove")
+        return
+    if status in (200, 204, 404):
+        return
+    code, summary = api_error_summary(res)
+    if code in REMOVAL_RECORD_GUARDS:
+        sys.exit(f"{name}: node:remove refused ({summary}); remove those records from {name} before re-joining")
+    sys.exit(f"{name}: node:remove refused (HTTP {status}: {summary})")
 
 
 def sha256(text):
@@ -189,10 +273,14 @@ def join():
         n = node(name)
         if n is None:
             add(name)
-        elif not wait_online(name, ONLINE_WAIT).get("online"):
-            say(f"{name}: offline for {ONLINE_WAIT}s; joining it again")
-            remove(name)
-            add(name)
+        else:
+            n = wait_online(name, ONLINE_WAIT)
+            if n is None:
+                add(name)
+            elif not n.get("online"):
+                say(f"{name}: offline for {ONLINE_WAIT}s; joining it again")
+                remove(name, node_state=n, offline=True)
+                add(name)
         if agent_current(name):
             time.sleep(3)
         n = wait_online(name, ONLINE_WAIT)
@@ -231,6 +319,9 @@ def check():
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode not in ("join", "agents", "converge", "check"):
+        sys.exit("usage: fanout-fleet.py join|agents|converge|check")
+    token()
     if mode == "join":
         sys.exit(join())
     if mode == "agents":
@@ -239,4 +330,3 @@ if __name__ == "__main__":
         sys.exit(converge())
     if mode == "check":
         sys.exit(check())
-    sys.exit("usage: fanout-fleet.py join|agents|converge|check")
