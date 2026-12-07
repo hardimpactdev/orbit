@@ -120,7 +120,7 @@ mod tests {
         };
         assert_eq!(*name, "runtime-build");
         assert_eq!(args[0], "/opt/orbit-runtime");
-        assert_eq!(args[1], "d164b4031250-c86ce603fe83");
+        assert_eq!(args[1], "2fce2fdae702-c86ce603fe83");
         // The agent lives in its own folder: a runtime version never carries it.
         assert_eq!(args.len(), 5);
         assert!(!args.iter().any(|a| a.contains("orbit-agent")), "{args:?}");
@@ -128,7 +128,7 @@ mod tests {
             steps.last(),
             Some(&Step::Link {
                 path: "/opt/orbit-runtime/current".into(),
-                target: "d164b4031250-c86ce603fe83".into(),
+                target: "2fce2fdae702-c86ce603fe83".into(),
             })
         );
     }

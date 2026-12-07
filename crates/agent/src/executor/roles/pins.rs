@@ -1,8 +1,9 @@
 //! Pinned versions, copied from Orbit so both run the same software.
 //!
 //! - Caddy: `apps/gateway/app/Infrastructure/Nodes/AgentCaddyPackage.php` (`RELEASE`, `AMD64_SHA256`).
-//! - Static PHP with FrankenPHP and Composer: `instances.php` and `instances.runtime.composer` in
-//!   `apps/gateway/resources/machine-software/core.yaml`.
+//! - Static PHP with FrankenPHP: Orbit's build (`instances.php` in `core.yaml`), ported to `tools/static-php/` with
+//!   mbregex and published as a release of this repository.
+//! - Composer: `instances.runtime.composer` in `apps/gateway/resources/machine-software/core.yaml`.
 //! - PostgreSQL: `DatabaseDriver::Pgsql => '18'` in `StoreDatabaseServerRequest.php`.
 //! - Reverb: `websocket.repository` and `websocket.ref` in `apps/gateway/config/orbit.php`.
 
@@ -21,10 +22,11 @@ pub const CADDY_DEB: Artifact = Artifact {
 
 /// PHP minor version, as the runtime folder names its part (`php/8.5`).
 pub const PHP_VERSION: &str = "8.5";
-/// The static glibc PHP 8.5.13 build with FrankenPHP 1.13.5 (`bin/php`, `bin/frankenphp`).
+/// The static glibc PHP 8.5.13 build with FrankenPHP 1.13.5 and mbstring's regex functions (`bin/php`,
+/// `bin/frankenphp`, `modules/pcov.so`): the release of `tools/static-php/definition.json`.
 pub const STATIC_PHP: Artifact = Artifact {
-    url: "https://github.com/hardimpactdev/orbit/releases/download/static-php-8.5.13-d69ff4238198/static-php-8.5.13-d69ff4238198-linux-x86_64.tar.gz",
-    sha256: "d164b4031250e4d08fef5be9d94da22ff72d65b9f21e84c9450a713140dac450",
+    url: "https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz",
+    sha256: "2fce2fdae7021d3a441b544e9c9bfec33183ab3db023b2564e4d7d34006faa57",
 };
 
 /// Composer 2.9.5.
@@ -69,3 +71,42 @@ pub const MAILPIT_TARBALL: Artifact = Artifact {
     url: "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-linux-amd64.tar.gz",
     sha256: "018fb5d931f8d3725ea46839622fcb89ab2440a104186c7f410a74ada04895cc",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEFINITION: &str = include_str!("../../../../../tools/static-php/definition.json");
+
+    #[test]
+    fn static_php_is_the_published_build_of_the_definition() {
+        let definition: serde_json::Value =
+            serde_json::from_str(DEFINITION).expect("definition.json");
+        let version = &definition["versions"][PHP_VERSION];
+        let url = version["url"]
+            .as_str()
+            .expect("the definition records its release URL");
+        assert_eq!(STATIC_PHP.url, url);
+        let build = version["build"]
+            .as_str()
+            .expect("the definition records its build id");
+        let tag = format!(
+            "static-php-{}-{}",
+            version["php_version"].as_str().expect("php_version"),
+            &build[..12]
+        );
+        assert_eq!(
+            STATIC_PHP.url,
+            format!(
+                "https://github.com/hardimpactdev/orbit-omega/releases/download/{tag}/{tag}-linux-x86_64.tar.gz"
+            )
+        );
+        assert_eq!(STATIC_PHP.sha256.len(), 64);
+        assert!(
+            STATIC_PHP
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
+}
