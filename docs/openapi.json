@@ -3130,6 +3130,15 @@
               "maximum": 1000,
               "default": 100
             }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Stream the newest entries and then every new one as `application/x-ndjson` frames until the client closes the response. Only for a Process on the node itself."
           }
         ],
         "responses": {
@@ -3172,6 +3181,16 @@
           },
           "503": {
             "description": "The Process's node is offline or not connected (`node.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`follow=true` on an Instance's Process (`process.target_unsupported`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3289,6 +3308,136 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "process-update",
+        "summary": "Change a Process",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Records the new configuration and starts a `process.update` Operation. A systemd Process's unit converges to the whole new spec. A docker Process's container is replaced with the new spec (pull, replace, check), and the previous container comes back when the new one fails its check. The desired state stays; omitted members keep their stored values and `null` clears an optional one.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProcessId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "minProperties": 1,
+                "properties": {
+                  "runtime": {
+                    "type": "string",
+                    "description": "Must equal the stored runtime."
+                  },
+                  "command": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "systemd only."
+                  },
+                  "working_directory": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "systemd only."
+                  },
+                  "environment": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Secret values. Replaces the whole map."
+                  },
+                  "restart_policy": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "systemd: never, on-failure, always or unless-stopped. docker: no, always or unless-stopped."
+                  },
+                  "required_mount_paths": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "systemd only."
+                  },
+                  "user": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "systemd Processes on the node only."
+                  },
+                  "image": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9._/:-]+@sha256:[0-9a-f]{64}$",
+                    "description": "docker only. A pinned image."
+                  },
+                  "mounts": {
+                    "type": "array",
+                    "description": "docker only."
+                  },
+                  "ports": {
+                    "type": "array",
+                    "description": "docker only."
+                  },
+                  "health_check": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "description": "docker only. `{command, timeout_seconds?}` run in the container."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `process.update` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Operation holds the Process (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is invalid or names the Process's identity (`target_type`, `target_id`, `name`) or `start` (`validation_failed`), or it changes the runtime (`process.target_unsupported`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3613,6 +3762,79 @@
           },
           "409": {
             "description": "Conflict (`route.publication_held` or `route.executor_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "route-update",
+        "summary": "Change a Route's domain or publication",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Starts a `route.update` Operation: records the new domain or publication (and the Instance's own domain with it), then renders the node's Caddy again. A failed render puts the record back.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RouteId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "domain": {
+                    "type": "string",
+                    "maxLength": 253
+                  },
+                  "publication": {
+                    "type": "string",
+                    "enum": [
+                      "private",
+                      "public"
+                    ]
+                  },
+                  "web_root": {
+                    "type": "null",
+                    "description": "Only null: a Route serves its Instance's own root or its upstream."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `route.update` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Route serves the domain (`route.target_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), or another Route change runs on it (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9921,6 +10143,394 @@
           }
         }
       }
+    },
+    "/api/v1/instances/{instance}/sleep": {
+      "post": {
+        "operationId": "instance-sleep",
+        "summary": "Put a development Instance to sleep",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.sleep` Operation. The node freezes the container, or stops it when its memory does not fit in swap. The Instance's Routes then send the next visit to the runtime activation endpoint, which wakes it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.sleep` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/wake": {
+      "post": {
+        "operationId": "instance-wake",
+        "summary": "Wake a sleeping development Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.wake` Operation. The node resumes or boots the container and waits up to 30 s until the web answers.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.wake` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/transfer": {
+      "post": {
+        "operationId": "instance-transfer",
+        "summary": "Move a development Instance to another app-dev node",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.transfer` Operation: export on the source, import on the destination, wait until it serves, move the Routes, then delete the source container. A failure before the move finished restores the Instance on the source.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "The destination node's name: an online node with an active app-dev role, not the Instance's own."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.transfer` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), or the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/rename": {
+      "post": {
+        "operationId": "instance-rename",
+        "summary": "Record an Instance's branch or replace its Route domain",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Records the branch the Instance's checkout follows, and replaces the domain of the Instance's own Route. A branch-only rename answers 200 with the Instance; a domain change answers 202 with the `route.update` Operation that serves the new domain.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "branch": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "A valid Git branch name."
+                  },
+                  "domain": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The new domain of the Instance's own Route. A private Route's domain ends in the Gateway's domain suffix."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The branch was recorded. Returns the Instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Instance"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running `route.update` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is busy (`instance.lifecycle_busy`) or not active (`instance.rename_inactive`), has no Route domain to replace (`instance.rename_unsupported`), another Route serves the domain (`route.target_conflict`), or the Route's node cannot change now (`route.executor_unavailable`, `route.publication_held`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/logs": {
+      "get": {
+        "operationId": "instance-logs",
+        "summary": "Read or follow an Instance's Laravel log",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Answers the newest lines of the Instance's `storage/logs/laravel.log` (or newest `laravel-*.log`), redacted against its stored `.env` values and the shared secret patterns. With `follow=true` the response is `application/x-ndjson`: one JSON frame per line (`log.lines`, then `log.ended`), first the newest lines, then every new one, until the client closes the response.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "name": "lines",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The log lines, or with `follow=true` a stream of frames.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "lines": {
+                          "type": "integer"
+                        },
+                        "logs": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "enum": [
+                        "log.lines",
+                        "log.ended"
+                      ]
+                    },
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance has no container yet (`instance.lifecycle_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "The node could not read the log or refused the stream (`instance.logs_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node is offline (`node.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runtime-activations/app-instance/{instance}": {
+      "get": {
+        "operationId": "runtime-activation",
+        "summary": "Wake a sleeping Instance for a visit",
+        "tags": [
+          "Instances"
+        ],
+        "security": [],
+        "description": "Caddy's `forward_auth` on the Instance's own node calls this for a visit to a sleeping Instance. It needs no bearer token; only a request from the address of the Instance's node is accepted. The visit waits while the Instance wakes.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceRef"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The Instance is awake; Caddy proxies the visit."
+          },
+          "503": {
+            "description": "The caller is not the Instance's node, the Instance is not active, or the wake failed. A short plain-text reason that Caddy shows the visitor.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -11561,6 +12171,14 @@
             "type": "string",
             "format": "date-time",
             "description": "UTC timestamp when the Instance was last updated."
+          },
+          "power": {
+            "type": "string",
+            "enum": [
+              "awake",
+              "asleep"
+            ],
+            "description": "Whether the development Instance's container runs (`awake`) or sleeps after `instance:sleep` (`asleep`). A wake, a visit to its Route or a transfer makes it `awake`."
           }
         }
       },

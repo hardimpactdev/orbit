@@ -1,0 +1,33 @@
+---
+title: "instance:wake"
+sidebarTitle: "instance:wake"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/wake"
+description: "Wake a sleeping development Instance."
+---
+
+Wakes a development Instance that [`instance:sleep`](/api/instance/sleep) put to sleep. A visit to the Instance's Route does the same through the [runtime activation](/api/instance/runtime-activation) endpoint; use this endpoint to wake it before anyone visits.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/12/wake
+```
+
+## Behavior
+
+- **Admission**: as for [`instance:sleep`](/api/instance/sleep): the Instance is `active` and no other lifecycle Operation holds it.
+- **Execution**: starts an `instance.wake` Operation and returns `202 Accepted`. The node resumes a frozen container or boots a stopped one, restores its memory plan, and waits up to 30 seconds until the web answers (Projects that serve web pages).
+- **Result**: on success the Instance's `power` is `awake`; the result holds `wake` (`resumed` or `booted`) and `restore`. Waking an awake Instance is safe.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/wake"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
+| `409` | `instance.lifecycle_conflict` | The Instance is not `active`. |
+
+A wake that fails on the node reports `instance.web_unready` (the web did not answer in time) or `instance.restore_readers_busy` in the Operation's `error`.

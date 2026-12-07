@@ -1,0 +1,47 @@
+---
+title: "instance:rename"
+sidebarTitle: "instance:rename"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/rename"
+description: "Record an Instance's branch or replace its Route domain."
+---
+
+Records the branch an Instance's checkout follows, or gives its own Route a new domain.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"branch": "feature/checkout", "domain": "checkout.shop.orbit"}' \
+  https://gateway.example/api/v1/instances/12/rename
+```
+
+## Request
+
+Send at least one field.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `branch` | string | A valid Git branch name. Recorded as the branch the Instance follows. The checkout itself does not change. |
+| `domain` | string | The new domain of the Instance's own Route (the domain it was created with). A private Route's domain ends in the Gateway's domain suffix. |
+
+## Behavior
+
+- The Instance must be `active` and no lifecycle Operation may hold it.
+- A `branch` alone answers `200 OK` with the Instance.
+- A new `domain` starts a [`route:update`](/api/route/update) of the Instance's own Route and answers `202 Accepted` with that `route.update` Operation. The Instance's `domain` changes with the Route. The `.env` value `APP_URL` does not change.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/rename"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
+| `409` | `instance.rename_inactive` | The Instance is not `active`. |
+| `409` | `instance.rename_unsupported` | The Instance has no Route domain to replace. |
+| `409` | `route.target_conflict` | Another Route serves the new domain. |
+| `409` | `route.executor_unavailable` | The Route's node is offline or runs no Caddy. |
+| `409` | `route.publication_held` | Another Route change runs on the node. |
+| `422` | `validation_failed` | The body is empty, holds another field, or a value is invalid. |

@@ -1,0 +1,37 @@
+---
+title: "process:update"
+sidebarTitle: "process:update"
+openapi: "/openapi.json PATCH /api/v1/processes/{process}"
+description: "Change a Process's command, environment or image."
+---
+
+Changes a running Process. Send only the members to change; the others keep their stored values, and `null` clears an optional one. For a docker Process, a new image is how you upgrade it.
+
+```sh
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"environment": {"API_KEY": "…"}, "restart_policy": "always"}' \
+  https://gateway.example/api/v1/processes/7
+```
+
+## Behavior
+
+- **Identity**: `target_type`, `target_id`, `name` and the runtime cannot change (`validation_failed`, or `process.target_unsupported` for a runtime). `start` is not accepted; [`process:start`](/api/process/start) and [`process:stop`](/api/process/stop) change the state, and an update keeps it.
+- **systemd**: the merged spec is checked with [`process:create`](/api/process/create)'s rules. The node renders the unit again and restarts it when it changed.
+- **docker**: `image` must be pinned (`repository@sha256:<64 hex>`). The node pulls it, creates the new container beside the current one, swaps them, and checks the new one: it must keep running for 5 seconds and pass its `health_check`. When the check fails, the previous container runs again, the Process keeps its previous spec, and the Operation fails with `process.upgrade_rolled_back`.
+- **Tracking**: starts a `process.update` Operation and returns `202 Accepted`. Its input names the changed members, never their values.
+
+## Flow
+
+<div className="flow-at" data-chart="process/update"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Process has this ID. |
+| `409` | `operation.target_busy` | Another Operation holds the Process. |
+| `422` | `validation_failed` | The body is empty or invalid, or names an identity member or `start`. |
+| `422` | `process.target_unsupported` | The body changes the runtime. |
+
+A docker update that fails on the node reports `process.upgrade_rolled_back`, `process.rollback_failed` (needs a person) or `process.converge_failed` in the Operation's `error`.

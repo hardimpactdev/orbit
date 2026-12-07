@@ -1,0 +1,42 @@
+sequenceDiagram
+  %% command: instance:sleep
+  %% kind: instance.sleep
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>Instance container · Caddy
+  C->>GW: instance:sleep<br/>POST /api/v1/instances/{instance}/sleep
+  Note over GW: Admit<br/>active · no lifecycle Operation
+  %%> Requirements:
+  %%> - the Instance exists (`404 not_found`) and is `active` (`409 instance.lifecycle_conflict`)
+  %%> - no create, deploy, destroy, sleep, wake, transfer or attachment change holds it (`409 instance.lifecycle_busy`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409
+  else admitted
+    GW-->>C: 202 Accepted<br/>instance.sleep Operation
+    GW->>A: instance.sleep order<br/>orbit.agent.{node}.orders
+    A->>N: Check the wake handler<br/>marker · freeze or stop · reclaim
+    %%> The agent refuses with `instance.sleep_route_unready` while Caddy's loaded configuration has no wake handler for the Instance.
+    opt instance.sleep_route_unready
+      GW->>A: route.caddy_converge<br/>every Route of the node, with wake
+      GW->>A: instance.sleep again
+    end
+    alt slept
+      A-->>GW: receipt<br/>frozen or stopped · memory plan
+      Note over GW: power: asleep<br/>Operation succeeded
+    else instance.container_sleep_incomplete
+      GW->>A: instance.wake<br/>the container must not stay unavailable
+      Note over GW: Operation failed<br/>power stays awake
+    else other failure or timeout
+      Note over GW: Operation failed<br/>power stays awake
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

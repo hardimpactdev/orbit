@@ -1,0 +1,52 @@
+---
+title: "instance:logs"
+sidebarTitle: "instance:logs"
+openapi: "/openapi.json GET /api/v1/instances/{instance}/logs"
+description: "Read or follow an Instance's Laravel log, with its secrets redacted."
+---
+
+Reads the newest lines of an Instance's Laravel log (`storage/logs/laravel.log`, or the newest `laravel-*.log`) in its application folder. With `follow=true` the response stays open and streams every new line until you close it.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/instances/12/logs?lines=50"
+curl -N -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/instances/12/logs?follow=true"
+```
+
+## Query parameters
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `lines` | `100` | How many of the newest lines to read first, 1 to 1000. |
+| `follow` | `false` | Keep the response open and stream new lines. |
+
+## Behavior
+
+The node reads at most the last 256 KiB of the log and cuts each line at 8 KiB. The Gateway replaces every stored `.env` value of 8 bytes or more with `[REDACTED]`, except common Laravel settings such as `APP_ENV`, then applies the shared secret patterns (credentials in URLs, bearer and `Authorization` values, secret-named keys, PEM blocks). It starts no Operation.
+
+Without `follow`, the answer is `{"data": {"id", "name", "lines", "logs"}}`, with the lines joined by newlines.
+
+### Following
+
+With `follow=true` the response is `application/x-ndjson`: one JSON frame per line.
+
+```json
+{"event":"log.lines","data":{"stream":"5f0c…","sequence":1,"lines":["[2026-12-07 14:02:11] local.INFO: order 4 paid"],"dropped":0,"skipped":0,"first_done":true}}
+{"event":"log.ended","data":{"stream":"5f0c…","reason":"source_unavailable"}}
+```
+
+The first frames carry the newest lines; `first_done: true` marks their end. `dropped` and `skipped` count lines the node left out to keep up. The stream ends when you close the response, or with a `log.ended` frame when the log goes away (`source_unavailable`) or the Gateway stops renewing it (`list_unavailable`). [`process:logs`](/api/process/logs) follows a Process's journal the same way.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/logs"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `instance.lifecycle_conflict` | The Instance has no container yet. |
+| `422` | `validation_failed` | `lines` is outside 1 to 1000, or `follow` is not `true` or `false`. |
+| `502` | `instance.logs_failed` | The node could not read the log, refused the stream, or did not answer. |
+| `503` | `node.unavailable` | The Instance's node is offline. |

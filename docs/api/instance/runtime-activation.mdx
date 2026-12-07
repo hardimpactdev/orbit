@@ -1,0 +1,27 @@
+---
+title: "Runtime activation"
+sidebarTitle: "runtime activation"
+openapi: "/openapi.json GET /api/v1/runtime-activations/app-instance/{instance}"
+description: "How a visit to a sleeping Instance wakes it."
+---
+
+Every Route of a development Instance carries a wake handler. While the Instance sleeps, Caddy on its node holds each visit and first calls this endpoint; the Gateway wakes the Instance and answers once it serves, and Caddy then passes the visit on. Visitors see a slower first page, not an error.
+
+You do not call this endpoint yourself. It needs no bearer token: the Gateway accepts the call only from the address of the Instance's own node.
+
+## Behavior
+
+1. The Gateway checks that the caller's address is the address of the Instance's node and that the Instance is `active`.
+2. It sends the node a wake and waits up to 30 seconds until the web answers. It starts no Operation.
+3. It answers `204 No Content`, and the Instance's `power` becomes `awake`. Caddy proxies the visit.
+4. Any failure answers `503` with a short plain-text reason, which Caddy shows the visitor, such as `The wake failed (instance.web_unready). Reload the page to try again.`
+
+Probes that send `X-Orbit-Probe: 1` never reach this endpoint.
+
+## Configuration
+
+The Gateway tells each node where to send these calls with `ORBIT_GATEWAY_URL`, the origin nodes reach the Gateway's API on (default `http://` followed by `ORBIT_LISTEN`).
+
+## Flow
+
+<div className="flow-at" data-chart="instance/runtime-activation"></div>

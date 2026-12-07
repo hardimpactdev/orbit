@@ -1,0 +1,33 @@
+sequenceDiagram
+  %% command: instance:wake
+  %% kind: instance.wake
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>Instance container · Caddy
+  C->>GW: instance:wake<br/>POST /api/v1/instances/{instance}/wake
+  Note over GW: Admit<br/>active · no lifecycle Operation
+  %%> Requirements:
+  %%> - the Instance exists (`404 not_found`), is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409
+  else admitted
+    GW-->>C: 202 Accepted<br/>instance.wake Operation
+    GW->>A: instance.wake order<br/>web · ready_seconds 30
+    A->>N: Resume or boot<br/>restore pages · wait for the web
+    alt awake
+      A-->>GW: receipt<br/>resumed or booted · restore
+      Note over GW: power: awake<br/>Operation succeeded
+    else instance.web_unready or failure
+      Note over GW: Operation failed<br/>the marker stays
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

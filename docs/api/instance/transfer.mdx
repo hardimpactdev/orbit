@@ -1,0 +1,53 @@
+---
+title: "instance:transfer"
+sidebarTitle: "instance:transfer"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/transfer"
+description: "Move a development Instance to another app-dev node."
+---
+
+Moves a development Instance, with its container, data, Processes and Routes, to another app-dev node. Use it to balance load or to empty a node. The Instance is down from the export until the destination serves it.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"node": "dev-2"}' https://gateway.example/api/v1/instances/12/transfer
+```
+
+## Request
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `node` | string | Required. The destination node: online, with an active `app-dev` role, not the Instance's own node. |
+
+## Behavior
+
+The Gateway checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, and that a Project's `default` has no copies left (copies use its seed, which stays behind). It starts an `instance.transfer` Operation and returns `202 Accepted`. Then:
+
+1. The source exports the container (it stops) into the Gateway's transfer store.
+2. The destination imports and starts it, and checks the export's size and SHA-256.
+3. The destination waits until the Instance serves.
+4. The Instance, its Processes and its Routes move to the destination; both nodes render their Routes again.
+5. The source deletes its old container.
+
+A failure in steps 1 to 4 moves the records back, deletes the destination's container, starts the source container again and waits until it serves. When only step 5 fails, the Instance runs on the destination and the Operation fails with `instance.transfer_cleanup_failed`.
+
+A default's seed snapshot does not move, so after a transfer the default has no seed until its next [`instance:deploy`](/api/instance/deploy).
+
+## Flow
+
+<div className="flow-at" data-chart="instance/transfer"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `instance.same_node` | The destination is the Instance's own node. |
+| `409` | `instance.node_not_app_dev` | The source or destination has no active `app-dev` role. |
+| `409` | `instance.node_inactive` | The source or destination is offline. |
+| `409` | `instance.default_has_copies` | The Instance is a default that still has copies. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
+| `409` | `instance.lifecycle_conflict` | The Instance is not `active` or has no container. |
+| `422` | `validation_failed` | The body is invalid or names an unknown node. |
+
+On the node, a transfer can fail with `instance.transfer_destination_exists`, `instance.transfer_archive_mismatch` or `instance.transfer_too_large` (more than 16 GiB).

@@ -1,0 +1,35 @@
+sequenceDiagram
+  %% command: instance:logs
+  %% kind: instance.logs
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>Instance container · Caddy
+  C->>GW: instance:logs<br/>GET /api/v1/instances/{instance}/logs?lines&follow
+  Note over GW: Check lines 1 to 1000<br/>container · node online
+  alt refused
+    GW--xC: Error reply<br/>404 · 409 · 422 · 503
+  else one read
+    GW->>A: instance.logs<br/>application · lines
+    A->>N: Tail laravel.log in the container's root folder
+    A-->>GW: lines
+    Note over GW: Redact stored .env values<br/>and the shared secret patterns
+    GW-->>C: 200 OK<br/>id · name · lines · logs
+  else follow=true
+    GW->>A: log.streams_apply<br/>the node's whole list with the new stream
+    GW-->>C: 200 application/x-ndjson
+    loop until the client closes or log.ended
+      A-->>GW: log.lines frames<br/>orbit.logs.{node}.{stream}
+      Note over GW: Redact each line again
+      GW-->>C: one JSON frame per line
+      opt every 15 s
+        GW->>A: log.streams_apply<br/>renew the list
+      end
+    end
+    GW->>A: log.streams_apply<br/>the list without the stream
+  end

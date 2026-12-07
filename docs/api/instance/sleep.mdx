@@ -1,0 +1,34 @@
+---
+title: "instance:sleep"
+sidebarTitle: "instance:sleep"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/sleep"
+description: "Put a development Instance to sleep to free its node's memory."
+---
+
+Puts a development Instance to sleep. The node freezes its container, or stops it when its memory does not fit in swap, so an Instance nobody visits costs almost no memory. The next visit to one of its Routes wakes it again through the [runtime activation](/api/instance/runtime-activation) endpoint, and [`instance:wake`](/api/instance/wake) wakes it on request.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/12/sleep
+```
+
+## Behavior
+
+- **Admission**: the Instance must be `active`, and no other lifecycle Operation (create, deploy, destroy, sleep, wake, transfer or an attachment change) may hold it.
+- **Execution**: starts an `instance.sleep` Operation and returns `202 Accepted`. When the node's Caddy does not yet send visits to the wake handler, the Gateway renders the node's Routes again and tries once more. A sleep the node could not finish (`instance.container_sleep_incomplete`) is followed by a wake, so the Instance is not left unavailable.
+- **Result**: on success the Instance's `power` is `asleep` and the result holds the node's report: `sleep` (`frozen` or `stopped`), the memory plan and the bytes reclaimed.
+- **Repeating**: a sleep of a sleeping Instance is safe; the node holds one lock per Instance.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/sleep"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches this identifier. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
+| `409` | `instance.lifecycle_conflict` | The Instance is not `active`. |
+
+A sleep that fails on the node reports one of these codes in the Operation's `error`: `instance.sleep_route_unready`, `instance.container_sleep_incomplete`, `instance.container_frozen_unmanaged` or `instance.container_freeze_failed`.

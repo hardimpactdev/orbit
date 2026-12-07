@@ -1,0 +1,46 @@
+sequenceDiagram
+  %% command: process:update
+  %% kind: process.update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>Instance container · Caddy
+  C->>GW: process:update<br/>PATCH /api/v1/processes/{process}
+  Note over GW: Merge with the stored spec<br/>process:create's rules · same runtime
+  %%> Requirements:
+  %%> - no identity member or `start` (`422 validation_failed`), no runtime change (`422 process.target_unsupported`)
+  %%> - no other Operation holds the Process (`409 operation.target_busy`)
+  %%> - docker: a pinned image (`repository@sha256:<64 hex>`)
+  alt refused
+    GW--xC: Error reply<br/>404 · 409 · 422
+  else admitted
+    Note over GW: Record the new spec<br/>keep replaced values for log redaction
+    GW-->>C: 202 Accepted<br/>process.update Operation
+    alt systemd
+      GW->>A: process.create<br/>the whole new spec · desired state
+      A->>N: Render the unit · restart when changed
+      A-->>GW: receipt
+      Note over GW: active, or failed
+    else docker
+      GW->>A: process.update<br/>image · environment · mounts · ports · health_check
+      A->>N: Pull · replace beside the current one · check
+      alt check passed
+        A-->>GW: applied or unchanged
+        Note over GW: active
+      else process.upgrade_rolled_back
+        A-->>GW: the previous container runs again
+        Note over GW: previous spec back · active · Operation failed
+      else rollback or pull failed
+        Note over GW: failed
+      end
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

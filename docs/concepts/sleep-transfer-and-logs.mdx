@@ -5,9 +5,7 @@ description: "How a development Instance sleeps and wakes on a visit, powers on 
 
 A development Instance runs in its own container on an `app-dev` node. The node agent can put that container to sleep and wake it on the next visit, power it on or off, transfer it to another `app-dev` node, and read or stream its logs.
 
-<Note>
-  **Being built:** The node agent carries out these actions today. Dedicated Gateway HTTP endpoints for sleep, wake, power, transfer, and Instance logs are under active development.
-</Note>
+Use [`instance:sleep`](/api/instance/sleep), [`instance:wake`](/api/instance/wake), [`instance:transfer`](/api/instance/transfer) and [`instance:logs`](/api/instance/logs). An Instance's `power` field shows whether it is `awake` or `asleep`. Powering an Instance off and on has no endpoint yet.
 
 ## Sleep and wake
 
@@ -21,7 +19,7 @@ Sleep refuses while the Instance's Route on the node has no wake handler (`insta
 
 ### How a visit wakes the Instance
 
-Each development Instance's Route carries a wake handler. While the asleep marker exists, the node's web proxy first sends the visit to the Gateway's activation endpoint, `/api/v1/runtime-activations/app-instance/<id>`. The Gateway asks the agent to wake the Instance and answers once it runs; then the visit goes to the app as usual.
+Each development Instance's Route carries a wake handler. While the asleep marker exists, the node's web proxy first sends the visit to the Gateway's [runtime activation](/api/instance/runtime-activation) endpoint. The Gateway asks the agent to wake the Instance and answers once it runs; then the visit goes to the app as usual.
 
 Wake prefetches the recorded memory pages back from swap, unfreezes the container (or boots a container that sleep powered off), and waits up to 30 seconds for the app's web port to answer. Only then does it remove the marker. A wake that fails keeps the marker, so visitors never reach an app that does not answer.
 
@@ -39,9 +37,9 @@ A transfer moves a development Instance's container, with everything in it, to a
 
 1. The source node stops the container and exports it to Orbit's transfer store. The Instance is unavailable from here until the Route moves.
 2. The destination node downloads the export, checks its SHA-256 digest and size before importing the container, and starts it. The container gets a new address on the destination.
-3. The destination installs the Instance's units with its own values, the Route moves to the destination, and the source container is removed.
+3. Orbit waits until the Instance serves on the destination, the Route moves to the destination, and the source container is removed.
 
-If the move fails before the Route switches, the source container starts again and the export is dropped. An export is at most 16 GiB, and an export that is never imported is deleted after a day. Snapshots, such as a default Instance's seed snapshots, do not move.
+If the move fails before the Route switches, the source container starts again, Orbit waits until it serves, and the export is dropped. An export is at most 16 GiB, and an export that is never imported is deleted after a day. Snapshots, such as a default Instance's seed snapshots, do not move.
 
 ## Logs
 
@@ -58,4 +56,4 @@ The agent reads an Instance's log from the node without entering the container. 
 
 A live stream sends the newest lines first (1 to 1,000, from at most the last 256 KiB), then new lines as they are written, at most one batch every 250 ms. A node serves at most 16 streams. Each stream is limited to 32 KiB per second, with a 256 KiB burst, and the node to 256 KiB per second; lines over the limit are counted as dropped. A file that falls more than 4 MiB behind skips ahead and reports the skipped bytes.
 
-A stream ends when its source can no longer be read (`source_unavailable`), or when the node has heard nothing about its streams from the Gateway for 60 seconds (`list_unavailable`).
+`instance:logs` and [`process:logs`](/api/process/logs) with `follow=true` carry a live stream over one HTTP response. The Gateway redacts every line again against the stored environment values. A stream ends when the client closes the response, when its source can no longer be read (`source_unavailable`), or when the node has heard nothing about its streams from the Gateway for 60 seconds (`list_unavailable`).

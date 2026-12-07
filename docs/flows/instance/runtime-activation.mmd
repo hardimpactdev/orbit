@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% command: runtime-activation
+  %% kind: instance.wake
+  autonumber
+  %% lane V icon=terminal pill=caller tone=gray
+  %% lane N icon=server pill=target tone=amber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  participant V as Visitor<br/>browser
+  participant N as Node Caddy<br/>the Instance's Route
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  V->>N: GET https://{domain}/
+  alt no asleep marker, or X-Orbit-Probe: 1
+    N-->>V: proxied to the Instance
+  else asleep marker exists
+    N->>GW: forward_auth<br/>GET /api/v1/runtime-activations/app-instance/{id}
+    %%> No bearer token: the Gateway accepts only the address of the Instance's own node.
+    alt caller is not the Instance's node, or Instance not active
+      GW--xN: 503 text/plain
+      N--xV: 503 with the reason
+    else the Instance's node
+      GW->>A: instance.wake<br/>web · ready_seconds 30
+      A-->>GW: receipt
+      alt awake
+        Note over GW: power: awake
+        GW-->>N: 204 No Content
+        N-->>V: proxied to the woken Instance
+      else wake failed
+        GW--xN: 503 The wake failed (code)
+        N--xV: 503 with the reason
+      end
+    end
+  end

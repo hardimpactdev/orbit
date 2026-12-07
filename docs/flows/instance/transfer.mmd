@@ -1,0 +1,48 @@
+sequenceDiagram
+  %% command: instance:transfer
+  %% kind: instance.transfer
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane S icon=server pill=source tone=amber
+  %% lane D icon=server pill=destination tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant S as Source node<br/>orbit-agent
+  participant D as Destination node<br/>orbit-agent
+  C->>GW: instance:transfer<br/>POST /api/v1/instances/{instance}/transfer {node}
+  Note over GW: Admit<br/>both nodes online app-dev · distinct · settled
+  %%> Requirements:
+  %%> - distinct nodes (`instance.same_node`), each with an active app-dev role (`instance.node_not_app_dev`) and online (`instance.node_inactive`)
+  %%> - an `active` Instance with a container, no lifecycle Operation (`instance.lifecycle_busy`), and no copies when it is a default (`instance.default_has_copies`)
+  alt refused
+    GW--xC: Error reply<br/>404 · 409 · 422
+  else admitted
+    GW-->>C: 202 Accepted<br/>instance.transfer Operation
+    GW->>S: instance.transfer_export<br/>container stops · export to the transfer store
+    S-->>GW: sha256 · bytes
+    GW->>D: instance.transfer_import<br/>check digest and size · start
+    D-->>GW: container · address
+    GW->>D: instance.wake<br/>wait until it serves
+    Note over GW: Move the records<br/>Instance · Processes · Routes to the destination
+    GW->>D: route.caddy_converge<br/>serve the Routes with wake
+    GW->>S: route.caddy_converge<br/>drop the Routes
+    GW->>S: instance.destroy<br/>old container
+    alt every step succeeded
+      Note over GW: Operation succeeded
+    else a step before the cleanup failed
+      Note over GW: Move the records back<br/>render both nodes' Routes
+      opt the import made a container
+        GW->>D: instance.destroy
+      end
+      GW->>S: instance.transfer_restore<br/>start the source container
+      GW->>S: instance.wake<br/>wait until it serves
+      Note over GW: Operation failed<br/>Instance on the source
+    else only the cleanup failed
+      Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on the destination
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

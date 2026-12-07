@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% command: instance:rename
+  %% kind: route.update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>Instance container · Caddy
+  C->>GW: instance:rename<br/>POST /api/v1/instances/{instance}/rename {branch, domain}
+  Note over GW: Validate and admit<br/>branch name · domain · active · settled
+  %%> Requirements:
+  %%> - at least one of `branch` and `domain` (`422 validation_failed`)
+  %%> - an `active` Instance (`instance.rename_inactive`) that no lifecycle Operation holds (`instance.lifecycle_busy`)
+  %%> - a new domain needs the Instance's own Route (`instance.rename_unsupported`) and a free domain (`route.target_conflict`)
+  alt refused
+    GW--xC: Error reply<br/>404 · 409 · 422
+  else branch only
+    Note over GW: Record the branch
+    GW-->>C: 200 OK<br/>the Instance
+  else new domain
+    GW-->>C: 202 Accepted<br/>route.update Operation
+    Note over GW: Record branch, Route domain<br/>and the Instance's domain
+    GW->>A: route.caddy_converge<br/>every Route of the node
+    A->>N: Validate and swap Caddy's configuration
+    alt rendered
+      Note over GW: Operation succeeded
+    else failed
+      Note over GW: Route and Instance keep the old domain<br/>Operation failed
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

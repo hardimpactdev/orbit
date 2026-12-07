@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% command: route:update
+  %% kind: route.update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>Instance container · Caddy
+  C->>GW: route:update<br/>PATCH /api/v1/routes/{route} {domain, publication, web_root: null}
+  Note over GW: Validate<br/>domain · publication · private suffix
+  Note over GW: Admit<br/>node runs Caddy · online · no Route change running · domain free
+  %%> Requirements:
+  %%> - `route.executor_unavailable`, `route.publication_held` or `route.target_conflict` otherwise (409)
+  alt refused
+    GW--xC: Error reply<br/>404 · 409 · 422
+  else admitted
+    GW-->>C: 202 Accepted<br/>route.update Operation
+    Note over GW: Record the domain and publication<br/>and its Instance's own domain
+    GW->>A: route.caddy_converge<br/>every Route of the node
+    A->>N: Validate and swap Caddy's configuration
+    alt rendered
+      Note over GW: Operation succeeded
+    else failed
+      Note over GW: The Route keeps its old values<br/>Operation failed
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

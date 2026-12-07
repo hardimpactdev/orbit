@@ -1,0 +1,42 @@
+---
+title: "route:update"
+sidebarTitle: "route:update"
+openapi: "/openapi.json PATCH /api/v1/routes/{route}"
+description: "Change a Route's domain or publication."
+---
+
+Gives a Route a new domain or switches it between `private` and `public`, then has its node serve the change.
+
+```sh
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"domain": "shop.example.com", "publication": "public"}' https://gateway.example/api/v1/routes/4
+```
+
+## Request
+
+Send at least one field.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `domain` | string | The new domain, normalized to lowercase. A `private` Route's domain ends in the Gateway's domain suffix. |
+| `publication` | string | `private` or `public`. |
+| `web_root` | null | Only `null` is accepted: a Route serves its Instance's own root or its upstream. |
+
+## Behavior
+
+The Route's node must run Caddy, be online, and have no other Route change running. The Gateway starts a `route.update` Operation and returns `202 Accepted`. It records the new values (when the Route is its Instance's own, the Instance's `domain` changes with it) and renders the node's Routes again. When the render fails, the Route keeps its old values.
+
+## Flow
+
+<div className="flow-at" data-chart="route/update"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Route has this ID. |
+| `409` | `route.target_conflict` | Another Route serves the domain. |
+| `409` | `route.executor_unavailable` | The node runs no Caddy or is offline. |
+| `409` | `route.publication_held` | Another Route change runs on the node, or the Route is being removed. |
+| `422` | `validation_failed` | The body is empty, holds another field, or a value is invalid. |
