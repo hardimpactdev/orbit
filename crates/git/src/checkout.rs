@@ -1,8 +1,11 @@
 //! `git.checkout`: the branch of one work tree, a detached revision, or one linked work tree, as desired state.
 
 use std::collections::HashSet;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +19,8 @@ const CODE: &str = "git.checkout_failed";
 const REFUSED: &str = "git.checkout_refused";
 /// How many entries the walk for another repository may read before it refuses instead.
 const WALK_LIMIT: usize = 1_000_000;
+/// Maximum lock wait in milliseconds (5 minutes).
+const MAX_LOCK_WAIT_MS: u64 = 300_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +51,12 @@ struct CheckoutInput {
     account: Option<crate::HostAccount>,
     #[serde(default)]
     lock_worktree: bool,
+    /// A lock file on this host whose exclusive `flock` serializes writers of a guest work tree.
+    #[serde(default, deserialize_with = "crate::given")]
+    lock_file: Option<String>,
+    /// How long (in milliseconds, 1..=300000) to wait for `lock_worktree` or `lock_file` before failing `git.checkout_busy`.
+    #[serde(default, deserialize_with = "crate::given")]
+    lock_wait_ms: Option<u64>,
     /// The branch and clean checkout revision observed before the locked checkout.
     #[serde(default, deserialize_with = "crate::given")]
     from_checkout: Option<CheckoutRevision>,
@@ -153,8 +164,37 @@ fn row_two(input: &CheckoutInput) -> Result<Option<std::path::PathBuf>, Failure>
 }
 
 /// Hold the existing work tree directory's inode under the same advisory lock as other checkout writers.
-pub(crate) fn checkout_lock(tree: &Path) -> Result<crate::Flock<std::os::fd::OwnedFd>, Failure> {
-    crate::Flock::try_new(crate::open_directory(tree)?).map_err(|error| {
+pub(crate) fn checkout_lock(
+    tree: &Path,
+    wait: Option<Duration>,
+) -> Result<crate::Flock<OwnedFd>, Failure> {
+    let opened = crate::open_directory(tree)?;
+    acquire_lock(opened, wait)
+}
+
+/// Hold a host lock file under an exclusive advisory `flock` to serialize writers of a work tree (such as a container workspace).
+fn checkout_file_lock(
+    lock_path: &Path,
+    wait: Option<Duration>,
+) -> Result<crate::Flock<OwnedFd>, Failure> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
+        .map_err(|error| Failure::new(CODE, format!("lock file: {error}")))?;
+    acquire_lock(OwnedFd::from(file), wait)
+}
+
+fn acquire_lock(opened: OwnedFd, wait: Option<Duration>) -> Result<crate::Flock<OwnedFd>, Failure> {
+    let result = match wait {
+        Some(duration) => crate::Flock::lock_wait(opened, duration),
+        None => crate::Flock::try_new(opened),
+    };
+    result.map_err(|error| {
         let code = if error.kind() == std::io::ErrorKind::WouldBlock {
             "git.checkout_busy"
         } else {
@@ -187,8 +227,8 @@ pub struct CheckedOut {
 ///
 /// # Errors
 ///
-/// `git.input_invalid`, `git.destructive_not_allowed`, `git.checkout_refused`, `git.ref_symbolic`,
-/// `git.repository_refused` or `git.checkout_failed`.
+/// `git.input_invalid`, `git.destructive_not_allowed`, `git.checkout_busy`, `git.checkout_changed`,
+/// `git.checkout_refused`, `git.ref_symbolic`, `git.repository_refused` or `git.checkout_failed`.
 #[expect(
     clippy::too_many_lines,
     reason = "The checkout modes share the same validation and worktree lock"
@@ -198,10 +238,37 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     let tree = path(&input.worktree, "worktree")?;
     crate::trustable(input.at.as_ref(), &tree)?;
     let system = &system.checkout_account(input.account.as_ref(), input.at.as_ref())?;
+    let lock_file = input
+        .lock_file
+        .as_deref()
+        .map(|file| path(file, "lock_file"))
+        .transpose()?;
+    if input.lock_worktree && lock_file.is_some() {
+        return Err(invalid(
+            "lock_file and lock_worktree are separate lock modes",
+        ));
+    }
+    if lock_file.is_some() && (input.add.is_some() || input.remove == Removal::Drop) {
+        return Err(invalid(
+            "lock_file goes only with checkout of an existing work tree",
+        ));
+    }
+    let lock_wait = input
+        .lock_wait_ms
+        .map(|ms| {
+            if !(input.lock_worktree || lock_file.is_some()) {
+                return Err(invalid("lock_wait_ms requires lock_worktree or lock_file"));
+            }
+            if !(1..=MAX_LOCK_WAIT_MS).contains(&ms) {
+                return Err(invalid("lock_wait_ms is not 1 to 300000"));
+            }
+            Ok(Duration::from_millis(ms))
+        })
+        .transpose()?;
     if let Some(revision) = &input.from_checkout {
         branch(&revision.branch)?;
         commit(&revision.head)?;
-        if !input.lock_worktree
+        if !(input.lock_worktree || lock_file.is_some())
             || !input.recreate
             || input.clean
             || input.destructive == LocalChanges::Discard
@@ -229,10 +296,13 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
             "worktree lock requires an existing host checkout account",
         ));
     }
-    let _hold = input
-        .lock_worktree
-        .then(|| checkout_lock(&tree))
-        .transpose()?;
+    let _hold = if input.lock_worktree {
+        Some(checkout_lock(&tree, lock_wait)?)
+    } else if let Some(lock_path) = &lock_file {
+        Some(checkout_file_lock(lock_path, lock_wait)?)
+    } else {
+        None
+    };
     let user;
     let system = if let Some(host_user) = &input.user {
         if input.add.is_some() || input.remove == Removal::Drop {
@@ -308,11 +378,12 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         // The reset's target is checked before the switch moves anything.
         guard_tree(system, &tree, reset)?;
     }
-    let changes = match recreated {
-        Some(plan) => recreate(system, &tree, wanted, &plan)?,
+    let expected = reset.or_else(|| recreated.as_ref().map(|plan| plan.commit.as_str()));
+    let changes = match &recreated {
+        Some(plan) => recreate(system, &tree, wanted, plan)?,
         None => switch(system, &tree, wanted, start, rename_from)?,
     };
-    after_switch(system, &tree, wanted, reset, &input, changes)
+    after_switch(system, &tree, wanted, reset, expected, &input, changes)
 }
 
 fn check_checkout_revision(
@@ -333,18 +404,13 @@ fn check_checkout_revision(
             "the work tree revision changed after inspection",
         ));
     }
-    let changes = system.git(LOCAL_SECONDS, tree, &["diff", "--quiet", "HEAD", "--"])?;
-    match changes.code {
-        Some(0) => Ok(()),
-        Some(1) => Err(Failure::new(
+    if dirty(system, tree)? {
+        return Err(Failure::new(
             "git.checkout_changed",
             "the work tree has tracked changes",
-        )),
-        _ => Err(Failure::new(
-            CODE,
-            "the work tree changes could not be verified",
-        )),
+        ));
     }
+    Ok(())
 }
 
 /// Resets and cleans after the switch, then reads the branch back.
@@ -353,6 +419,7 @@ fn after_switch(
     tree: &Path,
     wanted: &str,
     reset: Option<&str>,
+    expected: Option<&str>,
     input: &CheckoutInput,
     mut changes: u32,
 ) -> Result<CheckedOut, Failure> {
@@ -389,7 +456,7 @@ fn after_switch(
     if after.as_deref() != Some(wanted)
         || resolve(system, CODE, tree, &format!("refs/heads/{wanted}"))?.as_deref()
             != Some(head.as_str())
-        || reset.is_some_and(|reset| reset != head)
+        || expected.is_some_and(|commit| commit != head)
     {
         return Err(Failure::new(
             CODE,
@@ -1848,17 +1915,163 @@ fn head(system: &NodeSystem, tree: &Path) -> Result<Option<String>, Failure> {
 
 #[cfg(test)]
 mod lock_tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    fn git(at: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("/usr/bin/git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .arg("-C")
+            .arg(at)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    }
+
     #[test]
     fn checkout_lock_releases_even_if_a_child_inherited_the_descriptor() {
         let tree = tempfile::tempdir().expect("scratch");
-        let held = super::checkout_lock(tree.path()).expect("free lock");
+        let held = super::checkout_lock(tree.path(), None).expect("free lock");
         // A process forked by another thread shares this open file description until it execs.
         let _inherited = held.try_clone().expect("duplicate descriptor");
         assert_eq!(
-            super::checkout_lock(tree.path()).expect_err("held").code,
+            super::checkout_lock(tree.path(), None)
+                .expect_err("held")
+                .code,
             "git.checkout_busy"
         );
         drop(held);
-        assert!(super::checkout_lock(tree.path()).is_ok());
+        assert!(super::checkout_lock(tree.path(), None).is_ok());
+    }
+
+    #[test]
+    fn checkout_file_lock_waits_until_holder_releases_and_serializes_checkouts() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let tree = dir.path().join("work");
+        std::fs::create_dir(&tree).expect("work");
+        git(&tree, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(tree.join("a.txt"), "one\n").expect("write");
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "--quiet", "-m", "c1"]);
+        let c1 = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("a.txt"), "two\n").expect("write");
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "--quiet", "-m", "c2"]);
+        let c2 = git(&tree, &["rev-parse", "HEAD"]);
+        git(&tree, &["reset", "--quiet", "--hard", &c1]);
+
+        let lock = dir.path().join("work.lock");
+        let held = super::checkout_file_lock(&lock, None).expect("first holder");
+
+        // Without waiting, a competing checkout fails immediately with git.checkout_busy.
+        let busy = super::checkout(
+            &crate::NodeSystem::new(),
+            &json!({
+                "worktree": tree,
+                "branch": "main",
+                "start": c2,
+                "recreate": true,
+                "lock_file": lock,
+                "from_checkout": {"branch": "main", "head": c1},
+            }),
+        )
+        .expect_err("busy");
+        assert_eq!(busy.code, "git.checkout_busy");
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), c1);
+
+        // With lock_wait_ms, the checkout waits on the flock and completes once released.
+        let start = Instant::now();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+        });
+        let done = super::checkout(
+            &crate::NodeSystem::new(),
+            &json!({
+                "worktree": tree,
+                "branch": "main",
+                "start": c2,
+                "recreate": true,
+                "lock_file": lock,
+                "lock_wait_ms": 5000,
+                "from_checkout": {"branch": "main", "head": c1},
+            }),
+        )
+        .expect("waited checkout");
+        release.join().expect("join");
+        assert!(
+            start.elapsed() >= Duration::from_millis(120),
+            "checkout must have waited on the flock"
+        );
+        assert_eq!(done.branch.as_deref(), Some("main"));
+        assert_eq!(done.head.as_deref(), Some(c2.as_str()));
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), c2);
+    }
+
+    #[test]
+    fn from_checkout_with_lock_file_refuses_dirty_or_changed_revision() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let tree = dir.path().join("work");
+        std::fs::create_dir(&tree).expect("work");
+        git(&tree, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(tree.join("a.txt"), "one\n").expect("write");
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "--quiet", "-m", "c1"]);
+        let c1 = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("a.txt"), "two\n").expect("write");
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "--quiet", "-m", "c2"]);
+        let c2 = git(&tree, &["rev-parse", "HEAD"]);
+        git(&tree, &["reset", "--quiet", "--hard", &c1]);
+        let lock = dir.path().join("work.lock");
+        let system = crate::NodeSystem::new();
+
+        // Wrong observed head refuses git.checkout_changed.
+        let wrong = "2222222222222222222222222222222222222222";
+        let err = super::checkout(
+            &system,
+            &json!({
+                "worktree": tree,
+                "branch": "main",
+                "start": c2,
+                "recreate": true,
+                "lock_file": lock,
+                "from_checkout": {"branch": "main", "head": wrong},
+            }),
+        )
+        .expect_err("wrong head");
+        assert_eq!(err.code, "git.checkout_changed");
+
+        // Staged-only modification (index differs from HEAD while working tree matches HEAD) refuses too.
+        std::fs::write(tree.join("a.txt"), "staged\n").expect("write");
+        git(&tree, &["add", "a.txt"]);
+        std::fs::write(tree.join("a.txt"), "one\n").expect("restore worktree");
+        let err = super::checkout(
+            &system,
+            &json!({
+                "worktree": tree,
+                "branch": "main",
+                "start": c2,
+                "recreate": true,
+                "lock_file": lock,
+                "from_checkout": {"branch": "main", "head": c1},
+            }),
+        )
+        .expect_err("staged dirty");
+        assert_eq!(err.code, "git.checkout_changed");
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), c1);
     }
 }

@@ -4,6 +4,7 @@
 //! - [`checkout`]: the branch of one work tree, checked out, renamed, reset or cleaned, or one detached revision or linked
 //!   work tree.
 //! - [`worktree_read`]: the state of one work tree, read only.
+//! - [`history_read`]: answers about one repository's commit graph, read only.
 //! - [`bundle_ensure`]: one bundle file of one ref, written from a repository on the node.
 //!
 //! An input may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
@@ -19,6 +20,7 @@ mod blob;
 mod bundle;
 mod checkout;
 mod fetch;
+mod history;
 mod read;
 #[cfg(test)]
 mod tests;
@@ -36,9 +38,10 @@ use serde::Deserialize;
 
 pub use blob::blob_read;
 pub use bundle::bundle_ensure;
-pub use checkout::checkout;
-pub use fetch::{askpass_env, fetch, fetch_with_private, remote_head};
-pub use read::worktree_read;
+pub use checkout::{checkout, CheckedOut};
+pub use fetch::{askpass_env, fetch, fetch_with_private, remote_head, Fetched};
+pub use history::{history_read, Answer, History};
+pub use read::{worktree_read, Worktree};
 pub use tree::tree_read;
 
 const GIT: &str = "/usr/bin/git";
@@ -2186,6 +2189,22 @@ impl<T: AsRawFd> Flock<T> {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Self(held))
+    }
+
+    /// Takes the lock, waiting up to `wait` before returning `WouldBlock`.
+    pub(crate) fn lock_wait(held: T, wait: Duration) -> std::io::Result<Self> {
+        let deadline = Instant::now() + wait;
+        loop {
+            // SAFETY: the live descriptor is owned by `held`, which the guard keeps.
+            if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Self(held));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 

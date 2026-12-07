@@ -22,8 +22,8 @@ use super::super::phases::Step;
 use super::super::render::{self, Names};
 use super::super::{
     AGENT_UID, APP_GID, WORKSPACE, address, as_agent, bridge_gateway, create_from_image, exec,
-    fetch, git_error, incus, machine::mirror_git, own_machine_id, pull_file, push_file, snapshot,
-    start_container, wait_active, wait_systemd,
+    fetch, git_error, incus, machine::mirror_has_first_parent, own_machine_id, pull_file,
+    push_file, snapshot, start_container, wait_active, wait_systemd,
 };
 use super::ReleaseParams;
 use super::flow::{Inventory, Journal, Record, Releases, Unit, UnitState, short};
@@ -549,8 +549,7 @@ impl<'a> Node<'a> {
         .map_err(|e| format!("deployment.fetch_failed: {e}"))?
         .ok_or("the origin has no such branch")?;
         let refname = format!("refs/heads/{}", p.branch);
-        let (code, chain) = mirror_git(&mirror, &["rev-list", "--first-parent", &refname])?;
-        if code != 0 || !chain.lines().any(|c| c == sha) {
+        if !mirror_has_first_parent(&mirror, &p.branch, sha)? {
             return Err(format!(
                 "deployment.commit_not_on_branch: {sha} is not on {}'s first-parent chain (head {head})",
                 p.branch

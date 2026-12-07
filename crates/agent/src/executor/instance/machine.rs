@@ -1,9 +1,10 @@
 //! `instance.create` and `instance.deploy`: the params, their checks, and the Instance's real container as the
 //! [`Machine`] the phases run on.
 
-use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
+use orbit_git::{Answer, Worktree};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -12,13 +13,32 @@ use super::render::{self, Names, Web};
 use super::transfer::{SeedArchive, import_seed_archive};
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
-    checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_error,
+    checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
     in_workspace, incus, mail, mail_path, mark_checkout, mirror, own_machine_id, parse, project,
     pull_file, push_file, remote_head, snapshot, start_container, valid_branch, valid_seed,
     wait_active, wait_port, write_env,
 };
 use crate::executor::Context;
-use crate::executor::roles::instances;
+use crate::executor::roles::{Settings, instances};
+
+/// Wait up to 60 s on the per-Instance work-tree checkout flock before failing busy.
+const LOCK_WAIT_MS: u64 = 60_000;
+
+/// Unique suffix per bundle transfer so concurrent runs in the same agent process never collide on `/tmp`.
+fn unique_bundle_tag() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Lock file path passed to `orbit_git::checkout` to serialize work-tree checkouts of one Instance.
+/// Whole-order serialization across Instance and Process orders lives in [`crate::executor::instance_lock`].
+pub(super) fn checkout_lock_path(s: &Settings, id: u64) -> String {
+    format!("{}/instance-{id}.checkout.lock", s.state)
+}
 
 /// Where a deploy step leaves its record (Orbit's `.git/orbit-deploy-steps/done/<name>`).
 const STEP_RECORDS: &str = "/srv/workspace/.git/orbit-deploy-steps/done";
@@ -329,9 +349,17 @@ impl<'a> Container<'a> {
             .ok_or_else(|| "the Instance has no branch yet".into())
     }
 
-    /// Git as `agent` in the workspace; answers standard output, or the error of a non-zero exit.
+    /// Git as `agent` in the workspace with hooks and fsmonitor disabled (used only for `remote.origin.*`
+    /// configuration on initial create and step input object-id lookups; deploy and mirror operations go
+    /// through `orbit_git`).
     fn git(&self, args: &[&str]) -> Result<String, String> {
-        let mut argv = vec!["git"];
+        let mut argv = vec![
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ];
         argv.extend_from_slice(args);
         as_agent(&self.project, &self.name, WORKSPACE, 120, &[], &argv)
     }
@@ -350,21 +378,237 @@ impl<'a> Container<'a> {
     }
 }
 
-/// Git in the node's mirror; answers its exit code and standard output.
-pub(super) fn mirror_git(mirror: &str, args: &[&str]) -> Result<(i32, String), String> {
-    let out = Command::new("timeout")
-        .args(["120", "git", "-C", mirror])
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    Ok((
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-    ))
+/// Whether `wanted` lies on `refs/heads/<branch>`'s first-parent chain in the node mirror, read through
+/// `orbit_git::history_read`.
+pub(super) fn mirror_has_first_parent(
+    mirror: &str,
+    branch: &str,
+    wanted: &str,
+) -> Result<bool, String> {
+    let refname = format!("refs/heads/{branch}");
+    let history = orbit_git::history_read(
+        &orbit_git::NodeSystem::new(),
+        &json!({
+            "repository": mirror,
+            "budget_ms": 10_000,
+            "queries": [{"first_parent": {"ref": refname, "commit": wanted}}],
+        }),
+    )
+    .map_err(git_error)?;
+    match history.answers.as_slice() {
+        [Answer::Bool(on_chain)] => Ok(*on_chain),
+        other => Err(format!("unexpected history_read answer: {other:?}")),
+    }
+}
+
+/// How `head` relates to `commit` in the node's mirror, read through `orbit_git::history_read`.
+fn mirror_relation(mirror: &str, head: &str, commit: &str) -> Result<Relation, String> {
+    if head == commit {
+        return Ok(Relation::At);
+    }
+    if !is_commit(head) {
+        return Ok(Relation::Diverged);
+    }
+    let system = orbit_git::NodeSystem::new();
+    let held = orbit_git::history_read(
+        &system,
+        &json!({
+            "repository": mirror,
+            "budget_ms": 10_000,
+            "queries": [{"holds": [head]}],
+        }),
+    )
+    .map_err(git_error)?;
+    let has_head = matches!(held.answers.as_slice(), [Answer::Commits(found)] if !found.is_empty());
+    if !has_head {
+        // The workspace holds commits the branch never had.
+        return Ok(Relation::Diverged);
+    }
+    let ancestry = orbit_git::history_read(
+        &system,
+        &json!({
+            "repository": mirror,
+            "budget_ms": 10_000,
+            "queries": [
+                {"is_ancestor": [head, commit]},
+                {"is_ancestor": [commit, head]},
+            ],
+        }),
+    )
+    .map_err(git_error)?;
+    match ancestry.answers.as_slice() {
+        [Answer::Bool(true), _] => Ok(Relation::Behind),
+        [Answer::Bool(false), Answer::Bool(true)] => Ok(Relation::Ahead),
+        [Answer::Bool(false), Answer::Bool(false)] => Ok(Relation::Diverged),
+        other => Err(format!("unexpected history_read answer: {other:?}")),
+    }
+}
+
+/// State of one work tree, read through `orbit_git::worktree_read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorktreeState {
+    workspace: Workspace,
+    untracked: u32,
+}
+
+fn read_worktree(
+    system: &orbit_git::NodeSystem,
+    worktree: &str,
+    at: Option<&Value>,
+) -> Result<WorktreeState, String> {
+    let mut input = json!({"worktree": worktree, "counts_only": true});
+    if let Some(at) = at {
+        input["at"] = at.clone();
+    }
+    let read = orbit_git::worktree_read(system, &input).map_err(git_error)?;
+    match read {
+        Worktree::Counted {
+            head,
+            branch,
+            modified,
+            untracked,
+            ..
+        } => Ok(WorktreeState {
+            workspace: Workspace {
+                branch,
+                head,
+                dirty: modified > 0,
+            },
+            untracked,
+        }),
+        Worktree::Absent => Err(format!("workspace {worktree} not found")),
+        other => Err(format!("unexpected worktree_read answer: {other:?}")),
+    }
+}
+
+fn worktree_is_ancestor(
+    system: &orbit_git::NodeSystem,
+    worktree: &str,
+    at: Option<&Value>,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool, String> {
+    let mut input = json!({
+        "repository": worktree,
+        "budget_ms": 10_000,
+        "queries": [{"is_ancestor": [ancestor, descendant]}],
+    });
+    if let Some(at) = at {
+        input["at"] = at.clone();
+    }
+    let history = orbit_git::history_read(system, &input).map_err(git_error)?;
+    match history.answers.as_slice() {
+        [Answer::Bool(ok)] => Ok(*ok),
+        other => Err(format!("unexpected history_read answer: {other:?}")),
+    }
+}
+
+/// Where a deploy checkout runs: a container work tree (`at: Some`) or a host work tree (`at: None`
+/// in unit tests), serialized by an exclusive `flock` on `lock_file`.
+struct WorktreeTarget<'a> {
+    worktree: &'a str,
+    lock_file: &'a str,
+    lock_wait_ms: u64,
+    at: Option<Value>,
+}
+
+/// Container/work-tree branch wrapper for deploy (ported from `apps/agent/crates/instance/src/checkout.rs`
+/// `branch`, using `orbit_git::worktree_read`, `orbit_git::history_read`, and `orbit_git::checkout`):
+///
+/// 1. Refuses tracked changes (`deployment.checkout_dirty`), wrong branch or non-fast-forward ancestry
+///    (`deployment.branch_diverged`).
+/// 2. Checks out `commit` on `branch` through `orbit_git::checkout` (`recreate: true`) holding the
+///    exclusive `flock` on `lock_file` (waiting up to `lock_wait_ms`) with `from_checkout` so any
+///    tracked change or revision shift between inspection and checkout fails `deployment.checkout_dirty`.
+/// 3. Verifies the checked-out branch and commit read back as requested.
+/// 4. Cleans untracked non-ignored files through `orbit_git::checkout` (`clean: true, destructive: true`),
+///    keeping `.env` and ignored files intact, and returns the count of removed untracked entries.
+fn checkout_worktree(
+    system: &orbit_git::NodeSystem,
+    target: &WorktreeTarget<'_>,
+    branch: &str,
+    commit: &str,
+) -> Result<u32, String> {
+    if let Some(parent) = std::path::Path::new(target.lock_file).parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create lock folder {}: {e}", parent.display()))?;
+    }
+    let before = read_worktree(system, target.worktree, target.at.as_ref())?;
+    if before.workspace.dirty {
+        return Err("deployment.checkout_dirty: the workspace has tracked changes".into());
+    }
+    let Some(before_head) = before.workspace.head else {
+        return Err("deployment.branch_diverged: the workspace has no commit".into());
+    };
+    if before.workspace.branch.as_deref() != Some(branch)
+        || !worktree_is_ancestor(
+            system,
+            target.worktree,
+            target.at.as_ref(),
+            &before_head,
+            commit,
+        )?
+    {
+        return Err(
+            "deployment.branch_diverged: the commit does not fast-forward the workspace".into(),
+        );
+    }
+    let mut order = json!({
+        "worktree": target.worktree,
+        "branch": branch,
+        "start": commit,
+        "recreate": true,
+        "lock_file": target.lock_file,
+        "lock_wait_ms": target.lock_wait_ms,
+        "from_checkout": {"branch": branch, "head": before_head},
+    });
+    if let Some(at) = &target.at {
+        order["at"] = at.clone();
+    }
+    let checked = orbit_git::checkout(system, &order).map_err(|failure| match failure.code {
+        "git.checkout_changed" => format!("deployment.checkout_dirty: {}", failure.detail),
+        "git.checkout_busy" => format!("instance.lifecycle_busy: {}", failure.detail),
+        _ => git_error(failure),
+    })?;
+    if checked.branch.as_deref() != Some(branch) || checked.head.as_deref() != Some(commit) {
+        return Err(format!(
+            "deployment.branch_changed: the workspace is at {:?} on {:?}, expected {branch} at {commit}",
+            checked.head, checked.branch
+        ));
+    }
+    // Untracked files Git does not ignore go, so the seed is clean; `.env` is excluded and ignored files stay.
+    let after = read_worktree(system, target.worktree, target.at.as_ref())?;
+    if after.workspace.branch.as_deref() != Some(branch)
+        || after.workspace.head.as_deref() != Some(commit)
+    {
+        return Err(format!(
+            "deployment.branch_changed: the workspace is at {:?} on {:?}, expected {branch} at {commit}",
+            after.workspace.head, after.workspace.branch
+        ));
+    }
+    let mut clean_order = json!({
+        "worktree": target.worktree,
+        "branch": branch,
+        "clean": true,
+        "destructive": true,
+        "lock_file": target.lock_file,
+        "lock_wait_ms": target.lock_wait_ms,
+    });
+    if let Some(at) = &target.at {
+        clean_order["at"] = at.clone();
+    }
+    let cleaned =
+        orbit_git::checkout(system, &clean_order).map_err(|failure| match failure.code {
+            "git.checkout_busy" => format!("instance.lifecycle_busy: {}", failure.detail),
+            _ => format!("the clean failed: {}", git_error(failure)),
+        })?;
+    if cleaned.branch.as_deref() != Some(branch) || cleaned.head.as_deref() != Some(commit) {
+        return Err(format!(
+            "deployment.branch_changed: the workspace is at {:?} on {:?}, expected {branch} at {commit}",
+            cleaned.head, cleaned.branch
+        ));
+    }
+    Ok(after.untracked)
 }
 
 impl Machine for Container<'_> {
@@ -533,9 +777,7 @@ impl Machine for Container<'_> {
         let Some(wanted) = wanted else {
             return Ok(head);
         };
-        let refname = format!("refs/heads/{branch}");
-        let (code, chain) = mirror_git(&self.mirror, &["rev-list", "--first-parent", &refname])?;
-        if code != 0 || !chain.lines().any(|c| c == wanted) {
+        if !mirror_has_first_parent(&self.mirror, &branch, wanted)? {
             return Err(format!(
                 "deployment.commit_not_on_branch: {wanted} is not on {branch}'s first-parent chain"
             ));
@@ -544,44 +786,12 @@ impl Machine for Container<'_> {
     }
 
     fn workspace(&mut self) -> Result<Workspace, String> {
-        let status = self.git(&["status", "--porcelain", "--untracked-files=no"])?;
-        let branch = self
-            .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .ok()
-            .map(|b| b.trim().to_owned());
-        let head = self
-            .git(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-            .ok()
-            .map(|h| h.trim().to_owned());
-        Ok(Workspace {
-            branch,
-            head,
-            dirty: !status.trim().is_empty(),
-        })
+        let at = git_at(&self.project, &self.name);
+        Ok(read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?.workspace)
     }
 
     fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String> {
-        if head == commit {
-            return Ok(Relation::At);
-        }
-        if !is_commit(head) {
-            return Ok(Relation::Diverged);
-        }
-        let known = format!("{head}^{{commit}}");
-        if mirror_git(&self.mirror, &["cat-file", "-e", &known])?.0 != 0 {
-            // The workspace holds commits the branch never had.
-            return Ok(Relation::Diverged);
-        }
-        let ancestor = |a: &str, b: &str| -> Result<bool, String> {
-            Ok(mirror_git(&self.mirror, &["merge-base", "--is-ancestor", a, b])?.0 == 0)
-        };
-        Ok(if ancestor(head, commit)? {
-            Relation::Behind
-        } else if ancestor(commit, head)? {
-            Relation::Ahead
-        } else {
-            Relation::Diverged
-        })
+        mirror_relation(&self.mirror, head, commit)
     }
 
     fn deploy_checkout(&mut self, commit: &str) -> Result<Value, String> {
@@ -590,8 +800,11 @@ impl Machine for Container<'_> {
         // Only what the workspace lacks travels (Orbit's bundle prerequisite).
         let refname = format!("refs/heads/{branch}");
         let remote = format!("refs/remotes/origin/{branch}");
-        let bundle = format!("/tmp/{}-{}.bundle", self.name, std::process::id());
+        let tag = unique_bundle_tag();
+        let bundle = format!("/tmp/{}-{tag}.bundle", self.name);
+        let guest_bundle = format!("/tmp/workspace-{tag}.bundle");
         let system = orbit_git::NodeSystem::new();
+        let at = git_at(&self.project, &self.name);
         let made = orbit_git::bundle_ensure(
             &system,
             &json!({"repository": self.mirror, "ref": refname, "path": bundle, "mode": "0600",
@@ -603,46 +816,35 @@ impl Machine for Container<'_> {
                 &self.project,
                 &self.name,
                 &bundle,
-                "/tmp/workspace.bundle",
+                &guest_bundle,
                 (AGENT_UID, AGENT_UID, "0600"),
             )
         });
         let _ = std::fs::remove_file(&bundle);
         pushed?;
-        let spec = format!("+{refname}:{remote}");
-        let fetched = self.git(&["fetch", "--quiet", "/tmp/workspace.bundle", &spec]);
-        incus::remove_file(&self.project, &self.name, "/tmp/workspace.bundle")?;
-        fetched?;
-        // The checkout's own rules, read again after the fetch (Orbit's "Check out the commit").
-        let w = self.workspace()?;
-        if w.dirty {
-            return Err("deployment.checkout_dirty: the workspace has tracked changes".into());
-        }
-        if w.branch.as_deref() != Some(branch.as_str())
-            || self
-                .git(&["merge-base", "--is-ancestor", "HEAD", commit])
-                .is_err()
-        {
-            return Err(
-                "deployment.branch_diverged: the commit does not fast-forward the workspace".into(),
-            );
-        }
-        self.git(&["checkout", "--quiet", "-B", &branch, commit])?;
-        // Untracked files Git does not ignore go, so the seed is clean; `.env` is excluded and ignored files stay.
-        let cleaned = as_agent(
-            &self.project,
-            &self.name,
-            WORKSPACE,
-            70,
-            &[],
-            &["timeout", "60", "git", "clean", "-f", "-d"],
+        let fetched = orbit_git::fetch(
+            &system,
+            &json!({
+                "repository": WORKSPACE,
+                "source": {"bundle": {"path": guest_bundle}},
+                "ref": refname,
+                "into": remote,
+                "at": at,
+            }),
         )
-        .map_err(|e| format!("the clean failed: {e}"))?;
-        let removed = cleaned
-            .lines()
-            .filter(|l| l.starts_with("Removing "))
-            .count();
-        // A bounded geometric repack keeps the pack count low; it never fails the deploy.
+        .map_err(git_error);
+        incus::remove_file(&self.project, &self.name, &guest_bundle)?;
+        fetched?;
+        // Check out and clean through `orbit_git` under the work-tree flock with revision and dirty checks.
+        let lock_file = checkout_lock_path(&self.ctx.roles, self.id);
+        let target = WorktreeTarget {
+            worktree: WORKSPACE,
+            lock_file: &lock_file,
+            lock_wait_ms: LOCK_WAIT_MS,
+            at: Some(at),
+        };
+        let removed = checkout_worktree(&system, &target, &branch, commit)?;
+        // A bounded geometric repack keeps the pack count low; `orbit_git` has no repack primitive, and it never fails the deploy.
         let _ = as_agent(
             &self.project,
             &self.name,
@@ -681,6 +883,14 @@ impl Machine for Container<'_> {
                 "timeout",
                 "30",
                 "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
                 "repack",
                 "-d",
                 "-q",
@@ -699,11 +909,28 @@ impl Machine for Container<'_> {
             .iter()
             .map(|path| {
                 let spec = format!("HEAD:{path}");
-                Ok(self
-                    .git(&["rev-parse", "--verify", "--quiet", &spec])
-                    .ok()
-                    .map(|id| id.trim().to_owned())
-                    .filter(|id| is_commit(id)))
+                Ok(as_agent(
+                    &self.project,
+                    &self.name,
+                    WORKSPACE,
+                    120,
+                    &[],
+                    &[
+                        "git",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "--end-of-options",
+                        &spec,
+                    ],
+                )
+                .ok()
+                .map(|id| id.trim().to_owned())
+                .filter(|id| is_commit(id)))
             })
             .collect()
     }
@@ -920,9 +1147,9 @@ impl Machine for Container<'_> {
     }
 
     fn write_manifest(&mut self, commit: &str) -> Result<(), String> {
-        let clean = self
-            .git(&["status", "--porcelain"])
-            .map(|s| s.trim().is_empty())?;
+        let at = git_at(&self.project, &self.name);
+        let state = read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?;
+        let clean = !state.workspace.dirty && state.untracked == 0;
         let manifest = json!({
             "instance_id": self.id,
             "commit": commit,
@@ -945,7 +1172,7 @@ impl Machine for Container<'_> {
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        // `orbit-incus` has no rename; Orbit renames with the client too. A rename needs no free ID range.
+        // A rename needs no free ID range.
         incus::command(
             300,
             &[
@@ -970,6 +1197,817 @@ impl Machine for Container<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Duration;
+
+    fn run_git(at: &Path, args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .arg("-C")
+            .arg(at)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    }
+
+    /// A real-git Machine backed by a bare node mirror and a local work tree, using the exact
+    /// `orbit_git` helpers (`mirror_has_first_parent`, `mirror_relation`, `read_worktree`,
+    /// `checkout_worktree`) that `Container` calls.
+    struct GitMachine {
+        mirror: String,
+        worktree: String,
+        checkout_lock: String,
+        branch: String,
+        snapshots: Arc<Mutex<Vec<String>>>,
+        on_checkout: Option<Box<dyn FnMut() + Send>>,
+    }
+
+    impl Machine for GitMachine {
+        fn container_exists(&mut self) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn make_container(&mut self) -> Result<String, String> {
+            Ok("image".into())
+        }
+        fn start_container(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn address(&mut self) -> Result<String, String> {
+            Ok("10.0.0.2".into())
+        }
+        fn start_conn(&mut self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn own_access(&mut self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn checkout_mark(&mut self) -> Result<Option<String>, String> {
+            Ok(self.workspace()?.head)
+        }
+        fn first_checkout(&mut self) -> Result<(String, String), String> {
+            unreachable!("deploy tests use an already-checked-out work tree")
+        }
+        fn write_env(&mut self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn set_up_mail(&mut self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
+            let Some(wanted) = wanted else {
+                let refname = format!("refs/heads/{}", self.branch);
+                let history = orbit_git::history_read(
+                    &orbit_git::NodeSystem::new(),
+                    &json!({
+                        "repository": self.mirror,
+                        "budget_ms": 10_000,
+                        "queries": [{"ref": refname}],
+                    }),
+                )
+                .map_err(git_error)?;
+                return match history.answers.as_slice() {
+                    [Answer::Commit(Some(commit))] => Ok(commit.clone()),
+                    other => Err(format!("missing mirror ref: {other:?}")),
+                };
+            };
+            if !mirror_has_first_parent(&self.mirror, &self.branch, wanted)? {
+                return Err(format!(
+                    "deployment.commit_not_on_branch: {wanted} is not on {}'s first-parent chain",
+                    self.branch
+                ));
+            }
+            Ok(wanted.to_owned())
+        }
+        fn workspace(&mut self) -> Result<Workspace, String> {
+            Ok(read_worktree(&orbit_git::NodeSystem::new(), &self.worktree, None)?.workspace)
+        }
+        fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String> {
+            mirror_relation(&self.mirror, head, commit)
+        }
+        fn deploy_checkout(&mut self, commit: &str) -> Result<Value, String> {
+            if let Some(hook) = &mut self.on_checkout {
+                hook();
+            }
+            let head = self.workspace()?.head;
+            let refname = format!("refs/heads/{}", self.branch);
+            let remote = format!("refs/remotes/origin/{}", self.branch);
+            let bundle_dir = PathBuf::from(&self.checkout_lock)
+                .parent()
+                .expect("lock parent")
+                .join(format!("bundle-{}.bundle", unique_bundle_tag()));
+            let bundle = bundle_dir.to_string_lossy().into_owned();
+            let system = orbit_git::NodeSystem::new();
+            orbit_git::bundle_ensure(
+                &system,
+                &json!({
+                    "repository": self.mirror,
+                    "ref": refname,
+                    "path": bundle,
+                    "mode": "0600",
+                    "exclude": head.into_iter().collect::<Vec<_>>(),
+                }),
+            )
+            .map_err(git_error)?;
+            let fetched = orbit_git::fetch(
+                &system,
+                &json!({
+                    "repository": self.worktree,
+                    "source": {"bundle": {"path": bundle}},
+                    "ref": refname,
+                    "into": remote,
+                }),
+            )
+            .map_err(git_error);
+            let _ = std::fs::remove_file(&bundle);
+            fetched?;
+            let target = WorktreeTarget {
+                worktree: &self.worktree,
+                lock_file: &self.checkout_lock,
+                lock_wait_ms: LOCK_WAIT_MS,
+                at: None,
+            };
+            let removed = checkout_worktree(&system, &target, &self.branch, commit)?;
+            Ok(json!({"removed_count": removed, "repack": "ok"}))
+        }
+        fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, String> {
+            Ok(vec![None; paths.len()])
+        }
+        fn step_record(&mut self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn set_step_record(
+            &mut self,
+            _name: &str,
+            _digest: Option<&str>,
+            _keep: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn run_step(&mut self, _step: &Step) -> Result<(), String> {
+            Ok(())
+        }
+        fn install_processes(&mut self) -> Result<Value, String> {
+            Ok(json!({"installed": []}))
+        }
+        fn start_units(&mut self) -> Result<Value, String> {
+            Ok(json!({"units": [], "processes": []}))
+        }
+        fn check(&mut self, commit: &str) -> Result<(), String> {
+            let w = self.workspace()?;
+            if w.branch.as_deref() != Some(self.branch.as_str())
+                || w.head.as_deref() != Some(commit)
+            {
+                return Err(format!(
+                    "deployment.branch_changed: the workspace is not at {commit}"
+                ));
+            }
+            Ok(())
+        }
+        fn snapshots(&mut self) -> Result<Vec<String>, String> {
+            Ok(self.snapshots.lock().expect("snapshots").clone())
+        }
+        fn stop_units(&mut self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn resume_units(&mut self, _units: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_manifest(&mut self, _commit: &str) -> Result<(), String> {
+            let state = read_worktree(&orbit_git::NodeSystem::new(), &self.worktree, None)?;
+            assert!(!state.workspace.dirty && state.untracked == 0);
+            Ok(())
+        }
+        fn snapshot_create(&mut self, name: &str) -> Result<(), String> {
+            self.snapshots
+                .lock()
+                .expect("snapshots")
+                .push(name.to_owned());
+            Ok(())
+        }
+        fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+            let mut snaps = self.snapshots.lock().expect("snapshots");
+            let pos = snaps
+                .iter()
+                .position(|n| n == from)
+                .ok_or("no such snapshot")?;
+            snaps[pos] = to.to_owned();
+            Ok(())
+        }
+        fn snapshot_delete(&mut self, name: &str) -> Result<(), String> {
+            self.snapshots
+                .lock()
+                .expect("snapshots")
+                .retain(|n| n != name);
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        mirror: String,
+        worktree: String,
+        checkout_lock: String,
+        c1: String,
+        c2: String,
+        c3: String,
+        side: String,
+    }
+
+    fn git_fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("scratch");
+        let origin = dir.path().join("origin");
+        let work = dir.path().join("workspace");
+        let mirror = dir.path().join("mirror.git");
+        std::fs::create_dir(&origin).expect("origin");
+        run_git(&origin, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(origin.join("app.txt"), "v1\n").expect("v1");
+        run_git(&origin, &["add", "app.txt"]);
+        run_git(&origin, &["commit", "--quiet", "-m", "v1"]);
+        let c1 = run_git(&origin, &["rev-parse", "HEAD"]);
+
+        // Clone work tree at c1 (simulating the initial create).
+        run_git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().expect("utf-8"),
+                work.to_str().expect("utf-8"),
+            ],
+        );
+
+        // Add side commit merged as second parent, then linear c2 and c3 on main.
+        run_git(&origin, &["checkout", "--quiet", "-b", "side"]);
+        std::fs::write(origin.join("side.txt"), "side\n").expect("side");
+        run_git(&origin, &["add", "side.txt"]);
+        run_git(&origin, &["commit", "--quiet", "-m", "side"]);
+        let side = run_git(&origin, &["rev-parse", "HEAD"]);
+
+        run_git(&origin, &["checkout", "--quiet", "main"]);
+        std::fs::write(origin.join("app.txt"), "v2\n").expect("v2");
+        run_git(&origin, &["add", "app.txt"]);
+        run_git(&origin, &["commit", "--quiet", "-m", "v2"]);
+        let c2 = run_git(&origin, &["rev-parse", "HEAD"]);
+
+        run_git(
+            &origin,
+            &["merge", "--quiet", "--no-ff", "-m", "merge side", "side"],
+        );
+        std::fs::write(origin.join("app.txt"), "v3\n").expect("v3");
+        run_git(&origin, &["add", "app.txt"]);
+        run_git(&origin, &["commit", "--quiet", "-m", "v3"]);
+        let c3 = run_git(&origin, &["rev-parse", "HEAD"]);
+
+        // Bare mirror holds all of origin's refs/heads/main.
+        run_git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                origin.to_str().expect("utf-8"),
+                mirror.to_str().expect("utf-8"),
+            ],
+        );
+
+        Fixture {
+            checkout_lock: dir
+                .path()
+                .join("instance-1.checkout.lock")
+                .display()
+                .to_string(),
+            mirror: mirror.display().to_string(),
+            worktree: work.display().to_string(),
+            _dir: dir,
+            c1,
+            c2,
+            c3,
+            side,
+        }
+    }
+
+    #[test]
+    fn dirty_worktree_refuses_deploy_with_orbits_code_and_clean_preserves_env() {
+        let fx = git_fixture();
+        let snaps = Arc::new(Mutex::new(vec![format!("seed-{}", fx.c1)]));
+        let work = PathBuf::from(&fx.worktree);
+        // Exclude `.env` as `write_env` does, and place an untracked stray file.
+        std::fs::write(work.join(".git/info/exclude"), "/.env\n").expect("exclude");
+        std::fs::write(work.join(".env"), "APP_KEY=secret\n").expect("env");
+        std::fs::write(work.join("stray.txt"), "remove me\n").expect("stray");
+
+        // Unstaged tracked change -> refused with deployment.checkout_dirty.
+        std::fs::write(work.join("app.txt"), "dirty\n").expect("dirty");
+        let mut m = GitMachine {
+            mirror: fx.mirror.clone(),
+            worktree: fx.worktree.clone(),
+            checkout_lock: fx.checkout_lock.clone(),
+            branch: "main".into(),
+            snapshots: Arc::clone(&snaps),
+            on_checkout: None,
+        };
+        let plan = phases::DeployPlan {
+            instance_id: 1,
+            branch: "main",
+            commit: Some(&fx.c2),
+            steps: &[],
+        };
+        let err = phases::deploy(&mut m, &plan).expect_err("dirty unstaged");
+        assert!(err.starts_with("probe: deployment.checkout_dirty"), "{err}");
+        assert_eq!(run_git(&work, &["rev-parse", "HEAD"]), fx.c1);
+
+        // Staged-only tracked change -> refused with deployment.checkout_dirty.
+        run_git(&work, &["add", "app.txt"]);
+        std::fs::write(work.join("app.txt"), "v1\n").expect("restore worktree");
+        let err = phases::deploy(&mut m, &plan).expect_err("dirty staged");
+        assert!(err.starts_with("probe: deployment.checkout_dirty"), "{err}");
+        assert_eq!(run_git(&work, &["rev-parse", "HEAD"]), fx.c1);
+
+        // Direct checkout_worktree also refuses dirty tree with Orbit's code.
+        let target = WorktreeTarget {
+            worktree: &fx.worktree,
+            lock_file: &fx.checkout_lock,
+            lock_wait_ms: LOCK_WAIT_MS,
+            at: None,
+        };
+        let err = checkout_worktree(&orbit_git::NodeSystem::new(), &target, "main", &fx.c2)
+            .expect_err("checkout_worktree dirty");
+        assert!(err.starts_with("deployment.checkout_dirty:"), "{err}");
+
+        // Restore clean tracked state: deploy succeeds, cleans stray.txt, keeps .env, verifies HEAD.
+        run_git(&work, &["reset", "--quiet", "--hard", "HEAD"]);
+        let out = phases::deploy(&mut m, &plan).expect("clean deploy");
+        assert_eq!(out["deployed"], true);
+        assert_eq!(out["commit"], fx.c2);
+        assert_eq!(out["cleaned"]["removed_count"], 1);
+        assert!(!work.join("stray.txt").exists(), "untracked stray cleaned");
+        assert_eq!(
+            std::fs::read_to_string(work.join(".env")).expect("env kept"),
+            "APP_KEY=secret\n"
+        );
+        assert_eq!(run_git(&work, &["rev-parse", "HEAD"]), fx.c2);
+        assert_eq!(
+            std::fs::read_to_string(work.join("app.txt")).expect("app.txt"),
+            "v2\n"
+        );
+    }
+
+    #[test]
+    fn two_concurrent_deploys_serialize_on_instance_lock_and_checkout_flock() {
+        let fx = git_fixture();
+        // Distinct Instance id reserved for this test so it never collides with instance_lock unit tests.
+        const INSTANCE_ID: u64 = 901_001;
+        let snaps = Arc::new(Mutex::new(vec![format!("seed-{}", fx.c1)]));
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(Barrier::new(2));
+
+        let run = |label_enter: &'static str,
+                   label_exit: &'static str,
+                   commit: String,
+                   mirror: String,
+                   worktree: String,
+                   checkout_lock_file: String,
+                   snaps: Arc<Mutex<Vec<String>>>,
+                   events: Arc<Mutex<Vec<&'static str>>>,
+                   barrier: Arc<Barrier>,
+                   is_first: bool| {
+            std::thread::spawn(move || {
+                if !is_first {
+                    // Start thread 2 only once thread 1 is holding the per-Instance lock.
+                    barrier.wait();
+                }
+                let _lock = crate::executor::instance_lock::hold(INSTANCE_ID);
+                events.lock().expect("events").push(label_enter);
+                if is_first {
+                    barrier.wait();
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                let mut m = GitMachine {
+                    mirror,
+                    worktree,
+                    checkout_lock: checkout_lock_file,
+                    branch: "main".into(),
+                    snapshots: snaps,
+                    on_checkout: None,
+                };
+                let plan = phases::DeployPlan {
+                    instance_id: INSTANCE_ID,
+                    branch: "main",
+                    commit: Some(&commit),
+                    steps: &[],
+                };
+                let out = phases::deploy(&mut m, &plan).expect("deploy");
+                events.lock().expect("events").push(label_exit);
+                out
+            })
+        };
+
+        let t1 = run(
+            "enter:1",
+            "exit:1",
+            fx.c2.clone(),
+            fx.mirror.clone(),
+            fx.worktree.clone(),
+            fx.checkout_lock.clone(),
+            Arc::clone(&snaps),
+            Arc::clone(&events),
+            Arc::clone(&entered),
+            true,
+        );
+        let t2 = run(
+            "enter:2",
+            "exit:2",
+            fx.c3.clone(),
+            fx.mirror.clone(),
+            fx.worktree.clone(),
+            fx.checkout_lock.clone(),
+            Arc::clone(&snaps),
+            Arc::clone(&events),
+            Arc::clone(&entered),
+            false,
+        );
+
+        let out1 = t1.join().expect("thread 1");
+        let out2 = t2.join().expect("thread 2");
+        assert_eq!(out1["commit"], fx.c2);
+        assert_eq!(out2["commit"], fx.c3);
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec!["enter:1", "exit:1", "enter:2", "exit:2"],
+            "concurrent deploys must serialize without overlapping"
+        );
+        let final_state =
+            read_worktree(&orbit_git::NodeSystem::new(), &fx.worktree, None).expect("read");
+        assert_eq!(final_state.workspace.branch.as_deref(), Some("main"));
+        assert_eq!(final_state.workspace.head.as_deref(), Some(fx.c3.as_str()));
+        assert!(!final_state.workspace.dirty);
+    }
+
+    #[test]
+    fn checked_out_revision_mirror_history_and_repo_guards_are_verified() {
+        let fx = git_fixture();
+
+        // First-parent check accepts c1/c2/c3 and refuses the merge's second parent (`side`).
+        assert!(mirror_has_first_parent(&fx.mirror, "main", &fx.c1).expect("c1"));
+        assert!(mirror_has_first_parent(&fx.mirror, "main", &fx.c2).expect("c2"));
+        assert!(mirror_has_first_parent(&fx.mirror, "main", &fx.c3).expect("c3"));
+        assert!(!mirror_has_first_parent(&fx.mirror, "main", &fx.side).expect("side"));
+
+        // Mirror ancestry relation checks.
+        assert_eq!(
+            mirror_relation(&fx.mirror, &fx.c1, &fx.c1).expect("at"),
+            Relation::At
+        );
+        assert_eq!(
+            mirror_relation(&fx.mirror, &fx.c1, &fx.c2).expect("behind"),
+            Relation::Behind
+        );
+        assert_eq!(
+            mirror_relation(&fx.mirror, &fx.c3, &fx.c2).expect("ahead"),
+            Relation::Ahead
+        );
+        assert_eq!(
+            mirror_relation(&fx.mirror, &fx.c2, &fx.side).expect("diverged"),
+            Relation::Diverged
+        );
+        let unknown = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(
+            mirror_relation(&fx.mirror, unknown, &fx.c2).expect("unknown"),
+            Relation::Diverged
+        );
+
+        // Deploying a non-first-parent commit fails deployment.commit_not_on_branch.
+        let mut m = GitMachine {
+            mirror: fx.mirror.clone(),
+            worktree: fx.worktree.clone(),
+            checkout_lock: fx.checkout_lock.clone(),
+            branch: "main".into(),
+            snapshots: Arc::new(Mutex::new(vec![format!("seed-{}", fx.c1)])),
+            on_checkout: None,
+        };
+        let err = phases::deploy(
+            &mut m,
+            &phases::DeployPlan {
+                instance_id: 1,
+                branch: "main",
+                commit: Some(&fx.side),
+                steps: &[],
+            },
+        )
+        .expect_err("side commit not on first-parent");
+        assert!(
+            err.starts_with("fetch: deployment.commit_not_on_branch:"),
+            "{err}"
+        );
+
+        // A repository with dangerous git config is refused by orbit_git (never allowed as raw git would).
+        let work = PathBuf::from(&fx.worktree);
+        run_git(&work, &["config", "diff.external", "/bin/true"]);
+        let err = read_worktree(&orbit_git::NodeSystem::new(), &fx.worktree, None)
+            .expect_err("dangerous config refused");
+        assert!(err.starts_with("git.repository_refused:"), "{err}");
+    }
+
+    /// Real-container proof against a throwaway Incus container (set `ORBIT_DEPLOY_PROOF_CONTAINER`,
+    /// optional `ORBIT_DEPLOY_PROOF_PROJECT` defaulting to `default`): runs as the caller's own
+    /// non-root user on Beast (no sudo), exercising `instance_lock`, `orbit_git::bundle_ensure`,
+    /// `orbit_git::fetch` (`at`), `orbit_git::worktree_read` (`at`), `orbit_git::history_read`
+    /// (mirror + `at`), `orbit_git::checkout` (`at`, `lock_file`, `lock_wait_ms`, `from_checkout`,
+    /// `clean`), across dirty refusal and two deployed commits (`c1 -> c2 -> c3`).
+    #[test]
+    #[ignore = "requires a live throwaway Incus container via ORBIT_DEPLOY_PROOF_CONTAINER"]
+    fn real_container_deploy_two_commits_proof() {
+        let name = std::env::var("ORBIT_DEPLOY_PROOF_CONTAINER")
+            .expect("set ORBIT_DEPLOY_PROOF_CONTAINER to a throwaway container name");
+        let project =
+            std::env::var("ORBIT_DEPLOY_PROOF_PROJECT").unwrap_or_else(|_| "default".into());
+        let dir = tempfile::tempdir().expect("scratch");
+        let origin = dir.path().join("origin");
+        let mirror_path = dir.path().join("mirror.git");
+        std::fs::create_dir(&origin).expect("origin");
+        run_git(&origin, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(origin.join("app.txt"), "v1\n").expect("v1");
+        run_git(&origin, &["add", "app.txt"]);
+        run_git(&origin, &["commit", "--quiet", "-m", "v1"]);
+        let c1 = run_git(&origin, &["rev-parse", "HEAD"]);
+
+        let push_guest = |local: &Path, remote: &str, mode: &str| {
+            let out = Command::new("/usr/bin/incus")
+                .args([
+                    "--project",
+                    &project,
+                    "file",
+                    "push",
+                    "--uid",
+                    &AGENT_UID.to_string(),
+                    "--gid",
+                    &AGENT_UID.to_string(),
+                    "--mode",
+                    mode,
+                    local.to_str().expect("utf-8"),
+                    &format!("{name}{remote}"),
+                ])
+                .output()
+                .expect("incus file push");
+            assert!(
+                out.status.success(),
+                "incus file push {remote}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let pull_guest = |remote: &str| -> Option<String> {
+            let out = Command::new("/usr/bin/incus")
+                .args([
+                    "--project",
+                    &project,
+                    "file",
+                    "pull",
+                    &format!("{name}{remote}"),
+                    "-",
+                ])
+                .output()
+                .expect("incus file pull");
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let delete_guest = |remote: &str| {
+            let _ = Command::new("/usr/bin/incus")
+                .args([
+                    "--project",
+                    &project,
+                    "file",
+                    "delete",
+                    &format!("{name}{remote}"),
+                ])
+                .output();
+        };
+
+        // Bare mirror at c1; initialize `/srv/workspace` inside the container and check out c1 via orbit_git.
+        run_git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                origin.to_str().expect("utf-8"),
+                mirror_path.to_str().expect("utf-8"),
+            ],
+        );
+        let mirror_str = mirror_path.display().to_string();
+        let system = orbit_git::NodeSystem::new();
+        let at = git_at(&project, &name);
+
+        let _ = Command::new("/usr/bin/incus")
+            .args([
+                "--project",
+                &project,
+                "exec",
+                &name,
+                "--",
+                "bash",
+                "-ec",
+                "rm -rf /srv/workspace/.git /srv/workspace/* /srv/workspace/.env /tmp/workspace*.bundle && install -d -o 2750 -g 2750 -m 0755 /srv/workspace",
+            ])
+            .status()
+            .expect("clean workspace");
+        as_agent(
+            &project,
+            &name,
+            WORKSPACE,
+            60,
+            &[],
+            &["git", "init", "--quiet", "--initial-branch", UNBORN],
+        )
+        .expect("git init");
+        let init_bundle = dir.path().join("init.bundle");
+        orbit_git::bundle_ensure(
+            &system,
+            &json!({"repository": mirror_str, "ref": "refs/heads/main", "path": init_bundle, "mode": "0600"}),
+        )
+        .expect("init bundle");
+        push_guest(&init_bundle, "/tmp/init.bundle", "0600");
+        orbit_git::fetch(
+            &system,
+            &json!({"repository": WORKSPACE, "source": {"bundle": {"path": "/tmp/init.bundle"}},
+                "ref": "refs/heads/main", "into": "refs/remotes/origin/main", "at": at}),
+        )
+        .expect("init fetch");
+        delete_guest("/tmp/init.bundle");
+        let seeded = orbit_git::checkout(
+            &system,
+            &json!({"worktree": WORKSPACE, "branch": "main", "start": "refs/remotes/origin/main",
+                "reset": c1, "destructive": true, "at": at}),
+        )
+        .expect("init checkout");
+        assert_eq!(seeded.head.as_deref(), Some(c1.as_str()));
+
+        let excl = dir.path().join("exclude");
+        std::fs::write(&excl, "/.env\n").expect("exclude");
+        push_guest(&excl, "/srv/workspace/.git/info/exclude", "0644");
+        let env_file = dir.path().join("env");
+        std::fs::write(&env_file, "APP_KEY=keep-me\n").expect("env");
+        push_guest(&env_file, "/srv/workspace/.env", "0640");
+
+        // Add c2 and c3 in origin and fetch into mirror.
+        std::fs::write(origin.join("app.txt"), "v2\n").expect("v2");
+        run_git(&origin, &["add", "app.txt"]);
+        run_git(&origin, &["commit", "--quiet", "-m", "v2"]);
+        let c2 = run_git(&origin, &["rev-parse", "HEAD"]);
+
+        std::fs::write(origin.join("app.txt"), "v3\n").expect("v3");
+        run_git(&origin, &["add", "app.txt"]);
+        run_git(&origin, &["commit", "--quiet", "-m", "v3"]);
+        let c3 = run_git(&origin, &["rev-parse", "HEAD"]);
+
+        run_git(
+            &mirror_path,
+            &[
+                "fetch",
+                "--quiet",
+                origin.to_str().expect("utf-8"),
+                "+refs/heads/main:refs/heads/main",
+            ],
+        );
+
+        let checkout_lock_file = dir
+            .path()
+            .join("instance-99.checkout.lock")
+            .display()
+            .to_string();
+
+        let container_deploy = |commit: &str| -> Result<Value, String> {
+            let _outer = crate::executor::instance_lock::hold(901_099);
+            assert!(mirror_has_first_parent(&mirror_str, "main", commit)?);
+            let before = read_worktree(&system, WORKSPACE, Some(&at))?;
+            if before.workspace.dirty {
+                return Err("deployment.checkout_dirty: the workspace has tracked changes".into());
+            }
+            let head = before
+                .workspace
+                .head
+                .ok_or("deployment.branch_diverged: the workspace has no commit")?;
+            assert_eq!(
+                mirror_relation(&mirror_str, &head, commit)?,
+                Relation::Behind
+            );
+            let tag = unique_bundle_tag();
+            let host_bundle = dir.path().join(format!("deploy-{tag}.bundle"));
+            let guest_bundle = format!("/tmp/workspace-{tag}.bundle");
+            orbit_git::bundle_ensure(
+                &system,
+                &json!({"repository": mirror_str, "ref": "refs/heads/main", "path": host_bundle, "mode": "0600",
+                    "exclude": [head]}),
+            )
+            .map_err(git_error)?;
+            push_guest(&host_bundle, &guest_bundle, "0600");
+            let _ = std::fs::remove_file(&host_bundle);
+            let fetched = orbit_git::fetch(
+                &system,
+                &json!({"repository": WORKSPACE, "source": {"bundle": {"path": guest_bundle}},
+                    "ref": "refs/heads/main", "into": "refs/remotes/origin/main", "at": at}),
+            )
+            .map_err(git_error);
+            delete_guest(&guest_bundle);
+            fetched?;
+            let target = WorktreeTarget {
+                worktree: WORKSPACE,
+                lock_file: &checkout_lock_file,
+                lock_wait_ms: LOCK_WAIT_MS,
+                at: Some(at.clone()),
+            };
+            let removed = checkout_worktree(&system, &target, "main", commit)?;
+            Ok(json!({"commit": commit, "removed_count": removed}))
+        };
+
+        // 1. Dirty work tree refuses with deployment.checkout_dirty.
+        let dirty_file = dir.path().join("dirty.txt");
+        std::fs::write(&dirty_file, "dirty-edit\n").expect("dirty");
+        push_guest(&dirty_file, "/srv/workspace/app.txt", "0644");
+        let w = read_worktree(&system, WORKSPACE, Some(&at)).expect("read dirty");
+        assert!(w.workspace.dirty, "worktree_read must report dirty");
+        let err = container_deploy(&c2).expect_err("dirty deploy refused");
+        assert!(err.starts_with("deployment.checkout_dirty:"), "{err}");
+        assert_eq!(
+            read_worktree(&system, WORKSPACE, Some(&at))
+                .expect("after refusal")
+                .workspace
+                .head
+                .as_deref(),
+            Some(c1.as_str())
+        );
+
+        // Restore clean tracked file and add an untracked stray file.
+        let v1_file = dir.path().join("v1.txt");
+        std::fs::write(&v1_file, "v1\n").expect("v1");
+        push_guest(&v1_file, "/srv/workspace/app.txt", "0644");
+        let stray_file = dir.path().join("stray.txt");
+        std::fs::write(&stray_file, "stray\n").expect("stray");
+        push_guest(&stray_file, "/srv/workspace/stray.txt", "0644");
+
+        // 2. Deploy commit 1 (c1 -> c2).
+        let out1 = container_deploy(&c2).expect("deploy c2");
+        assert_eq!(out1["removed_count"], 1, "{out1}");
+        let w2 = read_worktree(&system, WORKSPACE, Some(&at)).expect("w2");
+        assert_eq!(w2.workspace.branch.as_deref(), Some("main"));
+        assert_eq!(w2.workspace.head.as_deref(), Some(c2.as_str()));
+        assert!(!w2.workspace.dirty);
+        assert_eq!(w2.untracked, 0);
+        assert_eq!(
+            pull_guest("/srv/workspace/app.txt").as_deref(),
+            Some("v2\n")
+        );
+        assert_eq!(
+            pull_guest("/srv/workspace/.env").as_deref(),
+            Some("APP_KEY=keep-me\n")
+        );
+        assert!(pull_guest("/srv/workspace/stray.txt").is_none());
+
+        // 3. Deploy commit 2 (c2 -> c3) while another holder holds the checkout flock for 200ms.
+        let held = orbit_host::lock_exclusive(
+            &orbit_host::NodeSystem::new(),
+            &checkout_lock_file,
+            Duration::from_secs(1),
+        )
+        .expect("hold checkout lock");
+        let start = std::time::Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let out2 = container_deploy(&c3).expect("deploy c3 after wait");
+        releaser.join().expect("join");
+        assert!(
+            start.elapsed() >= Duration::from_millis(180),
+            "deploy must wait on checkout flock"
+        );
+        assert_eq!(out2["removed_count"], 0, "{out2}");
+        let w3 = read_worktree(&system, WORKSPACE, Some(&at)).expect("w3");
+        assert_eq!(w3.workspace.branch.as_deref(), Some("main"));
+        assert_eq!(w3.workspace.head.as_deref(), Some(c3.as_str()));
+        assert!(!w3.workspace.dirty);
+        assert_eq!(w3.untracked, 0);
+        assert_eq!(
+            pull_guest("/srv/workspace/app.txt").as_deref(),
+            Some("v3\n")
+        );
+        eprintln!(
+            "PROOF OK container={project}/{name} c1={c1} c2={c2} c3={c3} deploy1={out1} deploy2={out2}"
+        );
+    }
 
     #[test]
     fn inputs_are_workspace_relative_paths() {

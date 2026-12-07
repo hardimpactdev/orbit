@@ -891,6 +891,7 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("remove mirror: {e}")),
     }
+    let _ = std::fs::remove_file(machine::checkout_lock_path(s, p.instance_id));
     // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail
     // record.
     power_forget(ctx, p.instance_id)?;

@@ -169,6 +169,7 @@ pub struct Head {
 /// The branches of a full read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Heads {
     /// Every branch by its full name exactly as Git holds it.
     Mapped(BTreeMap<String, String>),
@@ -181,6 +182,7 @@ pub enum Heads {
 /// The stash entries of a full read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Stashes {
     /// Every entry, newest first.
     Listed(Vec<Stash>),
@@ -202,15 +204,21 @@ pub struct Bounded<T> {
 /// What one work tree holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Worktree {
     /// Nothing is at the path.
     Absent,
     /// With `tracked`: whether the index holds each named path.
     #[serde(rename = "present")]
-    Tracked { tracked: BTreeMap<String, bool> },
+    Tracked {
+        /// Whether Git's index tracks each requested path.
+        tracked: BTreeMap<String, bool>,
+    },
     /// One page of the untracked entries as named by Git.
     Others {
+        /// Each untracked entry's raw bytes, lowercase hex encoded.
         entries_hex: Vec<String>,
+        /// Next offset to request, or `None` when the listing is complete.
         next_skip: Option<usize>,
     },
     /// A work tree is there.

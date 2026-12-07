@@ -2,11 +2,14 @@
 //! repository (Orbit's `ProjectSourceReader`). The Gateway classifies them (`project.detect`); the agent only fetches
 //! and reads.
 
+use std::process::{Command, Stdio};
+
+use orbit_git::Answer;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::machine::{is_commit, mirror_git};
-use super::{fetch, parse, remote_head, valid_branch};
+use super::machine::is_commit;
+use super::{fetch, git_error, parse, remote_head, valid_branch};
 use crate::executor::Context;
 
 /// The most files one read takes.
@@ -73,9 +76,39 @@ fn tree_entry(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Read-only Git call in the Project mirror for blob listing and content (up to `MAX_FILE`, with mode and object id,
+/// which `orbit_git::blob_read`'s 4 KiB cap does not return).
+fn source_git(mirror: &str, args: &[&str]) -> Result<(i32, String), String> {
+    let out = Command::new("timeout")
+        .args([
+            "120",
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "--no-optional-locks",
+            "-C",
+            mirror,
+        ])
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+    ))
+}
+
 /// The file at `path` in `commit`: its mode and text, or null when the commit has no blob there.
 fn read_file(mirror: &str, commit: &str, path: &str) -> Result<Value, String> {
-    let (code, listed) = mirror_git(mirror, &["ls-tree", "--full-tree", commit, "--", path])?;
+    let (code, listed) = source_git(mirror, &["ls-tree", "--full-tree", commit, "--", path])?;
     if code != 0 {
         return Err(format!(
             "project.source_unavailable: git ls-tree exited with {code}"
@@ -84,20 +117,48 @@ fn read_file(mirror: &str, commit: &str, path: &str) -> Result<Value, String> {
     let Some((mode, object)) = listed.lines().find_map(tree_entry) else {
         return Ok(Value::Null);
     };
-    let (code, size) = mirror_git(mirror, &["cat-file", "-s", object])?;
+    let (code, size) = source_git(mirror, &["cat-file", "-s", object])?;
     let size: u64 = size.parse().unwrap_or(u64::MAX);
     if code != 0 || size > MAX_FILE {
         return Err(format!(
             "project.source_unavailable: {path} is larger than {MAX_FILE} bytes"
         ));
     }
-    let (code, text) = mirror_git(mirror, &["cat-file", "blob", object])?;
+    let (code, text) = source_git(mirror, &["cat-file", "blob", object])?;
     if code != 0 {
         return Err(format!(
             "project.source_unavailable: git cat-file exited with {code}"
         ));
     }
     Ok(json!({"mode": mode, "object": object, "content": text}))
+}
+
+/// Whether `commit` is reachable from `refs/heads/<branch>` in `mirror`, read through `orbit_git::history_read`.
+fn commit_on_branch(mirror: &str, branch: &str, commit: &str) -> Result<bool, String> {
+    let system = orbit_git::NodeSystem::new();
+    let held = orbit_git::history_read(
+        &system,
+        &json!({
+            "repository": mirror,
+            "budget_ms": 10_000,
+            "queries": [{"holds": [commit]}],
+        }),
+    )
+    .map_err(git_error)?;
+    if !matches!(held.answers.as_slice(), [Answer::Commits(found)] if !found.is_empty()) {
+        return Ok(false);
+    }
+    let refname = format!("refs/heads/{branch}");
+    let ancestry = orbit_git::history_read(
+        &system,
+        &json!({
+            "repository": mirror,
+            "budget_ms": 10_000,
+            "queries": [{"is_ancestor": [commit, refname]}],
+        }),
+    )
+    .map_err(git_error)?;
+    Ok(matches!(ancestry.answers.as_slice(), [Answer::Bool(true)]))
 }
 
 /// Params [`SourceParams`]. Answers `{branch, head, files: {<path>: {mode, object, content} | null}}`.
@@ -122,9 +183,7 @@ pub fn project_source(ctx: &Context, params: &Value) -> Result<Value, String> {
     let commit = match p.commit {
         None => head.clone(),
         Some(c) => {
-            let (code, chain) =
-                mirror_git(&mirror, &["rev-list", &format!("refs/heads/{branch}")])?;
-            if code != 0 || !chain.lines().any(|l| l == c) {
+            if !commit_on_branch(&mirror, &branch, &c)? {
                 return Err(format!(
                     "project.source_commit_unknown: {c} is not on {branch}"
                 ));
