@@ -762,6 +762,11 @@ exit 0
     fn install_ends_with_the_host_then_the_image() {
         let s = settings("orbit");
         let steps = install(&s, Flavor::Production);
+        let fetches = steps
+            .iter()
+            .filter(|st| matches!(st, Step::Fetch { .. }))
+            .count();
+        assert_eq!(fetches, 2);
         let names: Vec<&str> = steps
             .iter()
             .filter_map(|st| match st {
@@ -769,7 +774,7 @@ exit 0
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["fetch", "fetch", "incus-install", "instance-image"]);
+        assert_eq!(names, ["incus-install", "instance-image"]);
         assert!(steps.contains(&Step::Packages(vec![
             "btrfs-progs".into(),
             "git".into(),

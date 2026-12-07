@@ -101,6 +101,7 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
                 Some(o.path.clone())
             }
             Step::Link { path, .. } => Some(path.clone()),
+            Step::RuntimeBuild(b) => Some(format!("{}/current", b.root)),
             _ => None,
         })
         .collect()
@@ -149,9 +150,18 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         ),
         // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
         Step::MailpitBind(bind) => owned_as(&bind.file),
-        // Container hosts, the PostgreSQL server's removal, scripts and waits are not read: the
-        // plan digest of the last apply covers them.
-        Step::Script { .. }
+        Step::RuntimeBuild(b) => {
+            fs::read_link(format!("{}/current", b.root)).is_ok_and(|t| t == Path::new(&b.version))
+                && Path::new(&format!(
+                    "{}/{}/php/{}/bin/php",
+                    b.root, b.version, b.php_version
+                ))
+                .is_file()
+        }
+        // Container hosts, the PostgreSQL server's removal, cached fetches, scripts and waits are
+        // not read: the plan digest of the last apply covers them.
+        Step::Fetch { .. }
+        | Step::Script { .. }
         | Step::InstanceHost(_)
         | Step::PostgresRemove { .. }
         | Step::WaitHttp { .. } => true,

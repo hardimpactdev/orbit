@@ -16,12 +16,13 @@
 //! SHA-256 is kept as `.orbit-sha256` so a new pin for the same version reinstalls, and the result reports both digests
 //! so the Gateway can compare them with the observer's. Versions other than the new and the previous one are pruned.
 
+use std::ffi::CStr;
 use std::fs;
 use std::io::Read as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
-use orbit_host::{System, strings};
+use orbit_host::{DOWNLOAD_MAX_BYTES, System, download_ensure, strings};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -30,8 +31,41 @@ use super::apt::{Apt, Kind, valid_package};
 use super::{ToolError, ToolInput, verify_processes, write_file};
 use crate::executor::processes::check::Revert;
 
-/// The largest tarball a release download may be.
-const MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
+/// The HTTPS hosts GitHub release URLs redirect to, matching Orbit's
+/// `families/node_tool/role_relocate.rs`. Any other redirect is refused.
+pub(crate) fn redirect_hosts(url: &str) -> &'static [&'static str] {
+    if url.starts_with("https://github.com/") {
+        &[
+            "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
+        ]
+    } else {
+        &[]
+    }
+}
+
+/// The current process's effective user and group names, for [`download_ensure`].
+pub(crate) fn current_owner() -> Result<(String, String), String> {
+    let uid = rustix::process::geteuid().as_raw();
+    let gid = rustix::process::getegid().as_raw();
+    // SAFETY: getpwuid/getgrgid return null or a pointer to a valid libc record whose name is NUL-terminated.
+    let user = unsafe {
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            return Err(format!("no user for uid {uid}"));
+        }
+        CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
+    };
+    // SAFETY: see above.
+    let group = unsafe {
+        let gr = libc::getgrgid(gid);
+        if gr.is_null() {
+            return Err(format!("no group for gid {gid}"));
+        }
+        CStr::from_ptr((*gr).gr_name).to_string_lossy().into_owned()
+    };
+    Ok((user, group))
+}
 
 /// What the Gateway pins for one release Tool version.
 #[derive(Debug, Clone, Deserialize)]
@@ -254,41 +288,39 @@ fn restart<S: System>(system: &S, unit: &str) -> Result<(), String> {
     }
 }
 
-/// Installs, updates or converges one release Tool to its pinned version.
-/// Downloads `release`'s tarball to `tarball` and checks its SHA-256 before anything is unpacked. The URL goes to curl
-/// on standard input, never in its arguments.
+/// Downloads `release`'s tarball to `tarball` in-process through `orbit_host::download_ensure`,
+/// checking HTTPS, redirect allowlist, the 256 MiB cap and its SHA-256 before anything is unpacked.
 pub(crate) fn download<S: System>(
     system: &S,
     release: &ReleaseInput,
     tarball: &Path,
 ) -> Result<(), ToolError> {
-    let config = format!(
-        "url = \"{}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 600\nmax-filesize = {MAX_TARBALL_BYTES}\nproto = \"=https\"\n",
-        release.url,
-        tarball.display()
-    );
-    let exit = system
-        .exec(
-            660,
-            &strings(&["/usr/bin/curl", "--config", "-"]),
-            Some(config.as_bytes()),
-        )
-        .map_err(|e| ToolError::new("tool.release_download_failed", format!("curl: {e}")))?;
-    if !exit.success() {
-        return Err(ToolError::new(
-            "tool.release_download_failed",
-            format!("the download failed (curl exit {:?})", exit.code),
-        ));
-    }
-    let found = sha256_file(tarball)
-        .map_err(|e| ToolError::new("tool.release_failed", format!("tarball: {e}")))?;
-    if found != release.sha256 {
-        return Err(ToolError::new(
-            "tool.release_checksum_mismatch",
-            format!("the tarball's SHA-256 is {found}, not the pinned one"),
-        ));
-    }
-    Ok(())
+    let (user, group) = current_owner()
+        .map_err(|e| ToolError::new("tool.release_download_failed", format!("owner: {e}")))?;
+    let order = json!({
+        "path": tarball,
+        "url": release.url,
+        "redirect_hosts": redirect_hosts(&release.url),
+        "sha256": release.sha256,
+        "max_bytes": DOWNLOAD_MAX_BYTES,
+        "budget_ms": 600_000,
+        "expected": "absent",
+        "owner": {
+            "user": user,
+            "group": group,
+            "mode": "0600"
+        }
+    });
+    download_ensure(system, &order)
+        .map(drop)
+        .map_err(|failure| {
+            let code = match failure.code {
+                "file.download_digest_mismatch" => "tool.release_checksum_mismatch",
+                "host.input_invalid" => "tool.release_invalid",
+                _ => "tool.release_download_failed",
+            };
+            ToolError::new(code, failure.detail)
+        })
 }
 
 /// Unpacks `tarball` into `folder` and returns `release.source` in it, which must be an executable file.

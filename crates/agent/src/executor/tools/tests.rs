@@ -169,6 +169,24 @@ impl System for Fake {
         Err(format!("unexpected change {argv:?}"))
     }
 
+    fn fetch_https(
+        &self,
+        _url: &str,
+        _budget: Duration,
+        max_bytes: u64,
+        dest: &mut std::fs::File,
+    ) -> Result<Option<String>, String> {
+        use std::io::Write as _;
+        let Some(bytes) = self.tarball.borrow().clone() else {
+            return Err("404".into());
+        };
+        if bytes.len() as u64 > max_bytes {
+            return Err(format!("exceeded {max_bytes} byte limit"));
+        }
+        dest.write_all(&bytes).map_err(|e| e.to_string())?;
+        Ok(None)
+    }
+
     fn exec(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
         self.calls.borrow_mut().push(argv.to_vec());
         let stdin = stdin
@@ -188,17 +206,6 @@ impl System for Fake {
                 .find_map(|l| l.strip_prefix("output = \""))
                 .and_then(|l| l.strip_suffix('"'))
                 .unwrap();
-            if output.ends_with("release.tar.gz") {
-                let Some(bytes) = self.tarball.borrow().clone() else {
-                    return Ok(Exit {
-                        code: Some(22),
-                        stdout: Vec::new(),
-                        stderr: b"404".to_vec(),
-                    });
-                };
-                std::fs::write(output, bytes).unwrap();
-                return ok(String::new());
-            }
             let Some(bytes) = self.key.borrow().clone() else {
                 return Ok(Exit {
                     code: Some(22),

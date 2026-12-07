@@ -8,9 +8,12 @@ description = "Host primitives: files, dotenv keys, systemd units, HTTP probes, 
 
 [dependencies]
 base64 = "0.22"
+libc.workspace = true
 orbit-incus = { path = "../incus" }
 regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider", "system-proxy"] }
 rustix = { version = "1", features = ["fs", "process", "system", "thread"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

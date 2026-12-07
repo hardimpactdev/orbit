@@ -1,6 +1,7 @@
 //! Host primitives. Each acts on one resource that any Linux host can have; the caller sends every path, name, owner, mode,
 //! lock and unit.
 //!
+//! - [`download_ensure`]: one digest-pinned HTTPS artifact downloaded in-process, with a 256 MiB cap and atomic publication.
 //! - [`file_ensure`]: one file, folder or link, or its absence, on the node or inside one Incus instance on it.
 //! - [`file_read`]: the digest, type, owner and mode of one path, and one range of a plain file's bytes when asked, read
 //!   only, on the node or inside one Incus instance on it.
@@ -24,6 +25,7 @@
 mod account;
 mod at;
 mod dotenv;
+mod download;
 mod file;
 mod fs;
 mod guest;
@@ -71,6 +73,7 @@ pub use dotenv::{
     dotenv_check, dotenv_edit, dotenv_ensure, Pair as DotenvPair, Report as DotenvReport,
     Written as DotenvWritten,
 };
+pub use download::{download_ensure, Download, MAX_BYTES as DOWNLOAD_MAX_BYTES};
 pub use file::file_ensure;
 pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
@@ -409,6 +412,23 @@ pub trait System {
     /// Waits before a probe or a lock is tried again.
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    /// Fetches `url` in-process over HTTPS within `budget` and at most `max_bytes`, writing the
+    /// body into `dest`. Answers `Ok(None)` on HTTP 200 or `Ok(Some(location))` on a 3xx redirect;
+    /// any other status, non-HTTPS URL, or oversize body fails.
+    ///
+    /// # Errors
+    ///
+    /// A message when the transfer fails or violates the protocol or size cap.
+    fn fetch_https(
+        &self,
+        url: &str,
+        budget: Duration,
+        max_bytes: u64,
+        dest: &mut std::fs::File,
+    ) -> Result<Option<String>, String> {
+        download::fetch_https(url, budget, max_bytes, dest)
     }
 
     /// The path of `value` under [`System::root`].

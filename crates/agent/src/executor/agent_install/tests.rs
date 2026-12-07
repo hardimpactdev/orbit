@@ -1,4 +1,4 @@
-//! The agent Tool's write against an agent folder and a fake curl; `tar` runs for real.
+//! The agent Tool's write against an agent folder and a fake HTTPS transport; `tar` runs for real.
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -33,32 +33,29 @@ impl System for Fake {
         }
     }
 
-    fn exec(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
-        assert_eq!(argv, ["/usr/bin/curl", "--config", "-"]);
-        let config = String::from_utf8(stdin.unwrap().to_vec()).unwrap();
-        // The URL reaches curl on standard input only.
-        assert!(argv.iter().all(|a| !a.contains("https://")));
+    fn fetch_https(
+        &self,
+        _url: &str,
+        _budget: Duration,
+        max_bytes: u64,
+        dest: &mut std::fs::File,
+    ) -> Result<Option<String>, String> {
+        use std::io::Write as _;
         *self.downloads.borrow_mut() += 1;
-        let output = config
-            .lines()
-            .find_map(|l| l.strip_prefix("output = \""))
-            .and_then(|l| l.strip_suffix('"'))
-            .unwrap();
         match self.tarball.borrow().clone() {
             Some(bytes) => {
-                fs::write(output, bytes).unwrap();
-                Ok(Exit {
-                    code: Some(0),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                })
+                if bytes.len() as u64 > max_bytes {
+                    return Err(format!("exceeded {max_bytes} byte limit"));
+                }
+                dest.write_all(&bytes).map_err(|e| e.to_string())?;
+                Ok(None)
             }
-            None => Ok(Exit {
-                code: Some(22),
-                stdout: Vec::new(),
-                stderr: b"404".to_vec(),
-            }),
+            None => Err("404".into()),
         }
+    }
+
+    fn exec(&self, _: u32, argv: &[String], _stdin: Option<&[u8]>) -> Result<Exit, String> {
+        Err(format!("unexpected exec {argv:?}"))
     }
 }
 

@@ -8,15 +8,13 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::{Owned, Step};
-
-pub const FETCH: &str = include_str!("../../../../../node/scripts/fetch.sh");
 
 /// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
 pub fn run(steps: &[Step]) -> Result<Vec<Value>, String> {
@@ -40,6 +38,8 @@ pub(super) fn describe(step: &Step) -> String {
         Step::File { owned, .. } => format!("file {}", owned.path),
         Step::SecretFile { owned, .. } => format!("secret file {}", owned.path),
         Step::Link { path, target } => format!("link {path} -> {target}"),
+        Step::Fetch { dest, .. } => format!("fetch {dest}"),
+        Step::RuntimeBuild(b) => format!("runtime {}", b.root),
         Step::Script { name, .. } => format!("script {name}"),
         Step::Service { unit, .. } => format!("service {unit}"),
         Step::InstanceHost(h) => format!("instance host {}", h.project),
@@ -121,6 +121,16 @@ impl Run {
             Step::Link { path, target } => {
                 let changed = link(path, target)?;
                 self.mark(path, changed);
+                Ok(changed)
+            }
+            Step::Fetch { artifact, dest } => {
+                let changed = fetch(artifact, dest)?;
+                self.mark(dest, changed);
+                Ok(changed)
+            }
+            Step::RuntimeBuild(build) => {
+                let changed = super::runtime::converge(build)?;
+                self.mark(&format!("{}/current", build.root), changed);
                 Ok(changed)
             }
             Step::Script {
@@ -396,6 +406,68 @@ fn write_file(o: &Owned, content: &[u8], check: Option<&[String]>) -> Result<boo
     )
 }
 
+/// Downloads one pinned HTTPS artifact in-process via `orbit_host::download_ensure`.
+fn fetch(artifact: &super::pins::Artifact, dest: &str) -> Result<bool, String> {
+    fetch_with(artifact, dest, &orbit_host::NodeSystem::new())
+}
+
+fn fetch_with(
+    artifact: &super::pins::Artifact,
+    dest: &str,
+    system: &impl orbit_host::System,
+) -> Result<bool, String> {
+    use crate::executor::tools::release::{current_owner, redirect_hosts};
+    let (user, group) = current_owner()?;
+    let path = Path::new(dest);
+    if let Some(parent) = path.parent() {
+        let mut cursor = PathBuf::new();
+        for component in parent.components() {
+            cursor.push(component);
+            if cursor != Path::new("/") && !cursor.exists() {
+                ensure(
+                    json!({
+                        "state": "directory",
+                        "path": cursor.to_string_lossy(),
+                        "owner": {"user": user, "group": group, "mode": "0755"}
+                    }),
+                    None,
+                )?;
+            }
+        }
+    }
+    let expected = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            use sha2::{Digest as _, Sha256};
+            let mut file = fs::File::open(path).map_err(|e| format!("open {dest}: {e}"))?;
+            let mut hasher = Sha256::new();
+            std::io::copy(&mut file, &mut hasher).map_err(|e| format!("read {dest}: {e}"))?;
+            let digest = format!("{:x}", hasher.finalize());
+            if digest == artifact.sha256 {
+                json!("absent")
+            } else {
+                json!({"sha256": digest})
+            }
+        }
+        _ => json!("absent"),
+    };
+    let order = json!({
+        "path": dest,
+        "url": artifact.url,
+        "redirect_hosts": redirect_hosts(artifact.url),
+        "sha256": artifact.sha256,
+        "max_bytes": orbit_host::DOWNLOAD_MAX_BYTES,
+        "budget_ms": 600_000,
+        "expected": expected,
+        "owner": {
+            "user": user,
+            "group": group,
+            "mode": "0644"
+        }
+    });
+    let done = orbit_host::download_ensure(system, &order).map_err(host_error)?;
+    Ok(done.changes > 0)
+}
+
 fn link(path: &str, target: &str) -> Result<bool, String> {
     ensure(
         json!({"state": "link", "path": path, "target": target, "user": "root", "group": "root"}),
@@ -566,5 +638,91 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn fetch_downloads_in_process_refuses_bad_redirects_and_digests_and_replays() {
+        use sha2::{Digest as _, Sha256};
+        use std::io::Write as _;
+
+        struct FakeNet {
+            reply: std::cell::RefCell<Result<Option<String>, String>>,
+            body: std::cell::RefCell<Vec<u8>>,
+            hits: std::cell::RefCell<usize>,
+        }
+        impl orbit_host::System for FakeNet {
+            fn change(&self, _: u32, argv: &[String]) -> Result<String, String> {
+                Err(format!("unexpected change {argv:?}"))
+            }
+            fn run_clean(&self, _: Duration, argv: &[String]) -> Result<String, String> {
+                Err(format!("unexpected run_clean {argv:?}"))
+            }
+            fn fetch_https(
+                &self,
+                _url: &str,
+                _budget: Duration,
+                max_bytes: u64,
+                dest: &mut fs::File,
+            ) -> Result<Option<String>, String> {
+                *self.hits.borrow_mut() += 1;
+                let next = self.reply.borrow().clone()?;
+                if next.is_none() {
+                    let data = self.body.borrow();
+                    if data.len() as u64 > max_bytes {
+                        return Err("oversize".into());
+                    }
+                    dest.write_all(&data).map_err(|e| e.to_string())?;
+                }
+                Ok(next)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("cache/composer.phar");
+        let dest_str = dest.to_str().unwrap();
+        let sha: &'static str =
+            Box::leak(format!("{:x}", Sha256::digest(b"composer-bytes")).into_boxed_str());
+
+        // Non-HTTPS URL refused before transfer.
+        let net = FakeNet {
+            reply: std::cell::RefCell::new(Ok(None)),
+            body: std::cell::RefCell::new(b"composer-bytes".to_vec()),
+            hits: std::cell::RefCell::new(0),
+        };
+        let http_art = super::super::pins::Artifact {
+            url: "http://getcomposer.org/download/2.9.5/composer.phar",
+            sha256: sha,
+        };
+        assert!(fetch_with(&http_art, dest_str, &net).is_err());
+        assert_eq!(*net.hits.borrow(), 0);
+
+        // Redirect refused for non-GitHub URLs.
+        let art = super::super::pins::Artifact {
+            url: "https://getcomposer.org/download/2.9.5/composer.phar",
+            sha256: sha,
+        };
+        *net.reply.borrow_mut() = Ok(Some("https://evil.example.org/composer.phar".into()));
+        let err = fetch_with(&art, dest_str, &net).unwrap_err();
+        assert!(err.starts_with("file.download_failed:"), "{err}");
+        assert!(!dest.exists());
+
+        // Wrong digest refused.
+        *net.reply.borrow_mut() = Ok(None);
+        *net.body.borrow_mut() = b"tampered".to_vec();
+        let err = fetch_with(&art, dest_str, &net).unwrap_err();
+        assert!(err.starts_with("file.download_digest_mismatch:"), "{err}");
+        assert!(!dest.exists());
+
+        // Valid bytes succeed and repeat is unchanged without hitting network.
+        *net.body.borrow_mut() = b"composer-bytes".to_vec();
+        assert_eq!(fetch_with(&art, dest_str, &net), Ok(true));
+        let hits = *net.hits.borrow();
+        assert_eq!(fetch_with(&art, dest_str, &net), Ok(false));
+        assert_eq!(*net.hits.borrow(), hits);
+
+        // Corrupted cached file is atomically replaced.
+        fs::write(&dest, b"corrupt").unwrap();
+        assert_eq!(fetch_with(&art, dest_str, &net), Ok(true));
+        assert_eq!(fs::read(&dest).unwrap(), b"composer-bytes");
     }
 }

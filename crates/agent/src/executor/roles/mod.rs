@@ -131,6 +131,14 @@ pub enum Step {
         path: String,
         target: String,
     },
+    /// Downloads a pinned HTTPS artifact into `dest` in-process through `orbit_host::download_ensure`.
+    Fetch {
+        artifact: pins::Artifact,
+        dest: String,
+    },
+    /// Builds, verifies (artifact digests, layout, PHP modules) and activates one shared runtime folder,
+    /// keeping the previous version for rollback ([`runtime::converge`]).
+    RuntimeBuild(runtime::Build),
     /// An embedded script from `node/scripts/`, run with `sh -c`. Its last output line is
     /// `changed` or `unchanged`. With `user`, it runs as that user.
     Script {
@@ -278,13 +286,9 @@ pub fn packages(role: &str, s: &Settings) -> std::collections::BTreeSet<String> 
                 .flat_map(|entry| entry.split('|'))
                 .map(str::to_owned)
                 .collect(),
-            Step::Script {
-                name: "fetch",
-                args,
-                ..
-            } => pins::DEB_PACKAGES
+            Step::Fetch { artifact, .. } => pins::DEB_PACKAGES
                 .iter()
-                .filter(|(artifact, _)| args.first().is_some_and(|url| url == artifact.url))
+                .filter(|(pinned, _)| pinned.url == artifact.url)
                 .map(|(_, package)| (*package).to_owned())
                 .collect(),
             _ => Vec::new(),
@@ -331,13 +335,12 @@ pub fn render(template: &str, values: &[(&str, &str)]) -> String {
     out
 }
 
-/// A step that downloads a pinned artifact into the cache.
+/// A step that downloads a pinned artifact into the cache in-process.
 pub(crate) fn fetch(pin: &pins::Artifact, dest: String) -> Step {
-    script(
-        "fetch",
-        runner::FETCH,
-        vec![pin.url.into(), pin.sha256.into(), dest],
-    )
+    Step::Fetch {
+        artifact: *pin,
+        dest,
+    }
 }
 
 fn script(name: &'static str, body: &'static str, args: Vec<String>) -> Step {
@@ -379,6 +382,14 @@ pub(crate) mod tests {
                 vec![o.path.clone()]
             }
             Step::Link { path, .. } | Step::Remove { path } => vec![path.clone()],
+            Step::Fetch { dest, .. } => {
+                if dest.starts_with('/') && !dest.starts_with("/var/cache/") {
+                    vec![dest.clone()]
+                } else {
+                    vec![]
+                }
+            }
+            Step::RuntimeBuild(b) => vec![b.root.clone()],
             Step::Script { args, .. } => args
                 .iter()
                 .filter(|a| a.starts_with('/') && !a.starts_with("/var/cache/"))
@@ -429,10 +440,10 @@ pub(crate) mod tests {
     fn plain_prefix_by_default_names() {
         let s = settings("orbit");
         let steps = install("app-dev", &s);
-        assert!(steps.contains(&Step::Link {
-            path: "/opt/orbit-runtime/current".into(),
-            target: runtime::version(),
-        }));
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            Step::RuntimeBuild(b) if b.root == "/opt/orbit-runtime" && b.version == runtime::version()
+        )));
     }
 
     #[test]
