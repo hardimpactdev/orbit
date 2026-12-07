@@ -1,0 +1,93 @@
+//! What `node:update` writes: a node's name, platform and WireGuard public key.
+
+use laravel::db::sqlx::AssertSqlSafe;
+
+use super::{Result, sql};
+
+/// The node that holds this WireGuard public key, if any.
+pub async fn node_by_wireguard_key(key: &str) -> Result<Option<String>> {
+    sql("SELECT name FROM nodes WHERE wireguard_public_key = ?1")?
+        .bind(key)
+        .scalar::<String>()
+        .await
+}
+
+pub async fn set_platform(node: &str, platform: &str) -> Result<()> {
+    sql("UPDATE nodes SET platform = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(platform)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub async fn set_wireguard_key(node: &str, key: &str) -> Result<()> {
+    sql("UPDATE nodes SET wireguard_public_key = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(key)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Whether any Operation on the node is still running.
+pub async fn has_running_operation(node: &str) -> Result<bool> {
+    Ok(
+        sql("SELECT 1 FROM operations WHERE node = ?1 AND status = 'running' LIMIT 1")?
+            .bind(node)
+            .scalar::<i64>()
+            .await?
+            .is_some(),
+    )
+}
+
+/// Renames a node in the caller's transaction: the node itself, every column whose foreign key names `nodes`, and the
+/// node of its Operations. The foreign keys are checked when the transaction commits, so the order of the updates does
+/// not matter. The columns come from the schema, so a table added later follows without a change here.
+pub async fn rename(old: &str, new: &str) -> Result<()> {
+    sql("PRAGMA defer_foreign_keys = ON")?.statement().await?;
+    let references = sql(
+        "SELECT m.name, p.\"from\" FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) p
+         WHERE m.type = 'table' AND p.\"table\" = 'nodes' ORDER BY m.name",
+    )?
+    .select()
+    .await?;
+    sql("UPDATE nodes SET name = ?2 WHERE name = ?1")?
+        .bind(old)
+        .bind(new)
+        .statement()
+        .await?;
+    for r in &references {
+        let (table, column): (String, String) = (r.try_get(0)?, r.try_get(1)?);
+        // Both names come from the schema; quoting keeps them identifiers.
+        let statement = format!(
+            "UPDATE \"{}\" SET \"{}\" = ?2 WHERE \"{}\" = ?1",
+            table.replace('"', "\"\""),
+            column.replace('"', "\"\""),
+            column.replace('"', "\"\"")
+        );
+        laravel::db::default_connection()?
+            .query(AssertSqlSafe(statement))
+            .bind(old)
+            .bind(new)
+            .statement()
+            .await?;
+    }
+    sql("UPDATE operations SET node = ?2 WHERE node = ?1")?
+        .bind(old)
+        .bind(new)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The nodes that hold `role`, with its status on each, by node name.
+pub async fn role_holders(role: &str) -> Result<Vec<(String, String)>> {
+    sql("SELECT node, status FROM node_roles WHERE role = ?1 ORDER BY node")?
+        .bind(role)
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
+}

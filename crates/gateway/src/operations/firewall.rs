@@ -1,0 +1,147 @@
+//! `firewall.allow`, `firewall.deny` and `firewall.remove`: one rule to the node's agent, then the node's table read
+//! back with `firewall.list` so each rule's drift is recorded.
+//!
+//! The agent's answers map as its contract gives them: `changed: false` on an allow or deny is `rule_exists` (the table
+//! already held the rule), `removed: false` on a remove is `rule_absent` (already gone, a success). A refusal or failure
+//! marks the rule `failed` with its `firewall_rule.*` code ([`crate::firewall::error`]).
+
+use chrono::Utc;
+use orbit_proto::action;
+use serde_json::{Value, json};
+
+use super::{JobResult, db_err, require_online, send_action};
+use crate::{
+    AppState,
+    db::firewall::{self as fdb, drift, status},
+    firewall::{self, Listed},
+};
+
+pub const ALLOW: &str = "firewall.allow";
+pub const DENY: &str = "firewall.deny";
+pub const REMOVE: &str = "firewall.remove";
+
+/// The kind of a rule's create: `firewall.allow` or `firewall.deny`.
+pub fn create_kind(rule_action: &str) -> &'static str {
+    if rule_action == "deny" { DENY } else { ALLOW }
+}
+
+/// The job of a firewall Operation, by kind.
+pub async fn job(state: AppState, kind: String, node: String, rule_id: i64) -> JobResult {
+    match kind.as_str() {
+        REMOVE => remove(state, node, rule_id).await,
+        _ => ensure(state, node, rule_id).await,
+    }
+}
+
+async fn load(node: &str, id: i64) -> Result<fdb::Rule, String> {
+    fdb::get(node, id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("firewall_rule.not_found: node {node} has no rule {id}"))
+}
+
+/// Runs one action on the node; a refusal marks the rule `failed` and answers the mapped error.
+async fn send(state: &AppState, rule: &fdb::Rule, kind: &str, params: Value) -> JobResult {
+    let out = match require_online(&rule.node).await {
+        Ok(()) => send_action(state, &rule.node, kind, params).await,
+        Err(e) => Err(format!("node.offline: {e}")),
+    };
+    match out {
+        Ok(out) => Ok(out),
+        Err(e) => {
+            let (code, text) = firewall::error(&e);
+            fdb::set_status(rule.id, status::FAILED, Some(&code), Utc::now())
+                .await
+                .map_err(db_err)?;
+            Err(text)
+        }
+    }
+}
+
+/// `firewall.allow` or `firewall.deny`: the rule becomes `active`, or `failed`.
+async fn ensure(state: AppState, node: String, id: i64) -> JobResult {
+    let rule = load(&node, id).await?;
+    let kind = if rule.action == "deny" {
+        action::FIREWALL_DENY
+    } else {
+        action::FIREWALL_ALLOW
+    };
+    let params =
+        json!({"id": rule.id, "port": rule.port, "protocol": rule.protocol, "source": rule.source});
+    let out = send(&state, &rule, kind, params).await?;
+    fdb::set_status(rule.id, status::ACTIVE, None, Utc::now())
+        .await
+        .map_err(db_err)?;
+    let changed = out["changed"].as_bool().unwrap_or(true);
+    let drift = refresh(&state, &node).await;
+    Ok(json!({
+        "rule_id": rule.id,
+        "outcome": if changed { "applied" } else { "rule_exists" },
+        "table": out["table"],
+        "rules": out["rules"],
+        "drift": drift.get(&rule.id).copied().unwrap_or(drift::UNVERIFIABLE),
+    }))
+}
+
+/// `firewall.remove`: the record goes once the agent removed the rule, or found it already gone.
+async fn remove(state: AppState, node: String, id: i64) -> JobResult {
+    let rule = load(&node, id).await?;
+    let params = json!({"port": rule.port, "protocol": rule.protocol, "source": rule.source});
+    let out = send(&state, &rule, action::FIREWALL_REMOVE, params).await?;
+    fdb::delete(rule.id).await.map_err(db_err)?;
+    let removed = out["removed"].as_bool().unwrap_or(true);
+    refresh(&state, &node).await;
+    Ok(json!({
+        "rule_id": rule.id,
+        "outcome": if removed { "removed" } else { "rule_absent" },
+        "table": out["table"],
+        "rules": out["rules"],
+    }))
+}
+
+/// What a read of the node's table found.
+pub enum Read {
+    /// The table as `firewall.list` answered it.
+    Listed(Listed),
+    /// The node could not be read: the code of why.
+    Unverifiable(String),
+}
+
+/// Reads the node's table with `firewall.list` and records each rule's drift. Answers the drift by rule id; a node that
+/// cannot be read keeps the drift it had.
+pub async fn refresh(state: &AppState, node: &str) -> std::collections::HashMap<i64, &'static str> {
+    match read_and_record(state, node).await {
+        Ok((drifts, _)) => drifts,
+        Err(err) => {
+            tracing::warn!(%err, node, "firewall drift not recorded");
+            Default::default()
+        }
+    }
+}
+
+/// [`refresh`], answering also what was read.
+pub async fn read_and_record(
+    state: &AppState,
+    node: &str,
+) -> Result<(std::collections::HashMap<i64, &'static str>, Read), String> {
+    let read = match require_online(node).await {
+        Ok(()) => match send_action(state, node, action::FIREWALL_LIST, json!({})).await {
+            Ok(out) => Listed::parse(&out).map_or_else(
+                || Read::Unverifiable("firewall_rule.list_invalid".into()),
+                Read::Listed,
+            ),
+            Err(e) => Read::Unverifiable(firewall::error(&e).0),
+        },
+        Err(_) => Read::Unverifiable("node.offline".into()),
+    };
+    let mut drifts = std::collections::HashMap::new();
+    if let Read::Listed(listed) = &read {
+        let now = Utc::now();
+        for rule in fdb::list(Some(node)).await.map_err(db_err)? {
+            let d = firewall::drift(&rule, listed);
+            fdb::set_drift(rule.id, d, now).await.map_err(db_err)?;
+            drifts.insert(rule.id, d);
+        }
+    }
+    Ok((drifts, read))
+}

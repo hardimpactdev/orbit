@@ -3,8 +3,10 @@
 
 pub mod attach;
 pub mod converge;
+pub mod firewall;
 pub mod instances;
 pub mod progress;
+pub mod relocate;
 pub mod schedules;
 pub mod tools;
 
@@ -254,6 +256,18 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             action::PROCESS_RESTART,
         )),
         kind::PROCESS_DESTROY => Box::pin(processes::destroy(s, int("process")?)),
+        firewall::ALLOW | firewall::DENY | firewall::REMOVE => Box::pin(firewall::job(
+            s,
+            op.kind.clone(),
+            op.node.clone(),
+            int("rule_id")?,
+        )),
+        relocate::KIND => Box::pin(relocate::job(
+            s,
+            op.input["role"].as_str()?.to_owned(),
+            op.input["from"].as_str()?.to_owned(),
+            op.node.clone(),
+        )),
         k if k.starts_with("schedule.") => {
             schedules::job(s, k, op.input["schedule_id"].as_str()?.to_owned())?
         }
@@ -598,6 +612,10 @@ mod resume_tests {
             (kind::PROCESS_CREATE, json!({"process": 2, "start": true})),
             (kind::PROCESS_STOP, json!({"process": 2})),
             (kind::PROCESS_DESTROY, json!({"process": 2})),
+            (firewall::ALLOW, json!({"rule_id": 3})),
+            (firewall::DENY, json!({"rule_id": 3})),
+            (firewall::REMOVE, json!({"rule_id": 3})),
+            (relocate::KIND, json!({"role": "websocket", "from": "a"})),
         ] {
             assert!(resumable(&state, &op(kind, input)).is_some(), "{kind}");
         }

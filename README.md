@@ -131,6 +131,11 @@ curl -X POST -H "$A" $B/nodes/local/converge                     # only what dif
 curl -X POST -H "$A" $B/nodes/converge                           # every node at once; {"nodes":[...]} for some
 curl -H "$A" -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
 curl -X POST -H "$A" $B/nodes/local/credentials   # a new nkey seed; forgets the seal key
+curl -X PATCH -H "$A" -H "$J" -d '{"platform":"macos"}' $B/nodes/local          # also name, wireguard_public_key
+curl -H "$A" -H "$J" -d '{"force":true}' $B/nodes/local/roles/websocket/relocate
+curl -H "$A" -H "$J" -d '{"action":"deny","port":"5432","source":"203.0.113.9"}' $B/nodes/local/firewall-rules
+curl -H "$A" "$B/firewall-rules?node=local&live=true"   # rules with drift
+curl -X DELETE -H "$A" $B/nodes/local/firewall-rules/1
 curl -X DELETE -H "$A" $B/nodes/local
 ```
 

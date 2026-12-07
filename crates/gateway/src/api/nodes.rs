@@ -38,7 +38,12 @@ pub fn routes(route: &mut Router) {
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
 /// compared with the node's newest report ([`converge::items`]).
-fn view(state: &AppState, n: db::Node, tools: &[db::tools::Tool], detail: bool) -> Value {
+pub(super) fn view(
+    state: &AppState,
+    n: db::Node,
+    tools: &[db::tools::Tool],
+    detail: bool,
+) -> Value {
     let now = Utc::now();
     let online = is_online(n.last_seen, now);
     let newest = state.node_states.newest(&n.name);
@@ -57,6 +62,8 @@ fn view(state: &AppState, n: db::Node, tools: &[db::tools::Tool], detail: bool) 
         "created_at": n.created_at,
         "nats_key": n.nats_key,
         "seal_key": n.seal_key,
+        "platform": n.platform,
+        "wireguard_public_key": n.wireguard_public_key,
     });
     if detail {
         out["drift"] = json!({
@@ -79,14 +86,14 @@ fn with_credentials(status: StatusCode, data: Value, seed: &str) -> Response {
         .into_response()
 }
 
-async fn find_node(name: &str) -> ApiResult<db::Node> {
+pub(super) async fn find_node(name: &str) -> ApiResult<db::Node> {
     db::get_node(name)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))
 }
 
 /// Node names are one NATS subject token: letters, digits, `-` and `_`, at most 63.
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name
             .bytes()
@@ -428,7 +435,7 @@ async fn role_remove(
 }
 
 /// Holds `node` for a role change, so no converge runs beside it.
-fn claim(state: &AppState, node: &str) -> ApiResult<crate::converge::Claim> {
+pub(super) fn claim(state: &AppState, node: &str) -> ApiResult<crate::converge::Claim> {
     state.node_locks.claim(&[node.to_string()]).map_err(|_| {
         ApiError::conflict("node.busy", format!("another Operation holds node {node}"))
     })
@@ -456,10 +463,6 @@ pub(super) const DEBUG_ACTIONS: &[&str] = &[
     action::SCHEDULE_ENABLE,
     action::SCHEDULE_DISABLE,
     action::SCHEDULE_RUN,
-    action::FIREWALL_ALLOW,
-    action::FIREWALL_DENY,
-    action::FIREWALL_REMOVE,
-    action::FIREWALL_LIST,
     action::TOOL_SCAN,
     action::TOOL_MANAGER_LIST,
 ];

@@ -6,6 +6,7 @@ mod bootstrap;
 mod bus;
 mod converge;
 mod db;
+mod firewall;
 mod heartbeats;
 mod nats_auth;
 mod operations;

@@ -349,6 +349,31 @@ fn node_outcome(runtime: &Runtime, out: Result<Value, String>) -> Result<wdb::No
     })
 }
 
+/// Applies the current registry on `node`, a node that just took the websocket role (`node:role:relocate`), checked
+/// against the first app. Nothing to apply without an app.
+pub(crate) async fn apply_on(state: AppState, node: String) -> JobResult {
+    let db_error = |err: laravel::Error| {
+        tracing::error!(%err, "read websocket apps");
+        "database error".to_string()
+    };
+    let Some(app) = wdb::list(None, 1)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(json!({"revision": null, "nodes": []}));
+    };
+    let n = db::get_node(&node)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| format!("node {node} not found"))?;
+    let address = private_address(&n).map_err(|e| e.text())?;
+    let check = json!({"app_id": app.app_id, "key": app.key, "secret": app.secret.as_str(), "present": true});
+    let hostname = reverb_hostname(&state.domain_suffix);
+    apply(state, vec![Runtime { node, address }], check, hostname).await
+}
+
 /// Sends the current registry to every runtime at once; each checks that Reverb serves the change. Records each node
 /// that applied it. Fails when any node did not, with `websocket.registry_superseded` when a node holds a later one.
 async fn apply(state: AppState, nodes: Vec<Runtime>, check: Value, hostname: String) -> JobResult {

@@ -2,8 +2,10 @@
 
 mod converge;
 mod databases;
+mod firewall_rules;
 mod gateway;
 pub(crate) mod instances;
+mod node_settings;
 mod nodes;
 mod operations;
 mod processes;
@@ -11,7 +13,7 @@ mod projects;
 pub(crate) mod routes;
 pub(crate) mod schedules;
 mod tools;
-mod websockets;
+pub(crate) mod websockets;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -40,6 +42,8 @@ pub fn routes(route: &mut Router) {
         .group(|route| {
             gateway::routes(route);
             nodes::routes(route);
+            node_settings::routes(route);
+            firewall_rules::routes(route);
             converge::routes(route);
             operations::routes(route);
             processes::routes(route);
@@ -194,6 +198,11 @@ impl ApiError {
             code,
             status.canonical_reason().unwrap_or("error").to_lowercase(),
         )
+    }
+
+    /// The error as one line, `<code>: <message>`, for an Operation that stores it.
+    pub fn text(&self) -> String {
+        format!("{}: {}", self.code, self.message)
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {

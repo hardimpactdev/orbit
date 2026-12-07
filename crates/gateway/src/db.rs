@@ -9,7 +9,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 pub mod databases;
+pub mod firewall;
 pub mod instances;
+pub mod node_settings;
 pub mod processes;
 pub mod projects;
 pub mod routes;
@@ -91,6 +93,10 @@ pub struct Node {
     pub nats_key: Option<String>,
     /// The public seal key the node's first heartbeat reported.
     pub seal_key: Option<String>,
+    /// `linux`, or `macos` or `ipados` for an operator device.
+    pub platform: String,
+    /// The node's WireGuard public key (canonical base64 of 32 bytes), unique across nodes.
+    pub wireguard_public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -162,11 +168,13 @@ fn node_row(r: &AnyRow) -> Result<Node> {
         roles: Vec::new(),
         nats_key: r.try_get(5)?,
         seal_key: r.try_get(6)?,
+        platform: r.try_get(7)?,
+        wireguard_public_key: r.try_get(8)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -183,7 +191,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key FROM nodes
+        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
