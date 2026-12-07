@@ -25,15 +25,15 @@ A **database server** is a managed PostgreSQL 18 server running in an isolated c
 [`database:server:create`](/api/database/server-create) creates the server record and its container in one `database_server.create` Operation (`202 Accepted`):
 
 1. Generates a random admin password and stores it encrypted on the server record.
-2. Starts the `postgres:<tag>` container (`18` and `18.N` tags) with `POSTGRES_PASSWORD` passed on standard input and `POSTGRES_INITDB_ARGS=--auth-local=peer --auth-host=scram-sha-256`, publishing on the server's port (default `5432`).
-3. Waits for the server to become healthy, verifies admin login over TCP, and recreates the container without the first-start password variable so the admin password never appears in container metadata.
-4. Repeating `database:server:create` with the same arguments repairs publication if a node's address changes, while passing a different node, driver, tag, or port refuses with `database.server_slug_conflict`.
+2. Starts the pinned `postgres:18` container with its own Docker data volume (`orbit-<slug>-data`) and `POSTGRES_INITDB_ARGS=--auth-local=peer --auth-host=scram-sha-256`, publishing on the server's port (default `5432`). When the volume is uninitialized, the agent mounts the initial password from a root-only `0600` tmpfs file for the first initialization run, removes the file, and replaces the container without any password variable so the admin password never appears in container metadata.
+3. Resets the admin password as a SCRAM verifier over peer auth on the container's local socket (so a recreated server reusing a kept volume takes the Gateway's password) and verifies admin login and `SHOW server_version` over TCP through `sqlx`.
+4. Retrying `database:server:create` after a `failed` create with the same `slug` and `node` resumes setup; an active server with the same `slug` refuses with `database.server_slug_conflict`.
 
 ### Private publication
 
 Managed database servers never bind `0.0.0.0`, an IPv6 wildcard, or a node's public address. A server publishes only on its node's private address and, when the node hosts Instances, on the Instance bridge's address. Every Instance container's network ACL rejects the node's server ports until the Instance attaches a database on that server; the attachment adds one `allow` rule for it.
 
-On PostgreSQL servers, local sockets use `peer` authentication and every TCP connection requires SCRAM password authentication. Orbit's admin commands always connect over TCP with a password passed via standard input.
+On PostgreSQL servers, local sockets use `peer` authentication and every TCP connection requires SCRAM password authentication. Every SQL action (`database.create`, `database.destroy`, `database_user.create`, `database.read`, `database.write`, `database.import`, and the server TCP check) runs directly through `sqlx` over the server's published private address using credentials sealed in the action order; only `database_server.create`'s admin password reset uses peer auth on the container's local socket.
 
 ### Safe removal
 
@@ -78,15 +78,15 @@ Inspection and query endpoints accept only a registered database slug—callers 
 
 - **Tables and reads:** [`database:tables`](/api/database/tables) lists tables (or tables with column definitions via `include=columns`) in a `READ ONLY` transaction. [`database:query`](/api/database/query) runs one statement (up to 16,384 characters) as the owner login, accepting read statements (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`) in a `READ ONLY` transaction and returning `columns`, up to 500 `rows`, `row_count`, and `truncated` (64 KiB output cap, 30-second timeout). Stacked statements return `database.sql_multiple_statements`, and write statements without `write: true` return `database.write_required`.
 - **Direct SQL writes:** Passing `write: true` runs a single-statement `database.write` Operation as the owner login and returns the affected `row_count`.
-- **Client meta-command protection:** `orbit-agent` passes SQL via `psql -c` so client meta-commands (`\c`, `\!`, `:VAR`) are never interpreted, and prepends a random `\restrict` guard for dump imports. Passwords travel only via standard input into the client's environment and never appear in command arguments, Operation history, errors, or logs.
-- **Dump imports:** [`database:import`](/api/database/import) streams a plain or gzipped `pg_dump` body (up to 4 GiB) into an empty database in a single transaction as the owner login, without buffering the dump in Gateway memory or disk.
+- **Direct `sqlx` sessions with no client parser:** `orbit-agent` executes SQL directly over `sqlx` (never invoking `psql` for queries or imports), so client meta-commands (`\c`, `\!`, `:VAR`) cannot run. Credentials are sealed in the action order and never appear in command arguments, Operation history, errors, or logs.
+- **Dump imports:** [`database:import`](/api/database/import) streams a plain or gzipped `pg_dump` body (up to 4 GiB) from the Gateway's JetStream object store through `orbit-agent`'s statement splitter into one `sqlx` transaction as the owner login, verifying size and SHA-256 without buffering the dump in memory or on disk.
 
 ## Database users
 
 Beyond the default owner created with each database, you can create and list additional scoped logins on a managed database:
 
 - **Read-only and read/write users:** [`database:user:create`](/api/database/user-create) grants `CONNECT` and `public` schema `USAGE`. Read-only users (`read_only: true`) receive `SELECT` on current and future owner tables; regular users also receive data-write and sequence privileges. Repeating the command rotates the password and replaces privileges. Reserved system role names (`postgres`, `public`, `pg_*`) are refused (`database.user_reserved`), and Orbit verifies login over TCP before storing the encrypted password.
-- **Logical replication users:** Setting `replication: true` creates a read-only `LOGIN REPLICATION` user for logical replication consumers when the PostgreSQL server runs with `wal_level=logical` (`database.wal_level` otherwise). Application code owns publications and replication slots.
+- **Logical replication users:** Setting `replication: true` creates a read-only `LOGIN REPLICATION` user for logical replication consumers when the PostgreSQL server runs with `wal_level=logical` (`database.wal_level_not_logical` otherwise). Application code owns publications and replication slots.
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
@@ -106,10 +106,10 @@ Tracking attachments in the Gateway gives coding agents a safe workflow: an agen
 
 ## Why it works this way
 
-- **The admin password lives only in the Gateway.** Passing the initial password once on standard input and recreating the server container keeps it out of container metadata while letting Orbit create scoped databases and users automatically.
+- **The admin password lives only in the Gateway.** Mounting the initial password from a short-lived `0600` tmpfs file only on first volume initialization, replacing the container without password variables, and resetting the SCRAM verifier over peer auth keeps the admin password out of container metadata while letting Orbit create scoped databases and users automatically.
 - **A server is not a database connection.** A server holds admin credentials; a database record describes one scoped application database. Keeping them separate avoids giving one record two meanings.
 - **Private networks and container ACLs are the boundary.** Binding database servers only to private and bridge IPv4 addresses—and requiring an explicit per-container `allow` rule—prevents unattached containers and public networks from reaching database ports.
-- **Secrets stay off command lines and client parsers.** Passing passwords on standard input and SQL via `psql -c` keeps credentials out of process lists, logs, and errors and blocks `psql` meta-commands from escaping into shell execution.
+- **Secrets stay off command lines and client parsers.** Running SQL directly through `sqlx` with sealed credentials and parameterized SCRAM verifiers keeps credentials out of process lists, logs, and errors and eliminates interactive client meta-commands.
 - **Check the whole removal set before dropping.** Checking active sessions, locks, replication slots, and dependencies before any drop avoids partial removals and never force-disconnects live clients.
 
 ## Next steps

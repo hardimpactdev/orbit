@@ -86,7 +86,7 @@ A preset Process reads the application's `.env` like every Instance Process. A p
 | Endpoint | Purpose |
 | --- | --- |
 | [`project:process:list`](/api/project-process/list) | List a Project's templates ordered by name (`GET /api/v1/projects/{project}/processes`). Commands are omitted from list views. |
-| [`project:process:show`](/api/project-process/show) | Show one template by name, including its command (`GET /api/v1/projects/{project}/processes/{process}`). |
+| [`project:process:show`](/api/project-process/show) | Show one template by ID, including its command (`GET /api/v1/projects/{project}/processes/{process}`). |
 | [`project:process:create`](/api/project-process/create) | Add a template to a Project (`POST /api/v1/projects/{project}/processes`). Duplicate names return `project_process.name_taken` (409). |
 | [`project:process:update`](/api/project-process/update) | Update a template's name, environments, or merged spec (`PUT /api/v1/projects/{project}/processes/{process}`). |
 | [`project:process:destroy`](/api/project-process/destroy) | Remove a template from a Project (`DELETE /api/v1/projects/{project}/processes/{process}`). |
@@ -159,6 +159,12 @@ Keeping intent separate from observation makes it clear when a Process crashed v
 - **Templates on the Project, independent copies on Instances.** Separating Project processes from Instance Processes keeps every new Instance predictable while preventing template edits from mutating running services unexpectedly.
 - **Private environment files.** Writing secrets to root-only `0600` files keeps credentials out of world-readable `/etc/systemd/system` unit files, container command lines, and Operation history.
 
+## One change of an Instance's Processes at a time
+
+A change of an Instance's Process (`process:create`, `process:update`, `process:start`, `process:stop`, `process:restart`, `process:destroy`) waits up to 30 seconds while the Instance's create, deploy, destroy or another lifecycle change runs, or while a change of another of its Processes runs. If the other change outlasts the wait, the request answers `409 process.operation_busy` and changes nothing. A second change of the same Process answers `409 operation.target_busy` at once.
+
+[`instance:deploy`](/api/instance/deploy), [`instance:destroy`](/api/instance/destroy), a production rollback, and the database, websocket and environment changes of a development Instance wait the same way for a change of its Processes, then answer their own busy code. On the node, `orbit-agent` also runs the orders that change one Instance's Processes one after the other.
+
 ## Next steps
 
 - Learn how web traffic reaches your Instances in [Routes](/concepts/routes).
@@ -168,9 +174,3 @@ Keeping intent separate from observation makes it clear when a Process crashed v
 ---
 
 *Based on Orbit's reference page: Processes and schedules.*
-
-## One change of an Instance's Processes at a time
-
-A change of an Instance's Process (`process:create`, `update`, `start`, `stop`, `restart`, `destroy`) waits up to 30 seconds while the Instance's create, deploy, destroy or another lifecycle change runs, or while a change of another of its Processes runs. If the other change outlasts the wait, the request answers `409 process.operation_busy` and changes nothing. A second change of the same Process answers `409 operation.target_busy` at once.
-
-[`instance:deploy`](/api/instance/deploy), [`instance:destroy`](/api/instance/destroy), a production rollback, and the database, websocket and environment changes of a development Instance wait the same way for a change of its Processes, then answer their own busy code. On the node, `orbit-agent` also runs the orders that change one Instance's Processes one after the other.
