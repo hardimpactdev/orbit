@@ -39,7 +39,7 @@ pub mod kind {
 }
 
 /// Roles that install Caddy, so a node with one of them can serve Routes.
-const CADDY_ROLES: [&str; 3] = ["app-dev", "app-prod", "websocket"];
+const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
 
 pub fn routes(route: &mut Router) {
     route.get("/routes", list);

@@ -2,6 +2,7 @@
 
 pub(crate) mod activity;
 mod audit;
+pub(crate) mod caddy;
 mod converge;
 pub(crate) mod databases;
 pub(crate) mod extensions;
@@ -51,6 +52,7 @@ pub fn routes(route: &mut Router) {
             realtime::routes(route);
             gateway::routes(route);
             nodes::routes(route);
+            caddy::routes(route);
             node_settings::routes(route);
             firewall_rules::routes(route);
             converge::routes(route);
