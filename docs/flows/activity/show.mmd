@@ -21,24 +21,24 @@ sequenceDiagram
   Note over G: Parse the ID<br/>positive integer
   %%> What it does:
   %%> - over HTTP, a path that is not a positive integer returns `404 not_found`, as for an unknown ID
-  %%> - over MCP, a missing or non-integer `activity` is refused with `validation_failed` (`422`) before any lookup
+  %%> - over MCP, a missing or non-positive/non-integer `activity` is refused with `validation_failed` (`422`) before any lookup
   alt row exists
     G->>D: Select the row<br/>by primary key
     %%> What it does:
-    %%> - one select by ID; `target_type` maps to the entity kind; a node subject also fills `target_node_id`
-    %%> - the properties sanitizer redacts secrets; `properties` is always a JSON object (`{}` when empty)
+    %%> - one select by ID; `caller_node` and `target_node` are node names and `target_id` is a string
+    %%> - `properties` (`method`, `path`, `query`, `input`) is always a JSON object (`{}` when empty) with secrets redacted
     %%> Not included:
     %%> - no node contact, no NATS action, and no Operation started
     G-->>C: 200 Record<br/>data
     %%> Result:
     %%> - every field of an `activity:list` row, plus `request_id`, `caller_ip`, `exit_code`, and `properties`
     %%> - `message` holds the whole redacted error message of a failed row
-    %%> - a successful show call writes no Activity row
+    %%> - a successful `activity:show` call writes no Activity row (and MCP calls are never recorded)
   else refused, unknown, or failed
-    G->>D: Record the failed call<br/>one Activity row
+    G->>D: Record failed HTTP call<br/>one Activity row
     %%> Why:
-    %%> - the self-audit row exists only on failure, as for `activity:list`
-    %%> - the row carries `error_code` and `request_id`, so the caller can find it again
+    %%> - on HTTP, the self-audit row exists only on failure, as for `activity:list`; MCP calls are not recorded
+    %%> - the row carries `error_code` and `request_id` (echoed in `X-Orbit-Request-Id`)
     G--xC: Error reply<br/>401 · 404 · 422 · 500 · error.code
     %%> Result:
     %%> - the standard error envelope (`unauthorized`, `not_found`, `validation_failed`, or `internal`)

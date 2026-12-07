@@ -5,26 +5,27 @@ openapi: "/openapi.json GET /api/v1/activities"
 description: "List Activity records newest first with filters and cursor pagination."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads Activity rows newest first from the Gateway database. Makes no node contact and starts no Operation.
+- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized` if missing or invalid).
+- **Execution**: Reads Activity rows newest first from the Gateway database. Makes no node contact and starts no Operation. Available over HTTP (`GET /api/v1/activities`) and MCP (`tools/call` `activity-list` with the same filters as named arguments).
+- **What is recorded**:
+  - One row per HTTP `/api/v1` API call, with `command` (the API page title, such as `route:create`), `status` (`succeeded` or `failed`), `error_code`, redacted `message`, target (`target_type`, `target_id`), `target_node`, `operation_id` (on `202 Accepted` responses), `duration_ms`, and redacted request details (`properties`, with bodies up to 64 KiB).
+  - Every `/api/v1` call echoes its `X-Orbit-Request-Id` header (the caller's non-nil UUID when sent, otherwise a new UUID) and stores it as `request_id`.
+  - All mutating calls and all failed calls (`status >= 400`, including refused bearer tokens) are recorded.
+  - Successful reads (`GET` and `HEAD`) are sampled once per 60 seconds per command, caller address, and path so polling does not fill the table.
+  - **Not recorded**: successful `activity:*` reads (`activity:list` and `activity:show`), `GET /health`, `POST /mcp` tool calls, and extension routes outside the core command table. Failed `activity:*` HTTP calls are still recorded.
 - **Defaults**: Returns up to 25 rows of changes and failures by default. Successful read requests (`GET` and `HEAD`) are omitted unless `include_reads=true`. Failed or running reads remain in the list regardless of `include_reads`.
 - **Filtering**:
-  - `since`: returns rows created at or after this time (`created_at >= since`). Accepts timestamps with an explicit offset or `Z`, or a local date/timestamp interpreted in the Gateway timezone.
-  - `target_type` and `target_id`: filter by target entity kind and optional positive integer ID (`target_id` requires `target_type`). When `target_type=node` and `target_id` is set, matches rows whose target is that node or that acted on that node.
-  - `caller_node_id`: positive integer node ID that made the call. System-recorded rows have a `null` caller and do not match.
+  - `since`: returns rows created at or after this time (`created_at >= since`). Accepts RFC 3339 timestamps with an explicit offset or `Z`, or a date or date-time without an offset interpreted in UTC (at most 64 characters).
+  - `target_type` and `target_id`: filter by target entity kind (`node`, `instance`, `process`, `route`, `project`, `operation`, `database_connection`, `database_server`, `websocket_app`, `schedule`, `tool`, `firewall_rule`) and optional non-empty string ID (a numeric ID, a node name, or an Operation UUID; `target_id` requires `target_type`). When `target_type=node` and `target_id` is set, also matches rows whose `target_node` is that node.
+  - `caller_node`: calling node name. Calls authenticated with the API bearer token have `caller_node: null` and do not match.
   - `command`: exact command name (1 to 255 characters), such as `route:create`.
   - `status`: `running`, `succeeded`, or `failed`.
-  - `request_id`: exact API or MCP request UUID. Several rows may share one request ID.
-  - `include_reads`: boolean (`false` by default). Set `true` to include successful `GET` and `HEAD` rows.
+  - `request_id`: exact API request UUID.
+  - `include_reads`: boolean (`false`/`0` by default; `true`/`1` to include successful `GET` and `HEAD` rows).
 - **Pagination**: Pass `limit` (1 to 200, default 25) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
-- **Row shape**: Returns lean rows (`id`, `command`, `status`, `error_code`, `message`, `caller_node_id`, `target_node_id`, `target_type`, `target_id`, `operation_id`, `duration_ms`, `created_at`). Open one row with [`activity:show`](/api/activity/show) for full redacted `properties`, `request_id`, `caller_ip`, and `exit_code`.
-- **Audit**: A successful `activity:list` call writes no Activity row; only failed calls record an Activity row.
+- **Row shape**: Returns lean rows (`id`, `command`, `status`, `error_code`, `message`, `caller_node`, `target_node`, `target_type`, `target_id`, `operation_id`, `duration_ms`, `created_at`). Open one row with [`activity:show`](/api/activity/show) for `request_id`, `caller_ip`, `exit_code`, and full redacted `properties`.
 
 ## Flow
 
@@ -32,7 +33,8 @@ description: "List Activity records newest first with filters and cursor paginat
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer identity and node access checks (`403 peer.identity_unknown`, `node_access.required`) with bearer token authentication (`401 unauthorized`).
-- Used plain `orbit-gateway` naming and aligned error codes (`validation_failed`, `internal`) and `meta.next_cursor` pagination with the current API envelope.
+- Replaced numeric `caller_node_id` and `target_node_id` with node names (`caller_node`, `target_node`), and made `target_id` a string (numeric ID, node name, or Operation UUID).
+- Aligned error codes (`validation_failed`, `internal`), `meta.next_cursor` pagination, and target kinds with the current API; MCP and extension routes are not recorded as Activity rows.
 </Accordion>
 
 ## Error codes
@@ -40,5 +42,5 @@ description: "List Activity records newest first with filters and cursor paginat
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | A query parameter is invalid (`limit`, `cursor`, `since`, `target_type`, `target_id` without `target_type`, `caller_node_id`, `status`, or `request_id`). |
+| `422` | `validation_failed` | A query parameter is invalid (`limit`, `cursor`, `since`, `target_type`, `target_id` without `target_type` or empty, `command`, `status`, `request_id`, or `include_reads`). |
 | `500` | `internal` | Internal database error. |

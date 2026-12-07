@@ -5,17 +5,14 @@ openapi: "/openapi.json GET /api/v1/activities/{activity}"
 description: "Show one Activity record in full, including redacted properties."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header. Authentication is checked before looking up the row so unauthenticated callers cannot probe IDs.
-- **Execution**: Reads one Activity row by its positive integer ID from the Gateway database and returns every [`activity:list`](/api/activity/list) field plus `request_id`, `caller_ip`, `exit_code`, and `properties`. Makes no node contact and starts no Operation.
-- **ID parsing**: Over HTTP, a malformed or unknown ID returns `404` (`not_found`). Over MCP, a missing or non-integer `activity` argument returns `422` (`validation_failed`).
-- **Redaction**: `properties` is always a JSON object (`{}` when empty) with secrets and credentials redacted. On failed rows, `message` carries the full redacted error message.
-- **Audit**: A successful `activity:show` call writes no Activity row; only failed calls record an Activity row.
+- **Execution**: Reads one Activity row by its positive integer ID from the Gateway database and returns every [`activity:list`](/api/activity/list) field (`id`, `command`, `status`, `error_code`, `message`, `caller_node`, `target_node`, `target_type`, `target_id`, `operation_id`, `duration_ms`, `created_at`) plus `request_id`, `caller_ip`, `exit_code`, and `properties`. Makes no node contact and starts no Operation. Available over HTTP (`GET /api/v1/activities/{activity}`) and MCP (`tools/call` `activity-show` with `{"activity": <id>}`).
+- **ID parsing**: Over HTTP, a malformed, non-positive, or unknown ID returns `404` (`not_found`). Over MCP, a missing or non-positive/non-integer `activity` argument returns `422` (`validation_failed`), and an unknown positive integer returns `404` (`not_found`).
+- **Identifiers**: `caller_node` and `target_node` are node names (or `null`; API bearer-token calls have `caller_node: null`). `target_id` is a string (a numeric ID, a node name, or an Operation UUID) or `null`.
+- **Redaction**: `properties` is always a JSON object (`{"method", "path", "query", "input"}`, or `{}` when empty). Secret keys (`password`, `secret`, `token`, `key`, `credential`, `env`, `seed`, `private`, `auth`, `value`, `cookie`) are replaced with `[REDACTED]` and all strings pass through secret redaction. On failed rows, `message` carries the full redacted error message.
+- **Audit**: A successful `activity:show` HTTP call writes no Activity row; failed HTTP calls record an Activity row. Calls over `POST /mcp` write no Activity row.
 
 ## Flow
 
@@ -23,7 +20,8 @@ description: "Show one Activity record in full, including redacted properties."
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer identity and node access checks (`403 peer.identity_unknown`, `node_access.required`) with bearer token authentication (`401 unauthorized`).
-- Used plain `orbit-gateway` naming and aligned error codes (`not_found`, `validation_failed`, `internal`) with the current API envelope.
+- Replaced numeric `caller_node_id` and `target_node_id` with node names (`caller_node`, `target_node`), and made `target_id` a string (numeric ID, node name, or Operation UUID).
+- Aligned error codes (`not_found`, `validation_failed`, `internal`) with the current API envelope; `POST /mcp` calls are not recorded in Activity.
 </Accordion>
 
 ## Error codes

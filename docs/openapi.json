@@ -4817,7 +4817,7 @@
         "tags": [
           "Activity"
         ],
-        "description": "Lists Activity records newest first with optional filters and cursor pagination. Shows changes and failures by default.",
+        "description": "Lists Activity records newest first with optional filters and cursor pagination. Shows changes and failures by default; successful GET and HEAD reads are sampled once per 60 seconds per command, caller address, and path, and omitted unless `include_reads=true`. Successful `activity:*` reads, MCP calls, and extension routes are not recorded.",
         "parameters": [
           {
             "name": "limit",
@@ -4838,7 +4838,7 @@
             "name": "since",
             "in": "query",
             "required": false,
-            "description": "Return rows with `created_at >= since`. Accepts an explicit timezone offset or `Z`, or a local date/timestamp in the Gateway timezone.",
+            "description": "Return rows with `created_at >= since`. Accepts RFC 3339 timestamps with an explicit timezone offset or `Z`, or a date or date-time without an offset interpreted in UTC.",
             "schema": {
               "type": "string",
               "maxLength": 64
@@ -4898,7 +4898,7 @@
             "name": "request_id",
             "in": "query",
             "required": false,
-            "description": "Filter by API or MCP request UUID.",
+            "description": "Filter by API request UUID (echoed in `X-Orbit-Request-Id`).",
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -4957,7 +4957,7 @@
         "tags": [
           "Activity"
         ],
-        "description": "Returns one Activity record in full, including redacted `properties`, `request_id`, `caller_ip`, and `exit_code`.",
+        "description": "Returns one Activity record in full, including redacted `properties`, `request_id`, `caller_ip`, and `exit_code`. Successful reads write no Activity row.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ActivityId"
@@ -11279,7 +11279,7 @@
           },
           "command": {
             "type": "string",
-            "description": "Command or endpoint name, such as `route:create`."
+            "description": "Command name (the API page title), such as `route:create`."
           },
           "status": {
             "$ref": "#/components/schemas/ActivityStatus"
@@ -11380,11 +11380,11 @@
           "request_id": {
             "type": "string",
             "format": "uuid",
-            "description": "Request ID of the API or MCP call recorded by this row."
+            "description": "Request UUID of the API call recorded by this row (echoed in `X-Orbit-Request-Id`)."
           },
           "command": {
             "type": "string",
-            "description": "Command or endpoint name, such as `route:create`."
+            "description": "Command name (the API page title), such as `route:create`."
           },
           "status": {
             "$ref": "#/components/schemas/ActivityStatus"
@@ -11415,7 +11415,7 @@
               "string",
               "null"
             ],
-            "description": "Recorded caller network address, or null for system rows."
+            "description": "Recorded caller network address, or null."
           },
           "target_node": {
             "type": [
@@ -11467,7 +11467,7 @@
           "properties": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Sanitized request and command details with secrets redacted; `{}` when empty."
+            "description": "Sanitized request details (`method`, `path`, `query`, `input`) with secrets redacted; `{}` when empty."
           },
           "created_at": {
             "type": "string",

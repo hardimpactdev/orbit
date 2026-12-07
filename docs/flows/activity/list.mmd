@@ -21,28 +21,28 @@ sequenceDiagram
   Note over G: Validate filters<br/>limit · cursor · since · target
   %%> What it does:
   %%> - refuse a bad value with `validation_failed` (`422`)
-  %%> - `target_id` needs `target_type`; `caller_node_id` is a numeric node ID, never a name
+  %%> - `target_id` needs `target_type` and is a string (numeric ID, node name, or Operation UUID); `caller_node` is a node name
   alt valid request
     G->>D: Select matching rows<br/>since · target · include_reads
     %%> What it does:
-    %%> - one indexed select, ordered by id, newest first, at most `limit` rows
+    %%> - one indexed select, ordered by id descending, at most `limit` rows
     %%> - `since` becomes `created_at >= since` on the `created_at` index, not an id bound
-    %%> - `since` is a loose date: an offset or `Z` is honored, no offset means the Gateway's timezone
-    %%> - `target_type=node` with a `target_id` matches subject = that node OR `target_node_id` = that node; without one, subject only
-    %%> - successful reads are left out unless `include_reads`
-    %%> - narrow columns only; `properties` are not read except `error_message`
+    %%> - `since` accepts an offset or `Z`, or a date/time without offset read in UTC
+    %%> - `target_type=node` with a `target_id` matches `target_type`/`target_id` OR `target_node` = that node
+    %%> - successful reads (sampled once per 60 s per command, caller, and path) are left out unless `include_reads=true`
+    %%> - returns lean columns; `request_id`, `caller_ip`, `exit_code`, and `properties` are omitted
     %%> Not included:
     %%> - no node contact, no NATS action, and no Operation started
     G-->>C: 200 Rows<br/>data[] · meta.next_cursor
     %%> Result:
     %%> - lean rows, newest first; an empty `data[]` when nothing matches
     %%> - `meta.next_cursor` is `null` when there is no older page
-    %%> - a successful list call writes no Activity row
+    %%> - a successful `activity:list` call writes no Activity row (and MCP calls are never recorded)
   else refused or failed
-    G->>D: Record the failed call<br/>one Activity row
+    G->>D: Record failed HTTP call<br/>one Activity row
     %%> Why:
-    %%> - the self-audit row exists only on failure, so polling does not fill the table
-    %%> - the row carries `error_code` and `request_id`, so the caller can find it again
+    %%> - on HTTP, the self-audit row exists only on failure so polling does not fill the table; MCP calls are not recorded
+    %%> - the row carries `error_code` and `request_id` (echoed in `X-Orbit-Request-Id`)
     G--xC: Error reply<br/>401 · 422 · 500 · error.code
     %%> Result:
     %%> - the standard error envelope (`unauthorized`, `validation_failed`, or `internal`)
