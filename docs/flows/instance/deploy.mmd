@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/instance/container/deploy-default.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/deploy-default.mmd
   %% command: instance:deploy
   %% kind: instance.deploy
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
@@ -25,7 +25,7 @@ sequenceDiagram
   Note over G: Authenticate and check guards<br/>bearer token · commit · default · busy
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
-  %%> - Instance exists (`404 not_found`), is a Project's `default` or a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running lifecycle or attach Operation (`409 operation.target_busy`), and its Project holds a repository (`409 project.repository_required`)
+  %%> - Instance exists (`404 not_found`), is a Project's `default` or a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running lifecycle or attach Operation (`409 operation.target_busy`, after waiting up to 30 s for Process changes), and its Project holds a repository (`409 project.repository_required`)
   alt allowed
     G->>D: Record Operation<br/>instance.deploy
     %%> What it does:
@@ -34,7 +34,7 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
-    G->>D: Prepare Instance Processes<br/>removed Project processes marked removing
+    G->>D: Plan Instance Processes<br/>new Project processes reserved creating
     G->>N: Publish instance.deploy order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - confirms the node is online and publishes one sealed whole-action `instance.deploy` order (`<op>.instance.deploy.0`, 90 min timeout)
@@ -47,9 +47,9 @@ sequenceDiagram
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress
     alt workspace at commit and seed holds it
-      A-->>N: Publish receipt<br/>deployed: false · seed
+      A-->>N: Publish receipt<br/>deployed: false · Processes converged · seed
       %%> What it does:
-      %%> - journals and publishes the receipt without touching the workspace or seed
+      %%> - skips checkout, steps, check, and seed, converges Process units to the plan and starts them, and publishes the receipt
     else default is behind or seed missing
       Note over A: Check out, steps, Processes, check<br/>bundle · clean · changed steps · units
       %%> What it does:
@@ -69,13 +69,13 @@ sequenceDiagram
     end
     N-->>G: Deliver receipt
     alt deploy succeeds
-      G->>D: Save seed and Processes<br/>seed_snapshot · seed_commit · finish Operation
+      G->>D: Save seed and apply Process plan<br/>seed_snapshot · seed_commit · finish Operation
       %%> Result:
-      %%> - updates `seed_snapshot` and `seed_commit`; when `deployed` is `true`, updates Process records and deletes `removing` Processes (otherwise restores them to `active`); marks `instance.deploy` `succeeded`
+      %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); marks `instance.deploy` `succeeded`
     else deploy fails or times out
       G->>D: Mark Operation failed<br/>previous seed and records stay
       %%> Result:
-      %%> - keeps the previous seed so copies continue starting from the last deployed commit; marks `instance.deploy` `failed`
+      %%> - keeps the previous seed so copies continue starting from the last deployed commit; deletes only `creating` reservations from this plan and keeps all other Process records unchanged; marks `instance.deploy` `failed`
     end
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}

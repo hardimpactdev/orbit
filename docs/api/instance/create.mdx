@@ -53,7 +53,7 @@ description: "Create and start a development Instance in an Incus container on a
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and accepted `domain` directly instead of `--preview-name` plus node TLD.
 - Replaced Swamp, Ansible, ssh, and CSR signing steps with sealed NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`).
-- `--branch`, `--sqlite-source-path`, and Schedule copies on clone are kept in the flow as not built yet.
+- `--branch` and `--sqlite-source-path` are kept in the flow as not built yet; `instance:clone` records the Project schedules that name `production` so the first release installs their timers.
 - On failure, marks the Instance `failed` and withdraws the Route (keeping its domain reserved until destroy) instead of reusing the reserved Instance record on retry (`instance.clone_retry_conflict`).
 </Accordion>
 

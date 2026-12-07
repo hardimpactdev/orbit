@@ -23,13 +23,13 @@ sequenceDiagram
   C->>G: Create an Instance<br/>POST /api/v1/instances
   %%> Request:
   %%> - `POST /api/v1/instances` with a bearer token and optional `Idempotency-Key` header
-  %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, and `domain`
+  %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, `domain`, and `seed_archive` (default only)
   Note over G: Validate, reserve Instance and Route<br/>bearer token · guards · .env
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
-  %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`), and name is free (`409 instance.exists`)
+  %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`) and private IPv4 `host` (`422`), free Conn Server port (`409 conn.port_unavailable`), and free name (`409 instance.exists`)
   %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`) with no running deploy
-  %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`) and an unused Route domain (`409 route.domain_conflict`)
+  %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`), an unused Route domain (`409 route.domain_conflict`), and no running Route publication on the node (`409 route.publication_held`)
   alt valid request
     G->>D: Save Instance, optional Route, and Operation<br/>status: creating · instance.create
     %%> What it does:
@@ -74,7 +74,7 @@ sequenceDiagram
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
       N-->>G: Deliver receipt
       opt Instance has a reserved Route
-        G->>N: Publish route.caddy_converge order<br/>orbit.agent.{node}.orders
+        G->>N: Publish route.caddy_converge order<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
         N->>A: Converge web server sites
         A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
         N-->>G: Deliver receipt

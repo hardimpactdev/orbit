@@ -1,11 +1,11 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/instance/container/create-production.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/create-production.mmd
   %% command: instance:clone
   %% kind: instance.clone
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; accepts domain directly instead of --preview-name plus node TLD
   %% deviation: NATS JetStream orders (instance.source_read, instance.create with flavor=production, route.caddy_converge) and journaled receipts replace Swamp, Ansible, ssh, and CSR signing
   %% deviation: failed clone marks Instance failed and withdraws Route (keeping domain reserved until destroy) instead of reusing reserved record on retry (instance.clone_retry_conflict)
-  %% not built yet: --branch override, --sqlite-source-path copy, and Project schedule copies on instance:clone
+  %% not built yet: --branch override and --sqlite-source-path copy on instance:clone
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -27,9 +27,9 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
   %%> - candidate exists (`404 not_found`) and is an `active` development Instance of a web-serving Project (`409 instance.candidate_unavailable`)
-  %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), and `name` (`409 instance.exists`) and `domain` (`409 route.domain_conflict`) are free
+  %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), `name` (`409 instance.exists`) and `domain` (`409 route.domain_conflict`) are free, and no Route publication runs on the node (`409 route.publication_held`)
   %%> Records:
-  %%> - encrypted production `.env` (`APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL`, and a new `APP_KEY` for Laravel apps)
+  %%> - encrypted production `.env` (`APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL`, and a new `APP_KEY` for Laravel apps) and any Project schedules that name `production` (timers disabled until the first release)
   alt valid request
     G->>D: Save Instance, Route, and Operation<br/>kind: production · status: creating · instance.clone
     %%> What it does:
@@ -59,8 +59,8 @@ sequenceDiagram
     %%> - ensures the empty Incus filesystem custom volume `instance-{id}-shared` on the releases pool
     %%> - creates `/var/lib/orbit/production/{id}/` and writes `upstream.caddy` with `respond "Orbit Route unavailable" 503` so the Route site can import it before the first release
     opt Not built yet (Orbit clone options)
-      %% not built yet: --branch override, --sqlite-source-path copy, and Project schedule copies on instance:clone
-      Note over G,A: --branch · SQLite copy · Schedule copy<br/>not built yet
+      %% not built yet: --branch override and --sqlite-source-path copy on instance:clone
+      Note over G,A: --branch · SQLite copy<br/>not built yet
     end
     A-->>N: Publish receipt<br/>volume · upstream
     %%> What it does:

@@ -1,14 +1,14 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:main:docs/cli/instance/container/deploy-production.mmd
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/deploy-production.mmd
   %% command: instance:deploy
   %% kind: instance.deploy
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; every production Instance uses release containers (no host-checkout branch)
   %% deviation: NATS JetStream orders (instance.capacity_read, whole-action instance.deploy with flavor=production, instance.release_read) and journaled receipts replace Swamp workflows over ssh
-  %% deviation: Gateway computes RAM and pool headroom from agent figures; preparation stops between deploys instead of freezing into swap
+  %% deviation: Gateway computes RAM and pool headroom with capacity reservations across parallel deploys; preparation stops between deploys instead of freezing into swap
   %% deviation: pre-verification failures switch back and run release_unused; unconditional post-deploy release_read updates Gateway records
-  %% not built yet: swap checks for frozen preparation and capacity reservations across parallel deploys
+  %% not built yet: swap checks for frozen preparation
   %% not built yet: freezing preparation container into swap (production sleep and wake)
-  %% not built yet: Schedule handover on release switch and guest-loopback SQL listeners
+  %% not built yet: guest-loopback SQL listeners
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -44,11 +44,11 @@ sequenceDiagram
     N->>A: Read memory, pool, and container cgroups
     A-->>N: Publish receipt<br/>mem_available · pool · preparation · live
     N-->>G: Deliver receipt
-    Note over G: Compute RAM and pool headroom<br/>deployment.node_capacity
+    Note over G: Compute RAM and pool headroom and reserve capacity<br/>deployment.node_capacity
     %%> What it does:
-    %%> - checks RAM for live plus preparation and candidate plus 1 GiB headroom, and pool free space for the release plus max(1 GiB, 10% of pool)
-    %%> - swap checks for frozen preparation and capacity reservations across parallel deploys are being built
-    G->>D: Prepare production Processes<br/>removed Project processes marked removing
+    %%> - checks RAM for live plus preparation and candidate plus 1 GiB headroom, and pool free space for the release plus max(1 GiB, 10% of pool), less what other running deploys on the node reserved, and reserves its own need until the release ends
+    %%> - swap checks for frozen preparation are being built
+    G->>D: Plan production Processes<br/>new Project processes reserved creating
     G->>N: Publish instance.deploy order<br/>flavor: production · orbit.agent.{node}.orders
     %%> What it does:
     %%> - sends one sealed whole-action `instance.deploy` order (`<op>.instance.deploy.0`, 90 min timeout; capacity read is `<op>.instance.capacity-read.0` and readback is `<op>.instance.release-read.0`)
@@ -56,7 +56,7 @@ sequenceDiagram
     Note over A: Recover abandoned journal, then build<br/>prepare-instance-{id} · checkout · .env · before_activation steps · digest
     %%> What it does:
     %%> - if a previous Operation's `.release/operation.json` was left unfinished, runs `release_unused` to clean it up first (`recover`)
-    %%> - `build`: creates or starts `prepare-instance-{id}` with `/srv/shared`, fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP and production Process units disabled, runs the Instance's `before_activation` deploy steps (honoring `required: false` best-effort steps), and computes the SHA-256 content digest and build size
+    %%> - `build`: creates or starts `prepare-instance-{id}` with `/srv/shared`, fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP, production Process units, and Schedule timers disabled, runs the Instance's `before_activation` deploy steps (honoring `required: false` best-effort steps), and computes the SHA-256 content digest and build size
     Note over A: Seal, clone candidate, stop preparation<br/>built-{op} · instance-{id}-{sha12} · digest check
     %%> What it does:
     %%> - `clone`: sets `user.orbit.release.*` keys, snapshots `built-{op}`, clones `instance-{id}-{sha12}` (`boot.autostart=false`), starts it with its own machine ID, deletes `built-{op}`, and confirms its content digest matches the build (`deployment.selection_invalid`)
@@ -70,11 +70,11 @@ sequenceDiagram
     %%> - `ready`: verifies `HEAD` equals `commit`, checks `public/storage`, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the bridge IPv4 on `eth0`, and probes three consecutive exact `200` replies on `/up` (Laravel) or `/` for every Route `Host` within 60 s (`deployment.not_ready`)
     Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
     %%> What it does:
-    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, clears `boot.autostart` and stops the previous live's units, and enables and starts the candidate's FrankenPHP, production Process units, and `boot.autostart=true`
+    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, clears `boot.autostart`, disables the previous live's Schedule timers and stops its Processes, and enables and starts the candidate's FrankenPHP, running Processes, enabled Schedule timers, and `boot.autostart=true` (an in-flight Schedule run finishes on its own)
     %%> - any failure during switch reverts `upstream.caddy`, `live`, and the previous live's units (`deployment.switch_failed`)
     opt Not built yet (production switch)
-      %% not built yet: Schedule handover on release switch and guest-loopback SQL listeners
-      Note over A: Schedule handover · guest-loopback SQL listeners<br/>not built yet
+      %% not built yet: guest-loopback SQL listeners
+      Note over A: guest-loopback SQL listeners<br/>not built yet
     end
     Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
     %%> What it does:
