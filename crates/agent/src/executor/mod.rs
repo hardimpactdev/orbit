@@ -13,6 +13,7 @@ mod instance;
 pub mod journal;
 pub mod logs;
 mod node_remove;
+mod node_setup;
 mod ping;
 mod process;
 pub mod processes;
@@ -66,6 +67,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::ROLE_ADD => role::add(ctx, &req.params),
         action::ROLE_REMOVE => role::remove(ctx, &req.params),
         action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
+        action::NODE_SETUP => node_setup::node_setup(ctx, &req.params),
         action::NODE_CONVERGE => converge::converge(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => route::converge(ctx, &req.params),
         action::TLS_CERTIFICATE_REQUEST => tls::request(ctx, &req.params),
@@ -397,6 +399,33 @@ pub(crate) mod tests {
             "{res:?}"
         );
         let _ = std::fs::remove_dir_all(&ctx.roles.state);
+    }
+
+    #[test]
+    fn node_setup_refuses_bad_params() {
+        let ctx = ctx();
+        let key = "ssh-ed25519 AAAA";
+        for (params, error) in [
+            (
+                json!({"public_key": key, "harden_ssh": true}),
+                "params.login_user is required",
+            ),
+            (
+                json!({"login_user": "orbit", "public_key": key}),
+                "params.harden_ssh must be a boolean",
+            ),
+            (
+                json!({"login_user": "root", "public_key": key, "harden_ssh": true}),
+                "params.login_user must be a user name other than root",
+            ),
+            (
+                json!({"login_user": "orbit", "public_key": "x", "harden_ssh": true}),
+                "params.public_key must be one SSH public key",
+            ),
+        ] {
+            let res = dispatch(&ctx, &req_with("node.setup", params));
+            assert_eq!(res.error.as_deref(), Some(error));
+        }
     }
 
     #[test]

@@ -15,10 +15,13 @@ use serde_json::{Value, json};
 
 use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
 use crate::{
-    AppState, converge,
+    AppState,
+    bootstrap::{self, Target},
+    converge,
     db::{self, OperationFilter, Status},
     nats_auth,
     operations::{self, is_online, kind},
+    ssh::{self, Endpoint},
 };
 
 pub fn routes(route: &mut Router) {
@@ -102,11 +105,57 @@ pub(super) fn check_role(role: &str) -> ApiResult<()> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AddBody {
     name: String,
     host: String,
+    #[serde(default = "default_ssh_port")]
+    ssh_port: u16,
+    /// root on a fresh node, as in Orbit's node add.
+    #[serde(default = "default_ssh_user")]
+    ssh_user: String,
+    /// A key in the Gateway's key folder; never a key itself.
+    #[serde(default = "default_ssh_key")]
+    ssh_key: String,
+    ssh_host_fingerprint: String,
+    #[serde(default = "default_login_user")]
+    login_user: String,
+    #[serde(default = "default_http_port")]
+    http_port: u16,
+    #[serde(default = "default_https_port")]
+    https_port: u16,
+    #[serde(default = "default_harden_ssh")]
+    harden_ssh: bool,
     #[serde(default)]
     roles: Vec<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_ssh_user() -> String {
+    "root".into()
+}
+
+fn default_ssh_key() -> String {
+    "gateway".into()
+}
+
+fn default_login_user() -> String {
+    bootstrap::LOGIN_USER.into()
+}
+
+fn default_http_port() -> u16 {
+    80
+}
+
+fn default_https_port() -> u16 {
+    443
+}
+
+fn default_harden_ssh() -> bool {
+    true
 }
 
 async fn add(
@@ -120,9 +169,25 @@ async fn add(
         ));
     }
     let host = body.host.trim();
-    if host.is_empty() || host.len() > 255 || host.contains(char::is_whitespace) {
+    Endpoint::new(host, body.ssh_port, &body.ssh_user).map_err(ApiError::validation)?;
+    if !bootstrap::valid_key_name(&body.ssh_key) {
         return Err(ApiError::validation(
-            "host must be a hostname or address, at most 255 characters",
+            "ssh_key must name a key in the Gateway's key folder",
+        ));
+    }
+    if !ssh::valid_fingerprint(&body.ssh_host_fingerprint) {
+        return Err(ApiError::validation(
+            "ssh_host_fingerprint must be SHA256:<base64>, as ssh-keygen -l prints it",
+        ));
+    }
+    if !orbit_proto::is_login_user(&body.login_user) {
+        return Err(ApiError::validation(
+            "login_user must be a Linux user name other than root",
+        ));
+    }
+    if body.http_port == 0 || body.https_port == 0 || body.http_port == body.https_port {
+        return Err(ApiError::validation(
+            "http_port and https_port must be two different ports",
         ));
     }
     for role in &body.roles {
@@ -132,30 +197,35 @@ async fn add(
     body.roles.dedup();
 
     let now = Utc::now();
-    let (nats_key, nats_seed) = nats_auth::issue_node_key();
-    super::transaction(async || {
-        if !db::insert_node(&body.name, host, &body.roles, now).await? {
-            return Err(ApiError::conflict(
-                "node.exists",
-                format!("node {} already exists", body.name),
-            ));
-        }
-        db::set_nats_key(&body.name, &nats_key).await?;
-        Ok(())
-    })
-    .await?;
+    // node.add issues the node's NATS key and installs its seed over SSH.
+    if !db::insert_node(&body.name, host, &body.roles, now).await? {
+        return Err(ApiError::conflict(
+            "node.exists",
+            format!("node {} already exists", body.name),
+        ));
+    }
     let deadline = now + state.node_add_timeout;
-    let input = json!({"name": body.name, "host": host, "roles": body.roles});
-    let name = body.name.clone();
-    let op = operations::start(&state, &body.name, kind::NODE_ADD, input, move |s| {
-        operations::node_add(s, name, deadline)
+    let target = Target {
+        name: body.name,
+        host: host.into(),
+        ssh_port: body.ssh_port,
+        ssh_user: body.ssh_user,
+        ssh_key: body.ssh_key,
+        ssh_host_fingerprint: body.ssh_host_fingerprint,
+        login_user: body.login_user,
+        http_port: body.http_port,
+        https_port: body.https_port,
+        harden_ssh: body.harden_ssh,
+        roles: body.roles,
+    };
+    // A struct of strings, numbers and booleans always serializes.
+    let input = serde_json::to_value(&target).expect("node.add input serializes");
+    let name = target.name.clone();
+    let op = operations::start(&state, &name, kind::NODE_ADD, input, move |s| {
+        operations::node_add(s, target, now, deadline)
     })
     .await?;
-    Ok(with_credentials(
-        StatusCode::ACCEPTED,
-        super::operations::view(op),
-        &nats_seed,
-    ))
+    Ok(accepted(op))
 }
 
 /// Issues the node a new nkey; its previous key stops working at its next authorization (within

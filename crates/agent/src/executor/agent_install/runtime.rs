@@ -1,4 +1,4 @@
-//! The runtime folder the agent runs from (swamp/README.md, "The runtime folder"):
+//! The runtime folder the agent runs from (README.md, "The runtime folder"):
 //!
 //! ```text
 //! <root>/<version>/bin/orbit-agent   one complete version per folder

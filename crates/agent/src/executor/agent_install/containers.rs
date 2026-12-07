@@ -1,5 +1,5 @@
 //! The Instance containers whose agent runs the host's binary: running containers that mount the
-//! host's runtime folder read-only at the same path (swamp/README.md). After a flip of `current`
+//! host's runtime folder read-only at the same path (README.md, "The runtime folder"). After a flip of `current`
 //! the host restarts their agent unit too.
 //!
 //! Ported from the old agent's `commands/agent_services.rs` (`containers_with`), which finds the

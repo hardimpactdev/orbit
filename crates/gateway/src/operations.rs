@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
+    bootstrap::Target,
     db::{self, Operation, Status},
 };
 
@@ -211,8 +212,9 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
     let int = |key: &str| op.input[key].as_i64();
     Some(match op.kind.as_str() {
         kind::NODE_ADD => {
+            let target: Target = serde_json::from_value(op.input.clone()).ok()?;
             let deadline = op.created_at + state.node_add_timeout;
-            Box::pin(node_add(s, op.node.clone(), deadline))
+            Box::pin(node_add(s, target, op.created_at, deadline))
         }
         kind::NODE_REMOVE => Box::pin(node_remove(s, op.node.clone())),
         kind::ACTION => Box::pin(node_action(
@@ -292,8 +294,25 @@ async fn load_node(name: &str) -> Result<Option<db::Node>, String> {
     db::get_node(name).await.map_err(db_err)
 }
 
-/// node.add: waits for the node's first heartbeat, then sends `role.add` for each pending role.
-pub async fn node_add(state: AppState, name: String, deadline: DateTime<Utc>) -> JobResult {
+/// node.add: bootstraps the node over SSH (login user, agent unit), waits for the agent's first heartbeat, sends
+/// `node.setup`, then `role.add` for each pending role. The SSH step is idempotent, so a resumed node.add runs it again.
+pub async fn node_add(
+    state: AppState,
+    target: Target,
+    started: DateTime<Utc>,
+    deadline: DateTime<Utc>,
+) -> JobResult {
+    let name = target.name.clone();
+    // A new key on every run: the seed lives only in this job's memory and the node's file, so a resumed node.add
+    // cannot send the old one again.
+    let (nats_key, nats_seed) = crate::nats_auth::issue_node_key();
+    db::set_nats_key(&name, &nats_key).await.map_err(db_err)?;
+    let bootstrap = state
+        .bootstrap
+        .run(&target, &nats_seed)
+        .await
+        .map_err(|e| format!("bootstrap over SSH: {e}"))?;
+    let bootstrapped = Utc::now();
     let node = loop {
         match load_node(&name).await? {
             None => return Err(format!("node {name} was removed")),
@@ -308,12 +327,37 @@ pub async fn node_add(state: AppState, name: String, deadline: DateTime<Utc>) ->
         }
         tokio::time::sleep(HEARTBEAT_POLL).await;
     };
+    let heartbeat = Utc::now();
+    let setup = send_action(
+        &state,
+        &name,
+        action::NODE_SETUP,
+        node_setup_params(
+            &target.login_user,
+            state.bootstrap.login_key(),
+            target.harden_ssh,
+        ),
+    )
+    .await
+    .map_err(|e| format!("node.setup: {e}"))?;
     let mut roles = Vec::new();
     for role in node.roles.iter().filter(|r| r.status != "active") {
         apply_role(&state, &name, &role.role).await?;
         roles.push(role.role.clone());
     }
-    Ok(json!({"version": node.version, "roles_added": roles}))
+    let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
+    Ok(json!({
+        "version": node.version,
+        "bootstrap": bootstrap,
+        "setup": setup,
+        "roles_added": roles,
+        "timings_ms": {"bootstrap": ms(bootstrapped), "first_heartbeat": ms(heartbeat)},
+    }))
+}
+
+/// The `node.setup` params: the login user must still hold the Gateway's key before root login closes.
+pub(crate) fn node_setup_params(login_user: &str, login_key: &str, harden_ssh: bool) -> Value {
+    json!({"login_user": login_user, "public_key": login_key, "harden_ssh": harden_ssh})
 }
 
 /// node.role_add: the agent acknowledges `role.add`; the role becomes active, or failed.
@@ -426,6 +470,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn node_setup_names_the_login_user_and_the_gateways_key() {
+        assert_eq!(
+            node_setup_params("nckrtl", "ssh-ed25519 AAAA", false),
+            json!({"login_user": "nckrtl", "public_key": "ssh-ed25519 AAAA", "harden_ssh": false})
+        );
+    }
+
+    #[test]
     fn role_remove_sends_purge_to_the_agent() {
         assert_eq!(
             role_remove_params("database", true),
@@ -531,7 +583,12 @@ mod resume_tests {
     async fn long_running_kinds_resume_and_the_rest_do_not() {
         let state = AppState::offline().await;
         for (kind, input) in [
-            (kind::NODE_ADD, json!({})),
+            (
+                kind::NODE_ADD,
+                json!({"name": "n", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "gateway",
+                    "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
+                    "harden_ssh": true, "roles": []}),
+            ),
             (kind::NODE_REMOVE, json!({})),
             (kind::ACTION, json!({"kind": "ping", "params": null})),
             (kind::ROLE_ADD, json!({"role": "database"})),
@@ -545,6 +602,8 @@ mod resume_tests {
             assert!(resumable(&state, &op(kind, input)).is_some(), "{kind}");
         }
         assert!(resumable(&state, &op(kind::ROLE_ADD, json!({}))).is_none());
+        // A node.add from before the SSH step stored no target: it cannot run again.
+        assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
         assert!(resumable(&state, &op("database.create", json!({}))).is_none());
     }
 }

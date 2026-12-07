@@ -2,6 +2,7 @@
 
 mod api;
 mod app;
+mod bootstrap;
 mod bus;
 mod converge;
 mod db;
@@ -10,6 +11,7 @@ mod nats_auth;
 mod operations;
 mod redact;
 mod secret;
+mod ssh;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,6 +27,7 @@ pub struct Config {
     pub token: String,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
+    pub bootstrap: bootstrap::Settings,
     /// `ORBIT_NATS_SEED`: the Gateway's NATS keys come from it.
     pub nats_seed: String,
 }
@@ -42,9 +45,18 @@ impl Config {
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
         let token = std::env::var("ORBIT_TOKEN").context("ORBIT_TOKEN is required")?;
         anyhow::ensure!(!token.is_empty(), "ORBIT_TOKEN must not be empty");
+        let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
+        let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
+        let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
         Ok(Self {
-            nats_url: var("ORBIT_NATS_URL", "nats://127.0.0.1:4222"),
-            subject_prefix: var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX),
+            bootstrap: bootstrap::Settings {
+                agent_nats_url: var("ORBIT_AGENT_NATS_URL", &nats_url),
+                subject_prefix: subject_prefix.clone(),
+                key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
+                prefix,
+            },
+            nats_url,
+            subject_prefix,
             db_path: var("ORBIT_DB", "orbit.db"),
             listen: var("ORBIT_LISTEN", "127.0.0.1:8080"),
             token,
@@ -65,6 +77,22 @@ impl Config {
         anyhow::ensure!(
             api::valid_domain_suffix(&self.domain_suffix),
             "ORBIT_DOMAIN_SUFFIX must be a domain such as orbit or omega"
+        );
+        anyhow::ensure!(
+            orbit_proto::is_name_prefix(&self.bootstrap.prefix),
+            "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
+        );
+        let url = &self.bootstrap.agent_nats_url;
+        anyhow::ensure!(
+            ["nats://", "tls://", "ws://", "wss://"]
+                .iter()
+                .any(|scheme| url.starts_with(scheme))
+                && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\''),
+            "ORBIT_AGENT_NATS_URL must be a nats, tls, ws or wss URL"
+        );
+        anyhow::ensure!(
+            self.bootstrap.key_dir.is_absolute(),
+            "ORBIT_SSH_KEY_DIR must be an absolute path"
         );
         Ok(())
     }
@@ -88,6 +116,8 @@ pub struct AppState {
     pub node_states: converge::NodeStates,
     /// Nodes a converge, role change or Tool change holds.
     pub node_locks: converge::NodeLocks,
+    /// node:add's SSH step.
+    pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
     /// The Gateway's NATS user and the auth callout's issuer.
     pub nats_keys: Arc<nats_auth::Keys>,
     /// The newest heartbeat each node sent.
@@ -103,6 +133,10 @@ impl AppState {
             .connect(&config.nats_url)
             .await
             .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
+        let ssh = bootstrap::SshBootstrap::new(config.bootstrap.clone())
+            .await
+            .map_err(anyhow::Error::msg)
+            .context("load the Gateway's SSH key (<ORBIT_SSH_KEY_DIR>/gateway)")?;
         Ok(Self {
             nats_keys: Arc::new(nats_keys),
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
@@ -114,6 +148,7 @@ impl AppState {
             domain_suffix: config.domain_suffix.as_str().into(),
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
+            bootstrap: Arc::new(ssh),
             agents: heartbeats::Agents::default(),
         })
     }
@@ -142,6 +177,7 @@ impl AppState {
             domain_suffix: "orbit".into(),
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
+            bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),
             nats_keys: Arc::new(
                 nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
                     .expect("a valid test seed"),

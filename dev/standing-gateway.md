@@ -189,20 +189,21 @@ node add's 600-second wait. `cd ~/omega-standing` first. Never print `etc/*.seed
 6. **Put the new agent on Sabre and Shark.** The "To roll a new agent out" steps above, without the restart: copy
    `runtime/$V/bin/orbit-agent` to `/opt/orbit-omega-runtime/$V/bin/` on each node and flip `current` to it. The agents stay
    stopped and disabled.
-7. **Add each node and install its credentials.** For each of Sabre (`10.44.0.10`) and Shark (`10.44.0.11`), with `<node>`
-   its Gateway name:
+7. **Add each node.** node:add installs the credentials itself over its SSH session (the Swamp `node-bootstrap` workflow
+   is gone). Put Beast's `~/.ssh/id_ed25519` in the Gateway's key folder as `gateway` (`ORBIT_SSH_KEY_DIR`, default
+   `/etc/orbit-omega/ssh` with `ORBIT_NAME_PREFIX=orbit-omega`; readable only by the Gateway's user). For each of Sabre
+   (`10.44.0.10`) and Shark (`10.44.0.11`), with `<node>` its Gateway name and `<fp>` the output of
+   `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on it:
    ```
-   (umask 077; curl -s -H "Authorization: Bearer $(cat etc/gateway.token)" -H 'Content-Type: application/json' \
-     -d '{"name":"<node>","host":"<address>","roles":["app-dev"]}' http://10.44.0.7:8452/api/v1/nodes \
-     | jq -r .credentials.nats_seed > etc/<node>.nkey)
+   curl -s -H "Authorization: Bearer $(cat etc/gateway.token)" -H 'Content-Type: application/json' \
+     -d '{"name":"<node>","host":"<address>","ssh_host_fingerprint":"<fp>","ssh_user":"nckrtl","login_user":"nckrtl",
+          "http_port":8480,"https_port":8443,"harden_ssh":false,"roles":["app-dev"]}' http://10.44.0.7:8452/api/v1/nodes
    ```
-   At once run `swamp workflow run node-bootstrap` from `src/orbit-omega/swamp` with the inputs of the first enrollment (listed under "Sabre and Shark" above)
-   plus `"nats_credentials_file": "/home/nckrtl/omega-standing/etc/<node>.nkey"`. It installs the seed as
-   `/etc/orbit-omega/nats.nkey` (root, 0600), adds `ORBIT_NATS_CREDENTIALS` to `agent.env`, and enables and starts
-   `orbit-omega-agent.service` again (the unit is managed with `enabled: true`). Then remove `etc/<node>.nkey`: the node holds
-   the only copy it needs, and `POST /api/v1/nodes/<node>/credentials` issues a new one.
-   The agent makes `/var/lib/orbit-omega/agent/seal.key` on its first start and its first heartbeat lets `node.add` go on: it
-   records the seal key and runs `role.add app-dev`, which builds an app-dev version carrying the new agent and flips `current`.
+   node.add issues the node's nkey, installs the seed as `/etc/orbit-omega/nats.nkey` (root, 0600), adds
+   `ORBIT_NATS_CREDENTIALS` to `agent.env`, and enables and starts `orbit-omega-agent.service` again; no seed leaves the
+   Gateway. The agent makes `/var/lib/orbit-omega/agent/seal.key` on its first start and its first heartbeat lets `node.add` go
+   on: `node.setup` (gnupg; root login stays, as `harden_ssh` is false), then `role.add app-dev`, which builds an app-dev
+   version carrying the new agent and flips `current`.
 8. **Check.** `GET /api/v1/nodes` shows both nodes online with app-dev `active` and a `nats_key` and `seal_key` each. Repeat the
    Instance proof below. `orbit process:logs 2973` shows `seal key recorded` once per node.
 

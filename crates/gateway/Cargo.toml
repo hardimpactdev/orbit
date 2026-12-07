@@ -12,17 +12,19 @@ laravel-rust.workspace = true
 laravel-database.workspace = true
 async-nats.workspace = true
 axum.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1_smol = "1"
 sha2 = "0.10"
-base64 = "0.22"
+# A pinned known_hosts file per SSH session (node:add).
+tempfile = "3"
 data-encoding = "2"
 hmac = "0.12"
 nkeys = "0.4"
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 tracing.workspace = true
 uuid.workspace = true
 

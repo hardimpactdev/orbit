@@ -6,7 +6,7 @@
 //! builds a new version beside the old one and `current` flips to it.
 //!
 //! The development folder is also the agent's home: the node's agent unit runs
-//! `<root>/current/bin/orbit-agent` (swamp/README.md), so each development version carries the
+//! `<root>/current/bin/orbit-agent` (README.md, "The runtime folder"), so each development version carries the
 //! running agent binary too and names its digest. A flip never leaves `current` without the
 //! agent, and removing a role never removes the folder.
 

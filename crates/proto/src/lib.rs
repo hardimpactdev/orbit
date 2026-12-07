@@ -16,6 +16,29 @@ pub fn is_subject_token(token: &str) -> bool {
     !token.is_empty() && !token.contains(['.', '*', '>', ' '])
 }
 
+/// The name prefix when `ORBIT_NAME_PREFIX` is unset.
+pub const DEFAULT_NAME_PREFIX: &str = "orbit";
+
+/// Whether `prefix` can prefix every name the Gateway and agent make from it: Linux user names
+/// (`<prefix>-caddy` stays within 32 characters), unit names, folders and Docker names.
+pub fn is_name_prefix(prefix: &str) -> bool {
+    (1..=26).contains(&prefix.len())
+        && prefix.starts_with(|c: char| c.is_ascii_lowercase())
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Whether `user` can be a node's login user (`node.setup`): a Linux user name other than root.
+pub fn is_login_user(user: &str) -> bool {
+    user != "root"
+        && (1..=32).contains(&user.len())
+        && user.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
 /// How often the agent publishes a heartbeat.
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 
@@ -47,6 +70,9 @@ pub mod action {
     pub const ROLE_REMOVE: &str = "role.remove";
     /// The node leaves the fleet: the agent answers, then stops and disables its own systemd unit.
     pub const NODE_REMOVE: &str = "node.remove";
+    /// Params `{"login_user", "public_key", "harden_ssh"}`. Sent once after node:add's first heartbeat: the agent
+    /// finishes the node's setup, such as closing root SSH login once the login user can still log in by that key.
+    pub const NODE_SETUP: &str = "node.setup";
     /// Params `{"roles": [...], "full": bool}`. Converges each named role (`node.role_converge`), in
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
@@ -480,6 +506,33 @@ impl ActionResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn login_users() {
+        for ok in ["orbit", "nckrtl", "_svc", "a-1"] {
+            assert!(is_login_user(ok), "{ok}");
+        }
+        for bad in ["root", "", "Orbit", "-x", "a b", "a'b", &"a".repeat(33)] {
+            assert!(!is_login_user(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn name_prefixes() {
+        for ok in ["orbit", "orbit-omega", "o1"] {
+            assert!(is_name_prefix(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "Orbit",
+            "1orbit",
+            "orbit_omega",
+            "orbit.omega",
+            &"a".repeat(27),
+        ] {
+            assert!(!is_name_prefix(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn subjects() {

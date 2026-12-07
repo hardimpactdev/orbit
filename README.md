@@ -8,7 +8,7 @@ crates/agent     orbit-agent: observer/ and executor/ in one binary
 crates/proto     NATS subjects (<prefix>.agent.<node>.*) and shared message types
 crates/incus, crates/host, crates/git, crates/docker
                  executor libraries ported from the old Orbit agent; the agent's actions call them
-swamp/           node bootstrap over SSH; proofs later
+swamp/           proofs (Swamp does not operate the fleet)
 node/            files the agent installs on a node
 docs/            Mintlify docs site
 dev/             sync, build and restart scripts
@@ -51,6 +51,9 @@ Configuration comes from environment variables:
 | `ORBIT_DB` | Gateway | `orbit.db` |
 | `ORBIT_LISTEN` | Gateway | `127.0.0.1:8080` |
 | `ORBIT_NODE_ADD_TIMEOUT_SECS` | Gateway | `600` |
+| `ORBIT_NAME_PREFIX` | Gateway, agent | `orbit` |
+| `ORBIT_AGENT_NATS_URL` | Gateway (written into each node's agent config) | `ORBIT_NATS_URL` |
+| `ORBIT_SSH_KEY_DIR` | Gateway | `/etc/<ORBIT_NAME_PREFIX>/ssh` |
 | `ORBIT_NODE` | agent | required |
 | `ORBIT_NATS_CREDENTIALS` | agent | required; the file with the node's NATS nkey seed, owned by the agent's user, mode 0600 |
 | `ORBIT_AGENT_UNIT` | agent | `orbit-agent.service` |
@@ -58,15 +61,63 @@ Configuration comes from environment variables:
 
 Agents publish heartbeats on `<prefix>.agent.<node>.heartbeat` and their node state on `<prefix>.agent.<node>.state` (see `dev/converge-contract.md`). Actions travel over NATS JetStream (start `nats-server` with `-js`): the Gateway publishes one order per action on `<prefix>.agent.<node>.orders` and the agent answers with a receipt on `<prefix>.agent.<node>.receipts`. The agent keeps a results journal (`ORBIT_AGENT_JOURNAL`, default `journal` in its state folder), so a resent order never runs twice.
 
-Add the node first. Its answer carries the node's NATS nkey seed, once; the agent connects with it. The agent makes its seal key in its state folder on first start:
+## Add a node
+
+node:add bootstraps the node over one short SSH session that installs and starts orbit-agent; then the agent takes over. The Gateway needs:
+
+- `<ORBIT_SSH_KEY_DIR>/gateway`: the Gateway's private SSH key (no passphrase, readable only by the Gateway). The login user gets its public half. A request may name another key in the same folder with `ssh_key`; it never carries a key.
+- `/opt/<prefix>-runtime/current/bin/orbit-agent`: the agent binary in the Gateway's runtime folder.
+
+The node needs SSH as `ssh_user` (default `root`, as on a fresh server) by that key. Pin its host key with the fingerprint that `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the node:
 
 ```sh
 A='Authorization: Bearer devtoken'; J='Content-Type: application/json'; B=localhost:8080/api/v1
-curl -s -H "$A" -H "$J" -d '{"name":"local","host":"127.0.0.1","roles":["app-dev"]}' $B/nodes | jq -r .credentials.nats_seed > .local/local.nkey
-ORBIT_NODE=local ORBIT_NATS_CREDENTIALS=.local/local.nkey ./target/debug/orbit-agent &
+curl -H "$A" -H "$J" -d '{"name":"app-dev","host":"10.0.0.12","ssh_host_fingerprint":"SHA256:...","roles":["app-dev"]}' $B/nodes
 ```
 
-Calls that start work answer 202 with an Operation. Poll it with `GET $B/operations/<id>` until `poll_after_seconds` is null. `node.add` succeeds on the node's first heartbeat (every 5 s). Then:
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Node name, one NATS subject token. |
+| `host` | required | DNS name or IP address. |
+| `ssh_host_fingerprint` | required | `SHA256:...` of the node's ed25519 host key. |
+| `ssh_port` | 22 | |
+| `ssh_user` | `root` | The bootstrap user. Any other user runs the script through `sudo -n`. |
+| `ssh_key` | `gateway` | A key in `ORBIT_SSH_KEY_DIR` that `ssh_user` accepts. |
+| `login_user` | `orbit` | Gets the Gateway's key and passwordless sudo. Never `root`. |
+| `http_port`, `https_port` | 80, 443 | The ports the node's Caddy serves on (`ORBIT_HTTP_PORT`, `ORBIT_HTTPS_PORT`). |
+| `harden_ssh` | `true` | `false` leaves root SSH login as the node has it. |
+| `roles` | none | Roles to add once the node is set up. |
+
+The `node.add` Operation:
+
+1. Reads the node's ed25519 host key with `ssh-keyscan` and stops unless it matches `ssh_host_fingerprint`. The session trusts that key alone.
+2. Runs one SSH session. Every step is idempotent, so a repeat or a node.add resumed after a Gateway restart is safe:
+   - creates `login_user` with a home and bash, or reuses an existing one, and adds the Gateway's public key to its `authorized_keys`;
+   - writes `/etc/sudoers.d/<prefix>-<login_user>` with `<login_user> ALL=(ALL) NOPASSWD: ALL` once `visudo -cf` accepts it;
+   - uses `/opt/<prefix>-runtime/current/bin/orbit-agent` when it is there (a container that mounts its host's runtime folder). Otherwise it receives the Gateway's binary over the same session, checks its SHA-256, puts it in `/opt/<prefix>-runtime/<version>/bin` and points `current` at it;
+   - installs the node's NATS nkey seed, which node.add issues just before (see "NATS authentication and sealed orders"), as `/etc/<prefix>/nats.nkey` (root, 0600). It travels on the session's stdin, never in a command argument, and the Gateway keeps only the public key;
+   - writes `/etc/<prefix>/agent.env` (mode 0600, with `ORBIT_NATS_CREDENTIALS`) and `<prefix>-agent.service` (root, `Restart=always`, `RestartSec=2`), then enables and starts the unit, and restarts it when anything changed.
+3. Waits for the agent's first heartbeat.
+4. Sends the agent `node.setup`. The agent installs `gnupg` (signed apt repositories need it), checks that `login_user` can still log in by the Gateway's key and has its sudo rule, and with `harden_ssh` closes root SSH login with `/etc/ssh/sshd_config.d/01-<prefix>.conf` (`PermitRootLogin no`). The drop-in goes live only when `sshd -t` accepts it, the effective config refuses root, and `login_user` can log in by key alone; otherwise the old file comes back. Later node setup steps go in `node.setup` too.
+5. Sends `role.add` for each requested role.
+
+The result shows what the bootstrap and `node.setup` did, and `timings_ms` from the call to the end of the SSH step and to the first heartbeat. The Gateway ignores heartbeats from node names it does not know.
+
+Rules from Orbit's node add: the login user `orbit` and the bootstrap user `root` (`NodeEnrollmentPolicy`), the sudo rule (`NativeNodeEnrollmentInput`), the unit (`NodeAgentSshExecutor`) and the pinned host key (`node.ssh_host_fingerprint_required`). Orbit never closes root SSH login; that step is Orbit Omega's own. Orbit's unit also sets sandboxing options tied to its own paths; this unit leaves them out.
+
+### The runtime folder
+
+The agent runs from the runtime folder, like every tool in Orbit's `/opt/orbit-runtime`:
+
+```
+/opt/<prefix>-runtime/
+  <version>/bin/orbit-agent   one complete version per folder
+  current -> <version>        the version in use
+```
+
+On a node, node:add puts the first version there with only `bin/orbit-agent`. Once the node has app-dev (or websocket), the agent builds each new version itself, with PHP, Composer and a copy of the running agent binary, and flips `current` to it, so `current/bin/orbit-agent` never goes away. Removing a role leaves the folder in place. Each Instance container mounts its host's folder read-only at the same path, so the same unit runs in a container and on a real node. To update, put a new version next to the old one, flip `current` to it, and restart `<prefix>-agent.service` on the host and in each container.
+
+Calls that start work answer 202 with an Operation. Poll it with `GET $B/operations/<id>` until `poll_after_seconds` is null. Then:
 
 ```sh
 curl -H "$A" $B/gateway/status
@@ -137,7 +188,7 @@ SHA-256 hash. Operations never hold a secret: their input, result and error leav
 
 Ported from Orbit's ADR 0271 auth callout, with per-node nkeys in place of the WireGuard address:
 
-- **Admission.** `nats.conf` lists only the Gateway's nkey user and hands every other connection to the Gateway's auth callout (`crates/gateway/src/nats_auth.rs`). The callout admits a plain NATS client only when it signs the server's nonce with the nkey node add issued to a node that still exists, and answers with a user JWT valid for one hour. Anonymous clients, unknown keys, WebSocket and leaf connections are refused. Node add (and `POST /nodes/{node}/credentials`) answers the seed once and stores only the public key (`nodes.nats_key`).
+- **Admission.** `nats.conf` lists only the Gateway's nkey user and hands every other connection to the Gateway's auth callout (`crates/gateway/src/nats_auth.rs`). The callout admits a plain NATS client only when it signs the server's nonce with the nkey node add issued to a node that still exists, and answers with a user JWT valid for one hour. Anonymous clients, unknown keys, WebSocket and leaf connections are refused. Node add issues the node's key and installs the seed over its SSH session; `POST /nodes/{node}/credentials` issues a new one and answers its seed once. The Gateway stores only the public key (`nodes.nats_key`).
 - **Permissions.** A node's user may publish only `$JS.API.CONSUMER.INFO` and `MSG.NEXT` of its own `node-<node>` consumer, `$JS.ACK` of that consumer (acks and progress), and its own `receipts`, `heartbeat`, `state`, `progress`, `websocket_runtime` and `logs.<node>.>` subjects. It may subscribe only to its own inbox `_INBOX.<node>.>` (the agent sets that inbox prefix). Only the Gateway publishes orders.
 - **Sealed orders.** An order carries `id`, `kind`, `expires_at` and `sealed`: its params as a libsodium sealed box to the node's X25519 seal key, bound to the id, kind, node and expiry (`crates/proto/src/seal.rs`). The agent makes the key on first start (`<state>/seal.key`, mode 0600) and sends the public half in every heartbeat; the Gateway records the first one and never changes it (`nodes.seal_key`). New credentials clear it, so the next heartbeat records the node's current key. An order whose box does not open is refused and never runs.
 - **Not covered yet.** The agent's object store use (Instance transfers, database imports) has no permission yet; the Gateway sends none of those actions today. Receipts are not sealed.
@@ -147,6 +198,7 @@ Ported from Orbit's ADR 0271 auth callout, with per-node nkeys in place of the W
 On nodes shared with the running Orbit, this Orbit uses these config values so no name clashes:
 
 - Install prefix, user and unit names: `orbit-omega` (agent unit `orbit-omega-agent.service`, so `ORBIT_AGENT_UNIT=orbit-omega-agent.service`).
+- node:add on a shared node: the Gateway runs with `ORBIT_NAME_PREFIX=orbit-omega`, so node:add uses `/opt/orbit-omega-runtime`, `/etc/orbit-omega/agent.env`, `orbit-omega-agent.service`, `/etc/sudoers.d/orbit-omega-<login_user>` and `01-orbit-omega.conf`, and writes the prefix and unit into the agent's config. Pass the running Orbit's login user as `login_user` (`orbit`, or `nckrtl` on Sabre and Shark): node:add reuses it and only adds the Gateway's key. Pass `"harden_ssh": false`, because the running Orbit may still reach the node as root, and `http_port` and `https_port` that the running Orbit's Caddy does not use.
 - NATS subjects: `ORBIT_SUBJECT_PREFIX=omega` on the Gateway and every agent.
 - Instance domain suffix: `.omega`.
 - nftables table: the agent derives it from the install prefix, so `orbit-omega` gives `inet orbit_omega_firewall`. It never touches the running Orbit's tables.

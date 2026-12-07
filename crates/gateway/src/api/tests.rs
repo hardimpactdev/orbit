@@ -10,7 +10,10 @@ use laravel::container::Inject;
 use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
-use crate::{AppState, db};
+use crate::{AppState, bootstrap::testing::FakeBootstrap, db};
+
+/// A well-formed host key pin.
+pub(crate) const FP: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /// The Gateway's state with the laravel application that serves it.
 #[derive(Clone)]
@@ -140,14 +143,14 @@ async fn gateway_status_counts_nodes(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "a", "host": "h"})),
+        Some(json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     call(
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "b", "host": "h"})),
+        Some(json!({"name": "b", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     heartbeat("a").await;
@@ -161,14 +164,29 @@ async fn gateway_status_counts_nodes(app: Application) {
     assert_eq!(d["nodes"], json!({"total": 2, "online": 1}));
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn node_add_succeeds_on_first_heartbeat(app: Application) {
+static GATED: std::sync::LazyLock<std::sync::Arc<FakeBootstrap>> = std::sync::LazyLock::new(|| {
+    std::sync::Arc::new(FakeBootstrap {
+        gate: Some(std::sync::Arc::new(tokio::sync::Notify::new())),
+        ..FakeBootstrap::default()
+    })
+});
+
+/// node.add gives up at once once its SSH step, held by a gate, ends.
+fn gated_bootstrap() -> Application {
+    crate::app::testing_with(|s| {
+        s.node_add_timeout = TimeDelta::zero();
+        s.bootstrap = GATED.clone();
+    })
+}
+
+#[laravel::test(app = gated_bootstrap)]
+async fn node_add_bootstraps_over_ssh_before_it_waits_for_a_heartbeat(app: Application) {
     let state = state(&app).await;
     let (status, body) = call(
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "local", "host": "127.0.0.1"})),
+        Some(json!({"name": "local", "host": "10.0.0.5", "ssh_host_fingerprint": FP, "roles": ["app-dev"]})),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -176,20 +194,61 @@ async fn node_add_succeeds_on_first_heartbeat(app: Application) {
     assert_eq!(op["kind"], "node.add");
     assert_eq!(op["status"], "running");
     assert_eq!(op["poll_after_seconds"], 2);
+    assert_eq!(
+        op["input"],
+        json!({"name": "local", "host": "10.0.0.5", "ssh_port": 22, "ssh_user": "root",
+            "ssh_key": "gateway", "ssh_host_fingerprint": FP, "login_user": "orbit", "http_port": 80, "https_port": 443,
+            "harden_ssh": true, "roles": ["app-dev"]})
+    );
 
+    // The deadline has passed, but the SSH step holds the Operation until it ends.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let id = op["id"].as_str().unwrap();
+    let (_, still) = call(
+        &state,
+        Method::GET,
+        &format!("/api/v1/operations/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(still["data"]["status"], "running");
+    assert_eq!(GATED.targets.lock().unwrap()[0].host, "10.0.0.5");
     let (_, node) = call(&state, Method::GET, "/api/v1/nodes/local", None).await;
     assert_eq!(node["data"]["online"], false);
-    assert_eq!(node["data"]["last_seen"], Value::Null);
 
-    heartbeat("local").await;
-    let done = finished(&state, op["id"].as_str().unwrap()).await;
-    assert_eq!(done["status"], "succeeded", "{done}");
-    assert_eq!(done["poll_after_seconds"], Value::Null);
-    assert_eq!(done["result"]["version"], "0.1.0");
+    GATED.gate.as_ref().unwrap().notify_one();
+    let done = finished(&state, id).await;
+    assert_eq!(done["status"], "failed");
+    assert_eq!(done["error"], "no heartbeat from node local within 0s");
+}
 
-    let (_, node) = call(&state, Method::GET, "/api/v1/nodes/local", None).await;
-    assert_eq!(node["data"]["online"], true);
-    assert_eq!(node["data"]["version"], "0.1.0");
+fn failing_bootstrap() -> Application {
+    crate::app::testing_with(|s| {
+        s.bootstrap = std::sync::Arc::new(FakeBootstrap {
+            outcome: Some("host key SHA256:x does not match the pinned fingerprint".into()),
+            ..FakeBootstrap::default()
+        });
+    })
+}
+
+#[laravel::test(app = failing_bootstrap)]
+async fn node_add_fails_when_the_ssh_step_fails(app: Application) {
+    let state = state(&app).await;
+    let (_, body) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+    )
+    .await;
+    // A heartbeat does not rescue a node whose bootstrap failed.
+    heartbeat("n").await;
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed");
+    assert_eq!(
+        done["error"],
+        "bootstrap over SSH: host key SHA256:x does not match the pinned fingerprint"
+    );
 }
 
 #[laravel::test(app = zero_timeout)]
@@ -199,7 +258,7 @@ async fn node_add_fails_after_timeout(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "slow", "host": "h"})),
+        Some(json!({"name": "slow", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
@@ -211,17 +270,26 @@ async fn node_add_fails_after_timeout(app: Application) {
 async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let state = state(&app).await;
     let bad = [
-        json!({"name": "a.b", "host": "h"}),
+        json!({"name": "a.b", "host": "h", "ssh_host_fingerprint": FP}),
         json!({"name": "a", "host": ""}),
-        json!({"name": "a", "host": "h", "roles": ["relay"]}),
-        json!({"host": "h"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "roles": ["relay"]}),
+        json!({"host": "h", "ssh_host_fingerprint": FP}),
+        json!({"name": "a", "host": "h"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": "SHA256:short"}),
+        json!({"name": "a", "host": "-oProxyCommand=x", "ssh_host_fingerprint": FP}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_port": 0}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_user": "-l"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_key": "../id"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "http_port": 443}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "login_user": "root"}),
+        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_private_key": "x"}),
     ];
     for body in bad {
         let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
         assert_eq!(res["error"]["code"], "validation_failed");
     }
-    let body = json!({"name": "a", "host": "h", "roles": ["database", "app-dev", "database"]});
+    let body = json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database", "app-dev", "database"]});
     let (status, _) = call(&state, Method::POST, "/api/v1/nodes", Some(body.clone())).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
@@ -247,7 +315,7 @@ async fn node_list_pages_with_cursor(app: Application) {
             &state,
             Method::POST,
             "/api/v1/nodes",
-            Some(json!({"name": name, "host": "h"})),
+            Some(json!({"name": name, "host": "h", "ssh_host_fingerprint": FP})),
         )
         .await;
     }
@@ -288,7 +356,9 @@ async fn offline_node_remove_deletes_without_contact(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "gone", "host": "h", "roles": ["database"]})),
+        Some(
+            json!({"name": "gone", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database"]}),
+        ),
     )
     .await;
     let (status, body) = call(&state, Method::DELETE, "/api/v1/nodes/gone", None).await;
@@ -309,7 +379,7 @@ async fn role_add_on_offline_node_fails_and_marks_role_failed(app: Application) 
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h"})),
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     let (status, res) = call(
@@ -344,7 +414,7 @@ async fn role_add_and_remove_refuse_conflicts(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h"})),
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     db::set_role("n", "database", "active", Utc::now())
@@ -392,7 +462,7 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h"})),
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     db::set_role("n", "database", "active", Utc::now())
@@ -455,7 +525,7 @@ async fn role_remove_purge_needs_force_with_orbits_error(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h"})),
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     db::set_role("n", "database", "active", Utc::now())
@@ -495,7 +565,7 @@ async fn debug_action_refuses_kinds_with_own_endpoint_and_secrets(app: Applicati
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h"})),
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     let secret = "debug-secret-value-0123456789";
@@ -572,7 +642,7 @@ async fn operation_list_filters_and_pages(app: Application) {
             &state,
             Method::POST,
             "/api/v1/nodes",
-            Some(json!({"name": name, "host": "h"})),
+            Some(json!({"name": name, "host": "h", "ssh_host_fingerprint": FP})),
         )
         .await;
     }
@@ -625,7 +695,7 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h"})),
+        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
     )
     .await;
     let stale = db::Operation {
@@ -653,22 +723,38 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
     assert_eq!(adds["data"][0]["status"], "running");
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn node_add_issues_a_nats_key_once_and_keeps_only_its_public_half(app: Application) {
+static RECORDING: std::sync::LazyLock<std::sync::Arc<FakeBootstrap>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(FakeBootstrap::default()));
+
+fn recording_bootstrap() -> Application {
+    crate::app::testing_with(|s| s.bootstrap = RECORDING.clone())
+}
+
+#[laravel::test(app = recording_bootstrap)]
+async fn node_add_hands_the_nats_seed_to_the_ssh_step_and_keeps_only_its_public_half(
+    app: Application,
+) {
     let state = state(&app).await;
     let (status, body) = call(
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "a", "host": "10.0.0.2"})),
+        Some(json!({"name": "a", "host": "10.0.0.2", "ssh_host_fingerprint": FP})),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(body["data"]["kind"], "node.add");
-    let seed = body["credentials"]["nats_seed"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    assert_eq!(
+        body.get("credentials"),
+        None,
+        "the seed goes to the node, not the caller"
+    );
+    let seed = loop {
+        if let Some(seed) = RECORDING.seeds.lock().unwrap().first() {
+            break seed.clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     let public = nkeys::KeyPair::from_seed(&seed).unwrap().public_key();
 
     let (_, node) = call(&state, Method::GET, "/api/v1/nodes/a", None).await;
@@ -696,18 +782,11 @@ async fn node_add_issues_a_nats_key_once_and_keeps_only_its_public_half(app: App
 #[laravel::test(app = crate::app::testing)]
 async fn new_credentials_replace_the_nats_key_and_forget_the_seal_key(app: Application) {
     let state = state(&app).await;
-    let (_, added) = call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "a", "host": "10.0.0.2"})),
-    )
-    .await;
-    let first = added["credentials"]["nats_seed"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let first = nkeys::KeyPair::from_seed(&first).unwrap().public_key();
+    db::insert_node("a", "10.0.0.2", &[], Utc::now())
+        .await
+        .unwrap();
+    let first = nkeys::KeyPair::new_user().public_key();
+    db::set_nats_key("a", &first).await.unwrap();
     heartbeat("a").await;
     assert!(db::node_seal_key("a").await.unwrap().unwrap().is_some());
 
