@@ -27,8 +27,7 @@ sequenceDiagram
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else bounded snapshot (node systemd or docker)
-    %% deviation: NATS JetStream process.logs order (30 s timeout) replaces Orbit's Gateway-local / SSH read; NATS authentication is being built
-    %% not built yet: NATS authentication for agent orders
+    %% deviation: sealed NATS JetStream process.logs order (30 s timeout) replaces Orbit's Gateway-local / SSH read
     GW->>A: Publish process.logs order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a `process.logs` order on NATS JetStream (30 s timeout, with `runtime: "docker"` for Docker); starts no Operation

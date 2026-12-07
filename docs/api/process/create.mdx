@@ -2,10 +2,10 @@
 title: "process:create"
 sidebarTitle: "process:create"
 openapi: "/openapi.json POST /api/v1/processes"
-description: "Install a systemd service unit as a Process on a node or in an Instance container."
+description: "Install a systemd service unit or Docker container as a Process on a node, or a systemd unit in an Instance container."
 ---
 
-Use `process:create` to run one long-lived command as a systemd service on a node or inside an Instance's container. Orbit renders the unit, checks it with `systemd-analyze verify`, installs it, and starts it unless you send `start: false`.
+Use `process:create` to run one long-lived service as a systemd unit (on a node or inside an Instance's container) or as a Docker container (on a node, from a pinned image). For `systemd`, Orbit renders the unit, checks it with `systemd-analyze verify`, installs it, and starts it unless you send `start: false`. For `docker`, Orbit pulls the pinned image, creates the container with its mounts, ports, and health check, and starts it unless `start: false`.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -25,16 +25,20 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation_fai
 | `target_id` | yes | The node name, or the numeric Instance ID. |
 | `name` | yes | 1 to 63 lowercase letters, digits, or inner hyphens. Unique per owner. |
 | `runtime` | yes | `systemd` (on a node or in an Instance) or `docker` (on a node only; requires a pinned `image` and runs the image's own command). |
-| `command` | yes | 1 to 64 argument strings (at most 4096 characters each, without line breaks or NUL bytes), starting with an absolute path. For an Instance, the first argument may be a program name such as `php`, which resolves to the node's PHP build or the container's `PATH`. |
-| `working_directory` | no | Absolute path without `..` segments, line breaks, or NUL bytes (at most 4096 characters). Defaults to the home folder of the unit's account on a node, and to the application folder (such as `/srv/workspace`) in an Instance. |
-| `environment` | no | Up to 100 variables (valid identifier names; values at most 4096 characters without line breaks or NUL bytes). Orbit stores them encrypted at rest, writes them to a root-only file (mode `0600`) on the node or in the container, never puts them in the unit file, and redacts them in every answer and in logs. Sealed credentials over NATS and NATS authentication are being built. |
-| `restart_policy` | no | `never`, `on-failure`, `always` (default), or `unless-stopped` (same as `always`). |
-| `required_mount_paths` | no | Up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
-| `user` | no | Existing non-root account the unit runs as. Defaults to the agent's account on a node. Refused for an Instance, whose Processes run as `www-data`. |
-| `start` | no | `true` (default) starts and enables the unit. `false` installs it stopped and disabled. |
+| `command` | yes (`systemd`) | 1 to 64 argument strings (at most 4096 characters each, without line breaks or NUL bytes), starting with an absolute path. For an Instance, the first argument may be a program name such as `php`, which resolves to the node's PHP build or the container's `PATH`. Refused for `docker` (a container runs its image's own command). |
+| `image` | yes (`docker`) | Pinned image reference (`repository@sha256:<64 lowercase hex>`). Allowed only for `docker` on a node. |
+| `working_directory` | no | Absolute path without `..` segments, line breaks, or NUL bytes (at most 4096 characters). Defaults to the home folder of the unit's account on a node, and to the application folder (such as `/srv/workspace`) in an Instance. `systemd` only. |
+| `environment` | no | Up to 100 variables (valid identifier names; values at most 4096 characters without line breaks or NUL bytes). Orbit stores them encrypted at rest, seals them to the node's X25519 key in the NATS order, writes them to a root-only file (mode `0600`) on the node or in the container, never puts them in the unit file, and redacts them in every answer and in logs. |
+| `ports` | no | `docker` only: up to 100 `[host_ip:]host_port:container_port[/tcp]` TCP mappings (`host_ip` defaults to `127.0.0.1`; UDP is refused). |
+| `volumes` | no | `docker` only: up to 100 `{source, target, read_only}` mounts (absolute `source` for a bind mount, or a volume name; absolute `target`). |
+| `health_check` | no | `docker` only: `{command: string[] (1 to 64 args), timeout_seconds?: 1 to 300}`. |
+| `restart_policy` | no | `never`, `on-failure` (`systemd` only), `always` (default for `systemd`), or `unless-stopped`. |
+| `required_mount_paths` | no | `systemd` only: up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
+| `user` | no | `systemd` on a node only: existing non-root account the unit runs as (defaults to the agent's account). Refused for an Instance (runs as `www-data`) and for `docker`. |
+| `start` | no | `true` (default) starts and enables the Process. `false` installs it stopped and disabled. |
 | `tool` | no | The [Tool](/concepts/tools) this Process runs: its numeric ID, or its package name when the node has one Tool with that package. The Tool must be on the Process's node and cannot be the agent Tool. A write that changes the Tool cycles and checks this Process, and [`tool:remove`](/api/tool/remove) refuses the Tool while the Process names it. Only a systemd Process takes a Tool: a docker Process upgrades through its image. |
 
-`image`, `ports`, and `volumes` belong to Docker Processes and are refused for `systemd`.
+`image`, `ports`, `volumes`, and `health_check` belong to Docker Processes and are refused for `systemd`. `command`, `working_directory`, `user`, and `required_mount_paths` belong to `systemd` Processes and are refused for `docker`.
 
 ## Processes in an Instance container
 
@@ -44,7 +48,7 @@ An Instance's Process runs inside the Instance's container, with the same unit c
 
 1. The Gateway validates the body, checks that the owner exists and has no Process with this name, and records the Process as `creating` with `desired_state` set to `running` (or `stopped` when `start` is `false`). For an Instance, it defaults `working_directory` to the application folder.
 2. It records a `process.create` Operation and answers `202 Accepted`. The Operation input holds the Process ID (`input.process`), `name`, `target_type`, `target_id`, and `start`, with no environment values.
-3. The Gateway checks that the target node is online and publishes a `process.create` order on NATS JetStream (`orbit.agent.{node}.orders`).
+3. The Gateway checks that the target node is online and publishes a sealed `process.create` order on NATS JetStream (`orbit.agent.{node}.orders`).
 4. The node's `orbit-agent` pulls the order, checks its results journal so a resent order never runs twice, checks the unit account exists, renders the unit (in the Instance's container for an Instance), writes any root-only `0600` environment file, stages and verifies a candidate with `systemd-analyze verify`, publishes the unit, reloads systemd, and sets the desired state. If activation fails, the agent restores the previous unit or removes the new one.
 5. The agent records the outcome in its results journal and publishes a receipt on `orbit.agent.{node}.receipts`. On success the Process becomes `active` with the reported `runtime_status`. On failure it becomes `failed`; [`process:destroy`](/api/process/destroy) removes it.
 
@@ -58,7 +62,7 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`), and moved Project process templates to [`project:process:create`](/api/project-process/create).
-- Replaced Swamp, ssh, and `cfgmgmt` steps with a whole-action `process.create` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Replaced Swamp, ssh, and `cfgmgmt` steps with a sealed whole-action `process.create` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`).
 - Defaulted `start` to `true` (Orbit defaulted to `false`), added `tool` linking for `systemd` Processes, required pinned `repository@sha256:<64 hex>` images for `docker` Processes on nodes, and dropped the Gateway scheduler / Horizon release-container branch.
 - Kept Orbit's Vite dev Process preset (`--preset=vp-dev`), Docker dev-band port guard (`instance.dev_band_reserved`), production release directory check, and explicit `required_mount_paths` `stat` pre-check in the chart as not built yet.
 </Accordion>
@@ -76,7 +80,7 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 
 <Accordion title="Changes from Orbit">
 - Adapted from Orbit's `schedule/install-instance-definitions.mmd` chart (no dedicated `process/install-instance-definitions.mmd` chart existed).
-- Replaced Swamp and `cfgmgmt` steps with whole-action NATS JetStream orders (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Replaced Swamp and `cfgmgmt` steps with sealed whole-action NATS JetStream orders (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - Runs inside whole-action `instance.create`, `instance.deploy`, and production release deploys (installing matching `systemd` Project processes, keeping Instance-owned Processes, and removing stale units on deploy); installing Docker Project processes onto Instances is not built yet (`process.target_unsupported`).
 </Accordion>
 
@@ -87,6 +91,5 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The target node or Instance does not exist. |
 | `409` | `process.name_taken` | Another Process of this owner already uses this name. |
-| `422` | `validation_failed` | Body is not a JSON object, has duplicate or unsupported keys, or one or more fields are invalid. |
-| `422` | `process.target_unsupported` | The runtime is `docker`. |
+| `422` | `validation_failed` | Body is not a JSON object, has duplicate or unsupported keys, names `runtime: "docker"` on an Instance, or one or more fields are invalid. |
 | `500` | `internal` | Internal database error. |

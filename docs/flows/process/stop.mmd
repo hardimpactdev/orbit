@@ -35,11 +35,10 @@ sequenceDiagram
     %%> Next:
     %%> - follow the Operation with `operation:show`
     %% deviation: whole-action process.stop order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and Ansible
-    %% not built yet: NATS authentication for agent orders
     GW->>A: Publish process.stop order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - checks the node is online and publishes a `process.stop` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
-    %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication is being built
+    %%> - checks the node is online and publishes a sealed `process.stop` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
+    %%> - agent checks its results journal first so a resent order never runs twice
     alt systemd on node
       A->>N: Disable and stop unit<br/>systemctl disable --now
       %%> Verifies the `X-Orbit-Process-ID` marker (`process.not_found` if missing, `process.name_collision` if unmarked), then stops and disables the unit.

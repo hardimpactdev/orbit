@@ -35,11 +35,10 @@ sequenceDiagram
     %%> Next:
     %%> - follow the Operation with `operation:show`
     %% deviation: whole-action process.start order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and Ansible
-    %% not built yet: NATS authentication for agent orders
     GW->>A: Publish process.start order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - checks the node is online and publishes a `process.start` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
-    %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication is being built
+    %%> - checks the node is online and publishes a sealed `process.start` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
+    %%> - agent checks its results journal first so a resent order never runs twice
     opt Vite dev Process (not built yet)
       %% not built yet: Vite dev Process preset dev route publication
       A->>N: Publish the dev route<br/>not built yet

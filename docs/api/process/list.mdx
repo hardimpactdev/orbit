@@ -25,7 +25,7 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 
 | Field | Description |
 | --- | --- |
-| `id`, `name`, `node`, `runtime` | The Process, its node, and `systemd`. |
+| `id`, `name`, `node`, `runtime` | The Process, its node, and `systemd` or `docker`. |
 | `instance_id` | The owning Instance, or `null` for a node's own Process. |
 | `project_process_id` | The [Project process](/concepts/processes#project-processes) it was installed from, or `null`. |
 | `desired_state` | `running` or `stopped`. |

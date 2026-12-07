@@ -9,7 +9,7 @@ description: "Stop a Process and set its desired state to stopped."
 
 1. The Gateway checks that the Process exists and that no other Operation holds it.
 2. It records a `process.stop` Operation and answers `202 Accepted`. The Process record does not change yet.
-3. The Gateway checks that the Process's node is online and publishes a `process.stop` order on NATS JetStream (`orbit.agent.{node}.orders`). For an Instance's Process, the order carries its `instance_id` so the agent acts inside the Instance's container.
+3. The Gateway checks that the Process's node is online and publishes a sealed `process.stop` order on NATS JetStream (`orbit.agent.{node}.orders`). For an Instance's Process, the order carries its `instance_id` so the agent acts inside the Instance's container.
 4. The node's `orbit-agent` checks its results journal, verifies the unit carries the Process's `X-Orbit-Process-ID` marker, stops and disables the unit (`systemctl disable --now`), and reads its state. A Process without a unit fails with `process.not_found`; an Instance without a container fails with `process.target_unavailable`.
 5. The agent records the result in its journal and publishes a receipt on `orbit.agent.{node}.receipts`. On success the Gateway sets `desired_state` to `stopped` and stores the reported unit state in `runtime_status`. On failure the Process record stays unchanged and the Operation is marked `failed`.
 
@@ -23,7 +23,7 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp, Ansible, ssh, and `cfgmgmt` steps with a whole-action `process.stop` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`) covering `systemd` on nodes, `docker` on nodes, and `systemd` in Instance containers.
 - Kept the Process record's `status` unchanged during admission instead of setting `provisioning`.
-- Kept Orbit's node-service endpoint guard, `process.removing` refusal, and NATS authentication in the chart as not built yet.
+- Kept Orbit's node-service endpoint guard and `process.removing` refusal in the chart as not built yet.
 </Accordion>
 
 ## Error codes
