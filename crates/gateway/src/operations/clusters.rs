@@ -333,8 +333,25 @@ async fn load(id: i64) -> Result<Cluster, String> {
         .ok_or_else(|| format!("cluster {id} not found"))
 }
 
+/// `cluster.router_withdraw`. The node deletes the key and certificate of each withdrawn domain no Route of its own
+/// serves, so the Gateway forgets those certificates: a later Router publish asks the node for new requests.
 async fn withdraw(state: &AppState, node: &str) -> JobResult {
-    send_action(state, node, action::CLUSTER_ROUTER_WITHDRAW, json!({})).await
+    let out = send_action(state, node, action::CLUSTER_ROUTER_WITHDRAW, json!({})).await?;
+    for domain in removed_certificates(&out) {
+        cdb::forget_certificate(node, domain)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(out)
+}
+
+/// The domains whose key and certificate a withdraw removed.
+fn removed_certificates(out: &Value) -> impl Iterator<Item = &str> {
+    out["certificates_removed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
 /// Puts back what the Gateway records after a failed step before the cutover: the members, the serving Router's
@@ -696,6 +713,16 @@ mod tests {
             domain: domain.into(),
             node: node.into(),
         }
+    }
+
+    #[test]
+    fn a_withdraw_names_the_certificates_it_removed() {
+        let out = json!({"removed": ["router-shop.test.caddy"], "certificates_removed": ["shop.test", "*.old.test"]});
+        assert_eq!(
+            removed_certificates(&out).collect::<Vec<_>>(),
+            ["shop.test", "*.old.test"]
+        );
+        assert_eq!(removed_certificates(&json!({})).count(), 0);
     }
 
     #[test]

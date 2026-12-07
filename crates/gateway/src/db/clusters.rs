@@ -452,6 +452,16 @@ pub async fn store_certificate(
     Ok(())
 }
 
+/// Forgets the certificate signed for one domain of a node, whose key the node deleted.
+pub async fn forget_certificate(node: &str, domain: &str) -> Result<()> {
+    sql("DELETE FROM node_certificates WHERE node = ?1 AND domain = ?2")?
+        .bind(node)
+        .bind(domain)
+        .update()
+        .await?;
+    Ok(())
+}
+
 /// Forgets every certificate signed for a node, so the next publication asks it for new requests.
 pub async fn forget_certificates(node: &str) -> Result<()> {
     sql("DELETE FROM node_certificates WHERE node = ?1")?
@@ -502,6 +512,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        store_certificate("b", "*.old.test", "PEM", now + TimeDelta::days(10), now)
+            .await
+            .unwrap();
+        forget_certificate("b", "shop.test").await.unwrap();
+        assert!(certificate("b", "shop.test", now).await.unwrap().is_none());
+        assert!(certificate("b", "*.old.test", now).await.unwrap().is_some());
         forget_certificates("b").await.unwrap();
         assert!(certificate("b", "shop.test", now).await.unwrap().is_none());
     }
