@@ -8,9 +8,10 @@ description: "Assign a role to a node, or retry a failed role."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.role_add` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Execution**:
   1. Validates `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`) and checks that the node exists.
-  2. Checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`). A `failed` role—whether left by a failed [`node:add`](/api/node/add) (directly or because an earlier step or role failed) or by an earlier `node:role:add`—is accepted and retried.
+  2. Checks role compatibility and current role state before acquiring the node lock, and re-checks under the lock: any role conflicting with an assigned role on the node (in any status: `active`, `pending`, `removing`, or `failed`) returns `422` (`validation.failed`, `error.details.role`: `"Role [<role>] conflicts with assigned role [<other>]."`). Incompatible pairs are `gateway` with `app-dev`, `app-prod`, `database`, or `ingress`; `vpn` with `database`; `ingress` with `app-dev` or `database`; and `app-dev` with `app-prod` (`websocket` may share a node with any role). `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`). A `failed` role—whether left by a failed [`node:add`](/api/node/add) (directly or because an earlier step or role failed) or by an earlier `node:role:add`—is accepted and retried.
   3. Claims the node lock so no converge or other role change runs alongside it (`409` `node.busy` if another Operation holds the node).
   4. Sets the role to `pending`, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and returns HTTP `202 Accepted`.
   5. Checks that the node is online (waiting while liveness is `unknown`, then requiring `last_seen` within 15 seconds while the heartbeat subscriber is current) and publishes a sealed `role.add` order to NATS JetStream (`orbit.agent.<node>.orders`, deterministic ID `<operation>.<n>`, 30-minute timeout), waiting for its receipt (`orbit.agent.<node>.receipts`). `node.role_add` resumes automatically after Gateway downtime.
@@ -36,7 +37,7 @@ description: "Assign a role to a node, or retry a failed role."
 - Replaced Swamp workflow and Ansible phases with an online heartbeat check, a node lock (`409 node.busy`), and a sealed `role.add` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` installs the role's software directly on the node.
 - Kept Orbit's role certificate signing, fleet role-site publication, and private DNS publication steps in the chart as not built yet.
 - Noted retrying a `failed` role (including roles marked `failed` when `node:add` stops early) and clearing a failed role with `node:role:remove`.
-- Updated role guard codes to match the current endpoint (`404 not_found`, `409 role.exists`, `409 role.busy`, `409 node.busy`, `422 validation.failed`, `500 internal`).
+- Updated role guard codes to match the current endpoint (`404 not_found`, `409 role.exists`, `409 role.busy`, `409 node.busy`, `409 operation.idempotency_conflict`, `422 validation.failed` for unknown role, role conflict, or invalid `Idempotency-Key`, `500 internal`).
 </Accordion>
 
 ## Error codes
@@ -48,5 +49,6 @@ description: "Assign a role to a node, or retry a failed role."
 | `409` | `role.exists` | The node already holds this role in `active` status. |
 | `409` | `role.busy` | The role is currently `pending` or `removing`. |
 | `409` | `node.busy` | Another converge or role change holds this node. |
-| `422` | `validation.failed` | `"The request data is invalid."` — the role name is unknown or the JSON body is invalid (per-field messages in `error.details`). |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.role_add` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — the role name is unknown, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

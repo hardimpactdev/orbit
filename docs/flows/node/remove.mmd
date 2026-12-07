@@ -22,16 +22,16 @@ sequenceDiagram
   %% not built yet: protected-node guard (gateway/vpn), dependent-resource checks (Instances, Database servers, Schedules, Routes, Processes, firewall rules), and requiring force for offline removal or nodes with roles on node:remove
   Note over GW: Validate and record Operation<br/>node.remove · status: running
   %%> Requirements:
-  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
+  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - checks that the node exists (`404 not_found`) and has no `node.remove` Operation currently `running` (`409 node.busy`)
   %%> - protecting Gateway/VPN nodes, refusing removal while Instances, Database servers, Schedules, Routes, Processes, or firewall rules remain, and requiring `force` for offline removal or nodes with roles are being built
   %%> - returns `500` (`internal`) on a database error
   %%> Result:
   %%> - starts a `node.remove` Operation with `input: {}` and spawns the background job
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `404` (`not_found`), or `409` (`node.busy`); no Operation starts
+    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`node.busy` or `operation.idempotency_conflict`), or `422` (`validation.failed` for invalid `Idempotency-Key`); no Operation starts
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:

@@ -8,6 +8,7 @@ description: "Remove an active role or clear a failed role from a node."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.role_remove` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Request body** (optional):
   - An empty body removes the role while keeping stored role data (`purge_data: false`).
   - Pass a JSON object with optional booleans `force` and `purge_data` (no other keys are accepted).
@@ -35,7 +36,7 @@ description: "Remove an active role or clear a failed role from a node."
 - Replaced WireGuard access grants, per-primitive planner steps, Swamp/Router/CI-runner/PHP-pools/Metrics roles, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), a node lock (`409 node.busy`), an online check, and a sealed `role.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` removes the role's software while keeping shared parts and kept data unless `purge_data` is set.
 - Kept Orbit's dependent-resource guard, public recovery SSH restore when the last role leaves, and fleet Caddy/DNS withdrawal in the chart as not built yet.
 - Recorded `previous` in `node.role_remove` `input` so the Operation resumes after Gateway downtime and restores `active` or `failed` on error; documented clearing `failed` roles left by `node:add` or `node:role:add`.
-- Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 role.busy`, `409 node.busy`, `422 validation.failed`, `500 internal`; restoring the previous role status on failure).
+- Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 role.busy`, `409 node.busy`, `409 operation.idempotency_conflict`, `422 validation.failed`, `500 internal`; restoring the previous role status on failure).
 </Accordion>
 
 ## Error codes
@@ -46,5 +47,6 @@ description: "Remove an active role or clear a failed role from a node."
 | `404` | `not_found` | No node has this name, or the node does not hold this role. |
 | `409` | `role.busy` | The role is currently `pending` or `removing`. |
 | `409` | `node.busy` | Another converge or role change holds this node. |
-| `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object of `force` and `purge_data` booleans, or `purge_data: true` was sent without `force: true` (per-field messages in `error.details`). |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.role_remove` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object of `force` and `purge_data` booleans, `purge_data: true` was sent without `force: true`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

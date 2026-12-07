@@ -274,7 +274,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "A node with this name already exists (`node.exists`).",
+            "description": "A node with this name already exists (`node.exists`), or `Idempotency-Key` belongs to another `node.add` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -284,7 +284,14 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -362,7 +369,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node is already being removed (`node.busy`).",
+            "description": "The node is already being removed (`node.busy`), or `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -370,6 +377,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       },
@@ -680,7 +690,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node already has this role (`role.exists`), the role is changing (`role.busy`), or another converge or role change holds this node (`node.busy`).",
+            "description": "The node already has this role (`role.exists`), the role is changing (`role.busy`), another converge or role change holds this node (`node.busy`), or `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -690,7 +700,14 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Invalid request body, unknown role, role conflict with an assigned role (`details.role` contains `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -766,7 +783,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "The body is not a JSON object of `force` and `purge_data` booleans, or `purge_data` is `true` without `force: true` (`validation.failed`, message `The request data is invalid.`, with `details.force` containing `The force field must be true when purge data is requested.`).",
+            "description": "The body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -776,7 +793,7 @@
             }
           },
           "409": {
-            "description": "The role is already changing (`role.busy`), or another converge or role change holds this node (`node.busy`).",
+            "description": "The role is already changing (`role.busy`), another converge or role change holds this node (`node.busy`), or `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

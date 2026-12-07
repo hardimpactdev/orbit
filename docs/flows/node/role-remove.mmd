@@ -23,14 +23,14 @@ sequenceDiagram
   %% not built yet: dependent-resource refusal checks (Route targets, Instances, Database servers) before role removal
   Note over GW: Validate and hold node<br/>token · body · node · role · lock
   %%> Requirements:
-  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
+  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation.failed` with message `The request data is invalid.` and per-field `details`); `purge_data: true` without `force: true` is refused with `details.force`: `The force field must be true when purge data is requested.`
   %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 role.busy`), and claims the node lock (`409 node.busy`)
   %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; refusing removal while Route targets, Instances, or Database servers depend on the role is being built; database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy` or `node.busy`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`); no Operation starts
+    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy`, `node.busy`, or `operation.idempotency_conflict`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`); no Operation starts
   else admitted
     %% deviation: records previous status in input so Operation can resume and restore active or failed on error — resumable Operations
     Note over GW: Mark removing<br/>save previous status · node.role_remove

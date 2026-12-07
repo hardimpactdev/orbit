@@ -8,6 +8,7 @@ description: "Stop an online node's agent and delete the node record."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.remove` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Execution**:
   1. Checks that the node exists and has no `node.remove` Operation currently `running`.
   2. Starts a `node.remove` Operation with `input: {}` and returns HTTP `202 Accepted`.
@@ -24,7 +25,7 @@ description: "Stop an online node's agent and delete the node record."
 - Replaced the CLI caller lane with `HTTP / MCP` and removed `--force` / `--offline` CLI flags.
 - Replaced WireGuard node access grants and per-primitive planner steps with bearer token authentication (`401 unauthorized`) and a whole-action `node.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) that stops and disables `orbit-agent` when the node is online.
 - Kept Orbit's protected-node and dependent-resource guards, requiring `force` for offline removal or nodes with roles, SSH management key revocation, VPN hub peer removal, private DNS withdrawal, and Conn held-session withdrawal in the chart as not built yet.
-- Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `500 internal`, clearing `node` on generic Projects referencing the removed node).
+- Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `409 operation.idempotency_conflict`, `422 validation.failed`, `500 internal`, clearing `node` on generic Projects referencing the removed node).
 </Accordion>
 
 ## Error codes
@@ -34,4 +35,6 @@ description: "Stop an online node's agent and delete the node record."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `node.busy` | A `node.remove` Operation is already running for this node. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.remove` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

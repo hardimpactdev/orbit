@@ -19,12 +19,12 @@ sequenceDiagram
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`)
-  %% deviation: bearer token check (401 unauthorized) and node lock (409 node.busy) replace WireGuard authority checks (node_access.required) and idempotency keys — bearer auth only
+  %% deviation: bearer token check (401 unauthorized) and node lock (409 node.busy) replace WireGuard authority checks (node_access.required) — bearer auth only
   Note over GW: Check recorded state<br/>token · role · node · lock
   %%> Requirements:
-  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
+  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - validates `role` and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
-  %%> - checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`); a `failed` role (from a failed `node:add` or `node:role:add`) can be retried
+  %%> - checks role compatibility and current role state before and under the node lock: conflicting assigned roles (in any status) return `422` (`validation.failed`, `details.role`: `Role [<role>] conflicts with assigned role [<other>].`); `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`); a `failed` role (from a failed `node:add` or `node:role:add`) can be retried
   %%> - claims the node lock so no converge or other role change runs beside it (`409 node.busy`)
   %%> - returns `500` (`internal`) on a database error
   alt caller refused
@@ -32,11 +32,11 @@ sequenceDiagram
     GW--xC: 401 unauthorized
     %%> On failure:
     %%> - missing or invalid bearer token; no assignment or Operation changes
-  else invalid role or body
+  else invalid role, conflict, or body
     %% path: role-refused
     GW--xC: 422 validation.failed
     %%> When:
-    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown or the JSON body is invalid
+    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid
   else unknown node
     %% path: node-not-found
     GW--xC: 404 not_found
@@ -45,11 +45,11 @@ sequenceDiagram
     GW--xC: 409 role.exists
     %%> On failure:
     %%> - the node already holds this role in `active` status
-  else role changing or node busy
+  else role changing, node busy, or key conflict
     %% path: target-busy
-    GW--xC: 409 role.busy · node.busy
+    GW--xC: 409 role.busy · node.busy · idempotency
     %%> On failure:
-    %%> - the role is currently `pending` or `removing` (`role.busy`), or another converge or role change holds the node (`node.busy`); no Operation or assignment change is committed
+    %%> - the role is currently `pending` or `removing` (`role.busy`), another converge or role change holds the node (`node.busy`), or the `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`); no Operation or assignment change is committed
   else addition admitted
     %% path: add
     Note over GW: Claim the role<br/>role: pending · node.role_add

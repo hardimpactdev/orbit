@@ -21,16 +21,16 @@ sequenceDiagram
   %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer/access checks; rejects duplicate names with 409 node.exists instead of re-converging an existing node — bearer auth and separate node:converge
   Note over GW: Validate, record the node<br/>SQLite · roles pending
   %%> Requirements:
-  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
+  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - required: `name` (1–63 ASCII letters/digits/`-`/`_`), `host` (DNS name or IP), `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`), `instance_proxy` (`http://<host>:<port>`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
-  %%> - `name` must not already exist (`409 node.exists`); database errors return `500` (`internal`)
+  %%> - incompatible requested roles return `422` (`node.role_conflict`); `name` must not already exist (`409 node.exists`); database errors return `500` (`internal`)
   %%> Result:
   %%> - sorts and deduplicates `roles`, inserts the node in SQLite (`version` and `last_seen` start as `null`) with each role set to `pending`
   %%> - records a `node.add` Operation (`status: running`) with its validated target parameters and a heartbeat deadline (default 600 seconds), spawns the background job, and returns only the Operation (no credentials in the HTTP reply)
   alt refused
     GW--xC: Error reply<br/>401 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `409` (`node.exists`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`); no Operation starts
+    %%> - `401` (`unauthorized`), `409` (`node.exists` or `operation.idempotency_conflict`), or `422` (`node.role_conflict` or `validation.failed` with message `The request data is invalid.` and per-field `details`); no Operation starts
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
@@ -48,11 +48,11 @@ sequenceDiagram
     end
     GW->>B: Publish node.setup order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a sealed JetStream `Order` (`node.setup`) with `login_user`, Gateway `public_key`, and `harden_ssh`
+    %%> - publishes a sealed JetStream `Order` (`node.setup`, 30-minute timeout) with `login_user`, Gateway `public_key`, and `harden_ssh`
     B->>N: Pull node.setup order
-    Note over N: Run node.setup<br/>gnupg · harden SSH
+    Note over N: Run node.setup<br/>OS check · base packages · harden SSH
     %%> What it does:
-    %%> - installs `gnupg` and, when `harden_ssh` is `true`, verifies `login_user` key access and closes root SSH login with rollback checks
+    %%> - checks `/etc/os-release` (supported Ubuntu codename) and account/sudoers path safety, installs Orbit base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `ufw`, `wireguard`, narrowly suspending owned route-all DNS if needed), ensures `login_user`'s `.ssh`/`.orbit`/sudoers, and when `harden_ssh` is `true`, closes root SSH login with rollback checks
     N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
     B-->>GW: Deliver receipt
     %% not built yet: WireGuard tunnel setup and VPN hub peering during node:add
