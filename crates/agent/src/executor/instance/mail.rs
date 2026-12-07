@@ -1,0 +1,1086 @@
+//! Development mail in an Instance container: the mail path to the node's Mailpit and the stock `.env` mailer line.
+//!
+//! Ported from Orbit (hardimpactdev/orbit `main`):
+//!
+//! - The mail path is Orbit's two loopback socket proxies (`DevelopmentMail::units`): `<prefix>-mail-1025.socket` and
+//!   `<prefix>-mail-2525.socket` listen on the container's `127.0.0.1`, and their `systemd-socket-proxyd` services
+//!   forward to Mailpit's SMTP on the bridge's own address. [`proxy`] is `swamp/ansible/instance_mail.py`: it reads
+//!   first and refuses a unit Orbit did not write (`mail_unit_conflict`) or a port another program holds
+//!   (`mail_port_in_use`), records the units it must activate before it writes one (so a run cut short activates them
+//!   next time), then writes, reloads, restarts the changed services and enables or starts the sockets.
+//! - The mailer line is `swamp/ansible/instance_mail_line.py`: only the one exact stock line `MAIL_MAILER=log` (bare,
+//!   double- or single-quoted) becomes `smtp`; any other mailer, a second `MAIL_MAILER`, or a line above it that Orbit
+//!   cannot read for certain leaves the file as written ([`mailer_line`]).
+//!
+//! Left out: Orbit's bridge and NIC ACL rules for the Mailpit address (Omega's containers have no ACLs; the node's ufw
+//! rule `<bridge>-mail` admits SMTP), and Orbit's staged `.env` publication that also kept ACLs and xattrs (the file is
+//! written through Incus with its owner and mode, as `instance.connection_environment` writes it).
+
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::incus::{self, exec, push_file};
+
+/// The container ports the proxies listen on: Laravel's stock `MAIL_PORT` (2525) and Mailpit's own (1025).
+pub const PORTS: [u16; 2] = [1025, 2525];
+/// The first line of every unit Orbit writes for development mail.
+pub const MARKER: &str = "# Managed by Orbit: development mail.\n";
+const PROXYD: &str = "/usr/lib/systemd/systemd-socket-proxyd";
+const WANTS: &str = "/etc/systemd/system/sockets.target.wants";
+
+/// What an Instance does with its `.env` mailer (the Project's `mail` setting).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mail {
+    /// The stock mailer line points at Mailpit.
+    #[default]
+    Mailpit,
+    /// `.env`'s mailer stays as the Project wrote it.
+    Project,
+}
+
+/// `<prefix>-mail-<port>`.
+pub fn unit_base(prefix: &str, port: u16) -> String {
+    format!("{prefix}-mail-{port}")
+}
+
+/// The socket and service of each port, as `(name, content)`: Orbit's `DevelopmentMail::units` with the agent's prefix.
+pub fn units(prefix: &str, host: &str, smtp_port: u16) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    for port in PORTS {
+        let name = unit_base(prefix, port);
+        files.push((
+            format!("{name}.socket"),
+            format!(
+                "{MARKER}[Unit]\nDescription=Orbit development SMTP {port}\n[Socket]\nListenStream=127.0.0.1:{port}\n\
+                 [Install]\nWantedBy=sockets.target\n"
+            ),
+        ));
+        files.push((
+            format!("{name}.service"),
+            format!(
+                "{MARKER}[Unit]\nDescription=Orbit development SMTP proxy {port}\nAfter=network.target\n[Service]\n\
+                 ExecStart={PROXYD} {host}:{smtp_port}\nRestart=on-failure\nNoNewPrivileges=yes\n"
+            ),
+        ));
+    }
+    files
+}
+
+fn sockets(prefix: &str) -> Vec<String> {
+    PORTS
+        .iter()
+        .map(|p| format!("{}.socket", unit_base(prefix, *p)))
+        .collect()
+}
+
+/// The sockets and services of both ports.
+fn all_units(prefix: &str) -> Vec<String> {
+    PORTS
+        .iter()
+        .flat_map(|p| {
+            let base = unit_base(prefix, *p);
+            [format!("{base}.socket"), format!("{base}.service")]
+        })
+        .collect()
+}
+
+/// `systemctl show` of several units, by `Id`.
+pub fn parse_show(
+    output: &str,
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+    output
+        .trim()
+        .split("\n\n")
+        .filter_map(|block| {
+            let row: std::collections::BTreeMap<String, String> = block
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            row.get("Id").cloned().map(|id| (id, row))
+        })
+        .collect()
+}
+
+type Rows = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+fn row<'a>(rows: &'a Rows, unit: &str, key: &str) -> Option<&'a str> {
+    rows.get(unit).and_then(|r| r.get(key)).map(String::as_str)
+}
+
+/// The socket is active and listens on its port.
+fn listens(rows: &Rows, prefix: &str, port: u16) -> bool {
+    let socket = format!("{}.socket", unit_base(prefix, port));
+    row(rows, &socket, "ActiveState") == Some("active")
+        && row(rows, &socket, "Listen") == Some(&format!("127.0.0.1:{port} (Stream)"))
+}
+
+/// The proxy service runs. Once a connection started it, it holds the listening port too, even after its socket stops.
+fn proxy_runs(rows: &Rows, prefix: &str, port: u16) -> bool {
+    row(
+        rows,
+        &format!("{}.service", unit_base(prefix, port)),
+        "ActiveState",
+    ) == Some("active")
+}
+
+/// Orbit holds the port: its socket listens, or its proxy service runs with the port.
+pub fn owns_listener(rows: &Rows, prefix: &str, port: u16) -> bool {
+    listens(rows, prefix, port) || proxy_runs(rows, prefix, port)
+}
+
+/// The socket listens and is enabled.
+pub fn ready(rows: &Rows, prefix: &str, port: u16) -> bool {
+    listens(rows, prefix, port)
+        && row(
+            rows,
+            &format!("{}.socket", unit_base(prefix, port)),
+            "UnitFileState",
+        ) == Some("enabled")
+}
+
+/// Whether an enablement link with this target names `/etc/systemd/system/<name>`, as systemd reads an absolute or a
+/// relative link.
+pub fn names_unit(target: &str, name: &str) -> bool {
+    let joined = Path::new(WANTS).join(target);
+    let mut normal = PathBuf::from("/");
+    for part in joined.components() {
+        match part {
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::Normal(p) => normal.push(p),
+            _ => {}
+        }
+    }
+    normal == Path::new("/etc/systemd/system").join(name)
+}
+
+/// Whether systemd reads `unit` from Orbit's file: loaded from `/etc/systemd/system/<unit>` with no drop-in of its own,
+/// or not found yet (the branch's `owned_fragment`: a drop-in for the unit or another fragment is a unit Orbit did not
+/// write). Type-wide drop-ins (`service.d/`, `socket.d/`) apply to every unit, such as the one Incus adds to every
+/// service in a container; a type-wide change of a socket's address shows in its `Listen` instead ([`ready`]).
+pub fn owned_fragment(rows: &Rows, unit: &str) -> bool {
+    let own = format!("/{unit}.d/");
+    let drop_ins = row(rows, unit, "DropInPaths").unwrap_or_default();
+    let fragment = row(rows, unit, "FragmentPath").unwrap_or_default();
+    !drop_ins.split_whitespace().any(|p| p.contains(&own))
+        && match row(rows, unit, "LoadState") {
+            Some("loaded") => fragment == format!("/etc/systemd/system/{unit}"),
+            Some("not-found") | None => fragment.is_empty(),
+            _ => false,
+        }
+}
+
+/// What the socket's `sockets.target.wants` entry is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Enablement {
+    Linked,
+    Absent,
+    /// A link to another file, or something that is not a link: Orbit did not make it.
+    Foreign,
+}
+
+/// Reads the probe's answer: `absent`, `other`, or `link:<target>`.
+pub fn enablement(found: &str, socket: &str) -> Enablement {
+    match found.strip_prefix("link:") {
+        Some(target) if names_unit(target, socket) => Enablement::Linked,
+        _ if found == "absent" => Enablement::Absent,
+        _ => Enablement::Foreign,
+    }
+}
+
+/// A listening port in `ss -H -ltn` output that no Orbit socket owns.
+pub fn port_in_use(ss: &str, rows: &Rows, prefix: &str) -> bool {
+    ss.lines().any(|line| {
+        let local = line.split_whitespace().nth(3).unwrap_or_default();
+        let port = local.rsplit(':').next().unwrap_or_default();
+        PORTS
+            .iter()
+            .any(|p| port == p.to_string() && !owns_listener(rows, prefix, *p))
+    })
+}
+
+/// The node's record of the units a run must still activate, written before the first unit write.
+fn pending(state: &str, id: u64) -> PathBuf {
+    PathBuf::from(format!("{state}/mail/{id}/activation.json"))
+}
+
+/// Removes Instance `id`'s mail state on the node.
+pub fn forget(state: &str, id: u64) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(format!("{state}/mail/{id}")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Where the proxies point and where the agent keeps its record.
+pub struct Target<'a> {
+    pub prefix: &'a str,
+    /// The bridge's own address, where Mailpit's SMTP listens.
+    pub host: &'a str,
+    pub smtp_port: u16,
+    /// The agent's state folder.
+    pub state: &'a str,
+    pub instance_id: u64,
+}
+
+/// Sets up the mail path in a running container. Answers `{status, units}`: `applied` or `unchanged` with the units it
+/// wrote, or `skipped` with a `reason` (`mail_unit_conflict`, `mail_port_in_use`) and nothing changed.
+pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, String> {
+    if exec(project, name, 30, &["test", "-x", PROXYD]).is_err() {
+        return Err(format!("instance.host_unavailable: {name} has no {PROXYD}"));
+    }
+    let wanted = units(t.prefix, t.host, t.smtp_port);
+    let mut changed = Vec::new();
+    for (unit, content) in &wanted {
+        let path = format!("/etc/systemd/system/{unit}");
+        if let Some((bytes, owner)) = incus::pull_file(project, name, &path)? {
+            if !bytes.starts_with(MARKER.as_bytes()) {
+                return Ok(
+                    json!({"status": "skipped", "reason": "mail_unit_conflict", "units": []}),
+                );
+            }
+            if bytes == content.as_bytes()
+                && owner.uid == 0
+                && owner.gid == 0
+                && owner.mode == "0644"
+            {
+                continue;
+            }
+        }
+        changed.push(unit.clone());
+    }
+    let names = sockets(t.prefix);
+    let show = |names: &[String]| -> Result<Rows, String> {
+        let mut argv = vec![
+            "systemctl",
+            "show",
+            "--property=Id",
+            "--property=ActiveState",
+            "--property=Listen",
+            "--property=UnitFileState",
+            "--property=LoadState",
+            "--property=FragmentPath",
+            "--property=DropInPaths",
+            "--",
+        ];
+        argv.extend(names.iter().map(String::as_str));
+        Ok(parse_show(&exec(project, name, 30, &argv)?))
+    };
+    let every = all_units(t.prefix);
+    let rows = show(&every)?;
+    if every.iter().any(|u| !owned_fragment(&rows, u)) {
+        return Ok(json!({"status": "skipped", "reason": "mail_unit_conflict", "units": []}));
+    }
+    let ss = exec(
+        project,
+        name,
+        30,
+        &["ss", "-H", "-ltn", "( sport = :1025 or sport = :2525 )"],
+    )?;
+    if port_in_use(&ss, &rows, t.prefix) {
+        return Ok(json!({"status": "skipped", "reason": "mail_port_in_use", "units": []}));
+    }
+    let mut unlinked = Vec::new();
+    for socket in &names {
+        let link = format!("{WANTS}/{socket}");
+        let found = exec(
+            project,
+            name,
+            30,
+            &[
+                "sh",
+                "-c",
+                "if [ -L \"$1\" ]; then printf 'link:%s' \"$(readlink -- \"$1\")\"; elif [ -e \"$1\" ]; then printf other; else printf absent; fi",
+                "sh",
+                &link,
+            ],
+        )?;
+        match enablement(&found, socket) {
+            Enablement::Linked => {}
+            Enablement::Absent => unlinked.push(socket.clone()),
+            Enablement::Foreign => {
+                return Ok(
+                    json!({"status": "skipped", "reason": "mail_unit_conflict", "units": []}),
+                );
+            }
+        }
+    }
+
+    // The units to activate: this run's changes and any an earlier, unfinished run wrote.
+    let record = pending(t.state, t.instance_id);
+    let mut activation: Vec<String> = std::fs::read(&record)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .unwrap_or_default();
+    activation.extend(changed.iter().cloned());
+    activation.retain(|u| wanted.iter().any(|(w, _)| w == u));
+    activation.sort();
+    activation.dedup();
+    if !activation.is_empty() {
+        let folder = record.parent().unwrap_or(Path::new("/"));
+        std::fs::create_dir_all(folder).map_err(|e| format!("mail state: {e}"))?;
+        crate::executor::tools::write_file(
+            &record,
+            &serde_json::to_vec(&activation).unwrap_or_default(),
+            0o600,
+        )
+        .map_err(|e| format!("mail state: {e}"))?;
+    }
+    // A socket that changed, is not enabled or does not listen gets its proxy service stopped first: a running proxy
+    // holds the port, so the socket could not bind it again. The service starts on the next connection.
+    let touched: Vec<u16> = names
+        .iter()
+        .zip(PORTS)
+        .filter(|(s, p)| {
+            activation.contains(s) || unlinked.contains(s) || !ready(&rows, t.prefix, *p)
+        })
+        .map(|(_, p)| p)
+        .collect();
+    if !activation.is_empty() || !touched.is_empty() {
+        let running: Vec<String> = touched
+            .iter()
+            .filter(|p| proxy_runs(&rows, t.prefix, **p))
+            .map(|p| format!("{}.service", unit_base(t.prefix, *p)))
+            .collect();
+        if !running.is_empty() {
+            let mut argv = vec!["systemctl", "stop", "--"];
+            argv.extend(running.iter().map(String::as_str));
+            exec(project, name, 60, &argv)?;
+        }
+        for (unit, content) in &wanted {
+            if changed.contains(unit) {
+                push_file(
+                    project,
+                    name,
+                    &format!("/etc/systemd/system/{unit}"),
+                    0,
+                    0,
+                    "0644",
+                    content.as_bytes(),
+                )?;
+            }
+        }
+        if !activation.is_empty() {
+            exec(project, name, 60, &["systemctl", "daemon-reload"])?;
+            let services: Vec<&str> = activation
+                .iter()
+                .filter(|u| u.ends_with(".service"))
+                .map(String::as_str)
+                .collect();
+            if !services.is_empty() {
+                let mut argv = vec!["systemctl", "try-restart", "--"];
+                argv.extend(services);
+                exec(project, name, 60, &argv)?;
+            }
+        }
+        if !unlinked.is_empty() {
+            let mut argv = vec!["systemctl", "enable", "--now", "--"];
+            argv.extend(unlinked.iter().map(String::as_str));
+            exec(project, name, 60, &argv)?;
+        }
+        // A running socket reads its changed file only when it starts again.
+        let changed_sockets: Vec<&str> = names
+            .iter()
+            .filter(|s| activation.contains(s) && !unlinked.contains(s))
+            .map(String::as_str)
+            .collect();
+        if !changed_sockets.is_empty() {
+            let mut argv = vec!["systemctl", "restart", "--"];
+            argv.extend(changed_sockets);
+            exec(project, name, 60, &argv)?;
+        }
+        let mut now = show(&names)?;
+        let start: Vec<&str> = names
+            .iter()
+            .zip(PORTS)
+            .filter(|(_, p)| !ready(&now, t.prefix, *p))
+            .map(|(s, _)| s.as_str())
+            .collect();
+        if !start.is_empty() {
+            let mut argv = vec!["systemctl", "start", "--"];
+            argv.extend(start);
+            exec(project, name, 60, &argv)?;
+            now = show(&names)?;
+        }
+        if !PORTS.iter().all(|p| ready(&now, t.prefix, *p)) {
+            return Err(format!(
+                "process.target_inactive: the mail sockets of {name} do not listen"
+            ));
+        }
+    }
+    let _ = std::fs::remove_file(&record);
+    let applied = !activation.is_empty() || !unlinked.is_empty();
+    Ok(json!({
+        "status": if applied { "applied" } else { "unchanged" },
+        "units": changed,
+    }))
+}
+
+/// Checks that each proxy reaches an SMTP server: its greeting starts with `220`. Retries for up to `secs` seconds, so a
+/// Mailpit that just started has time to listen.
+pub fn check(project: &str, name: &str, secs: u64) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    for port in PORTS {
+        let port = port.to_string();
+        loop {
+            let greeting = exec(
+                project,
+                name,
+                15,
+                &[
+                    "timeout",
+                    "5",
+                    "bash",
+                    "-c",
+                    "exec 3<>/dev/tcp/127.0.0.1/$0 && head -c 3 <&3",
+                    &port,
+                ],
+            );
+            if greeting.as_deref().is_ok_and(|g| g.starts_with("220")) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "instance.mail_unreachable: 127.0.0.1:{port} in {name} does not reach Mailpit"
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    Ok(())
+}
+
+// ---- the mailer line ----
+
+const KEY: &[u8] = b"MAIL_MAILER";
+
+/// What [`mailer_line`] found. `lines` are the 1-based numbers of the lines that hold `MAIL_MAILER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Line {
+    NotPresent,
+    LeftAsWritten {
+        lines: Vec<usize>,
+        guard_line: Option<usize>,
+    },
+    AlreadySmtp,
+    Changed {
+        content: Vec<u8>,
+        lines: Vec<usize>,
+    },
+}
+
+impl Line {
+    /// The public report, never a value.
+    pub fn report(&self) -> Value {
+        match self {
+            Line::NotPresent => json!({"status": "not_present"}),
+            Line::AlreadySmtp => json!({"status": "already_smtp"}),
+            Line::LeftAsWritten { lines, guard_line } => {
+                let mut v = json!({"status": "left_as_written", "lines": lines});
+                if let Some(g) = guard_line {
+                    v["guard_line"] = json!(g);
+                }
+                v
+            }
+            Line::Changed { lines, .. } => json!({"status": "changed", "lines": lines}),
+        }
+    }
+}
+
+fn blank_or_comment(line: &[u8]) -> bool {
+    let rest: &[u8] = {
+        let start = line.iter().position(|b| *b != b' ' && *b != b'\t');
+        match start {
+            None => return true,
+            Some(i) => &line[i..],
+        }
+    };
+    rest[0] == b'#' && !rest.iter().any(|b| matches!(b, b'\'' | b'"' | b'\\'))
+}
+
+fn assignment_value(line: &[u8]) -> Option<&[u8]> {
+    let eq = line.iter().position(|b| *b == b'=')?;
+    let name = &line[..eq];
+    let first = *name.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    if !name
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+    {
+        return None;
+    }
+    Some(&line[eq + 1..])
+}
+
+/// The first line above the candidate whose shape Orbit cannot read for certain (Orbit's `prefix_guard_line`): only
+/// blank lines, comments without quotes or backslashes, and single-line `KEY=value` assignments pass.
+pub fn prefix_guard_line(lines: &[&[u8]]) -> Option<usize> {
+    for (i, raw) in lines.iter().enumerate() {
+        let number = i + 1;
+        let mut line: &[u8] = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.contains(&b'\r') {
+            return Some(number);
+        }
+        if number == 1 {
+            line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        }
+        if blank_or_comment(line) {
+            continue;
+        }
+        let Some(value) = assignment_value(line) else {
+            return Some(number);
+        };
+        if !value
+            .iter()
+            .any(|b| matches!(b, b'\'' | b'"' | b'\\' | b'#' | 0x0b) || b.is_ascii_whitespace())
+        {
+            continue;
+        }
+        if value.len() >= 2
+            && value[0] == value[value.len() - 1]
+            && matches!(value[0], b'\'' | b'"')
+        {
+            let quote = value[0];
+            let inside = &value[1..value.len() - 1];
+            if !inside.contains(&quote) && !inside.contains(&b'\\') {
+                // phpdotenv's raw-line grouping also sees this marker inside single quotes.
+                if quote != b'\'' || !inside.windows(2).any(|w| w == b"=\"") {
+                    continue;
+                }
+            }
+        }
+        return Some(number);
+    }
+    None
+}
+
+/// Orbit's exact mailer-line rule on `.env`'s bytes.
+pub fn mailer_line(data: &[u8]) -> Line {
+    let lines: Vec<&[u8]> = data.split(|b| *b == b'\n').collect();
+    let count = data.windows(KEY.len()).filter(|w| *w == KEY).count();
+    if count == 0 {
+        return Line::NotPresent;
+    }
+    let numbers: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .flat_map(|(i, l)| {
+            let n = l.windows(KEY.len()).filter(|w| *w == KEY).count();
+            std::iter::repeat_n(i + 1, n)
+        })
+        .collect();
+    if count != 1 {
+        return Line::LeftAsWritten {
+            lines: numbers,
+            guard_line: None,
+        };
+    }
+    let index = numbers[0] - 1;
+    let line = lines[index];
+    let body = if index < lines.len() - 1 {
+        line.strip_suffix(b"\r").unwrap_or(line)
+    } else {
+        line
+    };
+    if let Some(guard) = prefix_guard_line(&lines[..index]) {
+        return Line::LeftAsWritten {
+            lines: numbers,
+            guard_line: Some(guard),
+        };
+    }
+    let replacement: &[u8] = match body {
+        b"MAIL_MAILER=log" => b"MAIL_MAILER=smtp",
+        b"MAIL_MAILER=\"log\"" => b"MAIL_MAILER=\"smtp\"",
+        b"MAIL_MAILER='log'" => b"MAIL_MAILER='smtp'",
+        b"MAIL_MAILER=smtp" | b"MAIL_MAILER=\"smtp\"" | b"MAIL_MAILER='smtp'" => {
+            return Line::AlreadySmtp;
+        }
+        _ => {
+            return Line::LeftAsWritten {
+                lines: numbers,
+                guard_line: None,
+            };
+        }
+    };
+    let mut out = Vec::with_capacity(data.len() + 1);
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        if i == index {
+            out.extend_from_slice(replacement);
+            out.extend_from_slice(&l[body.len()..]);
+        } else {
+            out.extend_from_slice(l);
+        }
+    }
+    Line::Changed {
+        content: out,
+        lines: numbers,
+    }
+}
+
+/// What is at a path in the container, without following a link (Orbit's `INSPECT`).
+const INSPECT: &str = "if [ -L \"$1\" ]; then printf link; elif [ ! -e \"$1\" ]; then printf absent; elif [ -f \"$1\" ]; then printf file; else printf other; fi";
+
+/// Applies [`mailer_line`] to `<application>/.env` in the container, keeping its owner and mode. Answers the report and
+/// whether the file changed. No content enters an argument, a log or an error.
+pub fn apply_mailer(project: &str, name: &str, application: &str) -> Result<(Value, bool), String> {
+    let path = format!("{application}/.env");
+    let kind = exec(project, name, 30, &["sh", "-c", INSPECT, "sh", &path])?;
+    match kind.as_str() {
+        "absent" => return Ok((Line::NotPresent.report(), false)),
+        "file" => {}
+        _ => {
+            return Ok((
+                Line::LeftAsWritten {
+                    lines: vec![],
+                    guard_line: None,
+                }
+                .report(),
+                false,
+            ));
+        }
+    }
+    let Some((bytes, owner)) = incus::pull_file(project, name, &path)
+        .map_err(|e| format!("env.configuration_invalid: {path}: {e}"))?
+    else {
+        return Ok((Line::NotPresent.report(), false));
+    };
+    let line = mailer_line(&bytes);
+    if let Line::Changed { content, .. } = &line {
+        push_file(
+            project,
+            name,
+            &path,
+            owner.uid,
+            owner.gid,
+            &owner.mode,
+            content,
+        )
+        .map_err(|e| format!("env.configuration_invalid: {path}: {e}"))?;
+        return Ok((line.report(), true));
+    }
+    Ok((line.report(), false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn changed(data: &str) -> String {
+        match mailer_line(data.as_bytes()) {
+            Line::Changed { content, .. } => String::from_utf8(content).unwrap(),
+            other => panic!("not changed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn units_follow_orbit_with_the_prefix() {
+        let u = units("orbit-omega", "10.253.4.1", 1125);
+        let names: Vec<&str> = u.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "orbit-omega-mail-1025.socket",
+                "orbit-omega-mail-1025.service",
+                "orbit-omega-mail-2525.socket",
+                "orbit-omega-mail-2525.service"
+            ]
+        );
+        assert_eq!(
+            u[0].1,
+            "# Managed by Orbit: development mail.\n[Unit]\nDescription=Orbit development SMTP 1025\n[Socket]\n\
+             ListenStream=127.0.0.1:1025\n[Install]\nWantedBy=sockets.target\n"
+        );
+        assert_eq!(
+            u[3].1,
+            "# Managed by Orbit: development mail.\n[Unit]\nDescription=Orbit development SMTP proxy 2525\n\
+             After=network.target\n[Service]\nExecStart=/usr/lib/systemd/systemd-socket-proxyd 10.253.4.1:1125\n\
+             Restart=on-failure\nNoNewPrivileges=yes\n"
+        );
+    }
+
+    #[test]
+    fn socket_rows_ready_and_port_owners() {
+        let show = "Id=orbit-mail-1025.socket\nActiveState=active\nListen=127.0.0.1:1025 (Stream)\nUnitFileState=enabled\n\n\
+                    Id=orbit-mail-2525.socket\nActiveState=inactive\nListen=127.0.0.1:2525 (Stream)\nUnitFileState=disabled\n";
+        let rows = parse_show(show);
+        assert!(ready(&rows, "orbit", 1025));
+        assert!(!ready(&rows, "orbit", 2525));
+        let ss = "LISTEN 0 4096 127.0.0.1:1025 0.0.0.0:*\n";
+        assert!(!port_in_use(ss, &rows, "orbit"));
+        let ss = "LISTEN 0 4096 0.0.0.0:2525 0.0.0.0:*\n";
+        assert!(port_in_use(ss, &rows, "orbit"));
+        assert!(!port_in_use("", &rows, "orbit"));
+        // A proxy service a connection started still holds 2525 after its socket stopped: that is Orbit's own listener.
+        let running = format!("{show}\nId=orbit-mail-2525.service\nActiveState=active\n");
+        let rows = parse_show(&running);
+        assert!(!port_in_use(
+            "LISTEN 0 4096 127.0.0.1:2525 0.0.0.0:*\n",
+            &rows,
+            "orbit"
+        ));
+        assert!(!ready(&rows, "orbit", 2525));
+    }
+
+    #[test]
+    fn a_drop_in_another_fragment_or_a_foreign_link_is_a_conflict() {
+        let ours = parse_show(
+            "Id=orbit-mail-1025.service\nLoadState=loaded\nFragmentPath=/etc/systemd/system/orbit-mail-1025.service\nDropInPaths=\n\n\
+             Id=orbit-mail-2525.service\nLoadState=not-found\nFragmentPath=\nDropInPaths=\n",
+        );
+        assert!(owned_fragment(&ours, "orbit-mail-1025.service"));
+        assert!(owned_fragment(&ours, "orbit-mail-2525.service"));
+        // Incus gives every service in a container a type-wide drop-in.
+        let container = parse_show(
+            "Id=orbit-mail-1025.service\nLoadState=loaded\nFragmentPath=/etc/systemd/system/orbit-mail-1025.service\n\
+             DropInPaths=/run/systemd/system/service.d/zzz-lxc-service.conf\n",
+        );
+        assert!(owned_fragment(&container, "orbit-mail-1025.service"));
+        let theirs = parse_show(
+            "Id=orbit-mail-1025.service\nLoadState=loaded\nFragmentPath=/etc/systemd/system/orbit-mail-1025.service\n\
+             DropInPaths=/etc/systemd/system/orbit-mail-1025.service.d/x.conf\n\n\
+             Id=orbit-mail-2525.service\nLoadState=loaded\nFragmentPath=/usr/lib/systemd/system/orbit-mail-2525.service\nDropInPaths=\n",
+        );
+        assert!(!owned_fragment(&theirs, "orbit-mail-1025.service"));
+        assert!(!owned_fragment(&theirs, "orbit-mail-2525.service"));
+        let s = "orbit-mail-1025.socket";
+        assert_eq!(
+            enablement("link:../orbit-mail-1025.socket", s),
+            Enablement::Linked
+        );
+        assert_eq!(enablement("absent", s), Enablement::Absent);
+        assert_eq!(
+            enablement("link:/lib/systemd/system/orbit-mail-1025.socket", s),
+            Enablement::Foreign
+        );
+        assert_eq!(enablement("other", s), Enablement::Foreign);
+    }
+
+    #[test]
+    fn enablement_links_read_as_systemd_reads_them() {
+        assert!(names_unit(
+            "../orbit-mail-1025.socket",
+            "orbit-mail-1025.socket"
+        ));
+        assert!(names_unit(
+            "/etc/systemd/system/orbit-mail-1025.socket",
+            "orbit-mail-1025.socket"
+        ));
+        assert!(!names_unit(
+            "/lib/systemd/system/orbit-mail-1025.socket",
+            "orbit-mail-1025.socket"
+        ));
+        assert!(!names_unit(
+            "orbit-mail-1025.socket",
+            "orbit-mail-1025.socket"
+        ));
+    }
+
+    #[test]
+    fn only_the_exact_stock_line_changes() {
+        let stock =
+            "APP_NAME=Laravel\n# Mail\nMAIL_MAILER=log\nMAIL_HOST=127.0.0.1\nMAIL_PORT=2525\n";
+        assert_eq!(
+            changed(stock),
+            "APP_NAME=Laravel\n# Mail\nMAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=2525\n"
+        );
+        assert_eq!(
+            changed("MAIL_MAILER=\"log\"\r\nX=1\n"),
+            "MAIL_MAILER=\"smtp\"\r\nX=1\n"
+        );
+        assert_eq!(changed("MAIL_MAILER='log'"), "MAIL_MAILER='smtp'");
+        assert_eq!(mailer_line(b"MAIL_MAILER=smtp\n"), Line::AlreadySmtp);
+        assert_eq!(mailer_line(b"APP_NAME=x\n"), Line::NotPresent);
+        // A mailer the Project set itself stays.
+        for own in [
+            "MAIL_MAILER=ses\n",
+            "MAIL_MAILER=log # keep\n",
+            " MAIL_MAILER=log\n",
+        ] {
+            assert!(
+                matches!(
+                    mailer_line(own.as_bytes()),
+                    Line::LeftAsWritten {
+                        guard_line: None,
+                        ..
+                    }
+                ),
+                "{own:?}"
+            );
+        }
+        // A second MAIL_MAILER anywhere leaves the file alone.
+        assert_eq!(
+            mailer_line(b"MAIL_MAILER=log\n# MAIL_MAILER=smtp\n"),
+            Line::LeftAsWritten {
+                lines: vec![1, 2],
+                guard_line: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_line_above_that_orbit_cannot_read_for_certain_guards_the_mailer() {
+        assert_eq!(
+            mailer_line(b"A=\"multi\nline\"\nMAIL_MAILER=log\n"),
+            Line::LeftAsWritten {
+                lines: vec![3],
+                guard_line: Some(1)
+            }
+        );
+        assert_eq!(prefix_guard_line(&[b"export A=1"]), Some(1));
+        assert_eq!(prefix_guard_line(&[b"# it's"]), Some(1));
+        assert_eq!(prefix_guard_line(&[b"A='x=\"y'"]), Some(1));
+        assert_eq!(
+            prefix_guard_line(&[
+                b"\xef\xbb\xbfA=1",
+                b"",
+                b"  # note",
+                b"B=\"two words\"",
+                b"C='x'"
+            ]),
+            None
+        );
+        assert_eq!(prefix_guard_line(&[b"A=1", b"B=x\ry"]), Some(2));
+        assert_eq!(prefix_guard_line(&[b"A=two words"]), Some(1));
+    }
+
+    // The cases of Orbit's `swamp/tests/ansible_instance_mail_line_test.py` (`feat/gateway-rust-migration`).
+
+    fn left(lines: &[usize], guard: Option<usize>) -> Value {
+        let mut v = json!({"status": "left_as_written", "lines": lines});
+        if let Some(g) = guard {
+            v["guard_line"] = json!(g);
+        }
+        v
+    }
+
+    fn swap(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        let at = data.windows(from.len()).position(|w| w == from).unwrap();
+        [&data[..at], to, &data[at + from.len()..]].concat()
+    }
+
+    #[test]
+    fn orbit_exact_lf_crlf_and_no_final_newline_keep_every_other_byte() {
+        for quote in [&b""[..], b"\"", b"'"] {
+            for ending in [&b"\n"[..], b"\r\n", b""] {
+                let exact = [&b"MAIL_MAILER="[..], quote, b"log", quote].concat();
+                let tail: &[u8] = if ending.is_empty() {
+                    b""
+                } else {
+                    b"# last comment\nODD=last"
+                };
+                let before = [
+                    &b"\xef\xbb\xbf# fixture\r\n\r\nAPP_URL=hand-choice\nDB_HOST=hand-choice\nVITE_APP_NAME=\"${APP_NAME}\"\nMAIL_PASSWORD=\"quoted\"\n"[..],
+                    &exact, ending, tail,
+                ]
+                .concat();
+                let smtp = [&b"MAIL_MAILER="[..], quote, b"smtp", quote].concat();
+                match mailer_line(&before) {
+                    Line::Changed { content, lines } => {
+                        assert_eq!(content, swap(&before, &exact, &smtp));
+                        assert_eq!(lines, [7]);
+                    }
+                    other => panic!("{quote:?} {ending:?}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn orbit_nonexact_forms_duplicates_and_multiline_guards_are_left() {
+        let mut cases: Vec<(Vec<u8>, Vec<usize>, Option<usize>)> = [
+            (&b" MAIL_MAILER=log"[..], &[1][..], None),
+            (b"MAIL_MAILER=log ", &[1], None),
+            (b"export MAIL_MAILER=log", &[1], None),
+            (b"MAIL_MAILER=\"log'", &[1], None),
+            (b"MAIL_MAILER='log\"", &[1], None),
+            (b"MAIL_MAILER=log # comment", &[1], None),
+            (b"MAIL_MAILER=LOG", &[1], None),
+            (b"MAIL_MAILER = log", &[1], None),
+            (b"\"MAIL_MAILER\"=log", &[1], None),
+            (b"MAIL_MAILER=log\nMAIL_MAILER=log", &[1, 2], None),
+            (b"MAIL_MAILER=log\nexport MAIL_MAILER=smtp", &[1, 2], None),
+            (b"MAIL_MAILER=log\n\"MAIL_MAILER\"=smtp", &[1, 2], None),
+            (b"OTHER.KEY=\"first\nMAIL_MAILER=log\nlast\"", &[2], Some(1)),
+            (
+                b"\xef\xbb\xbf\"OTHER\"=\"first\nMAIL_MAILER=log\nlast\"",
+                &[2],
+                Some(1),
+            ),
+            (b"OTHER='first\nMAIL_MAILER=log\nlast'", &[2], Some(1)),
+            (b"\xef\xbb\xbfMAIL_MAILER=log", &[1], None),
+            (b"MAIL_MAILER=log\r", &[1], None),
+            (b"MAIL_MAILER=log\n\x0bMAIL_MAILER=ses\n", &[1, 2], None),
+            (b"\x0bMAIL_MAILER=ses\nMAIL_MAILER=log\n", &[1, 2], None),
+            (b"MAIL_MAILER=log\n\x00MAIL_MAILER=ses\n", &[1, 2], None),
+            (b"MAIL_MAILER=log\n\rMAIL_MAILER=ses\n", &[1, 2], None),
+            (
+                b"MAIL_MAILER=log\nexport\x0cMAIL_MAILER=ses\n",
+                &[1, 2],
+                None,
+            ),
+            (b"# mentions MAIL_MAILER\nMAIL_MAILER=log\n", &[1, 2], None),
+            (b"OTHER=MAIL_MAILER\nMAIL_MAILER=log\n", &[1, 2], None),
+            (b"OTHER=MAIL_MAILER-MAIL_MAILER\n", &[1, 1], None),
+            (b"# MAIL_MAILER=log\nDB_HOST=hand-choice", &[1], None),
+        ]
+        .iter()
+        .map(|(d, l, g)| (d.to_vec(), l.to_vec(), *g))
+        .collect();
+        for quote in [&b"\""[..], b"'"] {
+            let exact = [&b"MAIL_MAILER="[..], quote, b"log", quote].concat();
+            cases.extend([
+                ([&b" "[..], &exact].concat(), vec![1], None),
+                ([&exact[..], b" "].concat(), vec![1], None),
+                ([&b"export "[..], &exact].concat(), vec![1], None),
+                ([&exact[..], b" # comment"].concat(), vec![1], None),
+                (
+                    [&b"MAIL_MAILER="[..], quote, b"LOG", quote].concat(),
+                    vec![1],
+                    None,
+                ),
+                (
+                    [&b"OTHER=\"unclosed\n"[..], &exact].concat(),
+                    vec![2],
+                    Some(1),
+                ),
+                (
+                    [&exact[..], b"\n# MAIL_MAILER mentioned"].concat(),
+                    vec![1, 2],
+                    None,
+                ),
+            ]);
+        }
+        for (data, lines, guard) in cases {
+            assert_eq!(
+                mailer_line(&data).report(),
+                left(&lines, guard),
+                "{:?}",
+                String::from_utf8_lossy(&data)
+            );
+        }
+    }
+
+    #[test]
+    fn orbit_prefix_whitelist_accepts_only_safe_whole_lines_and_names_the_first_refusal() {
+        let allowed: [&[u8]; 10] = [
+            b"",
+            b" \t",
+            b"# NOTE=no quotes",
+            b"  # comment",
+            b"EMPTY=",
+            b"BARE=https://fixture.test",
+            b"APP_NAME=\"Nick's App\"",
+            b"APP_NAME='Nick \"App\"'",
+            b"EMPTY=\"\"",
+            b"EMPTY=''",
+        ];
+        for ending in [&b"\n"[..], b"\r\n"] {
+            for earlier in allowed {
+                let before = [earlier, ending, b"MAIL_MAILER=\"log\"", ending].concat();
+                assert_eq!(
+                    mailer_line(&before).report(),
+                    json!({"status": "changed", "lines": [2]}),
+                    "{earlier:?}"
+                );
+            }
+        }
+        let refused: [&[u8]; 20] = [
+            b"APP_NAME=\"My \\\"App\\\"\"",
+            b"# NOTE=one \" quote",
+            b"  # NOTE=one ' quote",
+            b"# NOTE=back\\slash",
+            b"OTHER=\"unclosed",
+            b"OTHER='unclosed",
+            b"OTHER=\"it's still open",
+            b"OTHER=\"escaped \\\"",
+            b"OTHER=value # comment",
+            b"OTHER=value space",
+            b"OTHER= value",
+            b"OTHER=value ",
+            b" OTHER=value",
+            b"export OTHER=value",
+            b"OTHER =value",
+            b"OTHER='=\"'",
+            b"OTHER=\"bad'quote",
+            b"X=it's\rY=\"a'",
+            b"X=bare\"\rY=\"a",
+            b"X='=\"'#",
+        ];
+        for earlier in refused {
+            let before = [&b"# safe first\n"[..], earlier, b"\nMAIL_MAILER=log\nb\"\n"].concat();
+            assert_eq!(
+                mailer_line(&before).report(),
+                left(&[3], Some(2)),
+                "{:?}",
+                String::from_utf8_lossy(earlier)
+            );
+        }
+        for mail_line in [19, 28] {
+            let before: Vec<u8> = (1..=30)
+                .map(|line| match line {
+                    1 => b"APP_NAME=\"Nick's App\"".to_vec(),
+                    l if l == mail_line => b"MAIL_MAILER=\"log\"".to_vec(),
+                    l => format!("KEY{l}=\"value{l}\"").into_bytes(),
+                })
+                .collect::<Vec<_>>()
+                .join(&b"\n"[..]);
+            assert_eq!(
+                mailer_line(&before).report(),
+                json!({"status": "changed", "lines": [mail_line]})
+            );
+        }
+        // A later opener cannot put an earlier assignment inside a value.
+        assert_eq!(
+            mailer_line(b"MAIL_MAILER=log\nLATER=\"unclosed\rtext\n").report(),
+            json!({"status": "changed", "lines": [1]})
+        );
+        assert_eq!(mailer_line(b"MAIL_MAILER=smtp\r\n"), Line::AlreadySmtp);
+    }
+
+    #[test]
+    fn reports_carry_no_value() {
+        let line = mailer_line(b"SECRET=hunter2\nMAIL_MAILER=log\n");
+        let report = line.report();
+        assert_eq!(report, json!({"lines": [2], "status": "changed"}));
+        assert!(!report.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn the_mail_setting_reads_mailpit_or_project() {
+        assert_eq!(
+            serde_json::from_value::<Mail>(json!("mailpit")).unwrap(),
+            Mail::Mailpit
+        );
+        assert_eq!(
+            serde_json::from_value::<Mail>(json!("project")).unwrap(),
+            Mail::Project
+        );
+        assert!(serde_json::from_value::<Mail>(json!("log")).is_err());
+        assert_eq!(Mail::default(), Mail::Mailpit);
+    }
+
+    #[test]
+    fn forgetting_removes_only_this_instance_state() {
+        let dir = std::env::temp_dir().join(format!("orbit-mail-{}", std::process::id()));
+        let state = dir.to_string_lossy().into_owned();
+        for id in [7, 70] {
+            std::fs::create_dir_all(format!("{state}/mail/{id}")).unwrap();
+            std::fs::write(pending(&state, id), "[]").unwrap();
+        }
+        forget(&state, 7).unwrap();
+        forget(&state, 7).unwrap();
+        assert!(!dir.join("mail/7").exists());
+        assert!(dir.join("mail/70/activation.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

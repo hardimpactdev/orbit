@@ -6,6 +6,8 @@
 //!   its `.env`, runs the setup steps, installs and starts FrankenPHP and its Processes, and for a default takes the seed.
 //!   A deploy brings a default to its branch's new commit and retakes the seed. A resent order continues where the last
 //!   run stopped.
+//!   Its `mail` phase sets up the container's mail path to the node's Mailpit ([`mail`]).
+//! - `instance.mailpit_setup`: sets up or repairs the Instance's use of the node's Mailpit.
 //! - `instance.destroy`: the container, the node's mirror of its repository and its sleep state.
 //! - `instance.connection_environment`: an attached database's or websocket app's keys in `.env` and the container's
 //!   path to its server ([`attach`]).
@@ -19,6 +21,7 @@ mod attach;
 mod env;
 pub(super) mod incus;
 mod machine;
+pub(super) mod mail;
 mod phases;
 mod release;
 pub mod render;
@@ -600,6 +603,96 @@ fn snapshot(project: &str, name: &str, snapshot: &str, state: &str) -> Result<u3
     orbit_incus::snapshot_ensure(&order).map_err(incus::incus_error)
 }
 
+/// The container's mail path to the node's Mailpit and, with [`mail::Mail::Mailpit`], the stock mailer line (Orbit's
+/// mail phase: the line changes only once the path is ready). Answers `{proxy, mailer}` and whether `.env` changed.
+fn mail_path(
+    s: &Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    application: &str,
+    setting: mail::Mail,
+) -> Result<(Value, bool), String> {
+    let host = bridge_gateway(s)?;
+    let proxy = mail::proxy(
+        project,
+        name,
+        &mail::Target {
+            prefix: &s.prefix,
+            host: &host,
+            smtp_port: s.mailpit_smtp_port,
+            state: &s.state,
+            instance_id: id,
+        },
+    )?;
+    let (mailer, changed) = match (setting, proxy["status"].as_str()) {
+        (_, Some("skipped")) => (Value::Null, false),
+        (mail::Mail::Project, _) => (json!({"status": "left_to_project"}), false),
+        (mail::Mail::Mailpit, _) => mail::apply_mailer(project, name, application)?,
+    };
+    Ok((json!({"proxy": proxy, "mailer": mailer}), changed))
+}
+
+// ---- instance.mailpit_setup ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailpitSetupParams {
+    instance_id: u64,
+    /// The application folder, which holds `.env`.
+    application: String,
+    /// The Project's mail setting.
+    mail: mail::Mail,
+}
+
+/// Sets up or repairs one Instance's use of the node's Mailpit, as Orbit's `instance:mail:update` did: the node's
+/// Mailpit runs, the container's mail proxies are in place and reach it, and with `mail: mailpit` the stock mailer line
+/// points at it. A changed `.env` clears Laravel's cached configuration and restarts the Instance's running units. A
+/// stopped container is refused, not started. Answers `{mailpit: {unit, state}, proxy, mailer, restarted}`.
+pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: MailpitSetupParams = parse(params)?;
+    if !in_workspace(&p.application) {
+        return Err("params.application must be inside the workspace".into());
+    }
+    let s = &ctx.roles;
+    let project = project(s);
+    let name = container_name(p.instance_id);
+    let container =
+        incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
+    if container.status != "Running" {
+        return Err(format!(
+            "process.target_inactive: container {name} is not running; mailpit setup does not start it"
+        ));
+    }
+    let unit = super::roles::mailpit::unit(s);
+    if !Path::new(&format!("/etc/systemd/system/{unit}")).exists() {
+        return Err(format!(
+            "instance.host_unavailable: this node has no {unit}; add the app-dev role first"
+        ));
+    }
+    let started = orbit_host::unit_ensure(
+        &orbit_host::NodeSystem::new(),
+        &json!({"unit": unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
+    )
+    .map_err(incus::host_error)?
+        > 0;
+    let (mail, changed) = mail_path(s, &project, &name, p.instance_id, &p.application, p.mail)?;
+    if mail["proxy"]["status"] != "skipped" {
+        mail::check(&project, &name, 20)?;
+    }
+    let restarted = if changed {
+        attach::refresh(&s.prefix, &project, &name, &p.application)?
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "mailpit": {"unit": unit, "state": if started { "started" } else { "running" }},
+        "proxy": mail["proxy"],
+        "mailer": mail["mailer"],
+        "restarted": restarted,
+    }))
+}
+
 // ---- instance.destroy ----
 
 #[derive(Debug, Deserialize)]
@@ -748,14 +841,32 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("remove mirror: {e}")),
     }
-    // A slept Instance's plan, limits record, asleep marker and access logs go with its container.
+    // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail
+    // record.
     power_forget(ctx, p.instance_id)?;
+    mail::forget(&s.state, p.instance_id).map_err(|e| format!("remove mail state: {e}"))?;
     Ok(json!({"container": name, "removed": existed, "teardown": torn_down}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailpit_setup_needs_the_setting_and_a_workspace_application() {
+        let err = parse::<MailpitSetupParams>(
+            &json!({"instance_id": 1, "application": "/srv/workspace"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("mail"), "{err}");
+        let ctx = crate::executor::tests::ctx();
+        let err = mailpit_setup(
+            &ctx,
+            &json!({"instance_id": 1, "application": "/etc", "mail": "mailpit"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("inside the workspace"), "{err}");
+    }
 
     #[test]
     fn shapes() {

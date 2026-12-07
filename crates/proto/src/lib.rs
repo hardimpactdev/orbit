@@ -131,7 +131,13 @@ pub mod action {
     /// its branch checked out, its `.env`, the Project's setup steps, its Process units, FrankenPHP and the Processes
     /// started, and for a default its seed `seed-<commit>`. Each phase skips what is already there, so a resent order
     /// continues where an earlier run stopped. Progress names each phase; the answer holds every phase's seconds.
+    /// With `mail` (`mailpit`, the default, or `project`), its `mail` phase sets up the container's mail path to the node's
+    /// Mailpit and, for `mailpit`, points the stock `.env` mailer line at it.
     pub const INSTANCE_CREATE: &str = "instance.create";
+    /// Params `{"instance_id", "application", "mail"}`. Sets up or repairs one Instance's use of the node's Mailpit: the
+    /// node's Mailpit runs, the container's mail proxies are in place and reach it, and with `mail` `mailpit` the stock
+    /// `.env` mailer line points at it. Replaces Orbit's `instance.mail_update`.
+    pub const INSTANCE_MAILPIT_SETUP: &str = "instance.mailpit_setup";
     /// One whole action on a Project's default: start, fetch and probe; nothing more when the workspace is at the
     /// commit and the seed holds it; else check out, run the setup steps whose inputs changed, converge the Processes,
     /// check, and retake the seed through `next-<commit>`. A failure keeps the old seed.
@@ -628,6 +634,11 @@ mod tests {
             action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
             "schedule.install_instance_definitions"
         );
+    }
+
+    #[test]
+    fn instance_mailpit_setup_kind() {
+        assert_eq!(action::INSTANCE_MAILPIT_SETUP, "instance.mailpit_setup");
     }
 
     #[test]

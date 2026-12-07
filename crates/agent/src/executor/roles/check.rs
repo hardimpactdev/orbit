@@ -133,6 +133,22 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::RemoveUnit { unit } => !Path::new(&format!("/etc/systemd/system/{unit}")).exists(),
         Step::Remove { path } => fs::symlink_metadata(path).is_err(),
         Step::RemoveUser { name } => runner::uid(name).is_err(),
+        Step::Release {
+            prefix,
+            package,
+            version,
+            artifact,
+            source,
+        } => release_in_place(
+            Path::new("/"),
+            prefix,
+            package,
+            version,
+            artifact.sha256,
+            source,
+        ),
+        // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
+        Step::MailpitBind(bind) => owned_as(&bind.file),
         // Container hosts, the PostgreSQL server's removal, scripts and waits are not read: the
         // plan digest of the last apply covers them.
         Step::Script { .. }
@@ -140,6 +156,34 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         | Step::PostgresRemove { .. }
         | Step::WaitHttp { .. } => true,
     }
+}
+
+/// Whether the release Tool's link points at a version folder of the Tool that holds the pinned version and tarball.
+fn release_in_place(
+    root: &Path,
+    prefix: &str,
+    package: &str,
+    version: &str,
+    sha256: &str,
+    source: &str,
+) -> bool {
+    let tools = root.join("opt").join(prefix).join("tools");
+    let binary = Path::new(source).file_name().unwrap_or_default();
+    let Ok(target) = fs::read_link(tools.join("bin").join(binary)) else {
+        return false;
+    };
+    let Some(folder) = target
+        .strip_prefix(tools.join(package))
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .map(|c| tools.join(package).join(c))
+    else {
+        return false;
+    };
+    let marker = |name: &str| fs::read_to_string(folder.join(name)).map(|t| t.trim().to_owned());
+    target.is_file()
+        && marker(".orbit-version").is_ok_and(|v| v == version)
+        && marker(".orbit-sha256").is_ok_and(|v| v == sha256)
 }
 
 /// Whether the path exists with the owner, group and mode the step sets.
@@ -294,5 +338,26 @@ mod tests {
             parse_show(text),
             ["a.service", "docker.service"].map(String::from).into()
         );
+    }
+
+    #[test]
+    fn a_release_tool_is_in_place_only_at_the_pinned_version_and_tarball() {
+        let root = temp("release");
+        let tools = root.join("opt/orbit/tools");
+        let folder = tools.join("mailpit/1.34.1-abc");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(tools.join("bin")).unwrap();
+        let check = |version: &str, sha: &str| {
+            release_in_place(&root, "orbit", "mailpit", version, sha, "mailpit")
+        };
+        assert!(!check("1.34.1", "aa"), "no link yet");
+        fs::write(folder.join("mailpit"), "bin").unwrap();
+        fs::write(folder.join(".orbit-version"), "1.34.1\n").unwrap();
+        fs::write(folder.join(".orbit-sha256"), "aa\n").unwrap();
+        std::os::unix::fs::symlink(folder.join("mailpit"), tools.join("bin/mailpit")).unwrap();
+        assert!(check("1.34.1", "aa"));
+        assert!(!check("1.35.0", "aa"), "a new pin drifts");
+        assert!(!check("1.34.1", "bb"), "a new tarball drifts");
+        fs::remove_dir_all(&root).unwrap();
     }
 }

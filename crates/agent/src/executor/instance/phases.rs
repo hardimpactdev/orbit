@@ -88,6 +88,9 @@ pub trait Machine {
     fn first_checkout(&mut self) -> Result<(String, String), String>;
     /// Merges the Gateway's `.env` into the workspace's. Answers the key names.
     fn write_env(&mut self) -> Result<Value, String>;
+    /// Sets up the container's mail path to the node's Mailpit and, by the Project's mail setting, the stock mailer
+    /// line. Answers `{proxy, mailer}`.
+    fn set_up_mail(&mut self) -> Result<Value, String>;
 
     /// Fetches the branch into the mirror; with `wanted`, checks that the commit is on its first-parent chain.
     fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String>;
@@ -214,6 +217,8 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
         None => m.workspace()?.branch,
     };
     let environment = phases.run("environment", || m.write_env().map(Outcome::Done))?;
+    // Before the setup steps, so a step that sends mail reaches Mailpit; it converges on every run.
+    let mail = phases.run("mail", || m.set_up_mail().map(Outcome::Done))?;
     let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
@@ -228,6 +233,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
         "branch": branch,
         "commit": commit,
         "environment": environment,
+        "mail": mail,
         "steps": steps,
         "processes": installed,
         "units": started["units"],
@@ -536,6 +542,10 @@ mod tests {
             self.call("write_env")?;
             Ok(json!({}))
         }
+        fn set_up_mail(&mut self) -> Result<Value, String> {
+            self.call("set_up_mail")?;
+            Ok(json!({"proxy": {"status": "applied"}}))
+        }
         fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
             self.call("fetch")?;
             Ok(wanted.unwrap_or(&self.origin).to_owned())
@@ -701,6 +711,7 @@ mod tests {
                 "start_container",
                 "first_checkout",
                 "write_env",
+                "set_up_mail",
                 "step:composer",
                 "step:npm",
                 "step:migrate",
@@ -732,6 +743,7 @@ mod tests {
             [
                 "start_container",
                 "write_env",
+                "set_up_mail",
                 "step:npm",
                 "step:migrate",
                 "install_processes",
@@ -756,6 +768,7 @@ mod tests {
             [
                 "start_container",
                 "write_env",
+                "set_up_mail",
                 "install_processes",
                 "start_units"
             ]

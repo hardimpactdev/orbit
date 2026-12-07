@@ -94,6 +94,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_RELEASE_READ => instance::release_read(ctx, &req.params),
         action::INSTANCE_CAPACITY_READ => instance::capacity_read(ctx, &req.params),
         action::INSTANCE_SOURCE_READ => instance::source_read(ctx, &req.params),
+        action::INSTANCE_MAILPIT_SETUP => instance::mailpit_setup(ctx, &req.params),
         action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params),
         action::INSTANCE_ACTIVITY => instance::activity(ctx, &req.params),
@@ -168,6 +169,8 @@ pub(crate) mod tests {
                 https_port: 443,
                 websocket_port: 8790,
                 postgres_port: 5432,
+                mailpit_smtp_port: 1025,
+                mailpit_ui_port: 8025,
                 state: state.clone(),
                 instance_proxy: None,
                 agent: roles::AgentBinary {

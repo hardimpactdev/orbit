@@ -47,6 +47,10 @@ pub(super) fn describe(step: &Step) -> String {
             format!("remove postgres server {}", server.container)
         }
         Step::WaitHttp { url, .. } => format!("wait for {url}"),
+        Step::Release {
+            package, version, ..
+        } => format!("release tool {package} {version}"),
+        Step::MailpitBind(b) => format!("mailpit settings {}", b.file.path),
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
         Step::Remove { path } => format!("remove {path}"),
         Step::RemoveUser { name } => format!("remove user {name}"),
@@ -130,6 +134,33 @@ impl Run {
             Step::InstanceHost(host) => super::instances::converge(host),
             Step::PostgresRemove { server, purge } => super::database::remove(server, *purge),
             Step::WaitHttp { url, secs } => wait_http(url, *secs).map(|()| false),
+            Step::Release {
+                prefix,
+                package,
+                version,
+                artifact,
+                source,
+            } => {
+                let (link, changed) = release(prefix, package, version, artifact, source)?;
+                self.mark(&link, changed);
+                Ok(changed)
+            }
+            Step::MailpitBind(bind) => {
+                let gateway = crate::executor::instance::incus::bridge_address(&bind.bridge)?
+                    .ok_or_else(|| format!("bridge {} has no IPv4 address", bind.bridge))?;
+                let changed = write_file(
+                    &bind.file,
+                    super::mailpit::environment(bind, &gateway).as_bytes(),
+                    None,
+                )?;
+                self.mark(&bind.file.path, changed);
+                let admitted = super::instances::admit(
+                    &bind.bridge,
+                    vec![super::mailpit::ufw_rule(bind, &gateway)],
+                    "ufw",
+                )?;
+                Ok(changed || admitted)
+            }
             Step::RemoveUnit { unit } => self.remove_unit(unit),
             Step::Remove { path } => ensure(
                 json!({"state": "absent", "path": path, "recursive": true}),
@@ -228,6 +259,76 @@ impl Run {
         ensure(json!({"state": "absent", "path": path}), None)?;
         manager()?;
         Ok(true)
+    }
+}
+
+/// Installs or keeps the pinned release Tool, as `tool.install` does for the `release` manager. Answers its link and
+/// whether it changed.
+fn release(
+    prefix: &str,
+    package: &str,
+    version: &str,
+    artifact: &super::pins::Artifact,
+    source: &str,
+) -> Result<(String, bool), String> {
+    use crate::executor::processes::check::Clock;
+    use crate::executor::tools::{
+        ToolInput,
+        apt::{Apt, Kind},
+        release,
+    };
+    let input = ToolInput {
+        id: None,
+        manager: "release".into(),
+        package: package.into(),
+        desired_version: Some(version.into()),
+        version_constraint: None,
+        // The role owns the Tool: it installed it, and a later run updates it to the pin.
+        package_owned: true,
+        repository: None,
+        repository_packages: Vec::new(),
+        processes: Vec::new(),
+        release: Some(release::ReleaseInput {
+            url: artifact.url.into(),
+            sha256: artifact.sha256.into(),
+            source: source.into(),
+            unit: None,
+        }),
+    };
+    let system = orbit_host::NodeSystem::new();
+    let checks = NoProcesses(Clock::new());
+    let apt = Apt {
+        system: &system,
+        root: "/".into(),
+        prefix: prefix.to_owned(),
+        checks: &checks,
+        // A release write checks no apt reservation; the role installs its own Tool.
+        reserved: Default::default(),
+    };
+    let answer = release::write(&apt, Kind::Converge, &input).map_err(|e| e.to_string())?;
+    let link = answer["path"].as_str().unwrap_or_default().to_owned();
+    Ok((link, answer["outcome"] == "applied"))
+}
+
+/// A role's release Tool has no Processes to restart after a write: its unit is a role step.
+struct NoProcesses(crate::executor::processes::check::Clock);
+
+impl crate::executor::tools::Checks for NoProcesses {
+    fn targets(
+        &self,
+        processes: &[crate::executor::processes::check::Dependent],
+    ) -> Result<
+        Vec<Box<dyn crate::executor::processes::check::Checked + '_>>,
+        crate::executor::tools::ToolError,
+    > {
+        debug_assert!(processes.is_empty());
+        Ok(Vec::new())
+    }
+    fn wait(&self) -> &dyn crate::executor::processes::check::Wait {
+        &self.0
+    }
+    fn timing(&self) -> crate::executor::processes::check::Timing {
+        crate::executor::processes::check::Timing::DEFAULT
     }
 }
 

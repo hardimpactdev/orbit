@@ -12,6 +12,7 @@ pub mod caddy;
 pub mod check;
 pub mod database;
 pub mod instances;
+pub mod mailpit;
 pub mod pins;
 mod runner;
 pub mod runtime;
@@ -31,6 +32,10 @@ pub struct Settings {
     pub websocket_port: u16,
     /// The loopback port the PostgreSQL server publishes (`ORBIT_POSTGRES_PORT`).
     pub postgres_port: u16,
+    /// Mailpit's SMTP port on the Instance bridge's address and its web UI port on the node's loopback
+    /// (`ORBIT_MAILPIT_SMTP_PORT`, `ORBIT_MAILPIT_UI_PORT`).
+    pub mailpit_smtp_port: u16,
+    pub mailpit_ui_port: u16,
     /// The agent's own state folder, `/var/lib/<prefix>/agent`.
     pub state: String,
     /// The HTTP proxy every process in an Instance container reaches the internet through
@@ -147,6 +152,19 @@ pub enum Step {
         server: database::Server,
         purge: bool,
     },
+    /// A release Tool from its pinned tarball (`tools::release`), owned by the role: `/opt/<prefix>/tools/<package>`,
+    /// linked at `/opt/<prefix>/tools/bin/<binary>`.
+    Release {
+        /// The name prefix the Tool's folders start with.
+        prefix: String,
+        package: String,
+        version: String,
+        artifact: pins::Artifact,
+        /// The binary's path in the tarball.
+        source: String,
+    },
+    /// Mailpit's settings file from the Instance bridge's address, and its ufw rule ([`mailpit::Bind`]).
+    MailpitBind(mailpit::Bind),
     /// Waits until `url` answers with any HTTP status.
     WaitHttp {
         url: String,
@@ -203,13 +221,17 @@ pub enum Part {
     InstanceHost,
     /// The production container host: Incus, the bridge, the release project and its image.
     ReleaseHost,
+    /// Mailpit, the development mail catcher.
+    Mailpit,
 }
 
 /// The shared parts each role uses.
 pub fn parts(role: &str) -> &'static [Part] {
     match role {
         // The container host goes first on removal: its containers mount the runtime folder.
+        // Mailpit listens on the container bridge, so it goes before the container host.
         "app-dev" => &[
+            Part::Mailpit,
             Part::InstanceHost,
             Part::Caddy,
             Part::Runtime,
@@ -284,6 +306,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::RuntimeCache => runtime::uninstall_cache(s),
             Part::InstanceHost => instances::uninstall(s, runtime::Flavor::Development),
             Part::ReleaseHost => instances::uninstall(s, runtime::Flavor::Production),
+            Part::Mailpit => mailpit::uninstall(s),
         });
     }
     steps
@@ -332,6 +355,8 @@ pub(crate) mod tests {
             https_port: 443,
             websocket_port: 8790,
             postgres_port: 5432,
+            mailpit_smtp_port: 1025,
+            mailpit_ui_port: 8025,
             state: format!("/var/lib/{prefix}/agent"),
             instance_proxy: None,
             agent: AgentBinary {
@@ -342,7 +367,7 @@ pub(crate) mod tests {
     }
 
     /// Every name a step creates or removes on the node.
-    fn names(step: &Step) -> Vec<String> {
+    fn names(step: &Step, s: &Settings) -> Vec<String> {
         match step {
             Step::Packages(_) | Step::WaitHttp { .. } => vec![],
             Step::User { name, home } => vec![name.clone(), home.clone()],
@@ -365,6 +390,10 @@ pub(crate) mod tests {
             }
             Step::RemoveUnit { unit } => vec![unit.clone()],
             Step::RemoveUser { name } => vec![name.clone()],
+            Step::Release { package, .. } => {
+                vec![format!("{}/tools/{package}", s.opt())]
+            }
+            Step::MailpitBind(b) => vec![b.file.path.clone(), b.database.clone()],
         }
     }
 
@@ -382,7 +411,7 @@ pub(crate) mod tests {
         let s = settings("orbit-omega");
         for (plan, steps) in all_plans(&s) {
             for step in &steps {
-                for name in names(step) {
+                for name in names(step, &s) {
                     let ok = name
                         .split('/')
                         .any(|part| part == "orbit-omega" || part.starts_with("orbit-omega-"));
@@ -414,11 +443,17 @@ pub(crate) mod tests {
             path: "/opt/orbit-runtime".into()
         }));
 
+        // app-prod keeps Caddy; only app-dev's own Mailpit unit goes.
         let with_prod = uninstall("app-dev", &["app-prod".into()], false, &s);
-        assert!(
-            !with_prod
-                .iter()
-                .any(|st| matches!(st, Step::RemoveUnit { .. }))
+        let units: Vec<&Step> = with_prod
+            .iter()
+            .filter(|st| matches!(st, Step::RemoveUnit { .. }))
+            .collect();
+        assert_eq!(
+            units,
+            [&Step::RemoveUnit {
+                unit: "orbit-mailpit.service".into()
+            }]
         );
         assert!(!with_prod.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
@@ -430,12 +465,11 @@ pub(crate) mod tests {
             path: "/var/cache/orbit/runtime-parts".into()
         }));
 
-        // websocket shares Caddy and the runtime folder, not the container host.
+        // websocket shares Caddy and the runtime folder, not Mailpit or the container host; Mailpit goes first.
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
-        assert_eq!(
-            with_ws,
-            instances::uninstall(&s, runtime::Flavor::Development)
-        );
+        let mut expected = mailpit::uninstall(&s);
+        expected.extend(instances::uninstall(&s, runtime::Flavor::Development));
+        assert_eq!(with_ws, expected);
     }
 
     #[test]

@@ -61,3 +61,11 @@ pub const DEB_PACKAGES: &[(&Artifact, &str)] = &[
     (&INCUS_BASE_DEB, "incus-base"),
     (&INCUS_CLIENT_DEB, "incus-client"),
 ];
+
+/// Mailpit 1.34.1, the development mail catcher on every app-dev node. Orbit ran it as a node Docker Process named
+/// `mailpit` (`instances.mailpit`) without a pin; Omega installs the upstream release tarball as a release Tool.
+pub const MAILPIT_VERSION: &str = "1.34.1";
+pub const MAILPIT_TARBALL: Artifact = Artifact {
+    url: "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-linux-amd64.tar.gz",
+    sha256: "018fb5d931f8d3725ea46839622fcb89ab2440a104186c7f410a74ada04895cc",
+};

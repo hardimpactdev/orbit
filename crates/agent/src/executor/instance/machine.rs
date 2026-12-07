@@ -12,9 +12,9 @@ use super::render::{self, Names, Web};
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy_seed, create_from_image, exec, fetch, git_error, in_workspace,
-    incus, mark_checkout, mirror, own_machine_id, parse, project, pull_file, push_file,
-    remote_head, snapshot, start_container, valid_branch, valid_seed, wait_active, wait_port,
-    write_env,
+    incus, mail, mail_path, mark_checkout, mirror, own_machine_id, parse, project, pull_file,
+    push_file, remote_head, snapshot, start_container, valid_branch, valid_seed, wait_active,
+    wait_port, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::instances;
@@ -50,6 +50,9 @@ struct CreateParams {
     /// Take the seed: the Project's default.
     #[serde(default)]
     seed: bool,
+    /// The Project's mail setting: `mailpit` (the default) points the stock mailer line at the node's Mailpit.
+    #[serde(default)]
+    mail: mail::Mail,
 }
 
 /// Params of `instance.deploy`.
@@ -143,6 +146,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     m.source = p.source;
     m.application = p.application;
     m.environment = Some(p.environment);
+    m.mail = p.mail;
     m.web = p.web;
     m.processes = p.processes;
     let plan = phases::CreatePlan {
@@ -233,6 +237,7 @@ struct Container<'a> {
     processes: Vec<Value>,
     /// The units [`Machine::start_units`] waited for, which the check reads again.
     units: Vec<String>,
+    mail: mail::Mail,
 }
 
 impl<'a> Container<'a> {
@@ -252,6 +257,7 @@ impl<'a> Container<'a> {
             web: None,
             processes: Vec::new(),
             units: Vec::new(),
+            mail: mail::Mail::default(),
         }
     }
 
@@ -374,6 +380,19 @@ impl Machine for Container<'_> {
             env,
             self.source.is_none(),
         )
+    }
+
+    fn set_up_mail(&mut self) -> Result<Value, String> {
+        // Nothing runs yet on a first create; a resumed one restarts its units in the start phase.
+        mail_path(
+            &self.ctx.roles,
+            &self.project,
+            &self.name,
+            self.id,
+            &self.application,
+            self.mail,
+        )
+        .map(|(mail, _)| mail)
     }
 
     fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
@@ -852,6 +871,18 @@ mod tests {
         assert_eq!(
             deploy(&ctx, &bad).unwrap_err(),
             "params.branch is not a branch name"
+        );
+        let ok = json!({"instance_id": 1, "instance_name": "x", "repository_url": "https://x/y",
+            "application": "/srv/workspace", "environment": {"content": ""}});
+        assert_eq!(
+            parse::<CreateParams>(&ok).unwrap().mail,
+            mail::Mail::Mailpit
+        );
+        let mut own = ok;
+        own["mail"] = json!("project");
+        assert_eq!(
+            parse::<CreateParams>(&own).unwrap().mail,
+            mail::Mail::Project
         );
         let create_bad = json!({"instance_id": 1, "instance_name": "x", "repository_url": "https://x/y",
             "application": "/srv/workspace", "environment": {"content": ""}, "seed": true,

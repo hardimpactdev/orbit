@@ -305,7 +305,7 @@ fn converge_trust(
 
 /// Removes Laravel's cached configuration (what `config:clear` removes) and restarts the Instance's running units, as
 /// Orbit's refresh does after a changed `.env`. Answers the restarted units.
-fn refresh(
+pub(super) fn refresh(
     prefix: &str,
     project: &str,
     name: &str,

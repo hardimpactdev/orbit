@@ -1,0 +1,24 @@
+# Managed by Orbit. role.add rewrites this file.
+# The app-dev node's Mailpit: SMTP on the Instance bridge's own address, the web UI on the node's loopback behind its
+# Route. /etc/{{prefix}}/mailpit.env holds both addresses; role.add writes it from the bridge.
+[Unit]
+Description=Orbit development mail: Mailpit ({{prefix}})
+Documentation=https://mailpit.axllent.org/docs/
+After=network-online.target incus.service
+Wants=network-online.target
+
+[Service]
+User={{prefix}}-mailpit
+Group={{prefix}}-mailpit
+EnvironmentFile=/etc/{{prefix}}/mailpit.env
+ExecStart={{mailpit}}
+# The bridge may come up after this unit; Mailpit binds its address once it does.
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

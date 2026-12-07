@@ -44,6 +44,8 @@ impl Config {
                 https_port: port("ORBIT_HTTPS_PORT", 443)?,
                 websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
                 postgres_port: port("ORBIT_POSTGRES_PORT", 5432)?,
+                mailpit_smtp_port: port("ORBIT_MAILPIT_SMTP_PORT", 1025)?,
+                mailpit_ui_port: port("ORBIT_MAILPIT_UI_PORT", 8025)?,
                 state: format!("/var/lib/{prefix}/agent"),
                 instance_proxy: std::env::var("ORBIT_INSTANCE_PROXY")
                     .ok()

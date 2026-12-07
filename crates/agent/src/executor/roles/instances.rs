@@ -369,6 +369,16 @@ pub fn ufw_rules(bridge: &str, gateway: &str) -> Vec<(&'static str, Vec<String>)
 /// Orbit), adds each of [`ufw_rules`] that `ufw show added` lacks by its comment. Answers whether it added one. `ufw` is
 /// the program to run.
 pub fn admit_bridge(bridge: &str, gateway: &str, ufw: &str) -> Result<bool, String> {
+    admit(bridge, ufw_rules(bridge, gateway), ufw)
+}
+
+/// Adds each of `rules` that `ufw show added` lacks by its comment `<bridge>-<what>`, on a node whose ufw is active.
+/// Answers whether it added one.
+pub fn admit(
+    bridge: &str,
+    rules: Vec<(&'static str, Vec<String>)>,
+    ufw: &str,
+) -> Result<bool, String> {
     let run = |args: &[&str]| -> Result<String, String> {
         let out = std::process::Command::new(ufw)
             .args(args)
@@ -392,7 +402,7 @@ pub fn admit_bridge(bridge: &str, gateway: &str, ufw: &str) -> Result<bool, Stri
     }
     let added = run(&["show", "added"])?;
     let mut changed = false;
-    for (what, rule) in ufw_rules(bridge, gateway) {
+    for (what, rule) in rules {
         let comment = format!("{bridge}-{what}");
         if added.contains(&format!("comment '{comment}'")) {
             continue;
