@@ -83,6 +83,8 @@ On app-prod, a production Instance's actions carry `"flavor": "production"` and 
 
 Release containers share the default unprivileged ID map, so each release mounts the one shared volume.
 
+Each release installs the Instance's Processes and Schedule timers disabled; the switch hands the running ones to the new live. `process.*` and `schedule.*` with `"flavor": "production"` act in the live release under the release lock (`.release/lock`).
+
 ## Actions on the role's services
 
 - **`route.caddy_converge`** (app-dev, app-prod, websocket): the Gateway sends every Route the node serves. The agent writes one `sites/route-<domain>.caddy` per Route, stages the candidate configuration beside the live one, runs `caddy validate` as `<prefix>-caddy`, then swaps the files in, drops Routes that went and reloads `<prefix>-caddy`. A failed validation changes nothing. Other site files stay.

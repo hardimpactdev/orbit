@@ -258,6 +258,7 @@ async fn create(
                 format!("instance {} is {}", i.id, i.status),
             ));
         }
+        release_free(&i).await?;
         let now = Utc::now();
         let s = match sdb::by_name(i.id, &b.name).await? {
             Some(s) => {
@@ -322,6 +323,18 @@ async fn start(state: &AppState, node: &str, kind: &str, s: &Schedule) -> ApiRes
     Ok(accepted(op))
 }
 
+/// An Instance Operation (a release installs and hands over the Instance's Schedules) holds its Schedules: a change
+/// waits until it ended.
+async fn release_free(i: &crate::db::instances::Instance) -> ApiResult<()> {
+    if crate::db::instances::busy(i.id, &operations::instances::busy_kinds()).await? {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            format!("a release of instance {} is running", i.id),
+        ));
+    }
+    Ok(())
+}
+
 /// Admits a change of an `active` Schedule that no other Operation holds; answers it and its Instance's node.
 async fn admit_active(id: &str, refusal: &str) -> ApiResult<(Schedule, String)> {
     super::transaction(async || {
@@ -335,6 +348,7 @@ async fn admit_active(id: &str, refusal: &str) -> ApiResult<(Schedule, String)> 
         let i = idb::get(s.instance_id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
+        release_free(&i).await?;
         Ok((s, i.node))
     })
     .await
@@ -369,6 +383,7 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         let i = idb::get(s.instance_id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
+        release_free(&i).await?;
         sdb::set_state(&s.id, status::REMOVING, None, Utc::now()).await?;
         Ok((s, i.node))
     })
@@ -405,8 +420,14 @@ async fn logs(
     let i = idb::get(s.instance_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
-    super::require_named_node_online(&state, &i.node, "schedule.node_unreachable").await?;
     let params = json!({"instance_id": i.id, "schedule_id": s.id, "lines": lines});
+    let params = ops::placed(&i, params).ok_or_else(|| {
+        ApiError::conflict(
+            "schedule.target_unavailable",
+            format!("production Instance {} has no live release yet", i.id),
+        )
+    })?;
+    super::require_named_node_online(&state, &i.node, "schedule.node_unreachable").await?;
     let out = operations::send_action(&state, &i.node, action::SCHEDULE_LOGS, params)
         .await
         .map_err(|m| {

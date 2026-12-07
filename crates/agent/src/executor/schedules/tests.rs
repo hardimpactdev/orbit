@@ -790,3 +790,22 @@ fn params_refuse_unknown_fields_and_bad_desired_states() {
     assert!(parse::<CreateParams>(&desired).is_err());
     assert!(parse::<DestroyParams>(&json!({"instance_id": 1, "schedule_id": ID})).is_ok());
 }
+
+/// A release container gets every Schedule of the Instance with its timer stopped, also an enabled one: only the
+/// release that serves runs timers, and the switch starts the ones the answer marks.
+#[test]
+fn release_definitions_install_every_timer_stopped() {
+    let mut fixture = Fixture::new();
+    fixture.install().unwrap();
+    let out = release_definitions(
+        &mut fixture.t,
+        "/opt/rt/bin:/usr/bin",
+        &[definition(OTHER, Desired::Enabled)],
+    )
+    .unwrap();
+    let timer = fixture.t.paths(OTHER).unwrap().timer_unit;
+    assert_eq!(out, [(timer, true)]);
+    assert_eq!(fixture.state("is-enabled"), "disabled");
+    assert_eq!(fixture.state("is-active"), "inactive");
+    assert_eq!(fixture.t.installed_ids().unwrap(), [OTHER]);
+}

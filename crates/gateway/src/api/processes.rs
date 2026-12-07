@@ -907,6 +907,18 @@ async fn logs(
     }
     let id = process_id(&raw)?;
     let p = find(id).await?;
+    let at = jobs::placement(&p)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+    if at == jobs::Placement::Pending {
+        return Err(ApiError::conflict(
+            "process.target_unavailable",
+            format!(
+                "process {} waits for its production Instance's first release",
+                p.id
+            ),
+        ));
+    }
     super::require_named_node_online(&state, &p.node, "node.unavailable").await?;
     let instance = match p.instance_id {
         Some(id) => db::instances::get(id).await?.map(|i| i.environment),
@@ -937,7 +949,7 @@ async fn logs(
         .await;
     }
     let out = operations::send_action(&state, &p.node, action::PROCESS_LOGS, {
-        let mut params = jobs::target(&p);
+        let mut params = jobs::placed(jobs::target(&p), at);
         params["lines"] = json!(lines);
         params
     })

@@ -49,7 +49,7 @@ pub use attach::connection_environment;
 pub use conn::{session_issue, session_revoke};
 pub use environment::sync_environment;
 pub use machine::{setup, source_read};
-pub use release::{capacity_read, release_environment, release_read, rollback};
+pub use release::{Live, capacity_read, live, release_environment, release_read, rollback};
 pub use source::project_source;
 mod copy;
 mod power;

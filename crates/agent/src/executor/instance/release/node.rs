@@ -17,6 +17,7 @@ use super::super::super::Context;
 use super::super::super::processes::{self, container::Container};
 use super::super::super::roles::{Settings, access, instances, runtime::Flavor};
 use super::super::super::route;
+use super::super::super::schedules;
 use super::super::attach;
 use super::super::phases::Step;
 use super::super::render::{self, Names};
@@ -471,8 +472,8 @@ impl<'a> Node<'a> {
         wait_systemd(&self.project, name)
     }
 
-    /// The `.env`, FrankenPHP's configuration and unit, and the Processes (installed stopped and disabled) in `name`.
-    /// Answers the Processes' units and whether each runs.
+    /// The `.env`, FrankenPHP's configuration and unit, the Processes and the Schedules' timers (installed stopped and
+    /// disabled) in `name`. Answers the units and whether each runs in the live release.
     fn install(&self, name: &str) -> Result<Vec<Unit>, String> {
         let p = self.plan()?;
         let s = self.s();
@@ -531,6 +532,19 @@ impl<'a> Node<'a> {
                 running: spec["start"].as_bool() == Some(true),
             });
         }
+        // The Schedules' timers, installed disabled: the switch starts the enabled ones in the release that serves.
+        let timers = schedules::install_release_definitions(
+            &self.project,
+            name,
+            &s.prefix,
+            &path,
+            &p.schedules,
+        )?;
+        units.extend(
+            timers
+                .into_iter()
+                .map(|(name, running)| Unit { name, running }),
+        );
         Ok(units)
     }
 
@@ -1056,8 +1070,10 @@ impl Releases for Node<'_> {
         )?;
         let mut units = Vec::new();
         for unit in listed.lines().filter_map(|l| l.split_whitespace().next()) {
+            // A Schedule's run is not handed over, only its timer (Orbit's handover): a switch back that started the
+            // service again would repeat a run that finished.
             let ours = unit.starts_with(&format!("{prefix}-process-"))
-                || unit.starts_with(&format!("{prefix}-schedule-"));
+                || (unit.starts_with(&format!("{prefix}-schedule-")) && unit.ends_with(".timer"));
             if !ours {
                 continue;
             }
@@ -1145,13 +1161,13 @@ impl Releases for Node<'_> {
 
     fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), String> {
         let name = self.name(sha);
-        // Timers first; a run already in progress finishes before the other release takes over.
+        // Orbit's handover: the timers close first, so no timer of the other release fires beside them; a Schedule run
+        // that already started finishes on its own. Then the Processes stop.
         let script = r#"for t in "$@"; do case "$t" in *.timer) systemctl disable --now -- "$t";; esac; done
-for t in "$@"; do case "$t" in *.timer)
-  s=${t%.timer}.service; i=0
-  while systemctl is-active --quiet -- "$s"; do i=$((i+1)); [ $i -le 120 ] || { echo "$s still runs" >&2; exit 4; }; sleep 1; done;; esac; done
-for u in "$@"; do case "$u" in *.timer) ;; *) systemctl disable --now -- "$u" >/dev/null 2>&1 || true
-  if systemctl is-active --quiet -- "$u"; then echo "$u still runs" >&2; exit 5; fi;; esac; done"#;
+for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl disable --now -- "$u" >/dev/null 2>&1 || true
+  if systemctl is-active --quiet -- "$u"; then echo "$u still runs" >&2; exit 5; fi;; esac; done"#
+            .replace("$PREFIX", &self.s().prefix);
+        let script = script.as_str();
         let args: Vec<&str> = units.iter().map(String::as_str).collect();
         self.sh(&name, 300, script, &args)
             .map(drop)

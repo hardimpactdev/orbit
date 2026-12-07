@@ -5,13 +5,18 @@
 //!   clean tree); the node makes the Instance's shared volume and its upstream file with a 503 answer
 //!   (`instance.create`, `"flavor": "production"`); then its Route goes live and imports that file. No container yet:
 //!   the first deploy's candidate is the first release.
-//! - `instance.deploy`: the capacity check (the node reads its figures, the Gateway does Orbit's arithmetic), then the
-//!   whole release (`instance.deploy`, `"flavor": "production"`), then the readback.
+//! - `instance.deploy`: the capacity check (the node reads its figures, the Gateway does Orbit's arithmetic and
+//!   reserves what the release needs, so parallel deploys on one node cannot overcommit it), then the whole release
+//!   (`instance.deploy`, `"flavor": "production"`), then the readback.
 //! - `instance.rollback`: the retained `old` serves again (`instance.rollback`), then the readback.
 //!
 //! The readback (`instance.release_read`) runs after every deploy and rollback, also a failed one, so the Gateway
 //! records what really serves.
+//!
+//! Each release carries the Instance's Processes, Schedules and the access its attachments need, so all of them follow
+//! the live container (Orbit's handover).
 
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -23,12 +28,14 @@ use super::instances::{
     secs, web_root,
 };
 use super::processes as jobs;
+use super::schedules;
 use super::{
     JobResult, current_operation, db_err, load_step, record_step, require_online, send_action,
 };
 use crate::{
     AppState,
     db::{
+        capacity::{self as cdb, Held},
         instances::{self as idb, Instance, status},
         projects::Project,
         routes as rdb,
@@ -46,6 +53,9 @@ pub const PRODUCTION: &str = "production";
 const GIB: u64 = 1024 * 1024 * 1024;
 
 const STEP_ROLLBACK_START: &str = "rollback.start";
+
+/// One capacity check and reservation at a time, so two deploys never both count the same free memory.
+static CAPACITY: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// instance.clone: checks the candidate, then makes the volume and upstream file and publishes the Route.
 pub async fn clone(state: AppState, id: i64) -> JobResult {
@@ -69,7 +79,7 @@ pub async fn clone(state: AppState, id: i64) -> JobResult {
 
 async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     let started = Instant::now();
-    let (i, _) = load(id).await?;
+    let (i, p) = load(id).await?;
     let candidate_id = i
         .candidate_instance_id
         .ok_or("instance.clone: the Instance has no candidate")?;
@@ -122,7 +132,10 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     let t = Instant::now();
     let route = publish_routes(state, &i).await?;
     phases.insert("route".into(), json!({"state": "done", "seconds": secs(t)}));
+    // The production Schedules wait for the first release, which installs them.
+    let scheduled = schedules::record_for_production(&i, &p).await?;
     Ok(json!({
+        "schedules": scheduled,
         "instance_id": i.id,
         "candidate_instance_id": candidate.id,
         "branch": branch,
@@ -190,6 +203,7 @@ async fn plan(
         "steps": before.into_iter().map(step).collect::<Vec<_>>(),
         "after_steps": after.into_iter().map(step).collect::<Vec<_>>(),
         "processes": jobs::instance_params(&prepared.records),
+        "schedules": schedules::release_definitions(i, p).await?,
         "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
     }))
 }
@@ -250,15 +264,25 @@ pub async fn deploy(
         ));
     }
     let t = Instant::now();
-    let figures = send_action(
-        state,
-        &i.node,
-        action::INSTANCE_CAPACITY_READ,
-        json!({"instance_id": i.id}),
-    )
-    .await?;
-    capacity(&figures)?;
+    let operation = current_operation()
+        .ok_or("a release runs inside an Operation")?
+        .to_string();
+    reserve(state, i, &operation).await?;
     let capacity_secs = secs(t);
+    let released = release(state, i, p, &commit).await;
+    // The release ended: its preparation and candidate hold nothing the node's figures do not show.
+    cdb::free(&operation).await.map_err(db_err)?;
+    let (prepared, res) = released?;
+    finish(state, i, &prepared, res, started, Some(capacity_secs)).await
+}
+
+/// The deploy's release on the node, once its capacity is reserved.
+async fn release(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    commit: &str,
+) -> Result<(jobs::InstancePlan, JobResult), String> {
     // Only a deploy fetches, so only a deploy mints: a rollback never asks GitHub. Before the Processes are prepared, so
     // a failed mint leaves none behind.
     let source_token =
@@ -266,7 +290,7 @@ pub async fn deploy(
             .await?
             .map(|t| t.token);
     let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
-    let mut params = match plan(state, i, p, &commit, &prepared).await {
+    let mut params = match plan(state, i, p, commit, &prepared).await {
         Ok(params) => params,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
@@ -275,7 +299,35 @@ pub async fn deploy(
     };
     params["source_token"] = json!(source_token);
     let res = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await;
-    finish(state, i, &prepared, res, started, Some(capacity_secs)).await
+    Ok((prepared, res))
+}
+
+/// Orbit's `reserve`: the node's figures less what the other running deploys on the node reserved must cover this
+/// deploy, which then reserves its own need (its RAM without the 1 GiB headroom, which the node keeps once, and its
+/// pool space). A resumed Operation keeps the reservation it made; it still reads the figures, so its orders keep
+/// their ids.
+async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), String> {
+    let _one = CAPACITY.lock().await;
+    let figures = send_action(
+        state,
+        &i.node,
+        action::INSTANCE_CAPACITY_READ,
+        json!({"instance_id": i.id}),
+    )
+    .await?;
+    if cdb::of(operation).await.map_err(db_err)?.is_some() {
+        return Ok(());
+    }
+    let need = need(&figures)?;
+    let others = cdb::others(&i.node, operation).await.map_err(db_err)?;
+    admit(&need, others)?;
+    let held = Held {
+        ram: need.ram.saturating_sub(GIB),
+        pool: need.disk,
+    };
+    cdb::reserve(operation, &i.node, i.id, held, Utc::now())
+        .await
+        .map_err(db_err)
 }
 
 /// instance.rollback: the retained `old` serves again. Its history row pauses automatic deployment and blocks the
@@ -475,10 +527,19 @@ fn bytes(s: &str) -> Result<u64, String> {
     Ok(n * scale)
 }
 
-/// Orbit's capacity check before a deploy (`release-container.py`, `capacity_estimate`): live keeps serving while
+/// What a deploy needs on its node and what the node has free, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Need {
+    ram: u64,
+    disk: u64,
+    available_ram: u64,
+    available_pool: u64,
+}
+
+/// Orbit's capacity estimate before a deploy (`release-container.py`, `capacity_estimate`): live keeps serving while
 /// preparation and a candidate run beside it, plus 1 GiB; the pool takes the release plus a tenth of the pool (at least
 /// 1 GiB). Preparation stops between deploys (no freeze into swap until slice 6), so no swap is demanded.
-fn capacity(f: &Value) -> Result<(), String> {
+fn need(f: &Value) -> Result<Need, String> {
     let (prep_need, prep_resident, _) = held(&f["preparation"])?;
     let (live_need, live_resident, _) = held(&f["live"])?;
     let working = prep_need.max(live_need);
@@ -487,20 +548,36 @@ fn capacity(f: &Value) -> Result<(), String> {
     let total = f["pool"]["total"].as_u64().unwrap_or(0);
     let used = f["pool"]["used"].as_u64().unwrap_or(0);
     let release = f["live_build_bytes"].as_u64().unwrap_or(0);
-    let disk = release + GIB.max(total / 10);
-    let available_ram = f["mem_available"].as_u64().unwrap_or(0);
-    let available_pool = total.saturating_sub(used);
-    if available_ram < ram {
+    Ok(Need {
+        ram,
+        disk: release + GIB.max(total / 10),
+        available_ram: f["mem_available"].as_u64().unwrap_or(0),
+        available_pool: total.saturating_sub(used),
+    })
+}
+
+/// Orbit's check: what the node has free, less what other running deploys reserved, covers the need.
+fn admit(n: &Need, reserved: Held) -> Result<(), String> {
+    let ram = n.available_ram.saturating_sub(reserved.ram);
+    if ram < n.ram {
         return Err(format!(
-            "deployment.node_capacity: ram needs {ram} bytes, {available_ram} available"
+            "deployment.node_capacity: ram needs {} bytes, {ram} unreserved",
+            n.ram
         ));
     }
-    if available_pool < disk {
+    let pool = n.available_pool.saturating_sub(reserved.pool);
+    if pool < n.disk {
         return Err(format!(
-            "deployment.node_capacity: pool needs {disk} bytes, {available_pool} available"
+            "deployment.node_capacity: pool needs {} bytes, {pool} unreserved",
+            n.disk
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn capacity(f: &Value) -> Result<(), String> {
+    admit(&need(f)?, Held::default())
 }
 
 #[cfg(test)]
@@ -554,6 +631,61 @@ mod tests {
         );
         f["pool"]["used"] = json!(88 * GIB);
         capacity(&f).unwrap();
+    }
+
+    /// Two deploys on one node: the second counts what the first reserved, so together they never overcommit it.
+    #[test]
+    fn a_second_deploy_counts_the_firsts_reservation() {
+        // 4 GiB free; a first release needs 1 GiB of headroom.
+        let n = need(&figures(Value::Null, 4)).unwrap();
+        assert_eq!(n.ram, GIB);
+        admit(&n, Held::default()).unwrap();
+        admit(
+            &n,
+            Held {
+                ram: 3 * GIB,
+                pool: 0,
+            },
+        )
+        .unwrap();
+        let err = admit(
+            &n,
+            Held {
+                ram: 3 * GIB + 1,
+                pool: 0,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "deployment.node_capacity: ram needs {GIB} bytes, {} unreserved",
+                GIB - 1
+            )
+        );
+        let mut full = figures(Value::Null, 64);
+        full["pool"]["used"] = json!(80 * GIB);
+        let n = need(&full).unwrap();
+        admit(
+            &n,
+            Held {
+                ram: 0,
+                pool: 8 * GIB,
+            },
+        )
+        .unwrap();
+        let err = admit(
+            &n,
+            Held {
+                ram: 0,
+                pool: 9 * GIB,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("deployment.node_capacity: pool needs"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -436,3 +436,7 @@ mod rule_tests {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "production/release_tests.rs"]
+mod release_tests;

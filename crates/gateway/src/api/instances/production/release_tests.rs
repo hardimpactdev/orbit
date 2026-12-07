@@ -1,0 +1,412 @@
+//! A production Instance's release against a fake agent: what each release carries (Processes and Schedules), the capacity it reserves beside other deploys on its node, and where Process and
+//! Schedule changes go before and after its first release.
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::Application;
+use orbit_proto::action;
+use serde_json::{Value, json};
+
+use crate::api::instances::tests::instance_on;
+use crate::api::tests::{call, finished, state};
+use crate::bus::fake::{Agent, Run};
+use crate::db::{
+    self,
+    capacity::{self as cdb, Held},
+    instances::{self as idb, status},
+    processes::{self as pdb, NewProcess},
+    schedules::{self as sdb, Schedule},
+};
+
+const GIB: u64 = 1 << 30;
+
+/// The agent's answers, as far as the Gateway reads them. The node has 15 GiB of its pool free: one release reserves
+/// 10 GiB of it (a tenth of the pool beside the release).
+fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+    Ok(match kind {
+        action::INSTANCE_SOURCE_READ => {
+            json!({"branch": "main", "commit": "a".repeat(40), "dirty": false})
+        }
+        action::INSTANCE_CREATE => json!({"volume": "instance-1-shared"}),
+        action::INSTANCE_CAPACITY_READ => json!({
+            "mem_available": 8 * GIB, "swap_free": 0, "swap": false,
+            "pool": {"total": 100 * GIB, "used": 85 * GIB},
+            "preparation": null, "live": null, "live_build_bytes": null,
+        }),
+        action::INSTANCE_DEPLOY | action::INSTANCE_ROLLBACK => json!({
+            "action": "deploy", "commit": params["commit"], "phases": {}, "started": [],
+        }),
+        action::INSTANCE_RELEASE_READ => json!({
+            "live": "2".repeat(40), "old": null, "address": "10.253.0.9", "artifact": "sha256:0",
+        }),
+        action::PROCESS_LOGS | action::SCHEDULE_LOGS => json!({"unit": "u", "output": ""}),
+        _ => json!({"state": "active"}),
+    })
+}
+
+fn release_agent() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Agent::new(answer)),
+        );
+    })
+}
+
+/// Node `prod` (app-prod) and `dev` (app-dev), online with the fake agent's seal keys.
+async fn nodes(agent: &Agent) {
+    let now = Utc::now();
+    for (node, role) in [("prod", "app-prod"), ("dev", "app-dev")] {
+        db::insert_node(node, "h", &[], now).await.unwrap();
+        db::set_role(node, role, "active", now).await.unwrap();
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        db::record_heartbeat(node, "0.1.0", now).await.unwrap();
+    }
+}
+
+/// An active production Instance on `prod`, with or without a live release.
+async fn production(live: bool) -> i64 {
+    let id = instance_on("prod", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_production(id, id, "main", &"1".repeat(40), Utc::now())
+        .await
+        .unwrap();
+    if live {
+        let sha = "1".repeat(40);
+        idb::set_release(
+            id,
+            &idb::Release {
+                container: Some("instance-1-111111111111"),
+                address: Some("10.253.0.9"),
+                live: Some(&sha),
+                old: None,
+                artifact: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+    id
+}
+
+fn schedule(instance_id: i64, name: &str) -> Schedule {
+    let now = Utc::now();
+    Schedule {
+        id: uuid::Uuid::new_v4().to_string(),
+        instance_id,
+        project_schedule_id: None,
+        name: name.into(),
+        calendar: "minutely".into(),
+        command: "php artisan schedule:run".into(),
+        timeout_seconds: 60,
+        desired_timer_state: sdb::desired::ENABLED.into(),
+        status: sdb::status::ACTIVE.into(),
+        failed_step: None,
+        error_code: None,
+        last_run: sdb::LastRun::default(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn of(runs: &[Run], kind: &str) -> Vec<Value> {
+    runs.iter()
+        .filter(|r| r.kind == kind)
+        .map(|r| r.params.clone())
+        .collect()
+}
+
+async fn deploy(s: &crate::api::tests::TestState, id: i64, commit: &str) -> Value {
+    let (st, res) = call(
+        s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": commit})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    finished(s, res["data"]["id"].as_str().unwrap()).await
+}
+
+/// Each release carries the Instance's Processes, Schedules, both phases of its deploy steps and its access, so they
+/// follow the live container; the deploy's capacity reservation is gone once its release ended.
+#[laravel::test(app = release_agent)]
+async fn a_release_carries_processes_schedules_steps_and_access(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes(&agent).await;
+    let id = production(true).await;
+    for (name, phase) in [
+        ("warm", "after_activation"),
+        ("migrate", "before_activation"),
+    ] {
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/deploy-steps"),
+            Some(json!({"name": name, "command": format!("php artisan {name}"), "phase": phase})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+    }
+    let timer = schedule(id, "scheduler");
+    sdb::save(&timer).await.unwrap();
+    pdb::insert_process(
+        &NewProcess {
+            node: "prod".into(),
+            instance_id: Some(id),
+            project_process_id: None,
+            name: "queue".into(),
+            runtime: "systemd".into(),
+            spec: json!({"command": ["php", "artisan", "queue:work"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let done = deploy(&s, id, &"2".repeat(40)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let plan = &of(&agent.runs(), action::INSTANCE_DEPLOY)[0];
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names(&plan["steps"]), ["migrate"]);
+    assert_eq!(names(&plan["after_steps"]), ["warm"]);
+    assert_eq!(plan["schedules"][0]["schedule_id"], json!(timer.id));
+    assert_eq!(plan["schedules"][0]["desired"], "enabled");
+    assert_eq!(plan["processes"][0]["name"], "queue");
+    assert_eq!(plan["processes"][0]["start"], true);
+    assert_eq!(
+        plan["access"],
+        json!({"endpoints": [], "hosts": [], "trust": []})
+    );
+    assert_eq!(cdb::others("prod", "none").await.unwrap(), Held::default());
+
+    // A rollback carries the same Processes and Schedules and runs no deploy steps.
+    idb::set_release(
+        id,
+        &idb::Release {
+            container: Some("instance-1-222222222222"),
+            address: Some("10.253.0.9"),
+            live: Some(&"2".repeat(40)),
+            old: Some(&"1".repeat(40)),
+            artifact: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    let plan = &of(&agent.runs(), action::INSTANCE_ROLLBACK)[0];
+    assert_eq!(plan["steps"], json!([]));
+    assert_eq!(plan["after_steps"], json!([]));
+    assert_eq!(plan["schedules"][0]["schedule_id"], json!(timer.id));
+    assert_eq!(plan["processes"][0]["name"], "queue");
+}
+
+/// Orbit's capacity reservations: a deploy counts what other running deploys on its node reserved. A reservation of an
+/// Operation that no longer runs counts for nothing.
+#[laravel::test(app = release_agent)]
+async fn parallel_deploys_on_one_node_respect_the_reservations(app: Application) {
+    let s = state(&app).await;
+    nodes(s.bus.agent().unwrap()).await;
+    let id = production(true).await;
+    let mut other =
+        crate::operations::record("prod", "instance.deploy", json!({"instance_id": 999}))
+            .await
+            .unwrap();
+    let held = Held {
+        ram: 0,
+        pool: 10 * GIB,
+    };
+    cdb::reserve(&other.id.to_string(), "prod", 999, held, Utc::now())
+        .await
+        .unwrap();
+    let done = deploy(&s, id, &"2".repeat(40)).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let error = done["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("deployment.node_capacity: pool needs"),
+        "{error}"
+    );
+    assert!(error.contains("unreserved"), "{error}");
+    assert!(of(&s.bus.agent().unwrap().runs(), action::INSTANCE_DEPLOY).is_empty());
+
+    other.status = db::Status::Succeeded;
+    other.finished_at = Some(Utc::now());
+    db::finish_operation(&other).await.unwrap();
+    let done = deploy(&s, id, &"3".repeat(40)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
+/// Before its first release a production Instance has no container: Process and Schedule changes are recorded and the
+/// first release installs them. Once a release serves, each change goes to the live release.
+#[laravel::test(app = release_agent)]
+async fn process_and_schedule_changes_reach_the_live_release(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes(&agent).await;
+    let id = production(false).await;
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/processes",
+        Some(
+            json!({"target_type": "instance", "target_id": id, "name": "queue",
+            "runtime": "systemd", "command": ["/usr/bin/php", "artisan", "queue:work"]}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["release"], "pending");
+    let pid = res["data"]["input"]["process"].as_i64().unwrap();
+    assert_eq!(
+        pdb::get_process(pid).await.unwrap().unwrap().status,
+        "active"
+    );
+    let (st, res) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/processes/{pid}/logs"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (st, res["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("process.target_unavailable"))
+    );
+    let timer = schedule(id, "scheduler");
+    sdb::save(&timer).await.unwrap();
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/schedules/{}/disable", timer.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert!(agent.runs().is_empty(), "{:?}", agent.runs());
+    assert_eq!(
+        sdb::get(&timer.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .desired_timer_state,
+        sdb::desired::DISABLED
+    );
+
+    let sha = "1".repeat(40);
+    idb::set_release(
+        id,
+        &idb::Release {
+            container: Some("instance-1-111111111111"),
+            address: Some("10.253.0.9"),
+            live: Some(&sha),
+            old: None,
+            artifact: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (_, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/processes/{pid}/restart"),
+        None,
+    )
+    .await;
+    finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    let (_, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/schedules/{}/activate", timer.id),
+        None,
+    )
+    .await;
+    finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    let (st, _) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/processes/{pid}/logs"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let runs = agent.runs();
+    for kind in [
+        action::PROCESS_RESTART,
+        action::SCHEDULE_ENABLE,
+        action::PROCESS_LOGS,
+    ] {
+        let sent = of(&runs, kind);
+        assert_eq!(sent.len(), 1, "{kind}");
+        assert_eq!(sent[0]["flavor"], "production", "{kind}");
+        assert_eq!(sent[0]["instance_id"], id, "{kind}");
+    }
+}
+
+/// A clone records the Project schedules that name `production`, ready for the first release.
+#[laravel::test(app = release_agent)]
+async fn a_clone_records_the_production_schedules(app: Application) {
+    let s = state(&app).await;
+    nodes(s.bus.agent().unwrap()).await;
+    let candidate = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let project = idb::get(candidate).await.unwrap().unwrap().project_id;
+    for (name, environments) in [
+        ("report", vec!["production"]),
+        ("dev-only", vec!["development"]),
+    ] {
+        sdb::save_project_schedule(
+            &sdb::ProjectSchedule {
+                id: uuid::Uuid::new_v4().to_string(),
+                project_id: project,
+                name: name.into(),
+                environments: environments.into_iter().map(str::to_owned).collect(),
+                spec: sdb::ProjectScheduleSpec {
+                    command: "php artisan report".into(),
+                    calendar: "daily".into(),
+                    timeout_seconds: 600,
+                },
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{candidate}/clone"),
+        Some(json!({"node": "prod", "name": "production", "domain": "shop.orbit"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let id = res["data"]["input"]["instance_id"].as_i64().unwrap();
+    let recorded = sdb::for_instance(id).await.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].name, "report");
+    assert_eq!(recorded[0].status, sdb::status::ACTIVE);
+}

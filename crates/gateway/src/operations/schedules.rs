@@ -9,6 +9,11 @@
 //!
 //! The command is a secret: it reaches the agent in the action's params only, never an Operation's input, result or
 //! error.
+//!
+//! A production Instance's Schedule acts in its live release container (`"flavor": "production"`). Before its first
+//! release there is none: a change is only recorded, and each release installs the Instance's Schedules
+//! ([`release_definitions`]) with their timers disabled; the switch starts the enabled timers in the release that serves
+//! and stops them in the one before (Orbit's handover).
 
 use chrono::Utc;
 use orbit_proto::action;
@@ -33,6 +38,37 @@ pub const DESTROY: &str = "schedule.destroy";
 
 /// The environment of the Instances Omega creates: a Project schedule reaches an Instance when it names it.
 pub const DEVELOPMENT: &str = "development";
+
+/// The environment a production Instance's Project schedules name.
+pub const PRODUCTION: &str = "production";
+
+/// The agent's params for a Schedule of `i`, or `None` when `i` is a production Instance without a live release.
+pub fn placed(i: &Instance, mut params: Value) -> Option<Value> {
+    if !i.is_production() {
+        return Some(params);
+    }
+    i.release_live.as_ref()?;
+    params["flavor"] = json!("production");
+    Some(params)
+}
+
+/// The answer of a change that waits for the Instance's first release.
+fn pending() -> Value {
+    json!({"release": "pending"})
+}
+
+/// Every Schedule of `i` that a release installs, as `schedule.install_instance_definitions` takes it. Holds the
+/// commands: secrets.
+pub async fn release_definitions(i: &Instance, p: &Project) -> Result<Vec<Value>, String> {
+    let dir = working_directory(i, p);
+    Ok(sdb::for_instance(i.id)
+        .await
+        .map_err(db_err)?
+        .iter()
+        .filter(|s| s.status != status::REMOVING)
+        .map(|s| definition(s, &dir))
+        .collect())
+}
 
 /// Where a Schedule's command runs (Orbit's rule): the application folder for a Laravel source, else the workspace.
 pub fn working_directory(i: &Instance, p: &Project) -> String {
@@ -102,9 +138,12 @@ pub fn job(state: AppState, kind: &str, id: String) -> Option<Job> {
 pub async fn create(state: AppState, id: String) -> JobResult {
     let res = async {
         let (s, i, p) = load(&id).await?;
-        require_online(&state, &i.node).await?;
         let mut params = definition(&s, &working_directory(&i, &p));
         params["instance_id"] = json!(i.id);
+        let Some(params) = placed(&i, params) else {
+            return Ok(pending());
+        };
+        require_online(&state, &i.node).await?;
         send_action(&state, &i.node, action::SCHEDULE_CREATE, params).await
     }
     .await;
@@ -155,14 +194,18 @@ pub async fn run(state: AppState, id: String) -> JobResult {
 
 async fn control(state: &AppState, id: &str, kind: &str) -> JobResult {
     let (s, i, _) = load(id).await?;
+    let Some(params) = placed(&i, json!({"instance_id": i.id, "schedule_id": s.id})) else {
+        if kind == action::SCHEDULE_RUN {
+            return Err(format!(
+                "schedule.target_unavailable: production Instance {} has no live release yet",
+                i.id
+            ));
+        }
+        // The first release installs the timer in the recorded state.
+        return Ok(pending());
+    };
     require_online(state, &i.node).await?;
-    send_action(
-        state,
-        &i.node,
-        kind,
-        json!({"instance_id": i.id, "schedule_id": s.id}),
-    )
-    .await
+    send_action(state, &i.node, kind, params).await
 }
 
 /// schedule.destroy: the node removes the Schedule's files, then the record goes. A run still active refuses
@@ -170,8 +213,11 @@ async fn control(state: &AppState, id: &str, kind: &str) -> JobResult {
 pub async fn destroy(state: AppState, id: String) -> JobResult {
     let res = async {
         let (s, i, _) = load(&id).await?;
-        require_online(&state, &i.node).await?;
         let params = json!({"instance_id": i.id, "schedule_id": s.id, "cascade": false});
+        let Some(params) = placed(&i, params) else {
+            return Ok(json!({"removed": false, "release": "pending"}));
+        };
+        require_online(&state, &i.node).await?;
         send_action(&state, &i.node, action::SCHEDULE_DESTROY, params).await
     }
     .await;
@@ -186,16 +232,22 @@ pub async fn destroy(state: AppState, id: String) -> JobResult {
     res.map(|out| json!({"schedule_id": id, "removed": out["removed"]}))
 }
 
-/// Records the Instance's Schedules from the Project schedules that name `development`, each with its timer
-/// `disabled` (Orbit's `captureSchedule`), and adopts the ones an earlier try of the same create recorded. A name the
-/// Instance already holds for something else refuses `schedule.retry_conflict`.
+/// Records the Instance's Schedules from the Project schedules that name its environment (`development`, or
+/// `production` for a production Instance), each with its timer `disabled` (Orbit's `captureSchedule`), and adopts the
+/// ones an earlier try of the same create recorded. A name the Instance already holds for something else refuses
+/// `schedule.retry_conflict`.
 pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedule>, String> {
+    let environment = if i.is_production() {
+        PRODUCTION
+    } else {
+        DEVELOPMENT
+    };
     let definitions = sdb::list_project_schedules(p.id, None, 10_000)
         .await
         .map_err(db_err)?;
     for d in definitions
         .into_iter()
-        .filter(|d| d.environments.iter().any(|e| e == DEVELOPMENT))
+        .filter(|d| d.environments.iter().any(|e| e == environment))
     {
         let now = Utc::now();
         let s = match sdb::by_name(i.id, &d.name).await.map_err(db_err)? {
@@ -232,6 +284,18 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
         sdb::save(&s).await.map_err(db_err)?;
     }
     sdb::for_instance(i.id).await.map_err(db_err)
+}
+
+/// The `instance.clone` hook of a production Instance: records its Schedules, `active` with nothing on the node, since
+/// it has no release yet; each release installs them.
+pub async fn record_for_production(i: &Instance, p: &Project) -> Result<usize, String> {
+    let schedules = record_for_instance(i, p).await?;
+    for s in &schedules {
+        sdb::set_state(&s.id, status::ACTIVE, None, Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(schedules.len())
 }
 
 /// The `instance.create` hook: records the Instance's Schedules, then sends `schedule.install_instance_definitions` with

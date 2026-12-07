@@ -70,6 +70,10 @@ pub struct ReleaseParams {
     /// Each Process as `process.create` takes it; `start` names whether the release runs it.
     #[serde(default)]
     pub processes: Vec<Value>,
+    /// Each Schedule as `schedule.install_instance_definitions` takes it; `desired` names whether the live release
+    /// runs its timer.
+    #[serde(default)]
+    pub schedules: Vec<Value>,
     /// What the Instance's attachments need each release container to reach, as `instance.connection_environment`
     /// takes it.
     pub access: super::attach::Access,
@@ -210,7 +214,7 @@ pub struct Live {
 
 /// The live release container of production Instance `id`, or `None` when no release serves yet. Reads only until
 /// the Instance's release folder exists.
-pub(super) fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
+pub fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
     if !Paths::new(&ctx.roles, id).private.is_dir() {
         return Ok(None);
     }

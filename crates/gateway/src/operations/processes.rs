@@ -3,6 +3,10 @@
 //! Process. An Instance's Process carries its `instance_id`, so the agent acts in that
 //! Instance's container. `instance.create` and `instance.deploy` record an Instance's Processes
 //! here ([`plan_instance_processes`]) and install them inside their own whole action.
+//!
+//! A production Instance's Process acts in its live release container (`"flavor": "production"`); the node takes the
+//! release lock. Before its first release there is no live container: the change is only recorded, and the release
+//! installs the Process as recorded, as every release installs the Instance's Processes.
 
 use chrono::Utc;
 use orbit_proto::action;
@@ -13,12 +17,52 @@ use super::{JobResult, db_err, require_online, send_action};
 use crate::{
     AppState,
     db::{
-        self,
+        self, instances as idb,
         processes::{self as pdb, NewProcess, Owner, Process},
         projects::ProjectProcess,
     },
     presets,
 };
+
+/// Where a Process's unit lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// On its node, or in a development Instance's container.
+    Direct,
+    /// In a production Instance's live release.
+    Live,
+    /// A production Instance with no release yet: its first release installs the Process.
+    Pending,
+}
+
+/// Where `p`'s unit lives.
+pub async fn placement(p: &Process) -> Result<Placement, String> {
+    let Some(id) = p.instance_id else {
+        return Ok(Placement::Direct);
+    };
+    let i = idb::get(id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("instance {id} was removed"))?;
+    Ok(match (i.is_production(), i.release_live.is_some()) {
+        (false, _) => Placement::Direct,
+        (true, true) => Placement::Live,
+        (true, false) => Placement::Pending,
+    })
+}
+
+/// The agent's params for `p` at `placement`: a live release's carry `"flavor": "production"`.
+pub fn placed(mut params: Value, placement: Placement) -> Value {
+    if placement == Placement::Live {
+        params["flavor"] = json!("production");
+    }
+    params
+}
+
+/// What a change answers when the Process waits for its Instance's first release.
+fn pending() -> Value {
+    json!({"state": null, "release": "pending"})
+}
 
 /// The Process spec members the agent's `process.create` takes.
 pub const SPEC_KEYS: &[&str] = &[
@@ -90,16 +134,17 @@ pub async fn create(state: AppState, id: i64, start: bool) -> JobResult {
 }
 
 async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
-    let res = match require_online(state, &p.node).await {
-        Ok(()) => {
+    let res = match (placement(p).await, require_online(state, &p.node).await) {
+        (Ok(Placement::Pending), _) => Ok(pending()),
+        (Ok(at), Ok(())) => {
             let params = if p.runtime == "docker" {
                 docker_params(p)
             } else {
-                create_params(p, start)
+                placed(create_params(p, start), at)
             };
             send_action(state, &p.node, action::PROCESS_CREATE, params).await
         }
-        Err(e) => Err(e),
+        (Err(e), _) | (_, Err(e)) => Err(e),
     };
     let desired = if start { RUNNING } else { STOPPED };
     match &res {
@@ -113,8 +158,13 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
 /// state follows on success.
 pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult {
     let p = load(id).await?;
-    require_online(&state, &p.node).await?;
-    let out = send_action(&state, &p.node, kind, target(&p)).await?;
+    let at = placement(&p).await?;
+    let out = if at == Placement::Pending {
+        pending()
+    } else {
+        require_online(&state, &p.node).await?;
+        send_action(&state, &p.node, kind, placed(target(&p), at)).await?
+    };
     let desired = if kind == action::PROCESS_STOP {
         STOPPED
     } else {
@@ -223,8 +273,19 @@ pub fn docker_outcome(res: &JobResult) -> (&'static str, bool) {
 /// process.destroy: the agent removes the unit; then the record goes.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let p = load(id).await?;
-    require_online(&state, &p.node).await?;
-    let out = send_action(&state, &p.node, action::PROCESS_DESTROY, target(&p)).await?;
+    let at = placement(&p).await?;
+    let out = if at == Placement::Pending {
+        json!({"removed": false, "release": "pending"})
+    } else {
+        require_online(&state, &p.node).await?;
+        send_action(
+            &state,
+            &p.node,
+            action::PROCESS_DESTROY,
+            placed(target(&p), at),
+        )
+        .await?
+    };
     pdb::delete_process(id).await.map_err(db_err)?;
     Ok(out)
 }

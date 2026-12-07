@@ -12,6 +12,11 @@
 //! unit runs as the app account with the container's `PATH` (Orbit's `ContainerProcesses`).
 //! `process.install_instance_definitions` installs a new Instance's Processes and removes every
 //! other Process unit its container holds, such as the ones a copy brings from its seed.
+//!
+//! A call with `"flavor": "production"` acts in the production Instance's live release container,
+//! under its release lock, with the production runtime's `PATH`. Each release installs the
+//! Instance's Processes ([`install_release_definitions`]) and the release switch moves the running
+//! ones to the release that serves, as Orbit's handover does.
 
 pub mod check;
 pub mod container;
@@ -64,17 +69,75 @@ fn in_container(ctx: &Context, instance_id: u64) -> Result<Node<Container, Conta
     Ok(node_with(ctx, c.clone(), c))
 }
 
-/// Runs `$body` with `$node` bound to the node itself, or to the Instance's container when
-/// `$instance` is set.
+/// The production Instance's live release container, held under its release lock while the
+/// returned guard lives.
+fn in_release(
+    ctx: &Context,
+    instance_id: u64,
+) -> Result<(Node<Container, Container>, instance::Live), String> {
+    let live = instance::live(ctx, instance_id)?
+        .ok_or_else(|| ProcessError::TargetUnavailable {}.to_string())?;
+    let c = Container {
+        project: live.project.clone(),
+        name: live.name.clone(),
+    };
+    if !incus::exists(&c.project, &c.name)? {
+        return Err(ProcessError::TargetUnavailable {}.to_string());
+    }
+    Ok((node_with(ctx, c.clone(), c), live))
+}
+
+/// Where a `process.*` call acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Where {
+    Node,
+    Instance(u64),
+    Release(u64),
+}
+
+impl Where {
+    fn of(instance_id: Option<u64>, production: bool) -> Result<Self, String> {
+        match (instance_id, production) {
+            (None, false) => Ok(Self::Node),
+            (Some(id), false) => Ok(Self::Instance(id)),
+            (Some(id), true) => Ok(Self::Release(id)),
+            (None, true) => Err(invalid("a production Process names its instance_id").to_string()),
+        }
+    }
+
+    fn flavor(self) -> Flavor {
+        match self {
+            Self::Release(_) => Flavor::Production,
+            _ => instance::FLAVOR,
+        }
+    }
+}
+
+/// The params without `flavor`, and whether they name a production Instance.
+fn production(params: &Value) -> Result<(bool, Value), String> {
+    let mut params = params.clone();
+    match params.as_object_mut().and_then(|o| o.remove("flavor")) {
+        None => Ok((false, params)),
+        Some(f) if f == "production" => Ok((true, params)),
+        Some(_) => Err(invalid("params.flavor must be production").to_string()),
+    }
+}
+
+/// Runs `$body` with `$node` bound to the node itself, the Instance's container, or the
+/// production Instance's live release.
 macro_rules! on_target {
-    ($ctx:expr, $instance:expr, $node:ident => $body:expr) => {
-        match $instance {
-            None => {
+    ($ctx:expr, $where:expr, $node:ident => $body:expr) => {
+        match $where {
+            Where::Node => {
                 let mut $node = node_with($ctx, System, Local);
                 $body
             }
-            Some(id) => {
+            Where::Instance(id) => {
                 let mut $node = in_container($ctx, id)?;
+                $body
+            }
+            Where::Release(id) => {
+                let (mut $node, _live) = in_release($ctx, id)?;
                 $body
             }
         }
@@ -138,9 +201,11 @@ pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
         return docker::create(&docker::Docker, &docker_place(ctx, &dir), &input)
             .map_err(|e| e.to_string());
     }
-    let input: CreateInput = parse(params)?;
-    let placed = place(ctx, input, instance::FLAVOR)?;
-    on_target!(ctx, placed.instance_id, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
+    let (production, params) = production(params)?;
+    let input: CreateInput = parse(&params)?;
+    let at = Where::of(input.instance_id, production)?;
+    let placed = place(ctx, input, at.flavor())?;
+    on_target!(ctx, at, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
         .map_err(|e| e.to_string()))
 }
 
@@ -177,7 +242,6 @@ fn docker_place<'a>(ctx: &'a Context, environment_dir: &'a str) -> docker::Place
 
 /// A create input placed on its system: the unit's spec and whether to start it.
 struct Placed {
-    instance_id: Option<u64>,
     spec: Spec,
     start: bool,
 }
@@ -209,7 +273,6 @@ fn place(ctx: &Context, input: CreateInput, flavor: Flavor) -> Result<Placed, St
         }
     };
     Ok(Placed {
-        instance_id: input.instance_id,
         start: input.start,
         spec: Spec {
             id: input.process_id,
@@ -413,8 +476,10 @@ fn control_action(ctx: &Context, params: &Value, control: Control) -> Result<Val
         return docker::control(&docker::Docker, &ctx.roles.prefix, &target, control)
             .map_err(|e| e.to_string());
     }
-    let target: Target = parse(params)?;
-    on_target!(ctx, target.instance_id, node => control_on(&mut node, &target, control).map_err(|e| e.to_string()))
+    let (production, params) = production(params)?;
+    let target: Target = parse(&params)?;
+    let at = Where::of(target.instance_id, production)?;
+    on_target!(ctx, at, node => control_on(&mut node, &target, control).map_err(|e| e.to_string()))
 }
 
 fn control_on<P: Programs, F: Files>(
@@ -437,8 +502,10 @@ pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
         return docker::destroy(&docker::Docker, &docker_place(ctx, &dir), &target)
             .map_err(|e| e.to_string());
     }
-    let target: Target = parse(params)?;
-    on_target!(ctx, target.instance_id, node => destroy(&mut node, &environment_dir(ctx), &target).map_err(|e| e.to_string()))
+    let (production, params) = production(params)?;
+    let target: Target = parse(&params)?;
+    let at = Where::of(target.instance_id, production)?;
+    on_target!(ctx, at, node => destroy(&mut node, &environment_dir(ctx), &target).map_err(|e| e.to_string()))
 }
 
 fn destroy<P: Programs, F: Files>(
@@ -487,8 +554,10 @@ pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, String> {
         )
         .map_err(|e| e.to_string());
     }
-    let input: LogsInput = parse(params)?;
-    on_target!(ctx, input.instance_id, node => logs(&mut node, &input).map_err(|e| e.to_string()))
+    let (production, params) = production(params)?;
+    let input: LogsInput = parse(&params)?;
+    let at = Where::of(input.instance_id, production)?;
+    on_target!(ctx, at, node => logs(&mut node, &input).map_err(|e| e.to_string()))
 }
 
 fn logs<P: Programs, F: Files>(
@@ -992,7 +1061,6 @@ mod tests {
             "working_directory": "/srv/workspace", "environment_file": "/srv/workspace/.env",
             "start": false
         }));
-        assert_eq!(p.instance_id, Some(9));
         assert_eq!(p.spec.user, APP_USER);
         assert_eq!(
             p.spec.placement,

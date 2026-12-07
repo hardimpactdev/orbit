@@ -222,6 +222,9 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
    lacked a guest dotenv write, a guest manager reload and a PHP-extension read; "Hand over" is neither one call nor one order.
 5. The deploy refuses a commit that is already `old` but the chart does not show it; a caller learns about `instance:rollback`
    only from the error.
+6. `instance-release-phase.py` captures `orbit-schedule-*.service` units with the previous live's work, and `restore_work`
+   starts the active ones on a switch back. `stop_work` never stops them, so the run either still runs (no-op) or already
+   finished (the run repeats).
 
 ## Open questions
 
@@ -260,7 +263,16 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
   - The shared volume uses `orbit-incus`'s `volume_ensure` with an empty-volume branch, and release containers share the
     default unprivileged ID map (`<prefix>-releases` admits `unprivileged` containers) so every release mounts the one
     shared volume.
-  - Parallel deploy capacity reservations, SQL listeners/checks, Vite+, and Schedules timer handover during release
-    switches are not built yet.
+  - SQL listeners and checks and Vite+ are not built yet.
+  - Processes and Schedules follow the live container: each release installs the Processes and the Schedules' timers
+    disabled; the switch disables the previous timers, stops its Processes and enables the running ones in the new
+    live. `process:*` and `schedule:*` act on the live release (`"flavor": "production"`, under the release lock);
+    before the first release they only record. Clone records the Project schedules naming `production`.
+  - The handover follows Orbit's `stop_work`: timers close first and a Schedule run that started finishes on its own
+    (the earlier 120 s wait for it is gone). A Schedule's service is not captured for a switch back, so a switch back
+    never repeats a finished run (Orbit captured it; review note 6).
+  - Capacity reservations as Orbit's `reserve`, kept by the Gateway (it does the arithmetic): under one lock a deploy
+    counts the other running deploys' reservations on its node, reserves its RAM need less the 1 GiB headroom and its
+    pool need, and frees them when its release ends. Orbit re-measured preparation mid-build; Omega reserves once.
   - An interrupted `before_activation` build step runs again (off traffic), as the development deploy does; Orbit refused
     it. (`after_activation` steps tracked in `started_steps` are never repeated.)

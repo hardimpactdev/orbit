@@ -3,15 +3,40 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
 
-/// One release container in memory.
+/// One release container in memory: its units and whether each is active.
 #[derive(Debug, Clone, Default)]
 struct Box_ {
     running: bool,
     autostart: bool,
     web: bool,
-    work: bool,
+    units: BTreeMap<String, bool>,
     artifact: String,
     queued: u32,
+}
+
+impl Box_ {
+    /// Whether any Process or timer runs here.
+    fn work(&self) -> bool {
+        self.units.values().any(|a| *a)
+    }
+
+    fn active(&self, unit: &str) -> bool {
+        self.units.get(unit).copied().unwrap_or(false)
+    }
+}
+
+const QUEUE: &str = "orbit-process-1-queue.service";
+const TIMER: &str = "orbit-schedule-1.timer";
+const IDLE_TIMER: &str = "orbit-schedule-2.timer";
+
+/// The units each release installs: a running queue, an enabled Schedule and a disabled one.
+fn installed() -> Vec<Unit> {
+    [(QUEUE, true), (TIMER, true), (IDLE_TIMER, false)]
+        .map(|(name, running)| Unit {
+            name: name.into(),
+            running,
+        })
+        .to_vec()
 }
 
 /// The node in memory. Its journal goes through JSON as the file does. `crash_at` panics at a call, as an agent that
@@ -103,10 +128,7 @@ impl Releases for Fake {
     fn prepare_checkout(&mut self) -> Result<Vec<Unit>, String> {
         self.call("prepare_checkout")?;
         self.prep_tree = self.sha.clone();
-        Ok(vec![Unit {
-            name: "orbit-process-1-queue.service".into(),
-            running: true,
-        }])
+        Ok(installed())
     }
     fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), String> {
         match release {
@@ -132,6 +154,7 @@ impl Releases for Fake {
             Box_ {
                 running: true,
                 artifact: artifact.into(),
+                units: installed().into_iter().map(|u| (u.name, false)).collect(),
                 ..Box_::default()
             },
         );
@@ -162,12 +185,16 @@ impl Releases for Fake {
         Ok(format!("10.0.0.{}", &sha[1..]))
     }
     fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, String> {
-        let work = self.release(sha).work;
-        Ok(vec![UnitState {
-            name: "orbit-process-1-queue.service".into(),
-            active: work,
-            enabled: work,
-        }])
+        Ok(self
+            .release(sha)
+            .units
+            .iter()
+            .map(|(name, active)| UnitState {
+                name: name.clone(),
+                active: *active,
+                enabled: *active,
+            })
+            .collect())
     }
     fn public_statuses(&mut self) -> Result<Vec<u16>, String> {
         Ok(vec![if self.upstream == UNAVAILABLE {
@@ -186,13 +213,19 @@ impl Releases for Fake {
         self.release(sha).autostart = on;
         Ok(())
     }
-    fn stop_work(&mut self, sha: &str, _units: &[String]) -> Result<(), String> {
+    fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), String> {
         self.call(&format!("stop_work:{sha}"))?;
-        self.release(sha).work = false;
+        for unit in units {
+            if let Some(active) = self.release(sha).units.get_mut(unit) {
+                *active = false;
+            }
+        }
         Ok(())
     }
     fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), String> {
-        self.release(sha).work = units.iter().any(|u| u.active);
+        for u in units {
+            self.release(sha).units.insert(u.name.clone(), u.active);
+        }
         Ok(())
     }
     fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
@@ -200,8 +233,8 @@ impl Releases for Fake {
         let r = self.release(sha);
         r.web = true;
         r.autostart = true;
-        if !units.is_empty() {
-            r.work = true;
+        for u in units.iter().filter(|u| u.running) {
+            r.units.insert(u.name.clone(), true);
         }
         Ok(())
     }
@@ -221,8 +254,13 @@ impl Releases for Fake {
         }
         Ok(())
     }
-    fn units_active(&mut self, sha: &str, _units: &[Unit]) -> Result<(), String> {
-        if self.release(sha).work {
+    fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
+        let r = self.release(sha);
+        if units
+            .iter()
+            .filter(|u| u.running)
+            .all(|u| r.active(&u.name))
+        {
             Ok(())
         } else {
             Err("deployment.not_ready: a unit is inactive".into())
@@ -356,7 +394,7 @@ fn a_first_deploy_builds_clones_switches_and_parks_preparation() {
     );
     assert_eq!(m.upstream, "proxy 10.0.0.1");
     assert_eq!(m.prep, Some(false));
-    assert!(m.releases["c1"].autostart && m.releases["c1"].work);
+    assert!(m.releases["c1"].autostart && m.releases["c1"].work());
     assert!(journal(&m).retired);
     assert_eq!(out["artifact"], artifact("c1"));
     for phase in [
@@ -389,7 +427,7 @@ fn a_later_deploy_drains_and_keeps_the_former_live_and_drops_the_one_before() {
         }
     );
     let c1 = &m.releases["c1"];
-    assert!(!c1.running && !c1.autostart && !c1.work);
+    assert!(!c1.running && !c1.autostart && !c1.work());
     m.calls.clear();
     deploy(&mut m, "op3", "c3").unwrap();
     assert!(m.did("discard:c1"));
@@ -488,7 +526,7 @@ fn a_failed_readiness_check_removes_the_candidate_and_keeps_the_live() {
     assert!(!m.releases.contains_key("c2"));
     assert_eq!(m.prep, Some(false));
     assert_eq!(m.link.as_deref(), Some("c1"));
-    assert!(m.releases["c1"].web && m.releases["c1"].work);
+    assert!(m.releases["c1"].web && m.releases["c1"].work());
     assert!(journal(&m).cleaned);
     deploy(&mut m, "op3", "c2").unwrap();
     assert_eq!(m.inventory.live.as_deref(), Some("c2"));
@@ -506,7 +544,7 @@ fn a_failed_public_check_switches_back_to_the_previous_live() {
     assert_eq!(m.upstream, before);
     assert_eq!(m.link.as_deref(), Some("c1"));
     let c1 = &m.releases["c1"];
-    assert!(c1.web && c1.work && c1.autostart);
+    assert!(c1.web && c1.work() && c1.autostart);
     assert!(!m.releases.contains_key("c2"));
     assert_eq!(
         m.inventory,
@@ -707,4 +745,49 @@ fn a_rollback_runs_no_after_activation_steps() {
         m.calls
     );
     assert!(out["phases"].get("after").is_none());
+}
+
+/// The agent restarts in the middle of the switch, after the previous live's timers and Processes stopped and before
+/// the candidate's started. The resent order finishes the handover: the queue and the enabled timer run only in the new
+/// live, the disabled timer nowhere. A rollback cut off the same way moves them back.
+#[test]
+fn processes_and_timers_follow_the_live_release_across_a_crash_mid_switch() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    assert!(m.releases["c1"].active(QUEUE) && m.releases["c1"].active(TIMER));
+    assert!(!m.releases["c1"].active(IDLE_TIMER));
+    m.crash_at = Some("enable:c2".into());
+    let p = plan(&mut m, "op2", "c2", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    assert!(
+        !m.releases["c1"].work(),
+        "the previous live stopped its work"
+    );
+    assert!(!m.releases["c2"].work(), "the candidate had not started");
+    run(&mut m, &p).unwrap();
+    let (c1, c2) = (&m.releases["c1"], &m.releases["c2"]);
+    assert!(c2.active(QUEUE) && c2.active(TIMER) && !c2.active(IDLE_TIMER));
+    assert!(!c1.work() && !c1.running && !c1.autostart);
+    assert_eq!(m.link.as_deref(), Some("c2"));
+
+    let p = plan(&mut m, "op3", "c1", Action::Rollback);
+    m.crash_at = Some("enable:c1".into());
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    run(&mut m, &p).unwrap();
+    let (c1, c2) = (&m.releases["c1"], &m.releases["c2"]);
+    assert!(c1.active(QUEUE) && c1.active(TIMER) && !c1.active(IDLE_TIMER));
+    assert!(!c2.work() && !c2.running);
+    assert_eq!(m.inventory.old.as_deref(), Some("c2"));
+}
+
+/// A switch back after a failed public check gives the previous live its Processes and timers back, as they were.
+#[test]
+fn a_switch_back_restores_the_previous_lives_timers() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.fail_at = Some("public_probe".into());
+    deploy(&mut m, "op2", "c2").unwrap_err();
+    let c1 = &m.releases["c1"];
+    assert!(c1.active(QUEUE) && c1.active(TIMER) && !c1.active(IDLE_TIMER));
+    assert!(!m.releases.contains_key("c2"));
 }
