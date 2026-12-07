@@ -107,6 +107,11 @@
           "Nodes"
         ],
         "description": "Registers a node with its initial roles and starts a `node.add` Operation that bootstraps `orbit-agent` over pinned SSH (installing the node's NATS seed over SSH stdin), waits for its first heartbeat, runs `node.setup`, and applies each requested role. Returns only the Operation. On failure, any role not applied is marked `failed` so callers can retry with `node:role:add` or clear it with `node:role:remove`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -334,6 +339,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -513,6 +521,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -628,6 +639,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -702,6 +716,9 @@
               "$ref": "#/components/schemas/RoleName"
             },
             "example": "database"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -782,6 +799,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -1746,6 +1766,11 @@
           "Instances"
         ],
         "description": "Starts an `instance.create` Operation that sends one whole `instance.create` order over NATS JetStream: Incus container, checkout, `.env`, setup steps, Processes, FrankenPHP/Process start and, for a `default`, the seed snapshot. A resent order continues from its last finished phase.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -1904,6 +1929,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -2024,6 +2052,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -2402,6 +2433,9 @@
           },
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -2498,6 +2532,9 @@
           },
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -2573,6 +2610,9 @@
           },
           {
             "$ref": "#/components/parameters/WebSocketAppName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -2635,6 +2675,9 @@
           },
           {
             "$ref": "#/components/parameters/WebSocketAppName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -2783,6 +2826,11 @@
           "Processes"
         ],
         "description": "Starts a `process.create` Operation that installs a systemd service unit on a node or inside an Instance container.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -3034,6 +3082,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -3080,6 +3131,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -3126,6 +3180,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -3306,6 +3363,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -3375,6 +3435,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -3573,6 +3636,11 @@
           "Routes"
         ],
         "description": "Starts a `route.create` Operation that reserves the domain and runs a web proxy converge (`route.caddy_converge`) on the serving node.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -3672,6 +3740,11 @@
           "Routes"
         ],
         "description": "Starts a `route.caddy_converge` Operation (web proxy converge) to render and reload every `pending` and `active` Route served by a node.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -3777,6 +3850,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -3839,6 +3915,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -3914,6 +3993,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -4028,6 +4110,11 @@
           "Databases"
         ],
         "description": "Starts a `database_server.create` Operation to register and verify the PostgreSQL 18 server on a `database` node.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -4216,6 +4303,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseServerSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -4319,6 +4409,11 @@
           "Databases"
         ],
         "description": "Starts a `database.create` Operation (`202`) to create a managed PostgreSQL database and scoped owner login on an active database server.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -4465,6 +4560,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -4506,6 +4604,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -4608,6 +4709,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -4823,6 +4927,11 @@
           "Websockets"
         ],
         "description": "Generates credentials for a new WebSocket app, starts a `websocket.app_create` Operation, and publishes the registry snapshot to online `websocket` nodes.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -4927,6 +5036,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/WebSocketAppName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -5546,6 +5658,9 @@
           },
           {
             "$ref": "#/components/parameters/EnvironmentKey"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -6229,6 +6344,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -6619,6 +6737,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/AptRepositoryId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -6665,6 +6786,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ToolId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -6753,6 +6877,11 @@
           "Nodes"
         ],
         "description": "Starts one `node.converge` Operation with node `*` that converges the named nodes, or every node, at the same time. Each node gets work only for the roles and Tools that differ. A change of the agent Tool goes to one node first; the others follow only when it succeeds.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": false,
           "content": {
@@ -6873,6 +7002,11 @@
           "Tools"
         ],
         "description": "Records an apt or release Tool and starts a `tool.install` Operation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -7149,6 +7283,11 @@
           "Tools"
         ],
         "description": "Records a signed apt repository and starts a `tool.apt_repository_add` Operation. A login in `definition.auth` is stored encrypted and never shown.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -7322,6 +7461,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ToolId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -7379,6 +7521,9 @@
                 "columns"
               ]
             }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -7425,6 +7570,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -7516,6 +7664,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -7622,6 +7773,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/WebSocketAppName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -7743,6 +7897,11 @@
           "Schedules"
         ],
         "description": "Records a Schedule on an active Instance and starts a `schedule.create` Operation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -7899,6 +8058,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -7942,6 +8104,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -7985,6 +8150,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -8028,6 +8196,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -9093,6 +9264,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -9205,6 +9379,9 @@
               "minimum": 1
             },
             "description": "The rule id from `firewall-rule:list`."
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -9343,6 +9520,9 @@
                 "ingress"
               ]
             }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -9413,6 +9593,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -9497,6 +9680,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -9786,6 +9972,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -9850,6 +10039,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -9920,6 +10112,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -10964,6 +11159,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -11028,6 +11226,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -11071,6 +11272,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
@@ -11114,6 +11318,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -11180,6 +11387,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -11916,6 +12126,18 @@
         "required": true,
         "schema": {
           "type": "integer"
+        }
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Optional replay key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`). Replaying the same key, target, and input returns HTTP 202 with the original Operation. Reusing a key with a different target or input returns HTTP 409 (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry operations).",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$"
         }
       }
     },
