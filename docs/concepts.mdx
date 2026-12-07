@@ -1,6 +1,6 @@
 ---
 title: "Concepts"
-description: "Core ideas behind Orbit: fleet, nodes, roles, Projects, Instances, Processes, Schedules, Tools, Routes, Databases, Websockets, VPN, Operations, and Extensions."
+description: "Core ideas behind Orbit: fleet, nodes, roles, Projects, Instances, Processes, Schedules, Tools, Routes, Databases, Websockets, VPN, Operations, Live events, and Extensions."
 ---
 
 Orbit manages your own hardware and software through one agent-first control plane—the **Gateway** (`orbit-gateway`)—exposed over an HTTP API (`/api/v1`) and an MCP server. Every concept below uses the same name across the API, MCP tools, and documentation.
@@ -38,6 +38,9 @@ Orbit manages your own hardware and software through one agent-first control pla
   </Card>
   <Card title="Operations" icon="activity" href="/concepts/operations">
     Durable records for asynchronous fleet changes, HTTP `202` admission, and polling until completion.
+  </Card>
+  <Card title="Live events" icon="zap" href="/concepts/live-events">
+    Committed record changes published over NATS (`orbit.events.<type>`) for authenticated panels and clients.
   </Card>
   <Card title="Extensions" icon="puzzle" href="/concepts/extensions">
     Optional Gateway features behind one runtime switch each, with declared dependencies and Gateway-only gating.

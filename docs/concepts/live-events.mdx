@@ -1,0 +1,132 @@
+---
+title: "Live events"
+description: "How Orbit streams committed record changes over NATS to authenticated panels and clients, with subjects, envelopes, event types, and reconnect rules."
+---
+
+The Gateway publishes a live event whenever a fleet record commits a change so panels and clients stay current without polling. HTTP and MCP remain the only ways to mutate state; live events only notify subscribers that data they loaded has changed.
+
+## Discovery
+
+Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) with your API bearer token to learn where to connect and what to subscribe to:
+
+```json
+{
+  "data": {
+    "url": "wss://gateway.orbit:4223",
+    "subject": "orbit.events.>",
+    "events": [
+      "node.created",
+      "node.updated",
+      "node.deleted",
+      "instance.created",
+      "instance.updated",
+      "instance.deleted",
+      "route.created",
+      "route.updated",
+      "route.deleted",
+      "process.created",
+      "process.updated",
+      "process.deleted",
+      "operation.created",
+      "operation.updated",
+      "activity.created"
+    ]
+  }
+}
+```
+
+`url` comes from `ORBIT_REALTIME_URL` on the Gateway and is `null` until configured. `subject` is `<prefix>.events.>` (default `orbit.events.>`). The response holds no secrets.
+
+## Connecting and authenticating
+
+Browser clients connect to `url` over WebSocket using a NATS client such as `nats.ws`, passing the API bearer token as the NATS `token`. Native clients may connect to the standard NATS port with the same token.
+
+```js
+import { connect } from "nats.ws";
+
+const nc = await connect({ servers: url, token: bearer });
+for await (const msg of nc.subscribe(subject)) {
+  const event = JSON.parse(new TextDecoder().decode(msg.data));
+  apply(event);
+}
+```
+
+The Gateway's NATS auth callout checks the bearer token in constant time and issues a one-hour user credential with least-privilege permissions:
+
+- **Subscribe only:** allowed only on `<prefix>.events.>` (default `orbit.events.>`).
+- **No publish:** publishing to any subject is denied.
+- **Wrong token:** refused immediately (`nats.token_invalid`).
+- **Renewal:** when the one-hour credential expires, the server disconnects the client and its reconnect runs through the same auth check.
+
+Browser clients require a WebSocket listener on the Gateway's NATS server alongside `ORBIT_REALTIME_URL`.
+
+## Subjects and envelope
+
+Each committed change publishes to `<prefix>.events.<type>` (for example `orbit.events.process.updated`) using one JSON envelope:
+
+```json
+{
+  "type": "process.updated",
+  "id": 42,
+  "at": "2026-12-07T15:00:00.123Z",
+  "data": {
+    "id": 42,
+    "node": "app-dev",
+    "name": "web",
+    "status": "failed"
+  }
+}
+```
+
+| Field | Contract |
+| --- | --- |
+| `type` | `<family>.<change>`, matching the subject suffix (such as `process.updated`). |
+| `id` | Record ID: an integer for Instances, Routes, Processes, and Activity; a node name string for nodes; a UUID string for Operations. |
+| `at` | UTC timestamp when the change committed. |
+| `data` | The record as the API returns it when the event is sent, or a short identifying snapshot for `*.deleted` events. |
+
+Changes are queued in the same database transaction as the write, so rolled-back changes send nothing and committed changes go out in order. Repeated writes to the same record within one publish pass coalesce into a single event carrying the current API view. Every string in `data` runs through secret redaction before publish, so no payload carries secrets or `.env` values.
+
+## Event types
+
+| Type | `id` | Fires when | `data` |
+| --- | --- | --- | --- |
+| `node.created` | Node name | A node is registered. | `node:list` view |
+| `node.updated` | Node name | A node's metadata, keys, or roles change, or the node goes online or offline. | `node:list` view |
+| `node.deleted` | Node name | A node is removed. | `{ name }` |
+| `instance.created` | Instance ID | An Instance is created. | `instance:show` view |
+| `instance.updated` | Instance ID | An Instance changes state or metadata. | `instance:show` view |
+| `instance.deleted` | Instance ID | An Instance is removed. | `{ id, name, project_id, node }` |
+| `route.created` | Route ID | A Route is created. | `route:show` view |
+| `route.updated` | Route ID | A Route changes target or status. | `route:show` view |
+| `route.deleted` | Route ID | A Route is removed. | `{ id, domain, node }` |
+| `process.created` | Process ID | A Process is created. | `process:show` view (environment redacted) |
+| `process.updated` | Process ID | A Process changes state or status. | `process:show` view (environment redacted) |
+| `process.deleted` | Process ID | A Process is removed. | `{ id, name, node, instance_id }` |
+| `operation.created` | Operation UUID | An Operation starts. | `operation:show` view with `progress` |
+| `operation.updated` | Operation UUID | An Operation updates status, finishes, or reports a phase. | `operation:show` view with `progress` |
+| `activity.created` | Activity ID | A mutating or failed API call is recorded. | Lean `activity:list` row |
+
+Notes on specific families:
+
+- **Node liveness:** A routine heartbeat updates `last_seen` without sending an event. `node.updated` fires only when a node transitions online or offline (or changes metadata, keys, or roles). Compute "seen N seconds ago" in the client from `last_seen`.
+- **Activity:** Successful read calls are excluded from `activity.created`, matching the default [`activity:list`](/api/activity/list) view.
+
+## No replay
+
+Live events are ephemeral notices with no replay stream; unsent rows older than one hour are dropped. Follow this sequence in clients:
+
+1. Connect and subscribe to `<prefix>.events.>`.
+2. Load current lists over HTTP ([`node:list`](/api/node/list), [`instance:list`](/api/instance/list), [`route:list`](/api/route/list), [`process:list`](/api/process/list), [`operation:list`](/api/operation/list), [`activity:list`](/api/activity/list)).
+3. Apply incoming events by replacing or removing the record with that `id`.
+4. After any disconnect and reconnect, reload the lists over HTTP before applying subsequent events.
+
+## Live events vs. managed Websockets
+
+Orbit's own live record events stream directly over NATS from the Gateway. Managed [Websockets](/concepts/websockets) (Reverb on `websocket` nodes) provide realtime channels for your Projects' applications and are not used for Orbit's own fleet updates.
+
+## Next steps
+
+- Inspect the discovery endpoint in [`realtime:show`](/api/realtime/show).
+- Read how the Gateway drives state changes in [Operations](/concepts/operations).
+- See how NATS connects the Gateway, agents, and live-event clients in [Architecture](/architecture).

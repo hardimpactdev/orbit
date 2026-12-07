@@ -80,6 +80,7 @@
               "concepts/websockets",
               "concepts/vpn",
               "concepts/operations",
+              "concepts/live-events",
               "concepts/extensions"
             ]
           },

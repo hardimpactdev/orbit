@@ -13,7 +13,7 @@ description: "Show the NATS URL, subject, and event types for subscribing to liv
   - `url`: NATS URL for clients from `ORBIT_REALTIME_URL` (for example `wss://gateway.orbit:4223`), or `null` when `ORBIT_REALTIME_URL` is not configured on the Gateway.
   - `subject`: NATS wildcard subject to subscribe to (`<prefix>.events.>`, default `orbit.events.>`).
   - `events`: list of event types the Gateway publishes (`node.created`, `node.updated`, `node.deleted`, `instance.created`, `instance.updated`, `instance.deleted`, `route.created`, `route.updated`, `route.deleted`, `process.created`, `process.updated`, `process.deleted`, `operation.created`, `operation.updated`, `activity.created`). Each event arrives on `<prefix>.events.<type>`.
-- **Subscribing**: Connect to `url` with NATS (`nats.ws` in a browser, or a native NATS client on the NATS port), passing the API bearer token as the NATS `token`, and subscribe to `subject`. The Gateway's NATS auth callout grants subscribe-only access to `<prefix>.events.>` and denies publishing. Credentials expire after one hour and reconnect through the same check. There is no replay: reload lists over HTTP after a reconnect.
+- **Subscribing**: Connect to `url` with NATS (`nats.ws` in a browser, or a native NATS client on the NATS port), passing the API bearer token as the NATS `token`, and subscribe to `subject`. The Gateway's NATS auth callout grants subscribe-only access to `<prefix>.events.>` and denies publishing. Credentials expire after one hour and reconnect through the same check. There is no replay: reload lists over HTTP after a reconnect. See [Live events](/concepts/live-events).
 
 ## Flow
 
