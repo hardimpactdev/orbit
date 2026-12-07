@@ -64,6 +64,8 @@ pub(super) fn view(
         "seal_key": n.seal_key,
         "platform": n.platform,
         "wireguard_public_key": n.wireguard_public_key,
+        "lan_ip": n.lan_ip,
+        "wireguard_ip": n.wireguard_ip,
     });
     if detail {
         out["drift"] = json!({

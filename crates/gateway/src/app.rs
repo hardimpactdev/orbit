@@ -119,22 +119,27 @@ pub(crate) async fn migrate() -> laravel::Result<()> {
 /// The application without the serving parts, for a one-off command on the Gateway's database
 /// at `db_path`. It runs no migration: the serving Gateway owns the schema.
 pub fn tool(db_path: &str) -> Application {
-    let env = Env::from_iter(
+    configure("127.0.0.1:0", passed_through_env(), sqlite(db_path)).create()
+}
+
+fn passed_through_env() -> Env {
+    Env::from_iter(
         PASSED_THROUGH
             .into_iter()
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
-    );
-    configure("127.0.0.1:0", env, sqlite(db_path)).create()
+    )
+}
+
+/// The application for a console command (`ca:import`): the database and `APP_KEY`, without NATS, the listeners or
+/// resumed Operations. The command migrates the database itself.
+pub fn console(db_path: &str) -> ApplicationBuilder {
+    configure("127.0.0.1:8080", passed_through_env(), sqlite(db_path))
 }
 
 /// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
 /// the heartbeat listener.
 pub fn serve(config: Config) -> ApplicationBuilder {
-    let env = Env::from_iter(
-        PASSED_THROUGH
-            .into_iter()
-            .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
-    );
+    let env = passed_through_env();
     let listen = config.listen.clone();
     let database = sqlite(&config.db_path);
     let config = Arc::new(config);

@@ -1,6 +1,6 @@
 //! `node:update` (with what Orbit's `node:settings` held) and `node:role:relocate`.
 //!
-//! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A node's name is its agent's NATS identity
+//! - `PATCH /nodes/{node}` with `name`, `platform`, `wireguard_public_key`, `lan_ip` or `wireguard_ip`. A node's name is its agent's NATS identity
 //!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
 //!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key.
 //! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `gateway` or
@@ -8,7 +8,7 @@
 //!
 //! Ported from Orbit's `UpdateNodeRequest`, `UpdateNodeAction::record`, `SetNodeWireGuardKeyRequest` and
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
-//! features: `lan_ip`, `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
+//! features: `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 
 use axum::{Json, body::Bytes, extract::Path, response::Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -63,6 +63,19 @@ fn string<'a>(map: &'a Map<String, Value>, key: &str) -> ApiResult<Option<&'a st
     }
 }
 
+/// An IPv4 address field: `Some(None)` clears it (null or an empty string), as Orbit's `--lan-ip=`.
+fn address(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<String>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) if s.is_empty() => Ok(Some(None)),
+        Some(Value::String(s)) if s.parse::<std::net::Ipv4Addr>().is_ok() => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(ApiError::validation(format!(
+            "The {key} field must be an IPv4 address, or empty to clear it."
+        ))),
+    }
+}
+
 /// A WireGuard public key: canonical base64 of exactly 32 bytes.
 pub fn canonical_key(key: &str) -> bool {
     STANDARD
@@ -76,10 +89,13 @@ async fn update(
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let current = find_node(&node).await?;
-    let body = object(&body, &["name", "platform", "wireguard_public_key"])?;
+    let body = object(
+        &body,
+        &["name", "platform", "wireguard_public_key", "lan_ip", "wireguard_ip"],
+    )?;
     if body.is_empty() {
         return Err(ApiError::validation(
-            "The request body must contain at least one of name, platform, or wireguard_public_key.",
+            "The request body must contain at least one of name, platform, wireguard_public_key, lan_ip, or wireguard_ip.",
         ));
     }
     // A value equal to the stored one is no change.
@@ -87,6 +103,37 @@ async fn update(
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
     let key = string(&body, "wireguard_public_key")?
         .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
+    let lan_ip = address(&body, "lan_ip")?.filter(|ip| *ip != current.lan_ip);
+    let wireguard_ip = address(&body, "wireguard_ip")?.filter(|ip| *ip != current.wireguard_ip);
+    if let Some(Some(ip)) = &lan_ip {
+        // Orbit's rule: unique on the node's network, its Cluster's members or the nodes outside every Cluster.
+        let cluster = db::clusters::cluster_of(&current.name).await?;
+        if let Some(holder) = db::clusters::lan_ip_holder(ip, &current.name, cluster).await? {
+            return Err(ApiError::conflict(
+                "cluster.lan_ip_conflict",
+                format!("node {holder} on the same network already has the LAN address {ip}"),
+            ));
+        }
+    }
+    if let Some(Some(ip)) = &wireguard_ip {
+        let vpn = &state.vpn;
+        let inside = ip.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
+            crate::private_dns::VpnSettings { address: ip, ..(**vpn).clone() }.subnet() == vpn.subnet()
+                && ip != vpn.address
+        });
+        if !inside {
+            return Err(ApiError::validation(format!(
+                "The WireGuard address must lie inside {} and not be the hub's address.",
+                vpn.subnet()
+            )));
+        }
+        if let Some(holder) = db::clusters::wireguard_ip_holder(ip, &current.name).await? {
+            return Err(ApiError::conflict(
+                "node.wireguard_ip_taken",
+                format!("node {holder} already has the WireGuard address {ip}"),
+            ));
+        }
+    }
     if let Some(n) = name
         && !valid_name(n)
     {
@@ -177,7 +224,11 @@ async fn update(
         }
         None => None,
     };
-    let unchanged = name.is_none() && platform.is_none() && key.is_none();
+    let unchanged = name.is_none()
+        && platform.is_none()
+        && key.is_none()
+        && lan_ip.is_none()
+        && wireguard_ip.is_none();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
         if let Some(p) = platform {
@@ -185,6 +236,12 @@ async fn update(
         }
         if let Some(k) = key {
             sdb::set_wireguard_key(&current.name, k).await?;
+        }
+        if let Some(ip) = &lan_ip {
+            db::clusters::set_lan_ip(&current.name, ip.as_deref()).await?;
+        }
+        if let Some(ip) = &wireguard_ip {
+            db::clusters::set_wireguard_ip(&current.name, ip.as_deref()).await?;
         }
         if let Some(new) = name {
             sdb::rename(&current.name, new).await?;

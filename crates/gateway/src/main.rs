@@ -4,6 +4,7 @@ mod api;
 mod app;
 mod bootstrap;
 mod bus;
+mod ca;
 mod converge;
 mod db;
 mod extensions;
@@ -15,6 +16,7 @@ mod logs;
 mod mcp;
 mod nats_auth;
 mod operations;
+mod private_dns;
 mod realtime;
 mod redact;
 mod schedule_runs;
@@ -36,6 +38,8 @@ pub struct Config {
     pub token: String,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
+    /// `ORBIT_VPN_ADDRESS` and `ORBIT_VPN_PORT`: the WireGuard hub the vpn node runs.
+    pub vpn: private_dns::VpnSettings,
     pub bootstrap: bootstrap::Settings,
     /// `ORBIT_NATS_SEED`: the Gateway's NATS keys come from it.
     pub nats_seed: String,
@@ -82,6 +86,11 @@ impl Config {
                 .parse()
                 .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
             domain_suffix: var("ORBIT_DOMAIN_SUFFIX", "orbit"),
+            vpn: private_dns::VpnSettings::parse(
+                &var("ORBIT_VPN_ADDRESS", "10.6.0.1/24"),
+                &var("ORBIT_VPN_PORT", "51820"),
+            )
+            .map_err(anyhow::Error::msg)?,
             nats_seed: nats_seed()?,
             realtime_url: std::env::var("ORBIT_REALTIME_URL")
                 .ok()
@@ -157,6 +166,8 @@ pub struct AppState {
     pub node_add_timeout: chrono::TimeDelta,
     /// The domain every private Route ends in (`ORBIT_DOMAIN_SUFFIX`), such as `orbit`.
     pub domain_suffix: Arc<str>,
+    /// The WireGuard hub the vpn node runs.
+    pub vpn: Arc<private_dns::VpnSettings>,
     /// The newest state each node reported.
     pub node_states: converge::NodeStates,
     /// Nodes a converge, role change or Tool change holds.
@@ -199,6 +210,7 @@ impl AppState {
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
             domain_suffix: config.domain_suffix.as_str().into(),
+            vpn: Arc::new(config.vpn.clone()),
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
             bootstrap: Arc::new(ssh),
@@ -232,6 +244,7 @@ impl AppState {
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(600),
             domain_suffix: "orbit".into(),
+            vpn: Arc::default(),
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
             bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),
@@ -270,6 +283,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    // `orbit-gateway ca:import <certificate.pem> < root.key` loads the Orbit root CA; it needs only the database.
+    if std::env::args().nth(1).as_deref() == Some("ca:import") {
+        return app::console(&std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into()))
+            .run();
     }
     // `orbit-gateway import-project-instructions <url>` copies each Project's agent instructions
     // from the Orbit Gateway at <url> (read calls only) into ORBIT_DB, and prints one JSON line

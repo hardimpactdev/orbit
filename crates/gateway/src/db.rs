@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 pub mod activities;
 pub mod caddy;
+pub mod clusters;
 pub mod databases;
 pub mod deployments;
 pub mod extensions;
@@ -102,6 +103,10 @@ pub struct Node {
     pub platform: String,
     /// The node's WireGuard public key (canonical base64 of 32 bytes), unique across nodes.
     pub wireguard_public_key: Option<String>,
+    /// The node's address on its private LAN, which a Cluster Router reaches it on.
+    pub lan_ip: Option<String>,
+    /// The node's address in the WireGuard network, unique across nodes.
+    pub wireguard_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -175,11 +180,13 @@ fn node_row(r: &AnyRow) -> Result<Node> {
         seal_key: r.try_get(6)?,
         platform: r.try_get(7)?,
         wireguard_public_key: r.try_get(8)?,
+        lan_ip: r.try_get(9)?,
+        wireguard_ip: r.try_get(10)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key, lan_ip, wireguard_ip FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -196,7 +203,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key FROM nodes
+        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key, lan_ip, wireguard_ip FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)

@@ -3,9 +3,10 @@
 //! Fields, rules and refusal codes follow Orbit's StoreRouteRequest, SetRouteTargetRequest and
 //! the route actions. A Route is served by one node's `<prefix>-caddy`: every change sends
 //! that node `route.caddy_converge` with all Routes it serves; the agent writes one site file
-//! per Route, validates the whole configuration, swaps it in and reloads Caddy. Orbit's
-//! certificate authority, private DNS, cluster Ingress and publication holds are not part of
-//! this Gateway; a private Route uses Caddy's internal certificate authority instead.
+//! per Route, validates the whole configuration, swaps it in and reloads Caddy. A private Route uses
+//! Caddy's internal certificate authority, except a Cluster Route on a member of a serving Cluster: it
+//! carries a certificate the Gateway signed with the Orbit root and admits only the Cluster Router
+//! (`operations::clusters`). Orbit's cluster Ingress and publication holds are not part of this Gateway.
 
 use axum::{
     Json,
@@ -26,7 +27,7 @@ use crate::{
         self, Operation, OperationFilter, Status,
         routes::{self as rdb, NewRoute, Route},
     },
-    operations::{self, Job, JobResult, is_online},
+    operations::{self, Job, JobResult, clusters, is_online},
 };
 
 /// Operation kinds.
@@ -781,12 +782,31 @@ pub fn published(routes: Vec<Route>, publishing: &[i64]) -> Vec<Route> {
 
 /// Sends the node every Route it serves; `publishing` names the pending Routes this converge makes live, and
 /// `retarget` points one Route at another Instance. The node skips a production site whose `upstream.caddy` is not
-/// there yet and serves the rest; a skipped Route this converge must serve fails it.
+/// there yet and serves the rest; a skipped Route this converge must serve fails it. On a member of a serving Cluster
+/// its Cluster Routes carry the Orbit pair and admit only the Router, and the Router and private DNS follow the change
+/// ([`clusters`]).
 pub async fn converge(
     state: &AppState,
     node: &str,
     publishing: &[i64],
     retarget: Option<(i64, i64)>,
+) -> JobResult {
+    let scope = clusters::member_scope(node).await.map_err(db_err)?;
+    let mut out =
+        converge_scoped(state, node, publishing, retarget, scope.as_ref().map(|(_, s)| s)).await?;
+    if let Some((cluster, _)) = scope {
+        out["cluster"] = clusters::republish(state, cluster).await?;
+    }
+    Ok(out)
+}
+
+/// [`converge`] with the Cluster Routes of `scope` on the Gateway-signed pair, and nothing else of the Cluster.
+pub async fn converge_scoped(
+    state: &AppState,
+    node: &str,
+    publishing: &[i64],
+    retarget: Option<(i64, i64)>,
+    scope: Option<&clusters::MemberScope>,
 ) -> JobResult {
     let sites = {
         let mut routes = published(rdb::served_on(node).await.map_err(db_err)?, publishing);
@@ -801,17 +821,29 @@ pub async fn converge(
                 Some(id) => rdb::instance_target(id).await.map_err(db_err)?,
                 None => None,
             };
-            sites.extend(site(r, target.as_ref(), &state.gateway_url)?);
+            if let Some(mut site) = site(r, target.as_ref(), &state.gateway_url)? {
+                if let Some(scope) = scope.filter(|s| s.domains.contains(&r.domain)) {
+                    site["tls"] = json!("orbit");
+                    if !scope.router_sources.is_empty() {
+                        site["router_sources"] = json!(scope.router_sources);
+                    }
+                }
+                sites.push(site);
+            }
         }
         sites
     };
-    let out = operations::send_action(
+    let domains = scope.map(|s| s.domains.clone()).unwrap_or_default();
+    let certificates = clusters::certificates(state, node, &domains).await?;
+    let res = operations::send_action(
         state,
         node,
         action::ROUTE_CADDY_CONVERGE,
-        json!({"sites": sites}),
+        json!({"sites": sites, "certificates": certificates}),
     )
-    .await?;
+    .await;
+    clusters::after_publish(node, &res).await;
+    let out = res?;
     let required: Vec<i64> = publishing
         .iter()
         .copied()

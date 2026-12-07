@@ -105,7 +105,7 @@ async fn update_validates_its_fields(app: Application) {
     node("n2", &[]).await;
     for body in [
         json!({}),
-        json!({"lan_ip": "10.0.0.1"}),
+        json!({"lan_ip": "10.0.0.256"}),
         json!({"name": "bad name"}),
         json!({"name": 5}),
         json!({"name": "n2"}),

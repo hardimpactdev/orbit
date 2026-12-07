@@ -1,7 +1,7 @@
 //! Gateway-signed certificates for the node's Caddy, and the TLS probe a Cluster Router runs.
 //!
-//! The Gateway holds the Orbit CA and never sends a private key. As in Orbit (`tls.ensure_csr`, the old agent's
-//! `crates/route/src/csr.rs`):
+//! The Gateway holds the Orbit CA and never sends a private key. As in Orbit (`tls.ensure_csr`, the branch agent's
+//! `crates/route/src/csr.rs`, in-process through rcgen):
 //!
 //! 1. `tls.certificate_request` makes each domain's RSA 2048 key once, in `<etc>/caddy/certificates/<domain>/key.pem`,
 //!    and answers a certificate request for it. A repeat keeps the key, so a certificate the Gateway already signed
@@ -23,6 +23,9 @@ use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown};
 use std::path::Path;
 
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_RSA_SHA256, SanType};
+use rustls_pki_types::PrivateKeyDer;
+use rustls_pki_types::pem::PemObject as _;
 use serde_json::{Value, json};
 
 use super::{Context, process, roles::Settings, route};
@@ -199,55 +202,57 @@ pub fn requests(folder: &str, domains: &[String], owner: Owner) -> Result<Vec<Va
         .collect()
 }
 
-/// The old agent's `ensure_csr`: the folder and its RSA 2048 key once, then a request for that key with the one subject
-/// name. A key openssl reads is kept and only its owner and mode are put right. A file that is decisively not a key
-/// (empty, or no PEM block and not DER) is replaced once. A PEM block openssl cannot read fails and keeps the file.
+/// The branch agent's `ensure_csr` (`route/src/csr.rs`): the folder and its RSA 2048 key once, then a request for that
+/// key with the one subject name `DNS:<domain>`. Everything runs in-process (rcgen on aws-lc-rs); no `openssl` process
+/// sees the key. A repeat finds the key, puts its owner and mode right without touching its bytes, and answers a
+/// request for the same key. A file in the key's place that holds no RSA key (empty, broken, encrypted, only a
+/// certificate, another key type) fails the request and stays as it is: replacing it could destroy a real key.
 fn ensure_csr(folder: &str, domain: &str, owner: Owner) -> Result<String, String> {
     let dir = format!("{folder}/{}", folder_name(domain));
     ensure_dir(&dir, owner)?;
     let key = format!("{dir}/{KEY}");
-    let usable = match fs::symlink_metadata(&key) {
+    let pair = match fs::symlink_metadata(&key) {
         Ok(meta) if meta.file_type().is_file() => {
             let held = read_nofollow(&key).map_err(|e| e.to_string())?;
-            let inspect = |form: &str| {
-                process::run(
-                    &["openssl", "pkey", "-inform", form, "-noout", "-in", &key],
-                    b"",
-                    &[],
-                )
-            };
-            if held.is_empty() {
-                false
-            } else if held.windows(11).any(|w| w == b"-----BEGIN ") {
-                inspect("PEM")
-                    .map_err(|e| format!("{key} holds a PEM block openssl cannot read: {e}"))?;
-                true
-            } else {
-                inspect("DER").is_ok()
-            }
+            let pair =
+                parse_key(&held).map_err(|e| format!("{key} holds no usable key, kept: {e}"))?;
+            own(&key, owner, 0o640).map_err(|e| e.to_string())?;
+            pair
         }
         Ok(_) => return Err(format!("{key} is not a plain file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => new_key(&key, owner)?,
         Err(e) => return Err(e.to_string()),
     };
-    if usable {
-        own(&key, owner, 0o640).map_err(|e| e.to_string())?;
+    signing_request(&pair, domain)
+}
+
+/// The key in a PEM file (the first private key block, after any certificate) or a DER key, when it is RSA.
+fn parse_key(held: &[u8]) -> Result<KeyPair, String> {
+    let der = if held.windows(11).any(|w| w == b"-----BEGIN ") {
+        PrivateKeyDer::from_pem_slice(held).map_err(|e| format!("no private key block: {e}"))?
     } else {
-        new_key(&key, owner)?;
+        PrivateKeyDer::try_from(held.to_vec()).map_err(|e| format!("not a DER key: {e}"))?
+    };
+    let pair = KeyPair::try_from(&der).map_err(|e| e.to_string())?;
+    if pair.algorithm() != &PKCS_RSA_SHA256 {
+        return Err("not an RSA key".into());
     }
-    let subject = format!("/CN={domain}");
-    let name = format!("subjectAltName=DNS:{domain}");
-    let csr = process::run(
-        &[
-            "openssl", "req", "-new", "-key", &key, "-subj", &subject, "-addext", &name,
-        ],
-        b"",
-        &[],
-    )?;
-    if !csr.contains("-----BEGIN CERTIFICATE REQUEST-----") {
-        return Err("openssl gave no request".into());
-    }
-    Ok(csr)
+    Ok(pair)
+}
+
+/// A PKCS #10 request for `pair`, signed with SHA-256: `/CN=<domain>` and the one subject name `DNS:<domain>`.
+fn signing_request(pair: &KeyPair, domain: &str) -> Result<String, String> {
+    let mut params = CertificateParams::default();
+    let mut subject = DistinguishedName::new();
+    subject.push(DnType::CommonName, domain);
+    params.distinguished_name = subject;
+    params.subject_alt_names = vec![SanType::DnsName(
+        domain.try_into().map_err(|e| format!("domain: {e}"))?,
+    )];
+    params
+        .serialize_request(pair)
+        .and_then(|r| r.pem())
+        .map_err(|e| format!("request: {e}"))
 }
 
 fn ensure_dir(dir: &str, owner: Owner) -> Result<(), String> {
@@ -290,25 +295,14 @@ fn own(path: &str, owner: Owner, mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A new key from openssl's output, written through a file this run creates beside the key (never through a link), then
-/// moved in place. The key in place must be that same file.
-fn new_key(key: &str, owner: Owner) -> Result<(), String> {
-    let pem = process::run(
-        &[
-            "openssl",
-            "genpkey",
-            "-algorithm",
-            "RSA",
-            "-pkeyopt",
-            "rsa_keygen_bits:2048",
-        ],
-        b"",
-        &[],
-    )?;
-    if !pem.contains("PRIVATE KEY-----") {
-        return Err("openssl gave no key".into());
-    }
-    write_new(key, pem.as_bytes(), owner).map_err(|e| format!("write {key}: {e}"))
+/// A new RSA 2048 key in PKCS #8 PEM, written through a file this run creates beside the key (never through a link),
+/// then moved in place. The key in place must be that same file.
+fn new_key(key: &str, owner: Owner) -> Result<KeyPair, String> {
+    let pair =
+        KeyPair::generate_for(&PKCS_RSA_SHA256).map_err(|e| format!("key generation: {e}"))?;
+    let pem = zeroize::Zeroizing::new(pair.serialize_pem());
+    write_new(key, pem.as_bytes(), owner).map_err(|e| format!("write {key}: {e}"))?;
+    Ok(pair)
 }
 
 /// Writes `bytes` to a new file beside `path` (0640, `owner`), then renames it over `path`.
@@ -638,17 +632,67 @@ mod tests {
         assert_eq!(fs::read(&key).unwrap(), held);
         assert_eq!(fs::metadata(&key).unwrap().mode() & 0o7777, 0o640);
 
-        // An empty file is no key and is replaced; a PEM block openssl cannot read is kept and refused.
-        fs::write(&key, b"").unwrap();
-        requests(&folder, &["shop.test".into()], owner).unwrap();
-        assert!(fs::read_to_string(&key).unwrap().contains("PRIVATE KEY"));
-        fs::write(&key, b"-----BEGIN PRIVATE KEY-----\nbroken\n").unwrap();
-        let e = requests(&folder, &["shop.test".into()], owner).unwrap_err();
-        assert!(
-            e.starts_with("app-dev.certificate_request_failed: shop.test: "),
-            "{e}"
-        );
-        assert!(fs::read_to_string(&key).unwrap().contains("broken"));
+        // A file that holds no RSA key this request can use fails and stays as it is.
+        for held in [
+            &b""[..],
+            b"-----BEGIN PRIVATE KEY-----\nbroken\n",
+            EC,
+            ENCRYPTED,
+        ] {
+            fs::write(&key, held).unwrap();
+            let e = requests(&folder, &["shop.test".into()], owner).unwrap_err();
+            assert!(
+                e.starts_with("app-dev.certificate_request_failed: shop.test: "),
+                "{e}"
+            );
+            assert_eq!(fs::read(&key).unwrap(), held);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    const GENPKEY: &[u8] = include_bytes!("../../tests/fixtures/genpkey.pem");
+    const PKCS1: &[u8] = include_bytes!("../../tests/fixtures/pkcs1.pem");
+    const PKCS8_DER: &[u8] = include_bytes!("../../tests/fixtures/pkcs8.der");
+    const EC: &[u8] = include_bytes!("../../tests/fixtures/ec.pem");
+    const ENCRYPTED: &[u8] = include_bytes!("../../tests/fixtures/encrypted.pem");
+
+    #[test]
+    fn a_request_keeps_every_rsa_key_openssl_made() {
+        let dir = scratch();
+        let folder = format!("{dir}/certificates");
+        let owner = me();
+        for held in [GENPKEY, PKCS1, PKCS8_DER] {
+            let key_dir = format!("{folder}/shop.test");
+            fs::create_dir_all(&key_dir).unwrap();
+            let key = format!("{key_dir}/key.pem");
+            fs::write(&key, held).unwrap();
+            let reqs = requests(&folder, &["shop.test".into()], owner).unwrap();
+            assert_eq!(fs::read(&key).unwrap(), held, "the key stays");
+            // The request is for the key in place: openssl reads its public key from both.
+            let csr = reqs[0]["csr"].as_str().unwrap();
+            let theirs =
+                process::run(&["openssl", "req", "-noout", "-pubkey"], csr.as_bytes(), &[])
+                    .unwrap();
+            let form = if held == PKCS8_DER { "DER" } else { "PEM" };
+            let ours = process::run(
+                &["openssl", "pkey", "-pubout", "-inform", form, "-in", &key],
+                b"",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(theirs.trim(), ours.trim());
+            let text =
+                process::run(&["openssl", "req", "-noout", "-text", "-verify"], csr.as_bytes(), &[])
+                    .unwrap();
+            assert!(text.contains("CN=shop.test") || text.contains("CN = shop.test"), "{text}");
+            assert!(text.contains("DNS:shop.test"), "{text}");
+        }
+        // A link in the key's place is never followed.
+        let key = format!("{folder}/shop.test/key.pem");
+        fs::remove_file(&key).unwrap();
+        std::os::unix::fs::symlink(format!("{dir}/elsewhere"), &key).unwrap();
+        assert!(requests(&folder, &["shop.test".into()], owner).is_err());
+        assert!(!Path::new(&format!("{dir}/elsewhere")).exists());
         let _ = fs::remove_dir_all(dir);
     }
 

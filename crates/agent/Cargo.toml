@@ -37,6 +37,9 @@ regex = "1"
 zeroize = "1"
 hickory-server = { version = "0.26.4", default-features = false }
 async-trait = "0.1"
+# tls.certificate_request: the leaf key and its request in-process (aws-lc-rs: the only rcgen backend that makes RSA keys).
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls-pki-types = { version = "1.12", features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"

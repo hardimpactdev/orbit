@@ -25,9 +25,14 @@ const ADMIN: Column = Column {
     update: "UPDATE database_servers SET root_password = ?2 WHERE rowid = ?1",
 };
 
-/// Schedule commands and the commands of setup, dev deploy, teardown and production deploy steps, encrypted after the
-/// baseline.
-const LATER_TEXT: [Column; 5] = [
+/// Schedule commands, the commands of setup, dev deploy, teardown and production deploy steps, and the Orbit root CA's
+/// key, encrypted after the baseline.
+const LATER_TEXT: [Column; 6] = [
+    Column {
+        name: "certificate_authority.private_key",
+        select: "SELECT rowid, private_key FROM certificate_authority",
+        update: "UPDATE certificate_authority SET private_key = ?2 WHERE rowid = ?1",
+    },
     Column {
         name: "project_setup_steps.command",
         select: "SELECT rowid, command FROM project_setup_steps",

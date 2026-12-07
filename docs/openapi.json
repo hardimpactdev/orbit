@@ -11566,6 +11566,898 @@
           }
         }
       }
+    },
+    "/api/v1/clusters": {
+      "get": {
+        "operationId": "cluster-list",
+        "summary": "List Clusters",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Every Cluster by name, with its member nodes and Router. Contacts no node.",
+        "responses": {
+          "200": {
+            "description": "Clusters.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Cluster"
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "cluster-create",
+        "summary": "Create a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Records an inactive Cluster with no members and no Router.",
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 255
+                  },
+                  "tld": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "One DNS label; empty or null for none. Not `orbit`."
+                  },
+                  "old_orbit_upstream": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "`host:port` of the old Orbit's Caddy; the Router forwards `*.old.<tld>` there. Needs a TLD."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}": {
+      "get": {
+        "operationId": "cluster-show",
+        "summary": "Show a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "One Cluster as recorded.",
+        "responses": {
+          "200": {
+            "description": "The Cluster.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      },
+      "patch": {
+        "operationId": "cluster-update",
+        "summary": "Update a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Changes the name, TLD or old-Orbit upstream. A change to an inactive Cluster, or a name alone, is recorded at once (200). A new TLD or upstream on an active Cluster with a Router starts `cluster.update` (202).",
+        "responses": {
+          "200": {
+            "description": "Updated, or skipped with `meta.skipped` = `cluster.update_unchanged`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "409": {
+            "description": "`cluster.router_required`, `cluster.router_busy`, `certificate.signer_unavailable`, `private_dns.unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 255
+                  },
+                  "tld": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "One DNS label; empty or null for none. Not `orbit`."
+                  },
+                  "old_orbit_upstream": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "`host:port` of the old Orbit's Caddy; the Router forwards `*.old.<tld>` there. Needs a TLD."
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "cluster-destroy",
+        "summary": "Destroy a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Deletes a Cluster without members. Contacts no node.",
+        "responses": {
+          "200": {
+            "description": "The removed Cluster.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`cluster.not_empty`, `cluster.router_busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/clusters/{cluster}/activate": {
+      "post": {
+        "operationId": "cluster-activate",
+        "summary": "Activate a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Moves the members' private Routes onto the Router (`cluster.activate`, 202): certificates signed with the Orbit root, members admit only the Router, private DNS answers the Cluster's names with the Router. Without a Router, TLD or Routes to move it is recorded at once (200).",
+        "responses": {
+          "200": {
+            "description": "Activated at once.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`cluster.router_required`, `route.router_required`, `cluster.router_busy`, `certificate.signer_unavailable`, `private_dns.unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/clusters/{cluster}/deactivate": {
+      "post": {
+        "operationId": "cluster-deactivate",
+        "summary": "Deactivate a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Returns the Routes to their nodes and empties the Router (`cluster.deactivate`, 202). An inactive Cluster answers 200 with `meta.skipped` = `cluster.state_unchanged`.",
+        "responses": {
+          "200": {
+            "description": "Deactivated at once, or skipped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`cluster.router_busy`, `private_dns.unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/clusters/{cluster}/nodes/{node}": {
+      "put": {
+        "operationId": "cluster-node-add",
+        "summary": "Add a node to a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Records the membership at once on an inactive Cluster (200); on an active one with a Router, moves the node's Routes onto it (`cluster.node_add`, 202).",
+        "responses": {
+          "200": {
+            "description": "Added at once.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`cluster.membership_conflict`, `cluster.lan_ip_conflict`, `route.router_required`, `cluster.router_busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "cluster-node-remove",
+        "summary": "Remove a node from a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Ends the membership at once on an inactive Cluster (200); on an active one, returns the node's Routes to it first (`cluster.node_remove`, 202).",
+        "responses": {
+          "200": {
+            "description": "Removed at once.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "409": {
+            "description": "`cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "force"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "description": "Must be true."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/router/{node}": {
+      "put": {
+        "operationId": "cluster-router-set",
+        "summary": "Set the Router",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Makes an active Linux member with a WireGuard address the Router (`cluster.router_set`, 202): prepare, certificates, members, publish, probe, private DNS, the 31-second grace, then the old Router's withdrawal. The Router that already serves answers 200 with `meta.skipped` = `cluster.router_unchanged`.",
+        "responses": {
+          "200": {
+            "description": "Skipped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `certificate.signer_unavailable`, `private_dns.unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ]
+      }
+    },
+    "/api/v1/clusters/{cluster}/router": {
+      "delete": {
+        "operationId": "cluster-router-unset",
+        "summary": "Clear the Router",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Withdraws the Router's sites and clears it (`cluster.router_unset`, 202). No Router answers 200 with `meta.skipped` = `cluster.router_unchanged`.",
+        "responses": {
+          "200": {
+            "description": "Skipped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "409": {
+            "description": "`cluster.active_router_required`, `cluster.routes_require_router`, `cluster.router_busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "cluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "force"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "description": "Must be true."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ca/root": {
+      "get": {
+        "operationId": "gateway-trust",
+        "summary": "Show the Orbit root CA",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "The Orbit root CA certificate (public) and its SHA-256 fingerprint, for a machine to trust. Its key never leaves the Gateway; `orbit-gateway ca:import` loads the pair.",
+        "responses": {
+          "200": {
+            "description": "The root certificate.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "certificate": {
+                          "type": "string"
+                        },
+                        "sha256": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -16197,7 +17089,105 @@
             "description": "Number of installations stored; present when `handled` is `synced`."
           }
         }
+      },
+      "Cluster": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "tld",
+          "state",
+          "router",
+          "router_status",
+          "nodes"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "tld": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One lowercase DNS label."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "inactive",
+              "active"
+            ]
+          },
+          "router": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "router_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "active",
+              "retiring",
+              "failed",
+              null
+            ]
+          },
+          "retiring_router": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "old_orbit": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "upstream": {
+                "type": "string"
+              }
+            }
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "transition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
-  }
+  },
+  "tags": [
+    {
+      "name": "Clusters",
+      "description": "Clusters of nodes, their Router, and the Orbit root CA."
+    }
+  ]
 }

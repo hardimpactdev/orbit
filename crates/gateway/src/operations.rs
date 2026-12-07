@@ -3,6 +3,7 @@
 
 pub mod attach;
 pub mod auto_deploy;
+pub mod clusters;
 pub mod converge;
 pub mod deployments;
 pub mod environment;
@@ -80,7 +81,10 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::TOOL_REMOVE
         | action::TOOL_APT_REPOSITORY_ADD
         | action::CADDY_ADOPT
-        | action::CADDY_ADOPT_RESTORE => ROLE_ACTION_TIMEOUT,
+        | action::CADDY_ADOPT_RESTORE
+        // The first vpn.converge and a Router's first prepare install packages.
+        | action::VPN_CONVERGE
+        | action::CLUSTER_ROUTER_PREPARE => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY => DEPLOY_ACTION_TIMEOUT,
         action::INSTANCE_CREATE
         | action::INSTANCE_SETUP
@@ -375,6 +379,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 op.input["force"].as_bool()?,
             ))
         }
+        k if k.starts_with("cluster.") => clusters::job(s, k, &op.input)?,
         k if k.starts_with("schedule.") => {
             schedules::job(s, k, op.input["schedule_id"].as_str()?.to_owned())?
         }
