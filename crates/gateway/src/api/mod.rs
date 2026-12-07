@@ -28,6 +28,8 @@ mod resume_tests;
 #[cfg(test)]
 mod route_publication_tests;
 #[cfg(test)]
+mod tasks_extension_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use axum::{
@@ -302,7 +304,11 @@ impl From<orbit_extension::Refusal> for ApiError {
     fn from(refusal: orbit_extension::Refusal) -> Self {
         let status =
             StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        Self::new(status, refusal.code, refusal.message)
+        let error = Self::new(status, refusal.code, refusal.message);
+        match refusal.details {
+            Some(details) => error.with_details(details),
+            None => error,
+        }
     }
 }
 

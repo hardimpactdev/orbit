@@ -9,6 +9,7 @@ orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
 orbit-extension = { path = "../extension" }
 orbit-ext-conn = { path = "../ext-conn" }
+orbit-ext-tasks = { path = "../ext-tasks" }
 anyhow.workspace = true
 laravel-rust.workspace = true
 laravel-database.workspace = true

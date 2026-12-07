@@ -8,17 +8,23 @@
 //!
 //! The switch only shows or hides a feature. Routes and MCP tools always register, so the schema does not depend on
 //! the switch, and turning an extension off keeps its data.
+//!
+//! An extension owns its tables: [`Extension::migrations`] adds them to the Gateway's migrations, which run whatever the
+//! switch says. It joins core Projects through two narrow hooks: the Project settings it owns
+//! ([`Extension::project_settings`]), shown and changed with the Project while the switch is on, and
+//! [`Extension::destroying_project`], which runs before a Project is destroyed whatever the switch says.
 
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use laravel::db::Migrations;
 use laravel::routing::Router;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// A refusal with an HTTP status and an error code, such as an enable check that is not met yet. The Gateway renders
-/// it as its error envelope, `{"error": {"code", "message"}}`.
+/// it as its error envelope, `{"error": {"code", "message", "details"}}`; `details` only when it has them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// The HTTP status, such as 409.
@@ -27,6 +33,8 @@ pub struct Refusal {
     pub code: &'static str,
     /// What went wrong and what to do about it.
     pub message: String,
+    /// Fields that say more about the refusal, such as the issues a check found.
+    pub details: Option<Value>,
 }
 
 impl Refusal {
@@ -36,12 +44,63 @@ impl Refusal {
             status,
             code,
             message: message.into(),
+            details: None,
         }
     }
 
     /// A 409 refusal: the request conflicts with the current state.
     pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(409, code, message)
+    }
+
+    /// A 404 refusal: the record does not exist.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(404, "not_found", message)
+    }
+
+    /// A 422 `validation_failed` refusal: the request is malformed.
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::new(422, "validation_failed", message)
+    }
+
+    /// The refusal with `details` in its envelope.
+    #[must_use]
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// The error envelope, `{"error": {"code", "message"}}`, with `details` when it has them.
+    pub fn body(&self) -> Value {
+        let mut error = serde_json::json!({"code": self.code, "message": self.message});
+        if let Some(details) = &self.details {
+            error["details"] = details.clone();
+        }
+        serde_json::json!({ "error": error })
+    }
+}
+
+/// A database failure is a 500 `internal` refusal; the cause goes to the log, never to the caller.
+impl From<laravel::Error> for Refusal {
+    fn from(err: laravel::Error) -> Self {
+        tracing::error!(%err, "database error");
+        Self::new(500, "internal", "database error")
+    }
+}
+
+impl axum::response::IntoResponse for Refusal {
+    fn into_response(self) -> axum::response::Response {
+        let status = axum::http::StatusCode::from_u16(self.status)
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        (status, axum::Json(self.body())).into_response()
+    }
+}
+
+impl laravel::http::IntoResponse for Refusal {
+    fn into_response(self) -> laravel::http::Response {
+        laravel::http::IntoResponse::into_response(axum::response::IntoResponse::into_response(
+            self,
+        ))
     }
 }
 
@@ -149,6 +208,44 @@ pub trait Extension: Send + Sync + 'static {
     fn tools(&self) -> Vec<Tool> {
         Vec::new()
     }
+
+    /// The extension's own migrations. The Gateway adds them to its own and runs them in name order whatever the
+    /// switch says, so a migration's name must sort after the core tables it references.
+    fn migrations(&self) -> Migrations {
+        Migrations::default()
+    }
+
+    /// The names of the Project settings this extension owns, such as `task_orchestration`. While the switch is on,
+    /// `project:show` shows them and `project:update` takes them; while it is off, `project:update` refuses them with
+    /// 409 `extension.disabled`.
+    fn project_settings(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The values of this extension's Project settings for one Project, by name, defaults included.
+    fn show_project_settings(
+        &self,
+        _project: i64,
+    ) -> BoxFuture<'_, Result<Map<String, Value>, Refusal>> {
+        Box::pin(async { Ok(Map::new()) })
+    }
+
+    /// Checks and stores a change of this extension's Project settings for one Project. `changes` holds only names
+    /// from [`Extension::project_settings`]. It runs in the transaction of `project:update`, so a refusal changes
+    /// nothing.
+    fn update_project_settings(
+        &self,
+        _project: i64,
+        _changes: Map<String, Value>,
+    ) -> BoxFuture<'_, Result<(), Refusal>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Runs before a Project is destroyed, in the same transaction, whatever the switch says: the extension refuses
+    /// while it still needs the Project, or removes its own rows of the Project. A refusal keeps the Project.
+    fn destroying_project(&self, _project: i64) -> BoxFuture<'_, Result<(), Refusal>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Where the switches are stored. The Gateway implements it on its database.
@@ -237,6 +334,20 @@ impl Registry {
     /// The extension with this slug.
     pub fn find(&self, slug: &str) -> Option<&dyn Extension> {
         self.iter().find(|e| e.slug() == slug)
+    }
+
+    /// The extension that owns the Project setting with this name.
+    pub fn project_setting_owner(&self, name: &str) -> Option<&dyn Extension> {
+        self.iter().find(|e| e.project_settings().contains(&name))
+    }
+
+    /// The migrations of every extension, for the Gateway to add to its own.
+    pub fn migrations(&self) -> Migrations {
+        let mut migrations = Migrations::default();
+        for extension in self.iter() {
+            migrations.add(extension.migrations());
+        }
+        migrations
     }
 
     fn known(&self, slug: &str) -> Result<&dyn Extension, SwitchError<std::convert::Infallible>> {
@@ -518,6 +629,46 @@ mod tests {
             registry().disable("nope", &Memory::default()).await,
             Err(SwitchError::Unknown { .. })
         ));
+    }
+
+    struct Settings;
+
+    impl Extension for Settings {
+        fn slug(&self) -> &'static str {
+            "settings"
+        }
+
+        fn description(&self) -> &'static str {
+            "Owns one Project setting."
+        }
+
+        fn project_settings(&self) -> &'static [&'static str] {
+            &["flow"]
+        }
+    }
+
+    #[test]
+    fn a_project_setting_belongs_to_the_extension_that_names_it() {
+        let mut registry = registry();
+        registry.register(Settings);
+        assert_eq!(
+            registry.project_setting_owner("flow").map(Extension::slug),
+            Some("settings")
+        );
+        assert!(registry.project_setting_owner("name").is_none());
+    }
+
+    #[test]
+    fn a_refusal_shows_its_details_only_when_it_has_them() {
+        let plain = Refusal::conflict("x.busy", "busy");
+        assert_eq!(
+            plain.body(),
+            serde_json::json!({"error": {"code": "x.busy", "message": "busy"}})
+        );
+        let detailed =
+            Refusal::validation("bad").with_details(serde_json::json!({"issues": ["a"]}));
+        assert_eq!(detailed.status, 422);
+        assert_eq!(detailed.body()["error"]["details"]["issues"][0], "a");
     }
 
     #[test]

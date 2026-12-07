@@ -2985,13 +2985,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-ext-tasks"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-extension",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "orbit-extension"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "futures",
  "laravel-rust",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3022,6 +3038,7 @@ dependencies = [
  "orbit-ext-conn",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
+ "orbit-ext-tasks",
  "orbit-extension",
  "orbit-proto",
  "orbit-redact",
@@ -3032,8 +3049,8 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "toml",
  "tokio-util",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",

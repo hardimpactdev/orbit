@@ -49,8 +49,11 @@ pub(crate) fn sqlite(path: &str) -> ConnectionConfig {
     .max_connections(1)
 }
 
+/// The Gateway's migrations and every extension's, which run in name order whatever the switches say.
 fn migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("database/migrations")
+    let mut migrations = laravel::db::migrations!("database/migrations");
+    migrations.add(crate::extensions::registry().migrations());
+    migrations
 }
 
 /// The application without services: configuration, database, middleware and routes. `listen` is
@@ -350,11 +353,12 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            // Each migration file ran once.
+            // Each migration file, the Gateway's and every extension's, ran once.
             let files =
                 std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/database/migrations"))
                     .unwrap()
-                    .count();
+                    .count()
+                    + crate::extensions::registry().migrations().by_name().len();
             assert_eq!(ran, files as i64);
             crate::db::ping().await.unwrap();
         }));

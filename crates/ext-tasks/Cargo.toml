@@ -1,0 +1,22 @@
+[package]
+name = "orbit-ext-tasks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The tasks extension: task and subtask records, the todo brief contract, needs_attention and the task_orchestration Project setting."
+
+[dependencies]
+orbit-extension = { path = "../extension" }
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+laravel-rust.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

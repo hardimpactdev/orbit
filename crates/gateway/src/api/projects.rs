@@ -23,14 +23,16 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::routing::Router;
+use orbit_extension::Extension;
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit};
 use crate::db::{
     self,
     projects::{self as pdb, Project, ProjectFields, ProjectUnique},
 };
+use crate::extensions::registry;
 use rules::{Errors, ProjectType};
 
 pub fn routes(route: &mut Router) {
@@ -47,6 +49,50 @@ pub fn routes(route: &mut Router) {
 
 fn view(p: Project) -> Value {
     json!(p)
+}
+
+/// A Project with the Project settings of every extension that is on, as show, create and update answer. A list row
+/// leaves the settings out.
+async fn full_view(p: Project) -> ApiResult<Value> {
+    let id = p.id;
+    let mut value = view(p);
+    let enabled = db::extensions::enabled().await?;
+    for extension in registry().iter() {
+        if extension.project_settings().is_empty()
+            || !enabled.iter().any(|slug| slug == extension.slug())
+        {
+            continue;
+        }
+        for (name, setting) in extension.show_project_settings(id).await? {
+            value[name] = setting;
+        }
+    }
+    Ok(value)
+}
+
+/// Takes the members an extension owns out of an update body, grouped by extension. An owned member of an extension
+/// that is off is refused with 409 `extension.disabled`.
+async fn extension_settings(
+    body: &mut Map<String, Value>,
+) -> ApiResult<Vec<(&'static dyn Extension, Map<String, Value>)>> {
+    let mut grouped: Vec<(&'static dyn Extension, Map<String, Value>)> = Vec::new();
+    let names: Vec<String> = body.keys().cloned().collect();
+    for name in names {
+        let Some(owner) = registry().project_setting_owner(&name) else {
+            continue;
+        };
+        if !db::extensions::is_enabled(owner.slug()).await? {
+            return Err(super::extensions::disabled(owner.slug()));
+        }
+        let value = body.remove(&name).expect("the name was just listed");
+        match grouped.iter_mut().find(|(e, _)| e.slug() == owner.slug()) {
+            Some((_, changes)) => {
+                changes.insert(name, value);
+            }
+            None => grouped.push((owner, Map::from_iter([(name, value)]))),
+        }
+    }
+    Ok(grouped)
 }
 
 pub(super) async fn find_project(slug: &str) -> ApiResult<Project> {
@@ -212,7 +258,7 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
                     ),
                 ));
             }
-            return Ok(data(view(existing)).into_response());
+            return Ok(data(full_view(existing).await?).into_response());
         }
 
         if let Some(node) = &fields.node {
@@ -256,7 +302,7 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
                 })?;
         }
         let project = pdb::insert_project(&fields, Utc::now()).await?;
-        Ok((StatusCode::CREATED, data(view(project))).into_response())
+        Ok((StatusCode::CREATED, data(full_view(project).await?)).into_response())
     })
     .await
 }
@@ -316,7 +362,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
 }
 
 async fn show(Path(project): Path<String>) -> ApiResult {
-    Ok(data(view(find_project(&project).await?)))
+    Ok(data(full_view(find_project(&project).await?).await?))
 }
 
 // ---- update ----
@@ -367,9 +413,10 @@ impl UpdateBody {
     }
 }
 
-/// Validates an update against the stored Project and returns the new fields.
-fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiError> {
-    if b.is_empty() {
+/// Validates an update against the stored Project and returns the new fields. `settings` says whether the body also
+/// changes an extension's Project settings.
+fn validate_update(p: &Project, b: &UpdateBody, settings: bool) -> Result<ProjectFields, ApiError> {
+    if b.is_empty() && !settings {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "project.update_required",
@@ -497,14 +544,17 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
 
 async fn update(
     Path(project): Path<String>,
-    body: Result<Json<UpdateBody>, JsonRejection>,
+    body: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> ApiResult {
     crate::api::transaction(async move || {
-        let Json(body) = body?;
+        let Json(mut body) = body?;
+        let settings = extension_settings(&mut body).await?;
+        let body: UpdateBody = serde_json::from_value(Value::Object(body))
+            .map_err(|err| ApiError::validation(err.to_string()))?;
         let p = pdb::get_project(&project)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;
-        let f = validate_update(&p, &body)?;
+        let f = validate_update(&p, &body, !settings.is_empty())?;
         if f.slug != p.slug
             && pdb::project_holding(ProjectUnique::Slug, &f.slug, None)
                 .await?
@@ -532,9 +582,17 @@ async fn update(
                 "the repository is already owned by another Project",
             ));
         }
+        for (extension, changes) in settings {
+            extension.update_project_settings(p.id, changes).await?;
+        }
         // Check point: once Instances exist, a slug, repository, branch or root change must
         // reconcile the Project's Instances (Orbit's identity update) before it is recorded.
-        Ok(data(view(pdb::update_project(p.id, &f, Utc::now()).await?)))
+        let updated = if body.is_empty() {
+            p
+        } else {
+            pdb::update_project(p.id, &f, Utc::now()).await?
+        };
+        Ok(data(full_view(updated).await?))
     })
     .await
 }
@@ -559,6 +617,10 @@ async fn destroy(Path(project): Path<String>) -> ApiResult {
             .await?
             .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;
         refuse_with_instances(&p.slug, pdb::project_instance_count(p.id).await?)?;
+        // Every extension, on or off, refuses or removes its own rows of the Project first.
+        for extension in registry().iter() {
+            extension.destroying_project(p.id).await?;
+        }
         pdb::delete_project(p.id).await?;
         Ok(data(view(p)))
     })
