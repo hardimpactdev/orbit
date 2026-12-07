@@ -37,8 +37,8 @@ Select any row in Nodes, Instances, Routes, Processes, or Operations to open its
 ## How live updates and tokens work
 
 ```text
-browser / Conn panel ── GET /api/v1/* ──> HUD server ── + bearer token ──> Gateway API
-                     └── ws /realtime ──> HUD server ── CONNECT + token ──> Gateway NATS (WebSocket or plain port)
+browser / Conn ── GET /api/v1/* ─> HUD server ── + token ─> Gateway API
+               └─ ws /realtime ──> HUD server ── CONNECT ─> Gateway NATS
 ```
 
 - **Token stays on the server.** The browser never holds `ORBIT_TOKEN`. The HUD server (`apps/hud/server.ts`) attaches `Authorization: Bearer` to read calls under `/api/v1/*` and injects `ORBIT_TOKEN` into the browser's NATS `CONNECT` line on `/realtime`.
