@@ -1,0 +1,25 @@
+# Shared batches for Orbit Omega Swamp proofs.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/batches.yaml and adapted to
+# Orbit Omega's inner fleet (`gateway`, `app-dev`, `app-prod`) inside a fan-out clone.
+#
+# Each batch starts from a clean restore of the inner fleet's `base` snapshot (or --no-reset when reusing
+# an already-clean clone). Cases in a batch share the batch's setup state.
+
+batches:
+  fresh-fleet:
+    summary: Clean inner fleet restored to `base` (Gateway + NATS healthy, no test Projects or Instances).
+    budget_seconds: 1800
+  enrolled-nodes:
+    summary: Clean inner fleet with `app-dev` and `app-prod` enrolled through POST /api/v1/nodes and online.
+    budget_seconds: 2400
+    setup:
+      - node_enroll: {nodes: [app-dev, app-prod]}
+  no-grant:
+    summary: Enrolled inner fleet where `app-prod` has no node-access grant to `app-dev`.
+    budget_seconds: 1800
+    setup:
+      - node_enroll: {nodes: [app-dev, app-prod]}
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/access/app-prod"
+          expect: {status: [200, 204, 404]}

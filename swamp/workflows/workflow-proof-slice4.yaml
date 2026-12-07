@@ -1,0 +1,48 @@
+id: 4a7c8d21-5f93-4e12-a8c4-6b2e9f0d3a11
+name: proof-slice4
+autoContinue: false
+description: Run all Slice 4 proof families (`mcp`, `conn`, `env`, `github`, `node`, `instance`, `project`) on a fan-out clone via dev/fanout/fanout-proof.sh.
+vaults: []
+queueTimeout: 30
+inputs:
+  type: object
+  properties:
+    host:
+      type: string
+      enum: [beast, shark, sabre]
+      default: beast
+    clone:
+      type: string
+      pattern: '^[a-z][a-z0-9-]{1,40}[a-z0-9]$'
+    families:
+      type: string
+      default: mcp,conn,env,github,node,instance,project
+    no_reset:
+      type: boolean
+      default: false
+  required:
+    - host
+    - clone
+  additionalProperties: false
+jobs:
+  - name: slice4
+    steps:
+      - name: run-slice4
+        writes: true
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: proof-slice4-run
+          methodName: execute
+          inputs:
+            run: |
+              set -euo pipefail
+              EXTRA=()
+              [ "$NO_RESET" = "true" ] && EXTRA+=(--no-reset)
+              ./dev/fanout/fanout-proof.sh --host "$HOST" "$CLONE" proof-slice4 -- \
+                python3 swamp/proof/runner/runner.py slice --families "$FAMILIES" "${EXTRA[@]}"
+            env:
+              HOST: ${{ inputs.host }}
+              CLONE: ${{ inputs.clone }}
+              FAMILIES: ${{ inputs.families }}
+              NO_RESET: ${{ string(inputs.no_reset) }}

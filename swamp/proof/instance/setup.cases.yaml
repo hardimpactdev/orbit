@@ -1,0 +1,105 @@
+# Swamp proof cases for Slice 4 `instance` family: `instance:setup`.
+# Ported from orbit-omega-panel-old review/first-pass/instance/setup.json and scripts/check/endpoints/instance_setup.ts,
+# adapted to Gateway -> NATS -> agent running Project setup steps inside a dev Instance container.
+command: instance:setup
+chart: instance/setup
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-instance-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: POST /api/v1/instances/999999/setup returns 404 and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: instances/999999/setup
+          body: {}
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: setup-runs-project-steps-in-container
+    batch: enrolled-nodes
+    covers: [main, succeeded]
+    timeout: 600
+    summary: >-
+      POST /api/v1/instances/{id}/setup runs the Project's setup steps inside the dev Instance container via NATS -> agent
+      and creates the expected marker file in /srv/workspace.
+    setup:
+      - project_fixture:
+          as: proj
+          type: generic
+          repository_url: "https://github.com/laravel/prompts.git"
+          default_branch: main
+          root: "."
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/setup-steps"
+          body:
+            name: write-proof-marker
+            command: "echo slice4-setup-ok > /srv/workspace/.proof-setup-marker"
+            timeout_seconds: 60
+          expect: {status: [200, 201]}
+    act:
+      - api:
+          method: POST
+          path: "instances/${inst.id}/setup"
+          body: {}
+          save: {data.id: op_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, in: [instance.run_steps, instance.setup]}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: "incus exec ${inst.container} -- cat /srv/workspace/.proof-setup-marker"
+          contains: ["slice4-setup-ok"]
+
+  - id: setup-failing-step-fails-operation
+    batch: enrolled-nodes
+    covers: [failed]
+    timeout: 600
+    summary: A failing setup step causes instance:setup's Operation to end failed without crashing the agent or Gateway.
+    setup:
+      - project_fixture:
+          as: proj
+          type: generic
+          repository_url: "https://github.com/laravel/prompts.git"
+          default_branch: main
+          root: "."
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/setup-steps"
+          body:
+            name: fail-step
+            command: "echo intentional-failure >&2; exit 42"
+            timeout_seconds: 30
+          expect: {status: [200, 201]}
+    act:
+      - api:
+          method: POST
+          path: "instances/${inst.id}/setup"
+          body: {}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+    expect:
+      - api:
+          method: GET
+          path: gateway/status
+          expect:
+            status: 200
+            json:
+              - {path: data.database_ok, equals: true}
+              - {path: data.nats_connected, equals: true}

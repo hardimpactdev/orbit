@@ -1,0 +1,108 @@
+# Swamp proof cases for Slice 4 `project` family: `project:source` and `project.detect`.
+# Ported from orbit-omega-panel-old review/first-pass/project/source.json & scripts/check/endpoints/project_source.ts
+# and hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/project/).
+command: project:source
+chart: project/source
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-project-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: POST /api/v1/projects/missing-proof-proj/source returns 404 and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: projects/missing-proof-proj/source
+          body: {default_branch: develop}
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-source-payload-refused
+    batch: fresh-fleet
+    covers: [refused, validation]
+    summary: Unknown fields or empty source update on POST /api/v1/projects/{slug}/source are refused with 422.
+    setup:
+      - project_fixture: {as: proj, type: generic, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+    act:
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/source"
+          body: {unknown_field: nope}
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: source-update-admits-operation-and-persists
+    batch: enrolled-nodes
+    covers: [main, project:source, succeeded]
+    timeout: 300
+    summary: >-
+      POST /api/v1/projects/{slug}/source updates the Project's source identity (default_branch / root) through the
+      Gateway -> NATS -> agent Operation and persists the new values on GET /api/v1/projects/{slug}.
+    setup:
+      - project_fixture: {as: proj, type: generic, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+    act:
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/source"
+          key: "proof-project-source-${proj.slug}"
+          body: {default_branch: develop}
+          save: {data.id: op_id}
+          expect:
+            status: [200, 202]
+            operation:
+              - {path: kind, in: [project.update, project.source]}
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "projects/${proj.slug}"
+          expect:
+            status: 200
+            json:
+              - {path: data.default_branch, equals: develop}
+
+  - id: detect-laravel-repository
+    batch: enrolled-nodes
+    covers: [main, project.detect]
+    timeout: 300
+    summary: >-
+      project.detect inspects a repository with composer.json (laravel/framework) and public/index.php and reports
+      type=laravel-app and root=public.
+    setup:
+      - git_repo_fixture:
+          as: repo
+          on: app-dev
+          branch: main
+          files:
+            composer.json: '{"name": "proof/laravel-demo", "require": {"laravel/framework": "^12.0"}}'
+            artisan: "#!/usr/bin/env php\n<?php\n"
+            public/index.php: "<?php echo 'ok';\n"
+    act:
+      - api:
+          method: POST
+          path: projects/detect
+          body:
+            repository_url: "${repo.url}"
+            node: app-dev
+          expect:
+            status: [200, 202]
+            operation:
+              - {path: kind, equals: project.detect}
+              - {path: status, equals: succeeded}
+              - {path: result.type, equals: laravel-app}
+              - {path: result.root, equals: public}
+    expect:
+      - api:
+          method: GET
+          path: gateway/status
+          expect:
+            status: 200
+            json:
+              - {path: data.database_ok, equals: true}

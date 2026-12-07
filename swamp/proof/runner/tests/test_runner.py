@@ -1,0 +1,169 @@
+"""Unit tests for the Orbit Omega Swamp proof runner and all Slice 4 cases files."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+RUNNER_DIR = Path(__file__).resolve().parents[1]
+PROOF_ROOT = RUNNER_DIR.parent
+sys.path.insert(0, str(RUNNER_DIR))
+
+import fleet as fleet_module
+import runner
+import selection
+import spec as spec_module
+import steps
+
+
+class FakeFleet:
+    """In-memory stand-in for Fleet so runner & step logic run without Incus."""
+
+    def __init__(self, responses=None, sh_responses=None):
+        self.nodes = {
+            'gateway': {'instance': 'gateway', 'name': 'gateway', 'ip': '10.232.2.11'},
+            'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
+            'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
+        }
+        self.gateway_url = 'http://10.232.2.11:8080'
+        self._token = 'super-secret-gateway-token'
+        self.responses = list(responses or [])
+        self.sh_responses = list(sh_responses or [])
+        self.api_calls = []
+        self.sh_calls = []
+        self.ops = []
+        self.enrolled = []
+
+    def scrub(self, text):
+        return text.replace(self._token, '[REDACTED]') if isinstance(text, str) else text
+
+    def api(self, request, timeout=60):
+        self.api_calls.append(request)
+        if not self.responses:
+            return {'status': 200, 'headers': {}, 'request_id': None, 'body': {'data': {}}, 'text': None, 'secs': 0.01, 'operation': None, 'operation_error': None}
+        ans = self.responses.pop(0)
+        return ans(request) if callable(ans) else ans
+
+    def sh(self, node, command, timeout=60, stdin_text=None):
+        self.sh_calls.append((node, command, stdin_text))
+        if self.sh_responses:
+            ans = self.sh_responses.pop(0)
+            return ans(node, command, stdin_text) if callable(ans) else ans
+        return subprocess.CompletedProcess([], 0, '', '')
+
+    def operations(self, limit=200):
+        return list(self.ops)
+
+    def enroll_node(self, name, roles=(), harden_ssh=False, timeout=180):
+        self.enrolled.append((name, list(roles)))
+        return {'name': name, 'online': True}
+
+    def wait_gateway_ready(self, seconds=120):
+        return {'database_ok': True, 'nats_connected': True}
+
+    def reset(self, snapshot='base', ready_seconds=120):
+        return {'snapshot': snapshot, 'secs': 0.1}
+
+    def fingerprint(self):
+        return {'gateway_url': self.gateway_url, 'nodes': []}
+
+
+class CasesValidationTest(unittest.TestCase):
+    def test_all_cases_files_load_and_plan(self):
+        cases_files = sorted(PROOF_ROOT.glob('*/*.cases.yaml'))
+        self.assertGreaterEqual(len(cases_files), 8, 'expected all Slice 4 cases files')
+        commands = set()
+        for path in cases_files:
+            loaded = spec_module.load(path, PROOF_ROOT / 'batches.yaml')
+            self.assertTrue(loaded.cases, f'{path} has no cases')
+            planned = spec_module.plan(loaded)
+            self.assertTrue(planned, f'{path} planned no batches')
+            defs, _ = selection.definitions(path.read_text(), (PROOF_ROOT / 'batches.yaml').read_text())
+            self.assertEqual(len(defs), len(loaded.cases))
+            commands.add(loaded.command)
+        for expected in ('mcp:tools', 'conn:environment:session', 'env:update', 'env:sync', 'github:token', 'node:access:add', 'instance:setup', 'project:source'):
+            self.assertIn(expected, commands)
+
+    def test_yaml_12_on_key_not_boolean(self):
+        data = spec_module.read_yaml(PROOF_ROOT / 'env' / 'sync.cases.yaml')
+        self.assertEqual(data['command'], 'env:sync')
+
+
+class CheckJsonAndRedactionTest(unittest.TestCase):
+    def test_check_json_operators(self):
+        doc = {
+            'data': {
+                'id': 'op-1',
+                'count': 5,
+                'tags': ['a', 'b'],
+                'nested': {'k': 'hello world', 'empty': None},
+            }
+        }
+        failures = steps.check_json(doc, [
+            {'path': 'data.id', 'equals': 'op-1', 'matches': '^op-\\d+$'},
+            {'path': 'data.count', 'gte': 5, 'lte': 10, 'type': 'number'},
+            {'path': 'data.tags', 'len': 2, 'contains': 'a', 'not_contains': 'z'},
+            {'path': 'data.nested.k', 'contains': 'world'},
+            {'path': 'data.nested.empty', 'is_null': True},
+            {'path': 'data.missing_key', 'absent': True},
+            {'path': 'data', 'has_keys': ['id', 'count'], 'lacks_keys': ['secret']},
+        ])
+        self.assertEqual(failures, [])
+
+    def test_redaction_strips_secrets_and_gateway_token(self):
+        fake = FakeFleet()
+        cleaned = steps.redacted({
+            'token': 'abc',
+            'access_token': 'xyz',
+            'headers': {'Authorization': 'Bearer super-secret-gateway-token'},
+            'note': 'leaked super-secret-gateway-token here',
+        }, fake)
+        self.assertEqual(cleaned['token'], '[REDACTED]')
+        self.assertEqual(cleaned['access_token'], '[REDACTED]')
+        self.assertEqual(cleaned['headers']['Authorization'], '[REDACTED]')
+        self.assertNotIn('super-secret-gateway-token', cleaned['note'])
+
+
+class RunnerExecutionTest(unittest.TestCase):
+    def test_mcp_and_api_case_execution(self):
+        fake = FakeFleet(responses=[
+            {
+                'status': 200,
+                'headers': {'content-type': 'application/json'},
+                'request_id': 'req-1',
+                'body': {'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}},
+                'text': None, 'secs': 0.02, 'operation': None, 'operation_error': None,
+            },
+        ])
+        loaded = spec_module.load(PROOF_ROOT / 'mcp' / 'tools.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        case = loaded.case('initialize-protocol')
+        with tempfile.TemporaryDirectory() as tmp:
+            result, receipt = runner.execute(case, fake, loaded, Path(tmp) / 'ev')
+            self.assertEqual(result['verdict'], 'passed', result)
+            self.assertEqual(fake.api_calls[0]['path'], '/mcp')
+            self.assertEqual(len(receipt['steps']), 2)
+
+    def test_env_file_step_never_records_values(self):
+        fake = FakeFleet(sh_responses=[
+            subprocess.CompletedProcess([], 0, 'orbit orbit 640 regular file\nabcdef0123456789\nAPP_ENV\nPROOF_KEY\n', ''),
+        ])
+        loaded = spec_module.load(PROOF_ROOT / 'env' / 'sync.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        with tempfile.TemporaryDirectory() as tmp:
+            run = runner.Run(fake, loaded, Path(tmp) / 'ev')
+            failures = steps.env_file(run, {
+                'on': 'app-dev',
+                'path': '/srv/workspace/.env',
+                'expect': [
+                    {'path': 'mode', 'equals': '0640'},
+                    {'path': 'keys', 'equals': ['APP_ENV', 'PROOF_KEY']},
+                    {'path': 'has.PROOF_KEY', 'equals': True},
+                ],
+            })
+            self.assertEqual(failures, [])
+            saved = json.loads((Path(tmp) / 'ev' / 'env-file-1.json').read_text())
+            self.assertEqual(saved['keys'], ['APP_ENV', 'PROOF_KEY'])
+
+
+if __name__ == '__main__':
+    unittest.main()

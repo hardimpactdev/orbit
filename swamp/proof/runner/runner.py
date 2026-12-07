@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Orbit Omega Swamp proof runner.
+
+Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/runner/runner.py and adapted
+to Orbit Omega's fan-out clones (`gateway`, `app-dev`, `app-prod`, HTTP API + MCP, NATS + agent).
+
+Subcommands:
+  plan   --file F                   Print ordered batches and cases (no fleet needed)
+  case   ID --file F                Run one case on the running inner fleet
+  setup  BATCH --file F             Run a batch's setup steps on the running inner fleet
+  batch  BATCH --file F             Run all cases of one batch on the running inner fleet
+  job    FAMILY:COMMAND [--file F]  Reset inner fleet to `base` per batch, set up, run cases, write verdict JSON
+  slice  --families ...             Run every matching cases file under swamp/proof and emit a combined report
+
+Exit codes: 0 passed, 1 failed, 2 unrun, 3 invalid cases file.
+"""
+import argparse
+import concurrent.futures
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet as fleet_module
+import selection
+import spec as spec_module
+import steps
+
+PROOF_ROOT = Path(__file__).resolve().parents[1]
+BATCHES = PROOF_ROOT / 'batches.yaml'
+LINE_LIMIT = 1000
+
+
+class Run:
+    """State of one case execution."""
+
+    def __init__(self, fleet, spec, evidence, target=None, case=None):
+        self.fleet = fleet
+        self.spec = spec
+        self.evidence = Path(evidence)
+        self.target = target or spec.target
+        self.names = {}
+        self.baseline = {}
+        self.log = []
+        self.calls = 0
+        self.acted = time.time()
+        self.timings = {}
+        self.background = []
+        self.evidence.mkdir(parents=True, exist_ok=True)
+
+    def evidence_text(self, name, text):
+        (self.evidence / name).write_text(text)
+
+    def value(self, name):
+        if name in self.names:
+            return self.names[name]
+        found = spec_module.NODE_VALUE.match(name)
+        if not found:
+            raise steps.Infra(f'unbound placeholder ${{{name}}}')
+        node, kind = found[1], found[2]
+        if kind == 'name':
+            return self.fleet.nodes[node]['name']
+        return self.fleet.nodes[node]['ip']
+
+    def resolve(self, value):
+        if isinstance(value, str):
+            whole = spec_module.PLACEHOLDER.fullmatch(value)
+            if whole:
+                return self.value(whole[1])
+            return spec_module.PLACEHOLDER.sub(lambda match: str(self.value(match[1])), value)
+        if isinstance(value, dict):
+            return {key: self.resolve(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.resolve(item) for item in value]
+        return value
+
+
+def run_steps(run, items, section, failures, deadline):
+    began = time.time()
+    try:
+        for index, step in enumerate(items):
+            if time.time() > deadline:
+                raise steps.Infra('the case timeout passed')
+            started = time.time()
+            resolved = run.resolve(step.args)
+            expanded = spec_module.expand_args(step.name, resolved)
+            results = [steps.FUNCTIONS[step.name](run, args) for args in expanded]
+            for found in results:
+                run.log.append({'step': f'{section}[{index}] {step.name}', 'ok': not found, 'failed': found, 'secs': round(time.time() - started, 2)})
+                if found and section == 'setup':
+                    raise steps.Unrun(found[0])
+                failures.extend(f'{section}[{index}] {msg}' for msg in found)
+    finally:
+        run.timings[section] = round(run.timings.get(section, 0) + time.time() - began, 2)
+
+
+# Attach step functions lookup from registry after steps import
+steps.FUNCTIONS = {name: item.function for name, item in steps.registry.table().items()}
+
+
+def execute(case, fleet, spec, evidence, negative=False):
+    started = time.time()
+    deadline = started + case.timeout
+    run = Run(fleet, spec, evidence, case.node, case)
+    failures, verdict, cause = [], 'passed', None
+    try:
+        if negative and (not case.negative or len(case.stages) > 1):
+            raise steps.NotBuilt('negative needs a case with a negative key and one stage')
+        run_steps(run, case.setup, 'setup', failures, deadline)
+        for number, stage in enumerate(case.stages):
+            steps.take_baseline(run, stage.expect)
+            tag = f's{number}.' if len(case.stages) > 1 else ''
+            run_steps(run, stage.act, tag + 'act', failures, deadline)
+            run.acted = time.time()
+            if negative:
+                broken = []
+                run_steps(run, case.negative['do'], 'negative', broken, deadline)
+                if broken:
+                    raise steps.Infra(broken[0])
+            run_steps(run, stage.expect, tag + 'expect', failures, deadline)
+        if negative:
+            kept = [name for name in case.negative.get('must_fail') or [] if not any(f' {name}:' in m for m in failures)]
+            if kept or not case.negative.get('must_fail'):
+                verdict, cause, failures = 'failed', 'assertion', [f'negative: did not fail: {kept}']
+        elif failures:
+            verdict, cause = 'failed', 'assertion'
+    except steps.Unrun as error:
+        verdict, cause, failures = 'unrun', 'precondition', [f'setup: {error}']
+    except steps.Failed as error:
+        verdict, cause, failures = 'failed', 'assertion', failures + [str(error)]
+    except Exception as error:
+        verdict, cause, failures = 'failed', 'infrastructure', failures + [f'{type(error).__name__}: {error}']
+    try:
+        steps.cleanup(run)
+    except Exception as error:
+        failures.append(f'cleanup: {error}')
+    result = {'id': case.id, 'verdict': verdict, 'secs': round(time.time() - started, 1)}
+    if negative:
+        result['negative'] = True
+    if cause:
+        result['cause'] = cause
+        result['failed'] = failures
+    receipt = {
+        **result,
+        'summary': case.summary,
+        'steps': run.log,
+        'phase_secs': run.timings,
+        'names': steps.redacted_names(run.names, fleet),
+        'failed': failures,
+    }
+    return result, receipt
+
+
+def verdict_line(result):
+    failed = [message[:240] for message in result.get('failed', [])]
+    for shown in range(len(failed), -1, -1):
+        trimmed = failed[:shown] + ([f'+{len(failed) - shown} more'] if shown < len(failed) else [])
+        line = json.dumps({**result, **({'failed': trimmed} if failed else {})}, separators=(', ', ': '))
+        if len(line) <= LINE_LIMIT:
+            return line
+    return line[:LINE_LIMIT]
+
+
+def plan_lines(spec):
+    return [' '.join([batch['batch'], '1' if spec.batches[batch['batch']].get('setup') else '0', *batch['cases']]) for batch in spec_module.plan(spec)]
+
+
+def command_plan(args):
+    spec = spec_module.load(args.file, args.batches)
+    if args.json:
+        print(json.dumps(selection.definitions(Path(args.file).read_text(), Path(args.batches).read_text())[0], sort_keys=True))
+        return 0
+    if args.lines:
+        print('\n'.join(plan_lines(spec)))
+        return 0
+    if args.budgets:
+        print('\n'.join(f"{batch['batch']} {batch['budget_seconds'] - spec_module.BATCH_START_SECONDS}" for batch in spec_module.plan(spec)))
+        return 0
+    print(f'{spec.command}  {len(spec.cases)} cases')
+    for batch in spec_module.plan(spec):
+        print(f"batch {batch['batch']}: {batch['summary']}")
+        for case_id in batch['cases']:
+            case = spec.case(case_id)
+            lock = {'all': 'alone', 'node': 'alone on its Node', 'read': 'reads its Node'}[case.lock]
+            print(f'  {case_id}  on {case.node}, {lock}  covers {case.covers}')
+            if args.steps:
+                for step in case.setup + [item for stage in case.stages for item in stage.act + stage.expect]:
+                    print(f'    {step.where.split(" ", 2)[-1]} {step.name} {json.dumps(step.args, sort_keys=True)}')
+    return 0
+
+
+def case_evidence(root, case):
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    return Path(root) / case.id / stamp
+
+
+def run_case(case, fleet, spec, root, negative=False):
+    evidence = case_evidence(root, case)
+    result, receipt = execute(case, fleet, spec, evidence, negative)
+    (evidence / 'receipt.json').write_text(json.dumps(receipt, indent=2, default=str))
+    print('evidence ' + str(evidence), file=sys.stderr)
+    return result
+
+
+def command_case(args):
+    spec = spec_module.load(args.file, args.batches)
+    case = spec.case(args.id)
+    root = Path(args.evidence or fleet_module.evidence_root())
+    try:
+        fleet = fleet_module.from_environment()
+    except fleet_module.FleetError as error:
+        print(verdict_line({'id': case.id, 'verdict': 'failed', 'cause': 'infrastructure', 'secs': 0, 'failed': [str(error)]}))
+        return 1
+    result = run_case(case, fleet, spec, root, args.negative)
+    print(verdict_line(result))
+    return {'passed': 0, 'failed': 1, 'unrun': 2}[result['verdict']]
+
+
+def may_start(case, active):
+    if any(other.lock == 'all' for other in active):
+        return False
+    if case.lock == 'all':
+        return not active
+    return all(other.node != case.node or (other.lock == case.lock == 'read') for other in active)
+
+
+def schedule(cases, limit, work):
+    waiting = [case for case in cases if case.lock != 'all'] + [case for case in cases if case.lock == 'all']
+    running = {}
+    with concurrent.futures.ThreadPoolExecutor(limit) as pool:
+        while waiting or running:
+            for case in list(waiting):
+                if len(running) < limit and may_start(case, list(running.values())):
+                    waiting.remove(case)
+                    running[pool.submit(work, case)] = case
+            done, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                case, result = running.pop(future), future.result()
+                yield case, result
+
+
+def batch_cases(spec, batch, only=None):
+    if batch not in spec.batches:
+        raise spec_module.SpecError('unknown batch: ' + batch)
+    cases = [case for case in spec.cases if case.batch == batch]
+    if only is not None:
+        wanted = only.split()
+        unknown = [name for name in wanted if name not in {case.id for case in cases}]
+        if unknown:
+            raise spec_module.SpecError(f'unknown case in batch {batch}: {unknown[0]}')
+        cases = [case for case in cases if case.id in wanted]
+    return cases
+
+
+def run_batch(cases, fleet, spec, root, limit):
+    def work(case):
+        try:
+            return run_case(case, fleet, spec, root, False)
+        except Exception as error:
+            return {'id': case.id, 'verdict': 'failed', 'cause': 'infrastructure', 'secs': 0, 'failed': [f'{type(error).__name__}: {error}']}
+
+    return [result for _, result in schedule(cases, limit, work)]
+
+
+def setup_batch(spec, batch, fleet, root):
+    if batch not in spec.batches:
+        raise spec_module.SpecError('unknown batch: ' + batch)
+    started = time.time()
+    failures = []
+    directory = root / ('batch-' + batch)
+    try:
+        items = spec_module.expand_steps(spec.batches[batch].get('setup') or [], 'setup', f'batch {batch} setup', {}, {}, {})
+        run = Run(fleet, spec, directory)
+        run_steps(run, items, 'setup', failures, time.time() + 300)
+    except steps.Unrun as error:
+        failures.append(str(error))
+    except Exception as error:
+        failures.append(f'{type(error).__name__}: {error}')
+    return {'failed': failures, 'secs': round(time.time() - started, 1)}
+
+
+def command_setup(args):
+    spec = spec_module.load(args.file, args.batches)
+    root = Path(args.evidence or fleet_module.evidence_root())
+    try:
+        fleet = fleet_module.from_environment()
+        fleet.wait_gateway_ready()
+    except fleet_module.FleetError as error:
+        print(json.dumps({'batch': args.batch, 'setup': 'failed', 'secs': 0, 'failed': [str(error)]}))
+        return 1
+    done = setup_batch(spec, args.batch, fleet, root)
+    print(json.dumps({'batch': args.batch, 'setup': 'failed' if done['failed'] else 'ok', 'secs': done['secs'], 'failed': done['failed']}))
+    return 1 if done['failed'] else 0
+
+
+def command_batch(args):
+    spec = spec_module.load(args.file, args.batches)
+    cases = batch_cases(spec, args.batch, args.only)
+    root = Path(args.evidence or fleet_module.evidence_root())
+    limit = args.parallel or spec.parallel
+    try:
+        fleet = fleet_module.from_environment()
+    except fleet_module.FleetError as error:
+        for case in cases:
+            print(verdict_line({'id': case.id, 'verdict': 'failed', 'cause': 'infrastructure', 'secs': 0, 'failed': [str(error)]}))
+        return 1
+    results = run_batch(cases, fleet, spec, root, limit)
+    for result in sorted(results, key=lambda r: r['verdict'] == 'passed'):
+        print(verdict_line(result), flush=True)
+    verdicts = {r['verdict'] for r in results}
+    return 1 if 'failed' in verdicts else 2 if 'unrun' in verdicts else 0
+
+
+def declared_command(path):
+    for line in path.read_text().splitlines():
+        if line.startswith('command:'):
+            return line.split(':', 1)[1].split('#', 1)[0].strip().strip('\'"')
+    return None
+
+
+def cases_file_of(command, root=PROOF_ROOT):
+    family, _, rest = command.partition(':')
+    if not family or not rest or '/' in command:
+        raise spec_module.SpecError(f'{command}: name a command as <family>:<command>')
+    direct = root / family / (rest.replace(':', '-') + '.cases.yaml')
+    for path in [direct, *sorted(p for p in root.glob('*/*.cases.yaml') if p != direct)]:
+        if path.is_file() and declared_command(path) == command:
+            return path
+    raise spec_module.SpecError(f'no cases file under {root} declares command: {command}')
+
+
+def checkout_identity(checkout=fleet_module.CHECKOUT):
+    def git(*args):
+        done = subprocess.run(['git', '-C', str(checkout), *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        return done.stdout.strip() if done.returncode == 0 else None
+    status = git('status', '--porcelain', '--untracked-files=no')
+    return {'commit': git('rev-parse', 'HEAD'), 'branch': git('rev-parse', '--abbrev-ref', 'HEAD'), 'dirty': None if status is None else bool(status)}
+
+
+def summarize(results):
+    counts = {v: sum(1 for r in results if r['verdict'] == v) for v in ('passed', 'failed', 'unrun')}
+    return {'total': len(results), **counts}
+
+
+def write_verdict(path, verdict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_name(f'.{path.name}.{os.getpid()}')
+    staged.write_text(json.dumps(verdict, indent=2, default=str) + '\n')
+    staged.replace(path)
+
+
+def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filter=None, snapshot='base', no_reset=False,
+            evidence=None, verdict_path=None, parallel=None, ready_seconds=fleet_module.READY_SECONDS, fleet=None):
+    began = time.monotonic()
+    started_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+    spec = spec_module.load(cases_file, batches_file)
+    if spec.command != operation:
+        raise spec_module.SpecError(f'{cases_file}: declares command {spec.command}, not {operation}')
+    planned = spec_module.plan(spec)
+    planned_cases = sum(len(b['cases']) for b in planned)
+    if batch_filter:
+        unknown = sorted(set(batch_filter) - {b['batch'] for b in planned})
+        if unknown:
+            raise spec_module.SpecError(f'no case of {operation} is in batch {unknown[0]}')
+        planned = [b for b in planned if b['batch'] in batch_filter]
+    if case_filter:
+        wanted = list(dict.fromkeys(case_filter))
+        held = {cid for b in planned for cid in b['cases']}
+        for cid in wanted:
+            if cid not in held:
+                raise spec_module.SpecError(f'no case {cid} of {operation}')
+        planned = [{**b, 'cases': [cid for cid in b['cases'] if cid in wanted]} for b in planned]
+        planned = [b for b in planned if b['cases']]
+
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    root = Path(evidence or fleet_module.evidence_root()) / f"job-{operation.replace(':', '-')}-{stamp}"
+    root.mkdir(parents=True, exist_ok=True)
+    verdict_file = Path(verdict_path) if verdict_path else root / 'verdict.json'
+
+    if fleet is None:
+        fleet = fleet_module.from_environment()
+
+    verdict = {
+        'job': operation,
+        'file': str(cases_file.relative_to(fleet_module.CHECKOUT) if cases_file.is_relative_to(fleet_module.CHECKOUT) else cases_file),
+        'orbit': checkout_identity(),
+        'snapshot': None if no_reset else snapshot,
+        'evidence': str(root),
+        'started_at': started_at,
+        'secs': {},
+        'batches': [],
+        'cases': [],
+        'waiting': [{'id': c.id, 'reason': c.waits} for c in spec.waiting.values()],
+        'scope': {
+            'partial': bool(batch_filter or case_filter),
+            'batches': [b['batch'] for b in planned],
+            'planned_cases': planned_cases,
+            'selected_cases': sum(len(b['cases']) for b in planned),
+        },
+    }
+    results = []
+    print(f'job {operation}: {sum(len(b["cases"]) for b in planned)} cases in {len(planned)} batches, evidence {root}', file=sys.stderr, flush=True)
+
+    for batch in planned:
+        name = batch['batch']
+        cases = batch_cases(spec, name, ' '.join(batch['cases']) if case_filter else None)
+        entry = {'batch': name, 'cases': batch['cases'], 'secs': {}}
+        verdict['batches'].append(entry)
+
+        if not no_reset:
+            print(f'batch {name}: reset inner fleet to {snapshot}', file=sys.stderr, flush=True)
+            at = time.monotonic()
+            try:
+                entry['reset'] = fleet.reset(snapshot=snapshot, ready_seconds=ready_seconds)
+            except fleet_module.FleetError as error:
+                entry['reset'] = {'error': str(error)[:400]}
+                entry['secs']['reset'] = round(time.monotonic() - at, 1)
+                results += [{'id': c.id, 'batch': name, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': [f'fleet reset: {error}']} for c in cases]
+                continue
+            entry['secs']['reset'] = round(time.monotonic() - at, 1)
+        else:
+            try:
+                fleet.wait_gateway_ready(seconds=ready_seconds)
+            except fleet_module.FleetError as error:
+                results += [{'id': c.id, 'batch': name, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': [f'gateway ready: {error}']} for c in cases]
+                continue
+
+        print(f'batch {name}: setup', file=sys.stderr, flush=True)
+        setup = setup_batch(spec, name, fleet, root)
+        entry['secs']['setup'] = setup['secs']
+        try:
+            entry['fingerprint'] = fleet.fingerprint()
+        except Exception as error:
+            entry['fingerprint'] = {'error': str(error)}
+        if setup['failed']:
+            entry['setup'] = {'failed': setup['failed']}
+            results += [{'id': c.id, 'batch': name, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': ['batch setup: ' + '; '.join(setup['failed'])]} for c in cases]
+            continue
+
+        print(f'batch {name}: running {len(cases)} cases', file=sys.stderr, flush=True)
+        at = time.monotonic()
+        ran = run_batch(cases, fleet, spec, root, parallel or spec.parallel)
+        entry['secs']['cases'] = round(time.monotonic() - at, 1)
+        results += [{**r, 'batch': name, 'evidence': str(root / r['id'])} for r in ran]
+
+    verdict['cases'] = results
+    verdict['summary'] = summarize(results)
+    verdict['ok'] = bool(results) and all(r['verdict'] == 'passed' for r in results)
+    verdict['ended_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+    verdict['secs']['total'] = round(time.monotonic() - began, 1)
+    write_verdict(verdict_file, verdict)
+    return verdict, verdict_file
+
+
+def command_job(args):
+    cases_file = Path(args.file) if args.file else cases_file_of(args.operation)
+    verdict, verdict_file = run_job(
+        args.operation, cases_file, args.batches,
+        batch_filter=args.batch, case_filter=args.case,
+        snapshot=args.snapshot, no_reset=args.no_reset,
+        evidence=args.evidence, verdict_path=args.verdict,
+        parallel=args.parallel, ready_seconds=args.ready_seconds,
+    )
+    print(json.dumps({
+        'job': args.operation,
+        'ok': verdict['ok'],
+        **verdict['summary'],
+        'commit': verdict['orbit']['commit'],
+        'secs': verdict['secs']['total'],
+        'verdict': str(verdict_file),
+    }))
+    return 0 if verdict['ok'] else 1
+
+
+def command_slice(args):
+    families = [f.strip() for f in args.families.split(',') if f.strip()] if args.families else None
+    files = []
+    for path in sorted(PROOF_ROOT.glob('*/*.cases.yaml')):
+        if families is None or path.parent.name in families:
+            files.append(path)
+    if not files:
+        print(f'no cases files found for families={families}', file=sys.stderr)
+        return 3
+    fleet = fleet_module.from_environment()
+    jobs = []
+    all_ok = True
+    for path in files:
+        op = declared_command(path)
+        verdict, verdict_file = run_job(
+            op, path, args.batches,
+            snapshot=args.snapshot, no_reset=args.no_reset,
+            evidence=args.evidence, parallel=args.parallel,
+            ready_seconds=args.ready_seconds, fleet=fleet,
+        )
+        jobs.append({
+            'job': op,
+            'file': verdict['file'],
+            'ok': verdict['ok'],
+            **verdict['summary'],
+            'cases': [{'id': c['id'], 'verdict': c['verdict'], 'failed': c.get('failed', [])} for c in verdict['cases']],
+            'verdict': str(verdict_file),
+        })
+        if not verdict['ok']:
+            all_ok = False
+    summary = {
+        'ok': all_ok,
+        'commit': checkout_identity()['commit'],
+        'jobs': jobs,
+    }
+    if args.verdict:
+        write_verdict(Path(args.verdict), summary)
+    print(json.dumps(summary, indent=2))
+    return 0 if all_ok else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='runner')
+    commands = parser.add_subparsers(dest='command', required=True)
+
+    p_plan = commands.add_parser('plan', help='print the ordered batches and cases; no fleet')
+    p_plan.add_argument('--file', required=True)
+    p_plan.add_argument('--batches', default=str(BATCHES))
+    p_plan.add_argument('--json', action='store_true')
+    p_plan.add_argument('--steps', action='store_true')
+    p_plan.add_argument('--lines', action='store_true')
+    p_plan.add_argument('--budgets', action='store_true')
+
+    p_case = commands.add_parser('case', help='run one case on the inner fleet')
+    p_case.add_argument('id')
+    p_case.add_argument('--file', required=True)
+    p_case.add_argument('--batches', default=str(BATCHES))
+    p_case.add_argument('--negative', action='store_true')
+    p_case.add_argument('--evidence')
+
+    p_setup = commands.add_parser('setup', help='run batch setup steps on the inner fleet')
+    p_setup.add_argument('batch')
+    p_setup.add_argument('--file', required=True)
+    p_setup.add_argument('--batches', default=str(BATCHES))
+    p_setup.add_argument('--evidence')
+
+    p_batch = commands.add_parser('batch', help='run every case of one batch on the inner fleet')
+    p_batch.add_argument('batch')
+    p_batch.add_argument('--file', required=True)
+    p_batch.add_argument('--batches', default=str(BATCHES))
+    p_batch.add_argument('--evidence')
+    p_batch.add_argument('--parallel', type=int)
+    p_batch.add_argument('--only')
+
+    p_job = commands.add_parser('job', help='standalone proof job for one command on the inner fleet')
+    p_job.add_argument('operation', metavar='FAMILY:COMMAND')
+    p_job.add_argument('--file')
+    p_job.add_argument('--batches', default=str(BATCHES))
+    p_job.add_argument('--batch', action='append')
+    p_job.add_argument('--case', action='append')
+    p_job.add_argument('--snapshot', default='base')
+    p_job.add_argument('--no-reset', action='store_true')
+    p_job.add_argument('--evidence')
+    p_job.add_argument('--verdict')
+    p_job.add_argument('--parallel', type=int)
+    p_job.add_argument('--ready-seconds', type=int, default=fleet_module.READY_SECONDS)
+
+    p_slice = commands.add_parser('slice', help='run every cases file for the selected families')
+    p_slice.add_argument('--families', help='comma-separated family names (default: all)')
+    p_slice.add_argument('--batches', default=str(BATCHES))
+    p_slice.add_argument('--snapshot', default='base')
+    p_slice.add_argument('--no-reset', action='store_true')
+    p_slice.add_argument('--evidence')
+    p_slice.add_argument('--verdict')
+    p_slice.add_argument('--parallel', type=int)
+    p_slice.add_argument('--ready-seconds', type=int, default=fleet_module.READY_SECONDS)
+
+    args = parser.parse_args(argv)
+    try:
+        dispatch = {
+            'plan': command_plan,
+            'case': command_case,
+            'setup': command_setup,
+            'batch': command_batch,
+            'job': command_job,
+            'slice': command_slice,
+        }
+        return dispatch[args.command](args)
+    except spec_module.SpecError as error:
+        print(f'cases file refused: {error}', file=sys.stderr)
+        return 3
+
+
+if __name__ == '__main__':
+    sys.exit(main())

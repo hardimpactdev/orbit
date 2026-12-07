@@ -1,0 +1,91 @@
+# Swamp proof cases for Slice 4 `env` family: `env:update`.
+# Ported from orbit-omega-panel-old review/first-pass/env/update.json & scripts/check/endpoints/env_update.ts,
+# aligned with Slice 4 decision (data/slice-4.json): env:update stores the encrypted value and runs sync so
+# the Instance's .env is written at once; no env:import endpoint.
+command: env:update
+chart: env/update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: no-env-import-endpoint
+    batch: fresh-fleet
+    read_only: true
+    covers: [slice4-surface]
+    summary: env:import is dropped in Orbit Omega (404) and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: instances/1/environment/import
+          body: {}
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: missing-instance-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: env:update on a nonexistent Instance returns 404 and starts no Operation.
+    act:
+      - api:
+          method: PUT
+          path: instances/999999/environment/APP_NAME
+          body: {value: proof}
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-key-refused
+    batch: enrolled-nodes
+    covers: [refused, validation]
+    timeout: 600
+    summary: An invalid environment key name is refused with 422 before writing anything.
+    setup:
+      - project_fixture: {as: proj, type: generic, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+    act:
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/environment/not-a-valid-key"
+          body: {value: bad}
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: update-stores-encrypted-and-writes-dotenv
+    batch: enrolled-nodes
+    covers: [main, succeeded]
+    timeout: 600
+    summary: >-
+      PUT /api/v1/instances/{id}/environment/{key} stores the value encrypted (never echoed in HTTP or plaintext in SQLite)
+      and syncs that line into the Instance container's .env at once.
+    setup:
+      - project_fixture: {as: proj, type: generic, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+    act:
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/environment/PROOF_SLICE4_KEY"
+          body: {value: "proof-secret-val-938471"}
+          expect:
+            status: [200, 202]
+            json:
+              - {path: data.value, absent: true}
+              - {path: data.instance_id, absent: true}
+              - {path: data.operation, absent: true}
+    expect:
+      - env_file:
+          on: app-dev
+          container: "${inst.container}"
+          path: /srv/workspace/.env
+          expect:
+            - {path: state, equals: present}
+            - {path: has.PROOF_SLICE4_KEY, equals: true}
+      - sqlite_facts:
+          query: "SELECT * FROM instance_environment_values"
+          lacks_substring: ["proof-secret-val-938471"]
+          expect:
+            - {path: count, gte: 1}

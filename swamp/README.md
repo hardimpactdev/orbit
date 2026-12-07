@@ -1,7 +1,13 @@
 # Swamp
 
-`swamp/` is the Swamp repository for Orbit's proofs. Swamp does not operate the fleet: the Gateway's node:add bootstraps a node over SSH, and the agent does the rest (see "Add a node" in the root README.md).
+`swamp/` is the Swamp repository for Orbit's proofs. Swamp does not operate the fleet: the Gateway's `node:add` bootstraps a node over SSH, and the agent does the rest (see "Add a node" in the root README.md).
 
-It holds no workflow yet. The `@swamp/cfgmgmt` extension stays pinned in `extensions/models/upstream_extensions.json` for proofs that check node state over SSH.
+## Layout
 
-Swamp needs a signed-in account (`swamp auth login`). Use the version in `.swamp.yaml`.
+- `swamp/proof/batches.yaml` — shared proof batches for the inner fleet (`fresh-fleet`, `enrolled-nodes`, `no-grant`).
+- `swamp/proof/runner/` — proof runner (`runner.py`, `spec.py`, `registry.py`, `fleet.py`, `steps.py`, `selection.py`, and unit tests under `tests/`).
+- `swamp/proof/<family>/*.cases.yaml` — declarative proof cases per family and command.
+- `swamp/workflows/` — Swamp workflows (`workflow-proof-verify.yaml`, `workflow-proof-slice4.yaml`) that drive proofs on fan-out clones (`dev/fanout/fanout-proof.sh`) across Beast, Shark and Sabre.
+- `swamp/extensions/models/upstream_extensions.json` — pinned `@swamp/cfgmgmt` extension.
+
+See `swamp/proof/README.md` for commands to validate plans, run unit tests, and execute proofs on fan-out clones.

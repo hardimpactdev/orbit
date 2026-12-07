@@ -1,0 +1,47 @@
+# Swamp proof cases for Slice 4 `github` family: `github:token`.
+# Ported from orbit-omega-panel-old review/first-pass/github/token.json and scripts/check/endpoints/github_token.ts,
+# aligned with Slice 4 decisions (data/slice-4.json): Omega uses Orbit's GitHub App key to mint short-lived tokens
+# for dev Instances and Conn branch/PR listing.
+command: github:token
+chart: github/token
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unconfigured-app-refused-cleanly
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, unconfigured]
+    summary: On a clean Gateway with no GitHub App key configured, GET /api/v1/github/token returns 503 cleanly with no Operation.
+    act:
+      - api:
+          method: GET
+          path: github/token
+          expect:
+            status: [503, 409, 422]
+            request: none
+            json:
+              - {path: error.code, not_null: true}
+              - {path: data.token, absent: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unauthenticated-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [auth, refused]
+    summary: GET /api/v1/github/token without valid caller authentication returns 401/403 and exposes no token.
+    act:
+      - api:
+          method: GET
+          path: github/token
+          token: none
+          expect:
+            status: [401, 403]
+            request: none
+            json:
+              - {path: data.token, absent: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
