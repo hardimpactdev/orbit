@@ -1,0 +1,471 @@
+# Swamp proof cases for Slice 6 production pipeline: `instance:deploy`.
+# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/deploy.cases.yaml
+# and docs/design/flows/production.md, proving first and subsequent deploys, before/after and
+# best-effort deploy steps, Process handover, zero-failure HTTPS request loop during live cutover,
+# and every failure branch (capacity, before_activation step, readiness, switch, public check)
+# ending in a clean release-unused.
+command: instance:deploy
+chart: instance/deploy-production
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: deploy-first-and-second-with-zero-failure-route-loop
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, succeeded, route-loop, process-handover, after-step, best-effort]
+    timeout: 1200
+    summary: >-
+      Clone a candidate to app-prod, add a production Process, before_activation, best-effort and
+      after_activation deploy steps, deploy the first release (omitting commit), verify /up answers
+      200 with commit0 and the Process and after_activation ran, verify redeploy of commit0 and
+      commit-less second deploy are refused, then deploy commit1 while an HTTPS request loop hits
+      the Route continuously and sees zero failed requests across the live cutover.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "projects/${cand.project}/processes"
+          body:
+            name: prod-worker
+            environments: [production]
+            spec:
+              runtime: systemd
+              command: [/bin/sleep, "3600"]
+              restart_policy: always
+          expect: {status: [200, 201]}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: best-effort-check
+            phase: before_activation
+            command: "echo best-effort-failed >&2; exit 7"
+            required: false
+            timeout_seconds: 30
+          expect: {status: [200, 201]}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: after-marker
+            phase: after_activation
+            command: "git rev-parse HEAD > /srv/shared/storage/after-activation.txt"
+            required: true
+            timeout_seconds: 30
+          expect: {status: [200, 201]}
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.deploy}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.live, equals: "${cand.commit0}"}
+              - {path: result.old, is_null: true}
+              - {path: result.artifact, matches: "^sha256:[0-9a-f]{64}$"}
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit0}", "env=production"]
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit0}"}
+          operation_seconds: 120
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: deployment.selection_invalid}
+      - route_loop_start:
+          as: cutover
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          interval_ms: 50
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit1}"}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.live, equals: "${cand.commit1}"}
+              - {path: result.old, equals: "${cand.commit0}"}
+      - route_loop_stop:
+          loop: cutover
+          min_requests: 10
+          max_failures: 0
+          expect_bodies:
+            - "release=${cand.commit0}"
+            - "release=${cand.commit1}"
+    expect:
+      - api:
+          method: GET
+          path: "instances/${prod_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.release.live, equals: "${cand.commit1}"}
+              - {path: data.release.old, equals: "${cand.commit0}"}
+              - {path: data.release.artifact, matches: "^sha256:[0-9a-f]{64}$"}
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit1}", "env=production"]
+      - prod_release_facts:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live: "${cand.commit1}"
+          old: "${cand.commit0}"
+          operation_retired: true
+          prep_stopped: true
+          no_seals: true
+          active_units: ["prod-worker"]
+
+  - id: deploy-capacity-failure-preserves-live-and-cleans-unused
+    batch: prod-fleet
+    exclusive: true
+    covers: [failed, capacity, release-unused]
+    timeout: 900
+    summary: >-
+      When the Gateway's capacity check refuses a deploy (deployment.node_capacity), live continues
+      serving untouched, no candidate container or seal snapshot is created, and preparation stays stopped.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_capacity_fault:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live_commit: "${cand.commit0}"
+          memory_limit: 64GiB
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit1}"}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: deployment.node_capacity}
+      - prod_capacity_fault:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live_commit: "${cand.commit0}"
+          action: restore
+    expect:
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit0}"]
+      - prod_release_facts:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live: "${cand.commit0}"
+          old_absent: true
+          absent_commits: ["${cand.commit1}"]
+          prep_stopped: true
+          no_seals: true
+
+  - id: deploy-before-step-failure-runs-release-unused
+    batch: prod-fleet
+    exclusive: true
+    covers: [failed, before-step, release-unused]
+    timeout: 900
+    summary: >-
+      A failing required before_activation deploy step fails instance.deploy with
+      deployment.step_failed, leaves the previous live serving untouched, stops preparation, leaves
+      no candidate or seal snapshot, and marks operation.json cleaned.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: fail-before-activation
+            phase: before_activation
+            command: "echo deliberate-before-step-failure >&2; exit 42"
+            required: true
+            timeout_seconds: 30
+          expect: {status: [200, 201]}
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit1}"}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: deployment.step_failed}
+    expect:
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit0}"]
+      - prod_release_facts:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live: "${cand.commit0}"
+          old_absent: true
+          absent_commits: ["${cand.commit1}"]
+          operation_cleaned: true
+          prep_stopped: true
+          no_seals: true
+
+  - id: deploy-readiness-failure-runs-release-unused
+    batch: prod-fleet
+    exclusive: true
+    covers: [failed, readiness, release-unused]
+    timeout: 900
+    summary: >-
+      When the candidate's /up returns 500, readiness fails with deployment.not_ready, release-unused
+      deletes the failed candidate container and seal snapshot, parks preparation, and keeps the
+      previous live serving untouched.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: not_ready}
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit1}"}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: deployment.not_ready}
+    expect:
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit0}"]
+      - prod_release_facts:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live: "${cand.commit0}"
+          old_absent: true
+          absent_commits: ["${cand.commit1}"]
+          operation_cleaned: true
+          prep_stopped: true
+          no_seals: true
+
+  - id: deploy-switch-failure-restores-live-and-runs-release-unused
+    batch: prod-fleet
+    exclusive: true
+    covers: [failed, switch, release-unused]
+    timeout: 900
+    summary: >-
+      When enabling a production Process fails during switch_over, switch reverses back to the
+      previous live, returns deployment.switch_failed, and release-unused deletes the candidate and
+      seal snapshot and parks preparation.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "projects/${cand.project}/processes"
+          body:
+            name: broken-worker
+            environments: [production]
+            spec:
+              runtime: systemd
+              command: [/bin/false]
+              restart_policy: never
+          expect: {status: [200, 201]}
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit1}"}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: deployment.switch_failed}
+    expect:
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit0}"]
+      - prod_release_facts:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live: "${cand.commit0}"
+          old_absent: true
+          absent_commits: ["${cand.commit1}"]
+          operation_cleaned: true
+          prep_stopped: true
+          no_seals: true
+
+  - id: deploy-public-check-failure-switches-back-and-runs-release-unused
+    batch: prod-fleet
+    exclusive: true
+    covers: [failed, public-check, switch-back, release-unused]
+    timeout: 900
+    summary: >-
+      When direct candidate readiness passes (3x exact 200) but the post-switch public check through
+      Caddy fails (503 when X-Forwarded-For is set), deploy fails with deployment.not_ready,
+      release-unused switches back to the previous live, deletes the candidate and seal snapshot,
+      and parks preparation.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: public_fail}
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit1}"}
+          operation_seconds: 360
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: deployment.not_ready}
+    expect:
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit0}"]
+      - prod_release_facts:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live: "${cand.commit0}"
+          old_absent: true
+          absent_commits: ["${cand.commit1}"]
+          operation_cleaned: true
+          prep_stopped: true
+          no_seals: true

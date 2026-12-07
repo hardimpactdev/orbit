@@ -1,0 +1,123 @@
+# Swamp proof cases for Slice 6 production pipeline: `instance:deploy-step:*` (list, create, update, destroy).
+command: instance:deploy-step:list
+chart: instance/deploy-step
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: deploy-steps-crud-ordering-validation-and-secret-encryption
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, crud, refused, secret]
+    timeout: 600
+    summary: >-
+      Dev Instance refuses deploy-steps with 409 deployment_config.unavailable. Production Instance
+      supports create, before/after ordering per phase, update, destroy, validation refusals, and
+      stores step commands encrypted in SQLite (never plaintext).
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: GET
+          path: "instances/${cand.id}/deploy-steps"
+          expect: {status: 409, code: deployment_config.unavailable, request: none}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: build-second
+            phase: before_activation
+            command: "echo STEP_SECRET_TOKEN_94812"
+            timeout_seconds: 120
+            required: true
+          expect: {status: [200, 201]}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: build-first
+            phase: before_activation
+            before: build-second
+            command: "echo first"
+            timeout_seconds: 60
+          expect: {status: [200, 201]}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: post-warm
+            phase: after_activation
+            command: "echo warm"
+            required: false
+            timeout_seconds: 60
+          expect: {status: [200, 201]}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: build-first
+            phase: before_activation
+            command: "echo dup"
+          expect: {status: 422, request: none}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: bad-timeout
+            phase: before_activation
+            command: "echo nope"
+            timeout_seconds: 901
+          expect: {status: 422, request: none}
+      - api:
+          method: GET
+          path: "instances/${prod_id}/deploy-steps"
+          expect:
+            status: 200
+            json:
+              - {path: data, len: 3}
+              - {path: data.0.name, equals: build-first}
+              - {path: data.0.phase, equals: before_activation}
+              - {path: data.1.name, equals: build-second}
+              - {path: data.2.name, equals: post-warm}
+              - {path: data.2.phase, equals: after_activation}
+              - {path: data.2.required, equals: false}
+      - api:
+          method: PATCH
+          path: "instances/${prod_id}/deploy-steps/post-warm"
+          body: {required: true, timeout_seconds: 90}
+          expect:
+            status: 200
+            json:
+              - {path: data.required, equals: true}
+              - {path: data.timeout_seconds, equals: 90}
+      - api:
+          method: DELETE
+          path: "instances/${prod_id}/deploy-steps/build-first"
+          expect: {status: [200, 204]}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${prod_id}/deploy-steps"
+          expect:
+            status: 200
+            json:
+              - {path: data, len: 2}
+              - {path: data.0.name, equals: build-second}
+              - {path: data.1.name, equals: post-warm}
+      - sqlite_facts:
+          query: "SELECT name, command FROM instance_deploy_steps WHERE instance_id = ${prod_id}"
+          lacks_substring: ["STEP_SECRET_TOKEN_94812"]
+          expect:
+            - {path: count, equals: 2}

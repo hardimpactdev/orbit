@@ -1,0 +1,64 @@
+# Swamp proof cases for Slice 6 production pipeline: `instance:deployment-source:{head,commits,checks}`.
+command: instance:deployment-source:head
+chart: instance/deployment-source
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: deployment-source-head-commits-and-checks
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, refused, validation]
+    timeout: 600
+    summary: >-
+      Dev Instance refuses deployment-source reads with 409 deployment_config.unavailable.
+      Production Instance returns remote branch head, validates commits?base and checks?commit, and
+      returns gate=null with empty checks when merge_check is unset.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: GET
+          path: "instances/${cand.id}/deployment-source/head"
+          expect: {status: 409, code: deployment_config.unavailable, request: none}
+      - api:
+          method: GET
+          path: "instances/${prod_id}/deployment-source/head"
+          expect:
+            status: 200
+            json:
+              - {path: data.branch, equals: main}
+              - {path: data.head, matches: "^[0-9a-f]{40}$"}
+      - api:
+          method: GET
+          path: "instances/${prod_id}/deployment-source/commits"
+          query: {base: not-a-sha}
+          expect: {status: 422, request: none}
+      - api:
+          method: GET
+          path: "instances/${prod_id}/deployment-source/checks"
+          query: {commit: not-a-sha}
+          expect: {status: 422, request: none}
+      - api:
+          method: GET
+          path: "instances/${prod_id}/deployment-source/checks"
+          query: {commit: "${cand.commit0}"}
+          expect:
+            status: 200
+            json:
+              - {path: data.gate, is_null: true}
+              - {path: data.checks, len: 0}
+    expect:
+      - unchanged: {since: act, what: [operations]}

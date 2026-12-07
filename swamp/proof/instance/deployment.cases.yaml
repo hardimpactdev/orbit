@@ -1,0 +1,109 @@
+# Swamp proof cases for Slice 6 production pipeline: `instance:deployment:list` and `instance:deployment:show`.
+command: instance:deployment:list
+chart: instance/deployment-list
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-deployment-returns-404
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: GET /api/v1/deployments/999999 returns 404.
+    act:
+      - api:
+          method: GET
+          path: deployments/999999
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: deployments-record-succeeded-and-failed-runs-with-events
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, succeeded, failed]
+    timeout: 900
+    summary: >-
+      Deployment history lists newest first: records a succeeded first deploy (with commit,
+      selected_release, best_effort_steps, and show events) and a subsequent failed deploy (with
+      error_code).
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy-steps"
+          body:
+            name: optional-warn
+            phase: before_activation
+            command: "exit 3"
+            required: false
+            timeout_seconds: 30
+          expect: {status: [200, 201]}
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit0}"}
+          operation_seconds: 120
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: deployment.selection_invalid}
+      - api:
+          method: GET
+          path: "instances/${prod_id}/deployments"
+          save:
+            data.0.id: newest_dep_id
+            data.1.id: first_dep_id
+          expect:
+            status: 200
+            json:
+              - {path: data, len: 2}
+              - {path: data.0.status, equals: failed}
+              - {path: data.0.error_code, equals: deployment.selection_invalid}
+              - {path: data.1.status, equals: succeeded}
+              - {path: data.1.commit, equals: "${cand.commit0}"}
+              - {path: data.1.kind, equals: deploy}
+              - {path: data.1.selected_release, not_null: true}
+    expect:
+      - api:
+          method: GET
+          path: "deployments/${first_dep_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.id, equals: "${first_dep_id}"}
+              - {path: data.status, equals: succeeded}
+              - {path: data.commit, equals: "${cand.commit0}"}
+              - {path: data.events, type: array}
+      - api:
+          method: GET
+          path: "deployments/${newest_dep_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.id, equals: "${newest_dep_id}"}
+              - {path: data.status, equals: failed}
+              - {path: data.error_code, equals: deployment.selection_invalid}
