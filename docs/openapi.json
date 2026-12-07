@@ -1908,6 +1908,83 @@
             }
           }
         }
+      },
+      "patch": {
+        "operationId": "instance-update",
+        "summary": "Change a production Instance's deployment branch or shared paths",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Stores the deployment branch override and the shared paths (`null` restores the Project type's default) for the next deploy. Touches no node.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Instance"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "branch": {
+                    "type": "string"
+                  },
+                  "shared_paths": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/instances/{instance}/deploy": {
@@ -8991,6 +9068,859 @@
           }
         }
       }
+    },
+    "/api/v1/instances/{instance}/releases": {
+      "get": {
+        "operationId": "instance-release-list",
+        "summary": "List a production Instance's retained releases",
+        "tags": [
+          "Instances"
+        ],
+        "description": "The verified live release first, then old, from the Gateway's records. A default lists none.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The releases and the selected one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not an active production Instance or a default (`deployment.identity_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/deploy-steps": {
+      "get": {
+        "operationId": "instance-deploy-step-list",
+        "summary": "List a production Instance's deploy steps",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Before-activation steps first, each phase in run order.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The steps.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DeployStep"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "instance-deploy-step-create",
+        "summary": "Record a deploy step on a production Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Adds one step to its phase. At most 32 steps whose timeouts total at most 3,600 seconds.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DeployStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "phase": {
+                    "type": "string",
+                    "enum": [
+                      "before_activation",
+                      "after_activation"
+                    ]
+                  },
+                  "timeout_seconds": {
+                    "type": "integer"
+                  },
+                  "required": {
+                    "type": "boolean"
+                  },
+                  "before": {
+                    "type": "string"
+                  },
+                  "after": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/deploy-steps/{step}": {
+      "patch": {
+        "operationId": "instance-deploy-step-update",
+        "summary": "Change one deploy step",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Changes its command, phase, timeout, required flag or place.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/DeployStepName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DeployStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "phase": {
+                    "type": "string",
+                    "enum": [
+                      "before_activation",
+                      "after_activation"
+                    ]
+                  },
+                  "timeout_seconds": {
+                    "type": "integer"
+                  },
+                  "required": {
+                    "type": "boolean"
+                  },
+                  "before": {
+                    "type": "string"
+                  },
+                  "after": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "instance-deploy-step-destroy",
+        "summary": "Remove one deploy step",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Removes the step; runs nothing.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/DeployStepName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The removed step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DeployStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/deployments": {
+      "get": {
+        "operationId": "instance-deployment-list",
+        "summary": "List an Instance's deploys and rollbacks",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Newest first; the 50 newest finished runs and every running one.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The history.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Deployment"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{deployment}": {
+      "get": {
+        "operationId": "instance-deployment-show",
+        "summary": "Show one deploy or rollback",
+        "tags": [
+          "Instances"
+        ],
+        "description": "One history row with the phases it went through.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DeploymentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Deployment"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/deployment-source/head": {
+      "get": {
+        "operationId": "instance-deployment-source-head",
+        "summary": "Read the deployment branch's head",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Read by the Gateway with `git ls-remote`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The branch and its head.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`deployment_config.unavailable`, or `instance.auto_deploy_gate_unreadable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The source could not be read (`source.head_unavailable`, `instance.auto_deploy_gate_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/deployment-source/commits": {
+      "get": {
+        "operationId": "instance-deployment-source-commits",
+        "summary": "List first-parent commits back to a base",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Up to 20 first-parent commits from the head back to `base`, each with whether it descends from it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "name": "base",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The head, commits, reached_base and truncated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`deployment_config.unavailable`, or `instance.auto_deploy_gate_unreadable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The source could not be read (`source.head_unavailable`, `instance.auto_deploy_gate_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/deployment-source/checks": {
+      "get": {
+        "operationId": "instance-deployment-source-checks",
+        "summary": "Read the merge check's runs on a commit",
+        "tags": [
+          "Instances"
+        ],
+        "description": "The Instance's `merge_check` gate and its newest check runs.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "name": "commit",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The gate and its runs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`deployment_config.unavailable`, or `instance.auto_deploy_gate_unreadable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The source could not be read (`source.head_unavailable`, `instance.auto_deploy_gate_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/auto-deploy/enable": {
+      "post": {
+        "operationId": "instance-auto-deploy-enable",
+        "summary": "Turn automatic deployment on",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Resumes after the newest history row, so a pause ends; rolled-away commits stay blocked. Deploys nothing now.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Instance"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`deployment_config.unavailable` or `instance.auto_deploy_gate_unreadable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/auto-deploy/disable": {
+      "post": {
+        "operationId": "instance-auto-deploy-disable",
+        "summary": "Turn automatic deployment off",
+        "tags": [
+          "Instances"
+        ],
+        "description": "No tick deploys the Instance until it is enabled again.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Instance"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/auto-deploy/policy": {
+      "put": {
+        "operationId": "instance-auto-deploy-policy-update",
+        "summary": "Set the merge check that gates automatic deploys",
+        "tags": [
+          "Instances"
+        ],
+        "description": "`merge_check` names the check run whose success lets a commit deploy; `null` deploys every new head.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Instance"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`deployment_config.unavailable` or `instance.auto_deploy_gate_unreadable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "merge_check"
+                ],
+                "properties": {
+                  "merge_check": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/environment/sync": {
+      "post": {
+        "operationId": "env-sync",
+        "summary": "Write a production Instance's .env into its live release",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `env.sync` Operation: the live release gets the rendered `.env`, `config:cache` when cached, a web server reload and a restart of its running Processes that restart on deploy.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`env.sync_unsupported`, `instance.lifecycle_busy` or `process.target_inactive`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -9297,6 +10227,22 @@
           "maxLength": 63,
           "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
           "example": "drop"
+        }
+      },
+      "DeployStepName": {
+        "name": "step",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "DeploymentId": {
+        "name": "deployment",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "integer"
         }
       }
     },
@@ -12973,6 +13919,152 @@
             "type": "object",
             "additionalProperties": true,
             "description": "The record as its show (node: list) endpoint answers it; for `*.deleted` a short snapshot; for `activity.created` the lean Activity row."
+          }
+        }
+      },
+      "DeployStep": {
+        "type": "object",
+        "required": [
+          "name",
+          "phase",
+          "command",
+          "timeout_seconds",
+          "required"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "before_activation",
+              "after_activation"
+            ]
+          },
+          "command": {
+            "type": "string",
+            "maxLength": 16384,
+            "description": "A secret: stored encrypted."
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 900
+          },
+          "required": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Deployment": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "instance_id": {
+            "type": "integer"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "deploy",
+              "rollback"
+            ]
+          },
+          "release": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from_commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "duration_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed"
+            ]
+          },
+          "failed_step": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selected_release": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "triggered_by": {
+            "type": "string",
+            "enum": [
+              "manual",
+              "automatic"
+            ]
+          },
+          "best_effort_steps": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         }
       }
