@@ -1,0 +1,21 @@
+---
+title: "project:schedule:show"
+sidebarTitle: "project:schedule:show"
+description: "Show a Project schedule with its command."
+---
+
+`GET /api/v1/projects/{project}/schedules/{schedule}`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Gateway database. The answer holds the command.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar` and `timeout_seconds`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug, or no Project schedule has this name. |
+| `500` | `internal` | Internal database error. |

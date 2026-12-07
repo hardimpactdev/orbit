@@ -1,0 +1,28 @@
+---
+title: "project:schedule:create"
+sidebarTitle: "project:schedule:create"
+description: "Add a Schedule every new development Instance of a Project gets."
+---
+
+`POST /api/v1/projects/{project}/schedules`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Records the Project schedule and answers `201 Created`. No node contact. Each later [`instance:create`](/api/instance/create) records one Schedule per Project schedule that names `development`, with its timer `disabled`, and installs them in the container. Enable one with [`schedule:enable`](/api/schedule/enable).
+- **Validation** (all members required, unknown members refused):
+  - `name`: the Schedule name rule, 1 to 63 lowercase letters or digits in hyphen-joined parts, unique in the Project.
+  - `environments`: one or two of `production` and `development`, no repeats. An Instance gets a Schedule only from Project schedules that name `development`.
+  - `spec.command`, `spec.calendar`, `spec.timeout_seconds`: the rules of [`schedule:create`](/api/schedule/create). A failed rule answers `validation_failed` with a message that starts with `spec:`.
+- **Secrets**: The spec is stored encrypted with `APP_KEY`.
+- **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar` and `timeout_seconds`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `409` | `project_schedule.name_taken` | The Project has a Project schedule of this name. |
+| `422` | `validation_failed` | A member is missing, invalid or unknown. |
+| `500` | `internal` | Internal database error. |

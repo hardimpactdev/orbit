@@ -1,0 +1,29 @@
+---
+title: "project:dev-deploy-step:create"
+sidebarTitle: "project:dev-deploy-step:create"
+description: "Add a step that runs when a Project's development default deploys."
+---
+
+`POST /api/v1/projects/{project}/dev-deploy-steps`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Adds the step and answers `201 Created`. No node contact. [`instance:deploy`](/api/instance/deploy) runs the dev deploy steps in order, as `agent` in the application folder, after the checkout and before the Processes start and the seed is taken again.
+- **Validation**:
+  - `name`: required, 1 to 63 lowercase letters, digits or inner hyphens, unique in the list.
+  - `command`: required.
+  - `command`: 1 to 16 KiB, no NUL. A secret: stored encrypted, shown in full only to callers with the token.
+  - `timeout_seconds`: 1 to 900, default `300`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds.
+  - `required`: boolean, default `true`. A step that is not required may fail: the deploy goes on and records its exit code in `best_effort_steps`.
+  - `inputs`: at most 16 unique paths relative to the workspace, 1 to 255 bytes each, without a leading `/`, `*`, `?`, `[`, control characters, or empty, `.` or `..` parts. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run. A step without inputs runs on every new commit.
+  - `before` / `after`: the name of a step to place this one before or after; only one of them. Without either, the step goes last.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `422` | `validation_failed` | A field is invalid or unknown, the name is taken, a placement step is unknown, or the list breaks its 32-step or 3,600-second limit. |
+| `500` | `internal` | Internal database error. |

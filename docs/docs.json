@@ -131,7 +131,11 @@
               "api/project/create",
               "api/project/show",
               "api/project/update",
-              "api/project/destroy"
+              "api/project/destroy",
+              "api/project/dev-deploy-step-list",
+              "api/project/dev-deploy-step-create",
+              "api/project/dev-deploy-step-update",
+              "api/project/dev-deploy-step-destroy"
             ]
           },
           {
@@ -142,6 +146,16 @@
               "api/project-process/create",
               "api/project-process/update",
               "api/project-process/destroy"
+            ]
+          },
+          {
+            "group": "Project schedules",
+            "pages": [
+              "api/project-schedule/list",
+              "api/project-schedule/show",
+              "api/project-schedule/create",
+              "api/project-schedule/update",
+              "api/project-schedule/destroy"
             ]
           },
           {
@@ -156,6 +170,10 @@
               "api/instance/setup-step-create",
               "api/instance/setup-step-update",
               "api/instance/setup-step-destroy",
+              "api/instance/teardown-step-list",
+              "api/instance/teardown-step-create",
+              "api/instance/teardown-step-update",
+              "api/instance/teardown-step-destroy",
               "api/instance/database-add",
               "api/instance/database-remove",
               "api/instance/websocket-add",
@@ -172,6 +190,19 @@
               "api/process/restart",
               "api/process/logs",
               "api/process/destroy"
+            ]
+          },
+          {
+            "group": "Schedules",
+            "pages": [
+              "api/schedule/list",
+              "api/schedule/create",
+              "api/schedule/show",
+              "api/schedule/enable",
+              "api/schedule/disable",
+              "api/schedule/run",
+              "api/schedule/logs",
+              "api/schedule/destroy"
             ]
           },
           {

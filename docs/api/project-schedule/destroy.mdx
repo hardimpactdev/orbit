@@ -1,0 +1,20 @@
+---
+title: "project:schedule:destroy"
+sidebarTitle: "project:schedule:destroy"
+description: "Delete a Project schedule."
+---
+
+`DELETE /api/v1/projects/{project}/schedules/{schedule}`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Deletes the record and answers it. Schedules already recorded from it stay on their Instances, with `project_schedule_id` set to `null`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug, or no Project schedule has this name. |
+| `500` | `internal` | Internal database error. |

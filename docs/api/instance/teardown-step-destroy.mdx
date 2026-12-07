@@ -1,0 +1,21 @@
+---
+title: "instance:teardown-step:destroy"
+sidebarTitle: "instance:teardown-step:destroy"
+description: "Delete a teardown step."
+---
+
+`DELETE /api/v1/projects/{project}/teardown-steps/{step}`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Deletes the step and answers it.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `404` | `teardown_step.not_found` | The Project has no teardown step of this name. |
+| `500` | `internal` | Internal database error. |

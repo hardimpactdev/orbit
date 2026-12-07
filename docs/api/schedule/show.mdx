@@ -1,0 +1,21 @@
+---
+title: "schedule:show"
+sidebarTitle: "schedule:show"
+description: "Show one Schedule with its command."
+---
+
+`GET /api/v1/schedules/{schedule}`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Gateway database. The answer holds the `command`, which is a secret: only callers with the token see it, as in Orbit.
+- **Response fields**: `id` (UUID), `target_type` (`instance`), `target_id` (Instance id), `project_schedule_id` (the [Project schedule](/api/project-schedule/list) it came from, or `null`), `name`, `calendar`, `timeout_seconds`, `desired_timer_state` (`enabled` or `disabled`), `status` (`provisioning`, `active`, `failed` or `removing`), `failed_step`, `error_code`, `created_at`, `updated_at`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Schedule has this id. |
+| `500` | `internal` | Internal database error. |

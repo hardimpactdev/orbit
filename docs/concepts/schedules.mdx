@@ -5,9 +5,11 @@ description: "How a Schedule runs one shell command on a calendar inside an Inst
 
 A **Schedule** runs one shell command on a calendar inside an [Instance](/concepts/projects-and-instances#instances), for example `php artisan schedule:run` every minute. Orbit installs each Schedule as a systemd timer and a one-shot service in the Instance's container, so runs keep going without the Gateway and each run's output lands in the container's journal.
 
-<Note>
-  **Being built:** `orbit-agent` carries out the Schedule actions below. The Gateway's `schedule:*` endpoints, Project schedule definitions, and the hook that installs them when an Instance is created come later.
-</Note>
+Manage Schedules with [`schedule:create`](/api/schedule/create), [`schedule:enable`](/api/schedule/enable), [`schedule:disable`](/api/schedule/disable), [`schedule:run`](/api/schedule/run), [`schedule:logs`](/api/schedule/logs) and [`schedule:destroy`](/api/schedule/destroy). Each change is an Operation. The command is a secret: the Gateway stores it encrypted, [`schedule:show`](/api/schedule/show) is the only answer that holds it, and no Operation, list or log does. Omega has no run records yet, so a Schedule shows no last run.
+
+## Project schedules
+
+A **Project schedule** is a Schedule every new development Instance of a Project gets. When [`instance:create`](/api/instance/create) makes an Instance, the Gateway records one Schedule per Project schedule that names the `development` environment, with its timer `disabled`, and installs them in the container. The same step removes every other Schedule the container holds, such as those a copy brought from its seed. Turn a Schedule on with [`schedule:enable`](/api/schedule/enable). Manage Project schedules with [`project:schedule:create`](/api/project-schedule/create) and its siblings; a change reaches only Instances created afterwards.
 
 ## What a Schedule holds
 

@@ -12,7 +12,7 @@ description: "Update a named setup step on a Project."
 - **Request body** (send at least one change, else `422` `setup_step.update_required`):
   - `command`: replacement shell command (1 to 4096 characters, no NUL bytes).
   - `timeout_seconds`: integer from `1` to `540`.
-  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root, such as `composer.lock` or `package-lock.json`. Replaces the step's whole `inputs` list. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run in that workspace.
+  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root, such as `composer.lock` or `package-lock.json`. Replaces the step's whole `inputs` list. A create that resumes after a restart skips a step whose command and inputs match its last passed run.
   - `before` / `after`: move the step before or after another existing step (mutually exclusive).
   - `rebalance`: list of up to 32 `{ "name": "...", "timeout_seconds": ... }` objects to adjust other existing steps' timeouts atomically so the total stays within 540 seconds (or does not raise an existing larger total).
 

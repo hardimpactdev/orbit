@@ -48,7 +48,7 @@ sequenceDiagram
       Note over A: Check out, steps, Processes, check<br/>bundle · clean · changed steps · units
       %%> What it does:
       %%> - `checkout`: bundles missing commits, checks out `commit`, cleans untracked non-ignored files (`.env` stays), and runs a bounded repack
-      %%> - `steps`: runs each setup step as `agent` only when its command or any `inputs` Git object ID changed (steps without `inputs` run on every new commit)
+      %%> - `steps`: runs each dev deploy step as `agent` only when its command or any `inputs` Git object ID changed (steps without `inputs` run on every new commit); a step with `required: false` may fail and reports its exit code in `best_effort_steps`
       %%> - `processes` and `start_units`: installs updated systemd Process units, removes removed ones, starts FrankenPHP (CLI uses static PHP) and desired Processes, and waits until active
       %%> - `check`: confirms the workspace is on its branch at `commit` (`deployment.branch_changed`) and started units are active (`deployment.processes_inactive`) before replacing the seed
       Note over A: Retake the seed<br/>next-{commit} · rename · older seeds go

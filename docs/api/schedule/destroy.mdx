@@ -1,0 +1,23 @@
+---
+title: "schedule:destroy"
+sidebarTitle: "schedule:destroy"
+description: "Remove a Schedule from its Instance."
+---
+
+`DELETE /api/v1/schedules/{schedule}`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Marks the Schedule `removing` and starts a `schedule.destroy` Operation. The node disables the timer and deletes the Schedule's files; then the record goes. A run that is still active refuses with `schedule.run_active`; the Schedule is then `failed` and can be destroyed again.
+- **Instances**: When an Instance is destroyed, its Schedules go with its container and records.
+- **Operation**: Answers `202 Accepted` with the Operation; follow it with [`operation:show`](/api/operation/show). Its input names the Schedule and Instance only, never the command.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Schedule has this id. |
+| `409` | `operation.target_busy` | The Schedule is being removed or another Operation holds it. |
+| `500` | `internal` | Internal database error. |

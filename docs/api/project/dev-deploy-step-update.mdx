@@ -1,0 +1,28 @@
+---
+title: "project:dev-deploy-step:update"
+sidebarTitle: "project:dev-deploy-step:update"
+description: "Change a dev deploy step."
+---
+
+`PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Changes only the fields sent; at least one is required. `inputs: null` or `[]` clears the inputs.
+- **Validation**:
+  - `command`: 1 to 16 KiB, no NUL. A secret: stored encrypted, shown in full only to callers with the token.
+  - `timeout_seconds`: 1 to 900, default `300`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds.
+  - `required`: boolean, default `true`. A step that is not required may fail: the deploy goes on and records its exit code in `best_effort_steps`.
+  - `inputs`: at most 16 unique paths relative to the workspace, 1 to 255 bytes each, without a leading `/`, `*`, `?`, `[`, control characters, or empty, `.` or `..` parts. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run. A step without inputs runs on every new commit.
+  - `before` / `after`: the name of a step to place this one before or after; only one of them. Without either, the step goes last.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `404` | `development_deploy_step.not_found` | The Project has no dev deploy step of this name. |
+| `422` | `validation_failed` | No field was sent, a field is invalid or unknown, or the list breaks a limit. |
+| `500` | `internal` | Internal database error. |

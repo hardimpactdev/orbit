@@ -1,0 +1,41 @@
+---
+title: "schedule:create"
+sidebarTitle: "schedule:create"
+description: "Install a Schedule in an Instance."
+---
+
+`POST /api/v1/schedules`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Records the Schedule as `provisioning` and starts a `schedule.create` Operation. The node writes the Schedule's script, service and timer in the Instance's container and sets the timer. On success the Schedule is `active`; on failure it is `failed` with `failed_step` and `error_code`.
+- **Retries**: Sending the same Schedule again (same Instance, name, calendar, command and timeout) starts its install again. Other values under a taken name are refused.
+- **Validation**:
+  - `target_type`: required, `instance`. Orbit's node Schedules do not exist in Omega.
+  - `target_id`: required Instance id. The Instance must be `active`.
+  - `name`: required, 1 to 63 lowercase ASCII letters or digits in hyphen-joined parts (`^[a-z0-9]+(-[a-z0-9]+)*$`), unique per Instance.
+  - `calendar`: required systemd calendar such as `minutely`, `daily` or `*:0/5`, 1 to 255 printable ASCII characters. A cron expression such as `*/5 * * * *` is refused; systemd in the container checks the rest.
+  - `command`: required, 1 to 4,096 bytes, no NUL, CR or LF. It runs in a login Bash shell as `www-data`.
+  - `timeout_seconds`: how long one run may take, 1 to 86,400 seconds. Optional, default `3600`.
+  - `start`: optional boolean, default `true`: the timer is `enabled`; `false` installs it `disabled`.
+- **Secrets**: The command is stored encrypted with `APP_KEY`.
+- **Operation**: Answers `202 Accepted` with the Operation; follow it with [`operation:show`](/api/operation/show). Its input names the Schedule and Instance only, never the command.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance has this id. |
+| `409` | `schedule.target_unavailable` | The Instance is not `active`. |
+| `409` | `schedule.retry_conflict` | The Instance has a Schedule of this name with other values. |
+| `409` | `schedule.state_invalid` | The Schedule of this name is being removed. |
+| `409` | `operation.target_busy` | Another Operation runs for this Schedule. |
+| `422` | `schedule.target_invalid` | `target_type` is not `instance` or `target_id` is below 1. |
+| `422` | `schedule.name_invalid` | The name breaks the name rule. |
+| `422` | `schedule.calendar_invalid` | The calendar is empty, too long, not printable ASCII, or a cron expression. |
+| `422` | `schedule.command_invalid` | The command is empty, too long, or holds NUL, CR or LF. |
+| `422` | `schedule.timeout_invalid` | The timeout is outside 1 to 86,400. |
+| `422` | `validation_failed` | A field is missing, of the wrong type, or unknown. |
+| `500` | `internal` | Internal database error. |

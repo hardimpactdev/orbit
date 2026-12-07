@@ -84,7 +84,7 @@ You cannot destroy a `default` Instance while copies made from it still exist (`
 
 A Project stores an ordered list of named **setup steps** that prepare a checkout before the Instance starts serving—such as installing dependencies, compiling assets, or initializing application state.
 
-Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order during `instance:create` and [`instance:deploy`](/api/instance/deploy) (which skips steps whose `inputs` and command have not changed since their last passed run).
+Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order during `instance:create`.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -92,6 +92,28 @@ Storing setup steps as named records on the Project keeps every Instance of that
 | [`instance:setup-step:create`](/api/instance/setup-step-create) | Add a named setup command and timeout to a Project. |
 | [`instance:setup-step:update`](/api/instance/setup-step-update) | Edit a step's command, timeout, or position in the list. |
 | [`instance:setup-step:destroy`](/api/instance/setup-step-destroy) | Delete a setup step from the Project. |
+
+## Dev deploy steps
+
+A Project's **dev deploy steps** run in its development `default` each time [`instance:deploy`](/api/instance/deploy) moves it to a new commit, after the checkout and before the Processes start and the seed is taken again. They install changed dependencies and run migrations. A step with `inputs`, such as `composer.lock`, runs only when those files or its command changed since its last passed run. A step marked `required: false` may fail: the deploy goes on and records its exit code in `best_effort_steps`. A list holds at most 32 steps of up to 900 seconds each, 3,600 seconds together.
+
+| Endpoint | Purpose |
+| --- | --- |
+| [`project:dev-deploy-step:list`](/api/project/dev-deploy-step-list) | List a Project's dev deploy steps in run order. |
+| [`project:dev-deploy-step:create`](/api/project/dev-deploy-step-create) | Add a step. |
+| [`project:dev-deploy-step:update`](/api/project/dev-deploy-step-update) | Change a step's command, timeout, `required`, inputs or position. |
+| [`project:dev-deploy-step:destroy`](/api/project/dev-deploy-step-destroy) | Delete a step. |
+
+## Teardown steps
+
+A Project's **teardown steps** run in a development Instance when [`instance:destroy`](/api/instance/destroy) removes it: after its Routes are withdrawn, so nothing still writes to the application, and before the container goes. They run in order as `agent` in `/srv/workspace`. A failed step stops the removal and leaves the Instance `failed`; destroying it again runs the steps again. An Instance whose workspace was never checked out runs none. The list follows the setup step rules, without `inputs`.
+
+| Endpoint | Purpose |
+| --- | --- |
+| [`instance:teardown-step:list`](/api/instance/teardown-step-list) | List a Project's teardown steps in run order. |
+| [`instance:teardown-step:create`](/api/instance/teardown-step-create) | Add a step. |
+| [`instance:teardown-step:update`](/api/instance/teardown-step-update) | Change a step's command, timeout or position. |
+| [`instance:teardown-step:destroy`](/api/instance/teardown-step-destroy) | Delete a step. |
 
 ## Sleep, power, transfer, and logs
 
@@ -106,7 +128,7 @@ See [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for how these 
 
 ## Deploys
 
-- **Development default deploys (`instance:deploy`, built):** Manual [`instance:deploy`](/api/instance/deploy) updates a Project's `default` container in place on its `app-dev` node as one whole `instance.deploy` action: starts the container if stopped, fetches and checks out the target commit (refusing a dirty or diverged tree), runs only setup steps whose `inputs` or command changed, converges Processes, checks health, and retakes `seed-<commit>` (atomically via `next-<commit>`). Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). Automatic per-minute deploys are being built.
+- **Development default deploys (`instance:deploy`, built):** Manual [`instance:deploy`](/api/instance/deploy) updates a Project's `default` container in place on its `app-dev` node as one whole `instance.deploy` action: starts the container if stopped, fetches and checks out the target commit (refusing a dirty or diverged tree), runs the [dev deploy steps](#dev-deploy-steps) whose `inputs` or command changed, converges Processes, checks health, and retakes `seed-<commit>` (atomically via `next-<commit>`). Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). Automatic per-minute deploys are being built.
 - **Production deploys (being built):** On `app-prod` nodes, deploys build each release in an isolated preparation container, clone a verified candidate container, check readiness privately, switch traffic through the Instance's `upstream.caddy` file, hand over Processes and Schedules, and keep the previous release stopped for fast rollback.
 
 ## Routes and service attachments

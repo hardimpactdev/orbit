@@ -1,0 +1,21 @@
+---
+title: "project:dev-deploy-step:destroy"
+sidebarTitle: "project:dev-deploy-step:destroy"
+description: "Delete a dev deploy step."
+---
+
+`DELETE /api/v1/projects/{project}/dev-deploy-steps/{step}`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Deletes the step and answers it.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `404` | `development_deploy_step.not_found` | The Project has no dev deploy step of this name. |
+| `500` | `internal` | Internal database error. |

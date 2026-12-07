@@ -1,0 +1,20 @@
+---
+title: "instance:teardown-step:list"
+sidebarTitle: "instance:teardown-step:list"
+description: "List a Project's teardown steps in run order."
+---
+
+`GET /api/v1/projects/{project}/teardown-steps`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Gateway database. Each step has `name`, `command` and `timeout_seconds`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `500` | `internal` | Internal database error. |

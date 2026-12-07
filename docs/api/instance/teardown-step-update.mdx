@@ -1,0 +1,28 @@
+---
+title: "instance:teardown-step:update"
+sidebarTitle: "instance:teardown-step:update"
+description: "Change a teardown step."
+---
+
+`PATCH /api/v1/projects/{project}/teardown-steps/{step}`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Changes only the fields sent.
+- **Validation**:
+  - `command`: 1 to 16 KiB, no NUL. A secret: stored encrypted, shown in full only to callers with the token.
+  - `timeout_seconds`: 1 to 540, default `240`. A list holds at most 32 steps whose timeouts total at most 540 seconds, unless an older list was over that already and the write does not raise its total.
+  - `before` / `after`: the name of a step to place this one before or after; only one of them. Without either, the step goes last.
+  - `rebalance`: up to 32 `{"name", "timeout_seconds"}` objects that set other steps' timeouts in the same write, so a full list can make room.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `404` | `teardown_step.not_found` | The Project has no teardown step of this name. |
+| `422` | `teardown_step.update_required` | No change was sent. |
+| `422` | `validation_failed` | A field is invalid or unknown, or the list breaks a limit. |
+| `500` | `internal` | Internal database error. |

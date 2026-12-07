@@ -1,0 +1,20 @@
+---
+title: "project:dev-deploy-step:list"
+sidebarTitle: "project:dev-deploy-step:list"
+description: "List a Project's dev deploy steps in run order."
+---
+
+`GET /api/v1/projects/{project}/dev-deploy-steps`
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Gateway database. Each step has `name`, `command`, `timeout_seconds`, `required` and `inputs`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Project has this slug. |
+| `500` | `internal` | Internal database error. |
