@@ -171,8 +171,5 @@ Update past `ed9bcf9` with these in mind:
    enables JetStream (`data/nats`). Update the Gateway and every agent (Sabre, Shark) together: an agent older than
    `d752368` answers no order, and a newer agent finds no consumer until the newer Gateway made it. Each agent keeps a
    results journal in `/var/lib/<prefix>/agent/journal` (root only).
-4. **NATS authentication (decided, not landed yet).** When it lands, `nats.conf` refuses anonymous connections: the
-   Gateway connects with its own credentials (kept next to its token and `APP_KEY`), and each node gets its own
-   credentials at `node:add`, delivered into a root-only file that `agent.env` names. Process 2972 then needs the new
-   `nats.conf` and a restart, and Sabre and Shark join only once their credentials are in place; until then they cannot
-   connect at all.
+4. **NATS authentication (decided, not landed yet).** See "When NATS auth lands" above. Until it lands the standing
+   `nats.conf` still admits anonymous clients, so Sabre and Shark stay stopped.
