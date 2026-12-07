@@ -98,7 +98,7 @@ step() {
 }
 COMPOSER='composer install --no-interaction --prefer-dist --no-progress'
 MIGRATE='php artisan migrate --force --no-interaction'
-# Setup steps run at instance:create and as each production release's build steps.
+# Setup steps run at instance:create; the production Instance builds with its own deploy steps (below).
 step "/projects/$FIXTURE_SLUG/setup-steps" composer "$COMPOSER" 300 composer.lock
 step "/projects/$FIXTURE_SLUG/setup-steps" migrate "$MIGRATE" 120 database/migrations
 # Dev deploy steps run when the default deploys a new commit, each only when its input changed.
@@ -111,9 +111,12 @@ process() {
 	shift
 	body=$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "environments": ["development", "production"],
 		"spec": {"runtime": "systemd", "command": sys.argv[2:]}}))' "$name" "$@")
-	# The list leaves the command out; the record by name has it.
-	current=$(fx_api GET "/projects/$FIXTURE_SLUG/processes/$name")
-	if [[ $(fx_status) == 200 ]]; then
+	# The list leaves the command out; the record by its id has it.
+	local id
+	id=$(fx_api GET "/projects/$FIXTURE_SLUG/processes" | fx_json "next((p['id'] for p in d['data'] if p['name'] == '$name'), None)")
+	current=
+	[[ -z $id ]] || current=$(fx_api GET "/projects/$FIXTURE_SLUG/processes/$id")
+	if [[ -n $id && $(fx_status) == 200 ]]; then
 		current=$(printf '%s' "$current" | fx_json "{'command': d['data']['spec']['command'], 'environments': d['data']['environments']}")
 	else
 		current=
@@ -123,7 +126,7 @@ process() {
 		[[ $(fx_status) == 201 ]] || fx_die "create Project process $name: HTTP $(fx_status)"
 		fx_log "Project process $name: created"
 	elif [[ $current != "$(printf '%s' "$body" | fx_json "{'command': d['spec']['command'], 'environments': d['environments']}")" ]]; then
-		fx_api PUT "/projects/$FIXTURE_SLUG/processes/$name" "$body" >/dev/null
+		fx_api PUT "/projects/$FIXTURE_SLUG/processes/$id" "$body" >/dev/null
 		[[ $(fx_status) == 200 ]] || fx_die "update Project process $name: HTTP $(fx_status)"
 		fx_log "Project process $name: updated (Instances take it at their next deploy)"
 	fi
@@ -173,6 +176,18 @@ if [[ -z $prod ]]; then
 	prod=$(settled "$FIXTURE_PROD_NAME")
 fi
 attach "$prod" prod
+# A production release builds with the Instance's own deploy steps.
+deploy_step() { # NAME COMMAND TIMEOUT
+	local body
+	body=$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "command": sys.argv[2], "timeout_seconds": int(sys.argv[3]), "phase": "before_activation"}))' "$1" "$2" "$3")
+	if [[ -z $(fx_api GET "/instances/$prod/deploy-steps" | fx_json "next((s['name'] for s in d['data'] if s['name'] == '$1'), None)") ]]; then
+		fx_api POST "/instances/$prod/deploy-steps" "$body" >/dev/null
+		[[ $(fx_status) == 201 ]] || fx_die "create deploy step $1: HTTP $(fx_status)"
+		fx_log "deploy step $1: created"
+	fi
+}
+deploy_step composer "$COMPOSER" 300
+deploy_step migrate "$MIGRATE" 120
 live=$(fx_api GET "/instances/$prod" | fx_json 'd["data"].get("release", {}).get("live")')
 if [[ -z $live ]]; then
 	fx_accepted "instance:deploy $FIXTURE_PROD_NAME (first release)" "$(fx_api POST "/instances/$prod/deploy" '{}')"
