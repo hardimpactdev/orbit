@@ -14,15 +14,15 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/websocket-apps` with a bearer token in `Authorization`
   %%> - optional query parameters: `limit` (1 to 200, default 50) and opaque `cursor`
-  %% deviation: bearer token check (401 unauthorized) and query validation (limit, cursor, 422 validation_failed) replace WireGuard peer and Gateway access checks (403) — bearer auth and cursor pagination
+  %% deviation: bearer token check (401 unauthorized) and query validation (limit, cursor, 422 validation.failed) replace WireGuard peer and Gateway access checks (403) — bearer auth and cursor pagination
   Note over G: Authenticate and validate query<br/>limit · cursor
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - checks `limit` is between 1 and 200 and decodes `cursor` (`422 validation_failed`)
+  %%> - checks `limit` is between 1 and 200 and decodes `cursor` (`422 validation.failed`)
   alt refused
     G--xC: Error reply<br/>401 · 422
     %%> Failure:
-    %%> - returns `401` (`unauthorized`) or `422` (`validation_failed`)
+    %%> - returns `401` (`unauthorized`) or `422` (`validation.failed`)
   else valid
     %% deviation: adds cursor pagination (limit + 1, meta.next_cursor) and credential_generation / created_at fields — matches built websocket list handler
     G->>D: Read apps by name<br/>websocket_apps

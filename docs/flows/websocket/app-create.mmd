@@ -15,18 +15,18 @@ sequenceDiagram
   participant R as Reverb<br/>websocket role
   C->>G: websocket:app:create<br/>POST /api/v1/websocket-apps
   %%> Request:
-  %%> - `POST /api/v1/websocket-apps` with a bearer token in `Authorization` and JSON body `{"name": "..."}`
+  %%> - `POST /api/v1/websocket-apps` with a bearer token in `Authorization`, optional `Idempotency-Key` header, and JSON body `{"name": "..."}`
   %%> Input:
   %%> - `name`: 1 to 63 lowercase letters or digits joined by single hyphens; `gateway` is reserved
-  %% deviation: bearer token check (401 unauthorized) and online websocket node check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 409, 422) — bearer auth and agent heartbeat liveness
+  %% deviation: bearer token check (401 unauthorized) and online websocket node check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 409, 422, 503) — bearer auth and agent heartbeat liveness
   Note over G: Authenticate, validate and check runtimes<br/>name · limit · online websocket nodes
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
-  %%> - valid, non-reserved, free `name` with no unknown body fields (`422 validation_failed`)
-  %%> - at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` / `websocket.idempotency_conflict` on conflicting reuse)
+  %%> - valid, non-reserved, free `name` with no unknown body fields (`422 validation.failed`)
+  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise) and at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`) with a private IPv4 `host` (`422 validation.failed`)
   %%> - fewer than 10,000 apps in the registry (`409 websocket.app_limit`)
   alt refused
-    G--xC: Error reply<br/>401 · 409 · 422
+    G--xC: Error reply<br/>401 · 409 · 422 · 503
     %%> Failure:
     %%> - nothing is stored and no Operation starts
   else admitted
@@ -35,14 +35,14 @@ sequenceDiagram
     %%> - generates `app_id` (20 chars), public `key` (20 chars), and private `secret` (40 chars)
     %%> - stores the app (`credential_generation: 1`, secret encrypted in SQLite) and increments `websocket_registry.revision` in one transaction
     %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, `revision`, `nodes`, and `pending` (offline `websocket` nodes) in `input` (never `secret`)
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     %% deviation: parallel NATS JetStream websocket.registry_apply orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) with immediate hint and 25 s Pusher API verification replace Reverb's 30 s self-pull and 5 min runtime report loop (websocket.registry_pending) — recorded websocket design decision (parallel apply and receipt)
     par every online websocket node
-      G->>A: Order websocket.registry_apply<br/>orbit.agent.{node}.orders
+      G->>A: Order websocket.registry_apply<br/>&lt;op&gt;.websocket.registry-apply.node-&lt;i&gt; on orbit.agent.{node}.orders
       %%> What it does:
       %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and publishes a sealed JetStream order on `orbit.agent.{node}.orders` (90 s timeout)
       %%> - includes `check` credentials with `present: true` so the agent verifies Reverb serves the new app
@@ -77,7 +77,7 @@ sequenceDiagram
       %%> Result:
       %%> - marks `websocket.app_create` as `failed` with the failing node and error message
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

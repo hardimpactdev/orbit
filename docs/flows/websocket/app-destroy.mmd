@@ -15,16 +15,16 @@ sequenceDiagram
   participant R as Reverb<br/>websocket role
   C->>G: websocket:app:destroy<br/>DELETE /api/v1/websocket-apps/{app}
   %%> Request:
-  %%> - `DELETE /api/v1/websocket-apps/{app}` with a bearer token in `Authorization`
-  %% deviation: bearer token check (401 unauthorized) and online websocket node check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 404, 409) — bearer auth and agent heartbeat liveness
+  %%> - `DELETE /api/v1/websocket-apps/{app}` with a bearer token in `Authorization` and optional `Idempotency-Key` header
+  %% deviation: bearer token check (401 unauthorized) and online websocket node check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 404, 409, 422, 503) — bearer auth and agent heartbeat liveness
   Note over G: Authenticate and check guards<br/>reserved · attachments · runtimes
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` / `websocket.idempotency_conflict` on conflicting reuse)
   %%> - the app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
   %%> - no Instance attaches the app (`409 websocket.app_in_use`); detach with `instance:websocket:remove` first
-  %%> - at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`)
+  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise) and at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`) with a private IPv4 `host` (`422 validation.failed`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - the app stays in the registry and no Operation starts
   else admitted
@@ -32,14 +32,14 @@ sequenceDiagram
     %%> What it does:
     %%> - deletes the app row and increments `websocket_registry.revision` in one SQLite transaction
     %%> - starts a `websocket.app_destroy` Operation as `running` with `name`, `app_id`, `revision`, `nodes`, and `pending` (offline `websocket` nodes) in `input`
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     %% deviation: parallel NATS JetStream websocket.registry_apply orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) with immediate hint and 25 s Pusher API drop verification replace Reverb's 30 s self-pull and 5 min runtime report loop (websocket.registry_pending) — recorded websocket design decision (parallel apply and receipt)
     par every online websocket node
-      G->>A: Order websocket.registry_apply<br/>orbit.agent.{node}.orders
+      G->>A: Order websocket.registry_apply<br/>&lt;op&gt;.websocket.registry-apply.node-&lt;i&gt; on orbit.agent.{node}.orders
       %%> What it does:
       %%> - reads the updated registry snapshot (without the removed app) from SQLite and publishes a sealed JetStream order on `orbit.agent.{node}.orders` (90 s timeout)
       %%> - includes `check` credentials with `present: false` so the agent verifies Reverb dropped the app
@@ -74,7 +74,7 @@ sequenceDiagram
       %%> Result:
       %%> - marks `websocket.app_destroy` as `failed` with the failing node and error message
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`

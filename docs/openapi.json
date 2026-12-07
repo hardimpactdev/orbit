@@ -5032,7 +5032,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Conflict (`websocket.app_limit` or `websocket.runtime_unavailable`).",
+            "description": "Conflict (`websocket.app_limit`, `websocket.runtime_unavailable`, `operation.idempotency_conflict`, or `websocket.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5043,6 +5043,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -5120,7 +5130,20 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`websocket.app_reserved`, `websocket.app_in_use`, or `websocket.runtime_unavailable`).",
+            "description": "Conflict (`websocket.app_reserved`, `websocket.app_in_use`, `websocket.runtime_unavailable`, `operation.idempotency_conflict`, or `websocket.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5253,7 +5276,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Conflict (`websocket.runtime_unavailable`).",
+            "description": "Conflict (`websocket.runtime_unavailable`, `operation.idempotency_conflict`, or `websocket.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5264,6 +5287,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -7855,7 +7888,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`websocket.app_reserved` or `websocket.runtime_unavailable`.",
+            "description": "Conflict (`websocket.app_reserved`, `websocket.runtime_unavailable`, `operation.idempotency_conflict`, or `websocket.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7866,6 +7899,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

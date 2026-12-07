@@ -18,7 +18,7 @@ description: "List WebSocket apps ordered by name with cursor pagination."
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
-- Added query validation (`limit`, `cursor`, `422 validation_failed`), an explicit refusal branch, cursor pagination (`meta.next_cursor`), and the built `credential_generation` and `created_at` fields.
+- Added query validation (`limit`, `cursor`, `422 validation.failed`), an explicit refusal branch, cursor pagination (`meta.next_cursor`), and the built `credential_generation` and `created_at` fields.
 </Accordion>
 
 ## Error codes
@@ -26,5 +26,5 @@ description: "List WebSocket apps ordered by name with cursor pagination."
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside 1 to 200 or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

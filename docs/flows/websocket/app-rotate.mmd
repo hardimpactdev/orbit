@@ -15,15 +15,15 @@ sequenceDiagram
   participant R as Reverb<br/>websocket role
   C->>G: websocket:app:rotate<br/>POST /api/v1/websocket-apps/{app}/rotate
   %%> Request:
-  %%> - `POST /api/v1/websocket-apps/{app}/rotate` with a bearer token in `Authorization`
-  %% deviation: bearer token check (401 unauthorized), online websocket node check, and private IPv4 host check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 404, 409, 422) — bearer auth and agent heartbeat liveness
+  %%> - `POST /api/v1/websocket-apps/{app}/rotate` with a bearer token in `Authorization` and optional `Idempotency-Key` header
+  %% deviation: bearer token check (401 unauthorized), online websocket node check, and private IPv4 host check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 404, 409, 422, 503) — bearer auth and agent heartbeat liveness
   Note over G: Authenticate and check guards<br/>reserved · online websocket nodes
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` / `websocket.idempotency_conflict` on conflicting reuse)
   %%> - app exists (`404 not_found`) and is not `gateway` (`409 websocket.app_reserved`)
-  %%> - at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`) with a private IPv4 `host` (`422 validation_failed`)
+  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise) and at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`) with a private IPv4 `host` (`422 validation.failed`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - keeps the current secret and attached Instance environments; starts no Operation
   else admitted
@@ -33,14 +33,14 @@ sequenceDiagram
     %%> - generates a new 40-character secret and increments `credential_generation` (keeping `app_id` and `key`)
     %%> - writes the updated `REVERB_*` keys into the stored environment of every attached Instance and increments `websocket_registry.revision`
     %%> - starts `websocket.app_rotate` with `name`, `app_id`, `revision`, `credential_generation`, `instance_ids`, and `nodes` in `input` (never secrets), keeping the previous secret encrypted with the Operation until it finishes
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     %% deviation: parallel NATS JetStream websocket.app_rotate orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) with immediate hint and 25 s dual-secret Pusher API check replace Reverb's 30 s self-pull and 5 min runtime report loop (websocket.registry_pending) — recorded websocket design decision (parallel apply and receipt)
     par every online websocket node
-      G->>A: Order websocket.app_rotate<br/>orbit.agent.{node}.orders
+      G->>A: Order websocket.app_rotate<br/>&lt;op&gt;.websocket.app-rotate.node-&lt;i&gt; on orbit.agent.{node}.orders
       %%> What it does:
       %%> - reads the current registry snapshot and publishes a JetStream order with `snapshot` and `check` (`app_id`, `key`, new `secret`, `previous_secret`) on `orbit.agent.{node}.orders` (30 s timeout)
       A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
@@ -64,7 +64,7 @@ sequenceDiagram
     else a node failed or timed out
       Note over G: Record failure<br/>status: failed
     end
-    loop every 2 s until terminal
+    loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`
