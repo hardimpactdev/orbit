@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::Context;
 use super::roles::{Settings, access, instances, runtime::Flavor};
+use super::{Context, progress};
 use incus::{exec, exec_in, push_file};
 use orbit_incus::Session;
 
@@ -543,16 +543,125 @@ fn snapshot(project: &str, name: &str, snapshot: &str, state: &str) -> Result<u3
 #[serde(deny_unknown_fields)]
 struct DestroyParams {
     instance_id: u64,
+    /// The Project's teardown steps, run in order before the container goes. Their commands are secrets.
+    #[serde(default)]
+    teardown_steps: Vec<TeardownStep>,
 }
 
-/// Deletes the container with its snapshots and the node's mirror. Answers `{container, removed}`; a container that is
-/// already gone counts as removed.
+/// One teardown step, as the Gateway sends it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeardownStep {
+    name: String,
+    command: String,
+    timeout_seconds: u64,
+}
+
+/// A teardown step failure as Orbit codes it: exit 124 is the step's deadline, 127 a command the container lacks.
+fn teardown_error(step: &str, error: &str) -> String {
+    match phases::exit_code(error) {
+        Some(124) => {
+            format!("command.deadline_exceeded: teardown step {step} ran past its timeout")
+        }
+        Some(127) => format!("instance.teardown_step_unavailable: teardown step {step}: {error}"),
+        _ => format!("instance.teardown_step_failed: teardown step {step} failed: {error}"),
+    }
+}
+
+fn check_teardown(steps: &[TeardownStep]) -> Result<(), String> {
+    for step in steps {
+        let name_ok = (1..=63).contains(&step.name.len())
+            && step
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+        if !name_ok || !(1..=540).contains(&step.timeout_seconds) || step.command.is_empty() {
+            return Err("params.teardown_steps: a step is not valid".into());
+        }
+    }
+    Ok(())
+}
+
+/// Runs the teardown steps in the Instance's workspace as `agent`, in order, after starting a stopped container (Orbit:
+/// from the repository root). A container whose workspace was never checked out for this Instance runs none. Answers
+/// each step's seconds.
+fn teardown(
+    ctx: &Context,
+    project: &str,
+    name: &str,
+    id: u64,
+    steps: &[TeardownStep],
+) -> Result<Value, String> {
+    if steps.is_empty() {
+        return Ok(json!([]));
+    }
+    start_container(project, name, None)?;
+    let mark = pull_file(
+        project,
+        name,
+        &format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix),
+    )?;
+    let checked_out = mark
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|m| m["instance_id"].as_u64() == Some(id));
+    if !checked_out {
+        return Ok(json!([]));
+    }
+    let instance = id.to_string();
+    let env = [("ORBIT_INSTANCE_ID", instance.as_str())];
+    let mut report = Vec::new();
+    for step in steps {
+        progress::report(&format!("teardown:{}", step.name), "running", None, None);
+        let t = Instant::now();
+        let secs = step.timeout_seconds.to_string();
+        // Standard output is dropped, as for the setup steps; a failure answers the tail of standard error.
+        let argv = [
+            "timeout",
+            "--kill-after=10",
+            &secs,
+            "bash",
+            "-eu",
+            "-c",
+            "exec >/dev/null; eval \"$1\"",
+            "bash",
+            &step.command,
+        ];
+        as_agent(
+            project,
+            name,
+            WORKSPACE,
+            step.timeout_seconds + 30,
+            &env,
+            &argv,
+        )
+        .map_err(|e| teardown_error(&step.name, &e))?;
+        let seconds = (t.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+        progress::report(
+            &format!("teardown:{}", step.name),
+            "done",
+            Some(seconds),
+            None,
+        );
+        report.push(json!({"name": step.name, "seconds": seconds}));
+    }
+    Ok(Value::Array(report))
+}
+
+/// Runs the teardown steps, then deletes the container with its snapshots and the node's mirror. Answers
+/// `{container, removed, teardown}`; a container that is already gone counts as removed. A failed teardown step stops
+/// the removal, so the Instance stays for a rerun.
 pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: DestroyParams = parse(params)?;
+    check_teardown(&p.teardown_steps)?;
     let s = &ctx.roles;
     let project = project(s);
     let name = container_name(p.instance_id);
     let existed = incus::exists(&project, &name)?;
+    let torn_down = if existed {
+        teardown(ctx, &project, &name, p.instance_id, &p.teardown_steps)?
+    } else {
+        json!([])
+    };
     if existed {
         incus::ensure(
             &project,
@@ -575,7 +684,7 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     // A slept Instance's plan, limits record, asleep marker and access logs go with its container.
     power_forget(ctx, p.instance_id)?;
-    Ok(json!({"container": name, "removed": existed}))
+    Ok(json!({"container": name, "removed": existed, "teardown": torn_down}))
 }
 
 #[cfg(test)]
@@ -605,6 +714,36 @@ mod tests {
         // Valid for Git, so `git init` takes it; it cannot be asked for as an Instance branch that is also unborn there.
         assert!(valid_branch(UNBORN));
         assert_ne!(UNBORN, "main");
+    }
+
+    #[test]
+    fn teardown_failures_carry_orbits_codes() {
+        assert!(
+            teardown_error("a", "runuser exited with 124: ")
+                .starts_with("command.deadline_exceeded:")
+        );
+        assert!(
+            teardown_error("a", "runuser exited with 127: no")
+                .starts_with("instance.teardown_step_unavailable:")
+        );
+        assert!(
+            teardown_error("a", "runuser exited with 1: x")
+                .starts_with("instance.teardown_step_failed:")
+        );
+        let p: DestroyParams = parse(&json!({"instance_id": 1, "teardown_steps": [
+            {"name": "drop", "command": "true", "timeout_seconds": 30}]}))
+        .unwrap();
+        assert!(check_teardown(&p.teardown_steps).is_ok());
+        let p: DestroyParams = parse(&json!({"instance_id": 1, "teardown_steps": [
+            {"name": "Drop", "command": "true", "timeout_seconds": 30}]}))
+        .unwrap();
+        assert!(check_teardown(&p.teardown_steps).is_err());
+        assert!(
+            parse::<DestroyParams>(&json!({"instance_id": 1}))
+                .unwrap()
+                .teardown_steps
+                .is_empty()
+        );
     }
 
     #[test]

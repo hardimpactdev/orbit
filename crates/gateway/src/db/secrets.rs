@@ -25,6 +25,32 @@ const ADMIN: Column = Column {
     update: "UPDATE database_servers SET root_password = ?2 WHERE rowid = ?1",
 };
 
+/// Schedule commands and the commands of dev deploy and teardown steps, added after the baseline.
+const LATER_TEXT: [Column; 3] = [
+    Column {
+        name: "schedules.command",
+        select: "SELECT rowid, command FROM schedules",
+        update: "UPDATE schedules SET command = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "project_dev_deploy_steps.command",
+        select: "SELECT rowid, command FROM project_dev_deploy_steps",
+        update: "UPDATE project_dev_deploy_steps SET command = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "project_teardown_steps.command",
+        select: "SELECT rowid, command FROM project_teardown_steps",
+        update: "UPDATE project_teardown_steps SET command = ?2 WHERE rowid = ?1",
+    },
+];
+
+/// Project schedule specs, which hold commands, added after the baseline.
+const LATER_JSON: Column = Column {
+    name: "project_schedules.spec",
+    select: "SELECT rowid, spec FROM project_schedules",
+    update: "UPDATE project_schedules SET spec = ?2 WHERE rowid = ?1",
+};
+
 /// The text columns: database passwords, WebSocket app secrets and Instance `.env` values.
 const TEXT: [Column; 4] = [
     Column {
@@ -68,7 +94,8 @@ const JSON: [Column; 2] = [
 pub async fn reencrypt() -> Result<usize> {
     laravel::db::transaction(async |_| {
         let mut written = ADMIN.reencrypt::<String>().await?;
-        for column in &TEXT {
+        written += LATER_JSON.reencrypt::<Value>().await?;
+        for column in TEXT.iter().chain(&LATER_TEXT) {
             written += column.reencrypt::<String>().await?;
         }
         for column in &JSON {
@@ -373,6 +400,78 @@ mod tests {
                 "admin-plain"
             );
             assert_no_plaintext(&stored().await);
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The Schedule and step tables' secrets move to a new key too.
+    #[test]
+    fn schedule_and_step_commands_move_to_the_new_key() {
+        use crate::db::{schedules as sdb, steps};
+        let dir =
+            std::env::temp_dir().join(format!("orbit-gateway-rotate-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let p = crate::db::instances::tests::project("shop").await;
+            let dev = steps::DevDeployStep {
+                name: "a".into(),
+                command: "x".into(),
+                timeout_seconds: 1,
+                required: true,
+                inputs: Vec::new(),
+            };
+            steps::save_dev_deploy_steps(p, &[dev]).await.unwrap();
+            let down = steps::TeardownStep {
+                name: "a".into(),
+                command: "y".into(),
+                timeout_seconds: 1,
+            };
+            steps::save_teardown_steps(p, &[down]).await.unwrap();
+            let spec = sdb::ProjectScheduleSpec {
+                command: "z".into(),
+                calendar: "daily".into(),
+                timeout_seconds: 1,
+            };
+            let d = sdb::ProjectSchedule {
+                id: "d".into(),
+                project_id: p,
+                name: "a".into(),
+                environments: vec!["development".into()],
+                spec,
+            };
+            sdb::save_project_schedule(&d, Utc::now()).await.unwrap();
+            let i = sdb::tests::instance(p).await;
+            let now = Utc::now();
+            let s = sdb::Schedule {
+                id: "s".into(),
+                instance_id: i,
+                project_schedule_id: None,
+                name: "a".into(),
+                calendar: "daily".into(),
+                command: "w".into(),
+                timeout_seconds: 1,
+                desired_timer_state: "disabled".into(),
+                status: "active".into(),
+                failed_step: None,
+                error_code: None,
+                created_at: now,
+                updated_at: now,
+            };
+            sdb::save(&s).await.unwrap();
+        }));
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert_eq!(reencrypt().await.unwrap(), 4);
+        }));
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            assert_eq!(sdb::get("s").await.unwrap().unwrap().command, "w");
+            assert_eq!(steps::teardown_steps(1).await.unwrap()[0].command, "y");
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

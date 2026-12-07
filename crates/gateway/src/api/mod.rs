@@ -9,6 +9,7 @@ mod operations;
 mod processes;
 mod projects;
 pub(crate) mod routes;
+pub(crate) mod schedules;
 mod websockets;
 
 #[cfg(test)]
@@ -46,6 +47,7 @@ pub fn routes(route: &mut Router) {
             routes::routes(route);
             databases::routes(route);
             websockets::routes(route);
+            schedules::routes(route);
         });
 }
 

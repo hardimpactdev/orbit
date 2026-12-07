@@ -17,8 +17,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::executor::progress;
 
-/// One of the Project's setup steps, as the Gateway sends it. Its command may hold secrets: it never reaches a log, a
-/// progress report or an error.
+/// One of the Project's setup steps (`instance.create`) or dev deploy steps (`instance.deploy`), as the Gateway sends
+/// it. Its command may hold secrets: it never reaches a log, a progress report or an error.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -29,6 +29,23 @@ pub struct Step {
     /// decides, so the step runs on every new commit.
     #[serde(default)]
     pub inputs: Vec<String>,
+    /// A step that is not required may fail: its exit code goes into the report and the run goes on (Orbit's
+    /// best-effort dev deploy step).
+    #[serde(default = "required")]
+    pub required: bool,
+}
+
+fn required() -> bool {
+    true
+}
+
+/// The exit code in a failed step's error (`... exited with <code>: ...`); none when the step ran past its deadline.
+pub fn exit_code(error: &str) -> Option<i32> {
+    let (_, rest) = error.split_once("exited with ")?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// How the workspace's `HEAD` relates to the commit to deploy, read in the node's mirror.
@@ -356,13 +373,25 @@ fn steps(
         m.set_step_record(&step.name, None, &names)?;
         progress::report(&format!("step:{}", step.name), "running", None, None);
         let t = Instant::now();
-        m.run_step(step)
-            .map_err(|e| format!("setup step {} failed: {e}", step.name))?;
+        let outcome = m.run_step(step);
         let secs = seconds(t);
+        ran = true;
+        if let Err(e) = outcome {
+            if step.required {
+                return Err(format!("step {} failed: {e}", step.name));
+            }
+            // A best-effort step that failed keeps no record, so the next deploy runs it again.
+            progress::report(&format!("step:{}", step.name), "failed", Some(secs), None);
+            report.push(json!({"name": step.name, "state": "failed", "seconds": secs, "exit_code": exit_code(&e)}));
+            continue;
+        }
         progress::report(&format!("step:{}", step.name), "done", Some(secs), None);
         m.set_step_record(&step.name, digest.as_deref(), &names)?;
-        report.push(json!({"name": step.name, "state": "done", "seconds": secs}));
-        ran = true;
+        let mut entry = json!({"name": step.name, "state": "done", "seconds": secs});
+        if !step.required {
+            entry["exit_code"] = json!(0);
+        }
+        report.push(entry);
     }
     let report = Value::Array(report);
     Ok(if ran || steps.is_empty() {
@@ -521,8 +550,9 @@ mod tests {
         fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String> {
             Ok(match (head, commit) {
                 (h, c) if h == c => Relation::At,
-                ("c1", "c2") => Relation::Behind,
-                ("c2", "c1") => Relation::Ahead,
+                // c1, c2, c3 and c4 follow each other on the branch.
+                (h, c) if h.starts_with('c') && c.starts_with('c') && h < c => Relation::Behind,
+                (h, c) if h.starts_with('c') && c.starts_with('c') => Relation::Ahead,
                 _ => Relation::Diverged,
             })
         }
@@ -618,18 +648,21 @@ mod tests {
                 command: "composer install".into(),
                 timeout_seconds: 240,
                 inputs: vec!["composer.lock".into()],
+                required: true,
             },
             Step {
                 name: "npm".into(),
                 command: "npm ci".into(),
                 timeout_seconds: 240,
                 inputs: vec!["package.json".into()],
+                required: true,
             },
             Step {
                 name: "migrate".into(),
                 command: "php artisan migrate --force".into(),
                 timeout_seconds: 60,
                 inputs: vec![],
+                required: true,
             },
         ]
     }
@@ -691,7 +724,7 @@ mod tests {
         let mut m = fresh();
         m.fail_at = Some("step:npm".into());
         let err = create(&mut m, &plan(&steps)).unwrap_err();
-        assert!(err.starts_with("steps: setup step npm failed"), "{err}");
+        assert!(err.starts_with("steps: step npm failed"), "{err}");
         m.calls.clear();
         let out = create(&mut m, &plan(&steps)).unwrap();
         assert_eq!(
@@ -879,5 +912,33 @@ mod tests {
             step_digest(3, &s[2], "c1", &[]),
             step_digest(3, &s[2], "c2", &[])
         );
+    }
+
+    /// A dev deploy step that is not required may fail: the deploy goes on, reports its exit code and keeps no record,
+    /// so the next deploy runs it again. A required step that fails stops the deploy.
+    #[test]
+    fn a_best_effort_step_reports_its_exit_code_and_the_deploy_goes_on() {
+        let mut steps = steps();
+        steps[2].required = false;
+        let mut m = fresh();
+        deployed(&mut m, &steps);
+        m.origin = "c2".into();
+        m.fail_at = Some("step:migrate".into());
+        let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(out["deployed"], true);
+        let migrate = &out["steps"].as_array().unwrap()[2];
+        assert_eq!(migrate["state"], "failed");
+        assert_eq!(migrate["exit_code"], Value::Null);
+        assert!(!m.records.contains_key("migrate"));
+        m.origin = "c3".into();
+        let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(out["steps"].as_array().unwrap()[2]["exit_code"], 0);
+        steps[2].required = true;
+        m.origin = "c4".into();
+        m.fail_at = Some("step:migrate".into());
+        let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert!(err.starts_with("steps: step migrate failed"), "{err}");
+        assert_eq!(exit_code("runuser exited with 3: boom"), Some(3));
+        assert_eq!(exit_code("runuser did not finish within 70s"), None);
     }
 }

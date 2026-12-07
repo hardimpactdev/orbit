@@ -25,6 +25,7 @@ pub const MAX_TIMEOUT: i64 = 540;
 pub const MAX_STEPS: usize = 32;
 pub const MAX_COMMAND: usize = 4096;
 pub const MAX_INPUTS: usize = 32;
+const LABEL: &str = "setup step";
 
 pub fn routes(route: &mut Router) {
     route.get("/projects/{project}/setup-steps", list);
@@ -33,7 +34,51 @@ pub fn routes(route: &mut Router) {
     route.delete("/projects/{project}/setup-steps/{step}", destroy);
 }
 
-fn valid_name(n: &str) -> bool {
+/// A step of an ordered, named list: setup, teardown and dev deploy steps.
+pub(crate) trait ListStep: Clone {
+    fn name(&self) -> &str;
+    fn timeout(&self) -> i64;
+    fn set_timeout(&mut self, seconds: i64);
+}
+
+impl ListStep for SetupStep {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn timeout(&self) -> i64 {
+        self.timeout_seconds
+    }
+    fn set_timeout(&mut self, seconds: i64) {
+        self.timeout_seconds = seconds;
+    }
+}
+
+impl ListStep for crate::db::steps::TeardownStep {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn timeout(&self) -> i64 {
+        self.timeout_seconds
+    }
+    fn set_timeout(&mut self, seconds: i64) {
+        self.timeout_seconds = seconds;
+    }
+}
+
+impl ListStep for crate::db::steps::DevDeployStep {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn timeout(&self) -> i64 {
+        self.timeout_seconds
+    }
+    fn set_timeout(&mut self, seconds: i64) {
+        self.timeout_seconds = seconds;
+    }
+}
+
+/// A step name: 1 to 63 lowercase letters, digits or inner hyphens (Orbit's lifecycle step name).
+pub(crate) fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();
     (1..=63).contains(&b.len())
         && b.iter()
@@ -74,7 +119,7 @@ fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn check_timeout(t: i64) -> Result<(), ApiError> {
+pub(crate) fn check_timeout(t: i64) -> Result<(), ApiError> {
     if !(1..=MAX_TIMEOUT).contains(&t) {
         return Err(ApiError::validation(format!(
             "timeout_seconds: must be between 1 and {MAX_TIMEOUT}"
@@ -85,7 +130,7 @@ fn check_timeout(t: i64) -> Result<(), ApiError> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Rebalance {
+pub(crate) struct Rebalance {
     name: String,
     timeout_seconds: i64,
 }
@@ -116,24 +161,25 @@ struct UpdateBody {
     rebalance: Vec<Rebalance>,
 }
 
-fn index_of(steps: &[SetupStep], name: &str, what: &str) -> Result<usize, ApiError> {
+fn index_of<T: ListStep>(steps: &[T], name: &str, what: &str) -> Result<usize, ApiError> {
     steps
         .iter()
-        .position(|s| s.name == name)
+        .position(|s| s.name() == name)
         .ok_or_else(|| ApiError::validation(format!("{what}: the step {name} is unknown")))
 }
 
-/// Puts `step` before or after the named step, or at the end.
-fn place(
-    steps: &mut Vec<SetupStep>,
-    step: SetupStep,
+/// Puts `step` before or after the named step, or at the end. `label` names the list's steps, as `setup step`.
+pub(crate) fn place<T: ListStep>(
+    steps: &mut Vec<T>,
+    step: T,
     before: Option<&str>,
     after: Option<&str>,
+    label: &str,
 ) -> Result<(), ApiError> {
-    if steps.iter().any(|s| s.name == step.name) {
-        return Err(ApiError::validation(
-            "name: the setup step names must be unique",
-        ));
+    if steps.iter().any(|s| s.name() == step.name()) {
+        return Err(ApiError::validation(format!(
+            "name: the {label} names must be unique"
+        )));
     }
     let at = match (before, after) {
         (Some(_), Some(_)) => {
@@ -148,7 +194,11 @@ fn place(
 }
 
 /// Sets other steps' timeouts in the same write, so a full list can make room.
-fn rebalance(steps: &mut [SetupStep], target: &str, changes: &[Rebalance]) -> Result<(), ApiError> {
+pub(crate) fn rebalance<T: ListStep>(
+    steps: &mut [T],
+    target: &str,
+    changes: &[Rebalance],
+) -> Result<(), ApiError> {
     if changes.len() > MAX_STEPS {
         return Err(ApiError::validation(format!(
             "rebalance: at most {MAX_STEPS} entries"
@@ -162,26 +212,30 @@ fn rebalance(steps: &mut [SetupStep], target: &str, changes: &[Rebalance]) -> Re
         }
         check_timeout(c.timeout_seconds)?;
         let at = index_of(steps, &c.name, "rebalance")?;
-        steps[at].timeout_seconds = c.timeout_seconds;
+        steps[at].set_timeout(c.timeout_seconds);
     }
     Ok(())
 }
 
-fn total(steps: &[SetupStep]) -> i64 {
-    steps.iter().map(|s| s.timeout_seconds).sum()
+fn total<T: ListStep>(steps: &[T]) -> i64 {
+    steps.iter().map(ListStep::timeout).sum()
 }
 
 /// At most 32 steps, and a total within 540 s unless the write does not raise an older, larger total.
-fn check_list(steps: &[SetupStep], previous: &[SetupStep]) -> Result<(), ApiError> {
+pub(crate) fn check_list<T: ListStep>(
+    steps: &[T],
+    previous: &[T],
+    label: &str,
+) -> Result<(), ApiError> {
     if steps.len() > MAX_STEPS {
-        return Err(ApiError::validation(
-            "the setup step list has too many steps",
-        ));
+        return Err(ApiError::validation(format!(
+            "the {label} list has too many steps"
+        )));
     }
     let t = total(steps);
     if t > MAX_TIMEOUT && t > total(previous) {
         return Err(ApiError::validation(format!(
-            "the setup step timeouts total {t}s, more than {MAX_TIMEOUT}s"
+            "the {label} timeouts total {t}s, more than {MAX_TIMEOUT}s"
         )));
     }
     Ok(())
@@ -229,9 +283,10 @@ async fn create(
             step.clone(),
             b.before.as_deref(),
             b.after.as_deref(),
+            LABEL,
         )?;
         rebalance(&mut steps, &b.name, &b.rebalance)?;
-        check_list(&steps, &previous)?;
+        check_list(&steps, &previous, LABEL)?;
         idb::save_setup_steps(p.id, &steps).await?;
         Ok(data(step))
     })
@@ -291,10 +346,11 @@ async fn update(
                 step.clone(),
                 b.before.as_deref(),
                 b.after.as_deref(),
+                LABEL,
             )?;
         }
         rebalance(&mut steps, &name, &b.rebalance)?;
-        check_list(&steps, &previous)?;
+        check_list(&steps, &previous, LABEL)?;
         idb::save_setup_steps(p.id, &steps).await?;
         Ok(data(step))
     })
@@ -342,14 +398,14 @@ mod tests {
     #[test]
     fn place_puts_steps_before_after_or_last() {
         let mut steps = vec![step("a", 1), step("c", 1)];
-        place(&mut steps, step("b", 1), Some("c"), None).unwrap();
-        place(&mut steps, step("d", 1), None, Some("c")).unwrap();
-        place(&mut steps, step("e", 1), None, None).unwrap();
+        place(&mut steps, step("b", 1), Some("c"), None, LABEL).unwrap();
+        place(&mut steps, step("d", 1), None, Some("c"), LABEL).unwrap();
+        place(&mut steps, step("e", 1), None, None, LABEL).unwrap();
         let names: Vec<_> = steps.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["a", "b", "c", "d", "e"]);
-        assert!(place(&mut steps, step("a", 1), None, None).is_err());
-        assert!(place(&mut steps, step("f", 1), Some("a"), Some("b")).is_err());
-        assert!(place(&mut steps, step("f", 1), Some("zz"), None).is_err());
+        assert!(place(&mut steps, step("a", 1), None, None, LABEL).is_err());
+        assert!(place(&mut steps, step("f", 1), Some("a"), Some("b"), LABEL).is_err());
+        assert!(place(&mut steps, step("f", 1), Some("zz"), None, LABEL).is_err());
     }
 
     #[test]
@@ -357,7 +413,7 @@ mod tests {
         let previous = vec![step("a", 300)];
         let mut steps = previous.clone();
         steps.push(step("b", 300));
-        assert!(check_list(&steps, &previous).is_err());
+        assert!(check_list(&steps, &previous, LABEL).is_err());
         rebalance(
             &mut steps,
             "b",
@@ -367,10 +423,10 @@ mod tests {
             }],
         )
         .unwrap();
-        assert!(check_list(&steps, &previous).is_ok());
+        assert!(check_list(&steps, &previous, LABEL).is_ok());
         // A list already over the limit may shrink.
         let over = vec![step("a", 540), step("b", 100)];
-        assert!(check_list(&[step("a", 540), step("b", 50)], &over).is_ok());
+        assert!(check_list(&[step("a", 540), step("b", 50)], &over, LABEL).is_ok());
         assert!(
             rebalance(
                 &mut steps,

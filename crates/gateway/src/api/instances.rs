@@ -6,7 +6,8 @@
 //! default to its branch's new commit and retakes the seed; clones are refused while it runs.
 
 mod attachments;
-mod setup_steps;
+pub(crate) mod setup_steps;
+mod teardown_steps;
 
 use std::io::Read as _;
 
@@ -44,6 +45,7 @@ pub fn routes(route: &mut Router) {
     route.delete("/instances/{instance}", destroy);
     route.post("/instances/{instance}/deploy", deploy);
     setup_steps::routes(route);
+    teardown_steps::routes(route);
     attachments::routes(route);
 }
 

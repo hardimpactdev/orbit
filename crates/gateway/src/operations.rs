@@ -5,6 +5,7 @@ pub mod attach;
 pub mod converge;
 pub mod instances;
 pub mod progress;
+pub mod schedules;
 
 use std::{
     future::Future,
@@ -32,6 +33,8 @@ pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long the Gateway waits for a whole Instance action: a container copy or image start, a checkout, the setup steps
 /// (at most 540 s together, as Orbit bounds them), the Processes and the seed.
 pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long the Gateway waits for `instance.deploy`: its dev deploy steps alone may take an hour together.
+pub const DEPLOY_ACTION_TIMEOUT: Duration = Duration::from_secs(90 * 60);
 /// How long the Gateway waits for `instance.transfer_export` and `instance.transfer_import`: the agent gives the Incus
 /// export or import and the object store copy up to an hour each.
 pub const TRANSFER_ACTION_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
@@ -56,8 +59,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::ROLE_ADD | action::ROLE_REMOVE | action::NODE_CONVERGE | action::TOOL_CONVERGE => {
             ROLE_ACTION_TIMEOUT
         }
+        action::INSTANCE_DEPLOY => DEPLOY_ACTION_TIMEOUT,
         action::INSTANCE_CREATE
-        | action::INSTANCE_DEPLOY
         | action::INSTANCE_DESTROY
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
@@ -68,7 +71,12 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::PROCESS_START
         | action::PROCESS_STOP
         | action::PROCESS_RESTART
-        | action::PROCESS_DESTROY => PROCESS_ACTION_TIMEOUT,
+        | action::PROCESS_DESTROY
+        | action::SCHEDULE_CREATE
+        | action::SCHEDULE_ENABLE
+        | action::SCHEDULE_DISABLE
+        | action::SCHEDULE_DESTROY
+        | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => PROCESS_ACTION_TIMEOUT,
         // Restarting the Instance's units may take up to 2 minutes.
         action::INSTANCE_CONNECTION_ENVIRONMENT => ATTACH_ACTION_TIMEOUT,
         action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
@@ -239,6 +247,9 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             action::PROCESS_RESTART,
         )),
         kind::PROCESS_DESTROY => Box::pin(processes::destroy(s, int("process")?)),
+        k if k.starts_with("schedule.") => {
+            schedules::job(s, k, op.input["schedule_id"].as_str()?.to_owned())?
+        }
         _ => return None,
     })
 }
@@ -431,8 +442,13 @@ mod tests {
         assert_eq!(action_timeout(action::NODE_REMOVE), ACTION_TIMEOUT);
         assert_eq!(
             action_timeout(action::INSTANCE_DEPLOY),
-            INSTANCE_ACTION_TIMEOUT
+            DEPLOY_ACTION_TIMEOUT
         );
+        assert_eq!(
+            action_timeout(action::SCHEDULE_CREATE),
+            PROCESS_ACTION_TIMEOUT
+        );
+        assert_eq!(action_timeout(action::SCHEDULE_LOGS), ACTION_TIMEOUT);
         assert_eq!(
             action_timeout(action::PROCESS_RESTART),
             PROCESS_ACTION_TIMEOUT

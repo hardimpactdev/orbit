@@ -1,0 +1,399 @@
+//! Schedule, Project schedule, dev deploy step and teardown step handler tests against an in-memory database. NATS is
+//! not running, so each Schedule Operation fails at the node; the local run covers the agent paths.
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::Application;
+use serde_json::{Value, json};
+
+use crate::api::instances::tests::{instance_on, settle};
+use crate::api::tests::{TestState, assert_operations_hold_none_of, call, state};
+use crate::db::{
+    self,
+    instances::status as instance_status,
+    schedules::{self as sdb, status},
+};
+
+const S: &str = "/api/v1/schedules";
+const SECRET: &str = "s3cret-token";
+
+fn code(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or_default()
+}
+
+async fn instance(slug: &str, status: &str) -> i64 {
+    db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    instance_on("dev", slug, "laravel-app", status).await
+}
+
+fn body(instance: i64) -> Value {
+    json!({"target_type": "instance", "target_id": instance, "name": "scheduler", "calendar": "minutely",
+           "command": format!("php artisan schedule:run --token={SECRET}")})
+}
+
+async fn post(s: &TestState, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    call(s, Method::POST, uri, body).await
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn create_checks_orbits_schedule_rules(app: Application) {
+    let s = state(&app).await;
+    let i = instance("shop", instance_status::ACTIVE).await;
+    let cases = [
+        (json!({"target_type": "node"}), "schedule.target_invalid"),
+        (json!({"target_id": 0}), "schedule.target_invalid"),
+        (json!({"name": "Bad"}), "schedule.name_invalid"),
+        (json!({"name": "a--b"}), "schedule.name_invalid"),
+        (json!({"name": "a".repeat(64)}), "schedule.name_invalid"),
+        (
+            json!({"calendar": "*/5 * * * *"}),
+            "schedule.calendar_invalid",
+        ),
+        (
+            json!({"calendar": "daily\u{7f}"}),
+            "schedule.calendar_invalid",
+        ),
+        (json!({"command": "a\nb"}), "schedule.command_invalid"),
+        (
+            json!({"command": "x".repeat(4097)}),
+            "schedule.command_invalid",
+        ),
+        (
+            json!({"timeout_seconds": 86_401}),
+            "schedule.timeout_invalid",
+        ),
+        (json!({"surprise": 1}), "validation_failed"),
+        (json!({"start": "yes"}), "validation_failed"),
+    ];
+    for (change, want) in cases {
+        let mut b = body(i);
+        for (k, v) in change.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let (status, res) = post(&s, S, Some(b)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change} {res}");
+        assert_eq!(code(&res), want, "{change}");
+    }
+    let (status, _) = post(&s, S, Some(body(i + 99))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let failed = instance("other", instance_status::FAILED).await;
+    let (status, res) = post(&s, S, Some(body(failed))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "schedule.target_unavailable");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_schedule_is_created_controlled_and_destroyed_through_operations(app: Application) {
+    let s = state(&app).await;
+    let i = instance("shop", instance_status::ACTIVE).await;
+    let (status, op) = post(&s, S, Some(body(i))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+    assert_eq!(op["data"]["kind"], "schedule.create");
+    settle(&s, &op["data"]).await;
+
+    // No node answers: the Schedule is failed with Orbit's install code.
+    let (_, listed) = call(
+        &s,
+        Method::GET,
+        &format!("{S}?target_type=instance&target_id={i}"),
+        None,
+    )
+    .await;
+    let item = &listed["data"][0];
+    assert_eq!(item["name"], "scheduler");
+    assert_eq!(item["status"], "failed");
+    assert_eq!(item["error_code"], "schedule.install_failed");
+    assert_eq!(item["desired_timer_state"], "enabled");
+    assert_eq!(item["target_type"], "instance");
+    assert!(
+        item.get("command").is_none(),
+        "a list leaves the command out"
+    );
+    let id = item["id"].as_str().unwrap().to_owned();
+    let (status, shown) = call(&s, Method::GET, &format!("{S}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(shown["data"]["command"].as_str().unwrap().contains(SECRET));
+
+    // The same Schedule again starts its install again; other values under its name refuse.
+    let (status, again) = post(&s, S, Some(body(i))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+    settle(&s, &again["data"]).await;
+    let mut other = body(i);
+    other["calendar"] = json!("hourly");
+    let (status, res) = post(&s, S, Some(other)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "schedule.retry_conflict");
+
+    // Only an active Schedule is enabled, disabled, run or read.
+    for verb in ["activate", "disable", "run"] {
+        let (status, res) = post(&s, &format!("{S}/{id}/{verb}"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{verb}");
+        assert_eq!(code(&res), "schedule.state_invalid", "{verb}");
+    }
+    let (status, res) = call(&s, Method::GET, &format!("{S}/{id}/logs"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "schedule.state_invalid");
+
+    sdb::set_state(&id, status::ACTIVE, None, Utc::now())
+        .await
+        .unwrap();
+    for (verb, kind) in [
+        ("activate", "schedule.enable"),
+        ("disable", "schedule.disable"),
+        ("run", "schedule.run"),
+    ] {
+        let (status, op) = post(&s, &format!("{S}/{id}/{verb}"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{verb} {op}");
+        assert_eq!(op["data"]["kind"], kind);
+        settle(&s, &op["data"]).await;
+        let shown = sdb::get(&id).await.unwrap().unwrap();
+        assert_eq!(
+            shown.status,
+            status::ACTIVE,
+            "{verb} keeps the Schedule active"
+        );
+        assert!(shown.error_code.is_some(), "{verb} records the failure");
+    }
+    let (status, res) = call(&s, Method::GET, &format!("{S}/{id}/logs?lines=0"), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    let (status, res) = call(&s, Method::GET, &format!("{S}/{id}/logs?lines=5"), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code(&res), "schedule.node_unreachable");
+
+    let (status, op) = call(&s, Method::DELETE, &format!("{S}/{id}"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+    assert_eq!(op["data"]["kind"], "schedule.destroy");
+    settle(&s, &op["data"]).await;
+    let kept = sdb::get(&id).await.unwrap().unwrap();
+    assert_eq!(
+        kept.status,
+        status::FAILED,
+        "a failed destroy keeps the record"
+    );
+    assert_eq!(kept.error_code.as_deref(), Some("schedule.remove_failed"));
+
+    let (status, _) = call(&s, Method::GET, &format!("{S}/nope"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_operations_hold_none_of(&[SECRET]).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn project_schedules_are_named_specs_with_hidden_commands_in_lists(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let url = "/api/v1/projects/shop/schedules";
+    let def = json!({"name": "scheduler", "environments": ["development"],
+                     "spec": {"command": format!("php artisan schedule:run --token={SECRET}"), "calendar": "minutely", "timeout_seconds": 60}});
+    let (status, created) = post(&s, url, Some(def.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["spec"]["calendar"], "minutely");
+    let (status, res) = post(&s, url, Some(def.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&res), "project_schedule.name_taken");
+    let (_, listed) = call(&s, Method::GET, url, None).await;
+    assert!(listed["data"][0]["spec"].get("command").is_none());
+    let (_, shown) = call(&s, Method::GET, &format!("{url}/scheduler"), None).await;
+    assert!(
+        shown["data"]["spec"]["command"]
+            .as_str()
+            .unwrap()
+            .contains(SECRET)
+    );
+
+    for (change, field) in [
+        (json!({"environments": []}), "environments"),
+        (json!({"environments": ["staging"]}), "environments"),
+        (
+            json!({"environments": ["development", "development"]}),
+            "environments",
+        ),
+        (json!({"name": "Bad"}), "name"),
+        (
+            json!({"spec": {"command": "x", "calendar": "* * * * *", "timeout_seconds": 1}}),
+            "spec",
+        ),
+        (
+            json!({"spec": {"command": "x", "calendar": "daily", "timeout_seconds": 0}}),
+            "spec",
+        ),
+    ] {
+        let mut b = def.clone();
+        b["name"] = json!("other");
+        for (k, v) in change.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let (status, res) = post(&s, url, Some(b)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change}");
+        assert!(
+            res["error"]["message"].as_str().unwrap().starts_with(field),
+            "{res}"
+        );
+    }
+    let (status, res) = post(&s, url, Some(json!({"name": "x"}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+
+    let mut changed = def.clone();
+    changed["name"] = json!("runner");
+    changed["environments"] = json!(["production", "development"]);
+    let (status, updated) = call(&s, Method::PUT, &format!("{url}/scheduler"), Some(changed)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["name"], "runner");
+    assert_eq!(updated["data"]["id"], created["data"]["id"]);
+    let (status, _) = call(&s, Method::GET, &format!("{url}/scheduler"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&s, Method::DELETE, &format!("{url}/runner"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, listed) = call(&s, Method::GET, url, None).await;
+    assert_eq!(listed["data"], json!([]));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn dev_deploy_steps_follow_orbits_list_rules(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let url = "/api/v1/projects/shop/dev-deploy-steps";
+    let (status, created) = post(
+        &s,
+        url,
+        Some(json!({"name": "composer", "command": "composer install",
+        "inputs": ["composer.lock"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["data"],
+        json!({"name": "composer", "command": "composer install", "timeout_seconds": 300, "required": true,
+               "inputs": ["composer.lock"]})
+    );
+    let (status, _) = post(
+        &s,
+        url,
+        Some(json!({"name": "warm", "command": "php artisan optimize",
+        "required": false, "timeout_seconds": 900, "before": "composer"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // 300 + 900 + 900 + 900 + 900 > 3600 refuses.
+    for name in ["a", "b"] {
+        let (status, _) = post(
+            &s,
+            url,
+            Some(json!({"name": name, "command": "x", "timeout_seconds": 900})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, _) = post(
+        &s,
+        url,
+        Some(json!({"name": "c", "command": "x", "timeout_seconds": 900})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, listed) = call(&s, Method::GET, url, None).await;
+    let names: Vec<&str> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["warm", "composer", "a", "b"]);
+    // `null` clears the inputs; a missing member keeps them.
+    let (status, updated) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/composer"),
+        Some(json!({"required": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["inputs"], json!(["composer.lock"]));
+    let (_, updated) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/composer"),
+        Some(json!({"inputs": null})),
+    )
+    .await;
+    assert_eq!(updated["data"]["inputs"], json!([]));
+    let (status, _) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/composer"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/nope"),
+        Some(json!({"command": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code(&res), "development_deploy_step.not_found");
+    let (status, removed) = call(&s, Method::DELETE, &format!("{url}/a"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed["data"]["name"], "a");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn teardown_steps_follow_the_setup_step_rules(app: Application) {
+    let s = state(&app).await;
+    instance("shop", instance_status::ACTIVE).await;
+    let url = "/api/v1/projects/shop/teardown-steps";
+    let (status, created) = post(
+        &s,
+        url,
+        Some(json!({"name": "drop", "command": "php artisan db:wipe"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["data"],
+        json!({"name": "drop", "command": "php artisan db:wipe", "timeout_seconds": 240})
+    );
+    let (status, _) = post(
+        &s,
+        url,
+        Some(json!({"name": "x", "command": "x", "inputs": []})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "teardown steps take no inputs"
+    );
+    // 240 + 400 > 540 refuses unless a rebalance makes room.
+    let (status, _) = post(
+        &s,
+        url,
+        Some(json!({"name": "notify", "command": "x", "timeout_seconds": 400})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, res) = post(
+        &s,
+        url,
+        Some(
+            json!({"name": "notify", "command": "x", "timeout_seconds": 400,
+        "before": "drop", "rebalance": [{"name": "drop", "timeout_seconds": 100}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+    let (_, listed) = call(&s, Method::GET, url, None).await;
+    assert_eq!(listed["data"][0]["name"], "notify");
+    assert_eq!(listed["data"][1]["timeout_seconds"], 100);
+    let (status, res) = call(&s, Method::PATCH, &format!("{url}/drop"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code(&res), "teardown_step.update_required");
+    let (status, res) = call(&s, Method::DELETE, &format!("{url}/nope"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code(&res), "teardown_step.not_found");
+    let (status, _) = call(&s, Method::DELETE, &format!("{url}/drop"), None).await;
+    assert_eq!(status, StatusCode::OK);
+}

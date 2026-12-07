@@ -89,12 +89,13 @@ fn check_steps(steps: &[Step]) -> Result<(), String> {
         if !name_ok {
             return Err("params.steps: a step name is not a token".into());
         }
-        if !(1..=540).contains(&step.timeout_seconds) {
-            return Err(format!("setup step {}: timeout out of range", step.name));
+        // A setup step runs at most 540 s, a dev deploy step 900 s; the Gateway holds each list to its own limit.
+        if !(1..=900).contains(&step.timeout_seconds) {
+            return Err(format!("step {}: timeout out of range", step.name));
         }
         if step.inputs.len() > 32 || step.inputs.iter().any(|p| !valid_input(p)) {
             return Err(format!(
-                "setup step {}: inputs must be at most 32 workspace paths",
+                "step {}: inputs must be at most 32 workspace paths",
                 step.name
             ));
         }

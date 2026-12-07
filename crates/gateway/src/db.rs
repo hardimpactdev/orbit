@@ -13,7 +13,9 @@ pub mod instances;
 pub mod processes;
 pub mod projects;
 pub mod routes;
+pub mod schedules;
 pub mod secrets;
+pub mod steps;
 pub mod websockets;
 
 pub type Result<T> = laravel::Result<T>;
