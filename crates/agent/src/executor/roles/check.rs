@@ -30,13 +30,27 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What the drift check reads once for all roles: installed packages and unit states.
+/// What the drift check reads from Incus for one Instance bridge.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BridgeFact {
+    /// The bridge's `ipv4.address` (for example `10.253.2.1/24`), when present.
+    pub address: Option<String>,
+    /// Whether `raw.dnsmasq` is set to `port=0` (disabling dnsmasq DNS on port 53).
+    pub dnsmasq_disabled: bool,
+}
+
+/// What the drift check reads once for all roles: installed packages, unit states, live egress
+/// nftables tables, and Instance bridges.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Facts {
     /// Packages dpkg lists as installed.
     pub packages: BTreeSet<String>,
-    /// The units every `Service` step names, by `Id`.
+    /// The units every `Service` and `InstanceHost` egress step names, by `Id`.
     pub units: BTreeMap<String, Unit>,
+    /// Live egress nftables tables: table name -> whether the `inet` table and its chains exist.
+    pub nft_tables: BTreeMap<String, bool>,
+    /// Instance bridges read from Incus, by bridge name.
+    pub bridges: BTreeMap<String, BridgeFact>,
     /// The clocks when the units were read, to compare file times with start times.
     pub clock: Clock,
 }
@@ -86,24 +100,61 @@ impl Clock {
 }
 
 impl Facts {
-    /// Reads the units every `Service` step in `plans` names, with one `systemctl show` call.
-    /// `packages` comes from the caller, which reads dpkg's status once for the Tool versions too.
+    /// Reads the units every `Service` and `InstanceHost` step in `plans` names with one
+    /// `systemctl show` call, plus each `InstanceHost`'s live egress nftables table and bridge
+    /// configuration. `packages` comes from the caller, which reads dpkg's status once for the
+    /// Tool versions too.
     pub fn read(packages: BTreeSet<String>, plans: &[&[Step]]) -> Self {
-        let units: BTreeSet<&str> = plans
-            .iter()
-            .flat_map(|steps| steps.iter())
-            .filter_map(|step| match step {
+        let mut units: BTreeSet<&str> = BTreeSet::new();
+        let mut tables: BTreeSet<&str> = BTreeSet::new();
+        let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
+        for step in plans.iter().flat_map(|steps| steps.iter()) {
+            match step {
                 Step::Service { unit, .. }
-                | Step::Caddy(super::caddy::Publish::Service { unit, .. }) => Some(unit.as_str()),
-                _ => None,
-            })
+                | Step::Caddy(super::caddy::Publish::Service { unit, .. }) => {
+                    units.insert(unit.as_str());
+                }
+                Step::InstanceHost(host) => {
+                    units.insert(host.egress.table_unit.as_str());
+                    units.insert(host.egress.unit.as_str());
+                    tables.insert(host.egress.table.as_str());
+                    bridge_names.insert(host.bridge.as_str());
+                }
+                _ => {}
+            }
+        }
+        let nft_tables = tables
+            .into_iter()
+            .map(|table| (table.to_owned(), super::egress::table_present(table)))
+            .collect();
+        let bridges = bridge_names
+            .into_iter()
+            .filter_map(|name| read_bridge(name).map(|fact| (name.to_owned(), fact)))
             .collect();
         Self {
             packages,
             units: read_units(&units.into_iter().collect::<Vec<_>>()),
+            nft_tables,
+            bridges,
             clock: Clock::now(),
         }
     }
+}
+
+fn read_bridge(bridge: &str) -> Option<BridgeFact> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let path = format!("/1.0/networks/{bridge}?project=default");
+    let doc = orbit_incus::Local::default().query(&path, deadline).ok()?;
+    let config = doc.get("config")?.as_object()?;
+    let address = config
+        .get("ipv4.address")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let dnsmasq_disabled = config.get("raw.dnsmasq").and_then(|v| v.as_str()) == Some("port=0");
+    Some(BridgeFact {
+        address,
+        dnsmasq_disabled,
+    })
 }
 
 /// The unit file a `Service` step's unit runs from, when a role writes it.
@@ -193,21 +244,28 @@ fn parse_show(text: &str) -> BTreeMap<String, Unit> {
 }
 
 /// The paths whose status change time tells the observer to read the node again: every file,
-/// folder and link a plan writes.
+/// folder and link a plan writes (including the Instance host's egress ruleset, Squid config,
+/// and unit files).
 pub fn watched_paths(steps: &[Step]) -> Vec<String> {
     steps
         .iter()
-        .filter_map(|step| match step {
+        .flat_map(|step| match step {
             Step::Dir(o) | Step::File { owned: o, .. } | Step::SecretFile { owned: o, .. } => {
-                Some(o.path.clone())
+                vec![o.path.clone()]
             }
             Step::Caddy(
                 super::caddy::Publish::Caddyfile { owned, .. }
                 | super::caddy::Publish::Site { owned, .. },
-            ) => Some(owned.path.clone()),
-            Step::Link { path, .. } => Some(path.clone()),
-            Step::ReverbRelease(r) => Some(r.install.clone()),
-            _ => None,
+            ) => vec![owned.path.clone()],
+            Step::Link { path, .. } => vec![path.clone()],
+            Step::ReverbRelease(r) => vec![r.install.clone()],
+            Step::InstanceHost(host) => vec![
+                host.egress.ruleset_path.clone(),
+                host.egress.config_path.clone(),
+                unit_file(&host.egress.table_unit),
+                unit_file(&host.egress.unit),
+            ],
+            _ => Vec::new(),
         })
         .collect()
 }
@@ -218,9 +276,85 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
 pub fn drift(steps: &[Step], facts: &Facts) -> Vec<String> {
     steps
         .iter()
-        .filter(|step| !in_place(step, facts))
-        .map(runner::describe)
+        .flat_map(|step| match step {
+            Step::InstanceHost(host) => {
+                instance_host_drift(host, facts, "/etc/systemd/system", "root", "root")
+            }
+            other if !in_place(other, facts) => vec![runner::describe(other)],
+            _ => Vec::new(),
+        })
         .collect()
+}
+
+fn instance_host_drift(
+    host: &super::instances::Host,
+    facts: &Facts,
+    unit_dir: &str,
+    owner_user: &str,
+    owner_group: &str,
+) -> Vec<String> {
+    let mut drifted = Vec::new();
+    let bridge = facts.bridges.get(&host.bridge);
+    let address = bridge.and_then(|b| b.address.as_deref());
+    match (bridge, address) {
+        (Some(b), Some(_)) => {
+            if !b.dnsmasq_disabled {
+                drifted.push(format!("bridge {} dnsmasq", host.bridge));
+            }
+        }
+        _ => drifted.push(format!("bridge {}", host.bridge)),
+    }
+
+    if facts.nft_tables.get(&host.egress.table) != Some(&true) {
+        drifted.push(format!("egress table inet {}", host.egress.table));
+    }
+
+    if !facts
+        .units
+        .get(&host.egress.table_unit)
+        .is_some_and(|u| u.running && !u.need_reload)
+    {
+        drifted.push(format!("service {}", host.egress.table_unit));
+    }
+
+    let proxy_unit_path = format!("{unit_dir}/{}", host.egress.unit);
+    let proxy_restart = vec![proxy_unit_path.clone(), host.egress.config_path.clone()];
+    if !facts
+        .units
+        .get(&host.egress.unit)
+        .is_some_and(|u| u.running && !stale(u, &proxy_restart, &facts.clock))
+    {
+        drifted.push(format!("service {}", host.egress.unit));
+    }
+
+    let check_file = |path: &str, expected: &str| {
+        let owned = Owned::new(path, owner_user, owner_group, 0o644);
+        fs::read(path).is_ok_and(|have| have == expected.as_bytes()) && owned_as(&owned)
+    };
+
+    let table_unit_path = format!("{unit_dir}/{}", host.egress.table_unit);
+    if !check_file(&table_unit_path, &super::egress::render_table_unit(&host.egress)) {
+        drifted.push(format!("file {table_unit_path}"));
+    }
+    if !check_file(&proxy_unit_path, &super::egress::render_proxy_unit(&host.egress)) {
+        drifted.push(format!("file {proxy_unit_path}"));
+    }
+
+    if let Some(address) = address
+        && let Some(gateway) = address.split('/').next()
+        && let Ok(cidr) = super::instances::network_cidr(address)
+    {
+        let want_nft = super::egress::render_ruleset(&host.egress, &host.bridge, gateway);
+        if !check_file(&host.egress.ruleset_path, &want_nft) {
+            drifted.push(format!("file {}", host.egress.ruleset_path));
+        }
+        let want_squid = super::egress::render_squid(&host.egress, gateway, &cidr);
+        if !check_file(&host.egress.config_path, &want_squid) {
+            drifted.push(format!("file {}", host.egress.config_path));
+        }
+    }
+
+    drifted
 }
 
 fn in_place(step: &Step, facts: &Facts) -> bool {
@@ -408,6 +542,7 @@ mod tests {
             packages: ["curl", "docker-ce"].map(String::from).into(),
             units: [("x.service".to_string(), running(0))].into(),
             clock: Clock::now(),
+            ..Facts::default()
         };
         assert_eq!(drift(&steps, &facts), Vec::<String>::new());
 
@@ -420,6 +555,7 @@ mod tests {
             packages: ["docker-ce".to_string()].into(),
             units: BTreeMap::new(),
             clock: Clock::now(),
+            ..Facts::default()
         };
         assert_eq!(
             drift(&steps, &facts),
@@ -565,5 +701,119 @@ mod tests {
         assert!(!check("1.35.0", "aa"), "a new pin drifts");
         assert!(!check("1.34.1", "bb"), "a new tarball drifts");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn instance_host_drift_detects_missing_egress_table_stopped_squid_edited_config_and_dnsmasq() {
+        let dir = temp("egress-drift");
+        let (user, group) = me();
+        let s = roles::tests::settings("orbit-omega");
+        let Some(Step::InstanceHost(mut host)) = roles::instances::install(
+            &s,
+            roles::runtime::Flavor::Development,
+        )
+        .into_iter()
+        .find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("no instance host step");
+        };
+        let unit_dir = dir.join("systemd");
+        fs::create_dir_all(&unit_dir).unwrap();
+        host.egress.ruleset_path = dir.join("egress.nft").display().to_string();
+        host.egress.config_path = dir.join("squid.conf").display().to_string();
+        let table_unit_file = unit_dir.join(&host.egress.table_unit);
+        let proxy_unit_file = unit_dir.join(&host.egress.unit);
+        let write_0644 = |path: &Path, content: &str| {
+            fs::write(path, content).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        write_0644(
+            &table_unit_file,
+            &roles::egress::render_table_unit(&host.egress),
+        );
+        write_0644(
+            &proxy_unit_file,
+            &roles::egress::render_proxy_unit(&host.egress),
+        );
+        write_0644(
+            Path::new(&host.egress.ruleset_path),
+            &roles::egress::render_ruleset(&host.egress, &host.bridge, "10.253.2.1"),
+        );
+        write_0644(
+            Path::new(&host.egress.config_path),
+            &roles::egress::render_squid(&host.egress, "10.253.2.1", "10.253.2.0/24"),
+        );
+
+        let clock = Clock::now();
+        let later = u64::try_from(clock.monotonic_us + 60_000_000).unwrap();
+        let healthy = Facts {
+            units: [
+                (host.egress.table_unit.clone(), running(later)),
+                (host.egress.unit.clone(), running(later)),
+            ]
+            .into(),
+            nft_tables: [(host.egress.table.clone(), true)].into(),
+            bridges: [(
+                host.bridge.clone(),
+                BridgeFact {
+                    address: Some("10.253.2.1/24".into()),
+                    dnsmasq_disabled: true,
+                },
+            )]
+            .into(),
+            clock,
+            ..Facts::default()
+        };
+        let unit_dir_str = unit_dir.display().to_string();
+        assert_eq!(
+            instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
+            Vec::<String>::new()
+        );
+
+        // 1. Deleted egress nft table shows as drift even while both units stay active.
+        let mut missing_table = healthy.clone();
+        missing_table
+            .nft_tables
+            .insert(host.egress.table.clone(), false);
+        assert_eq!(
+            instance_host_drift(&host, &missing_table, &unit_dir_str, &user, &group),
+            vec![format!("egress table inet {}", host.egress.table)]
+        );
+
+        // 2. Stopped Squid shows as drift.
+        let mut stopped_squid = healthy.clone();
+        stopped_squid.units.remove(&host.egress.unit);
+        assert_eq!(
+            instance_host_drift(&host, &stopped_squid, &unit_dir_str, &user, &group),
+            vec![format!("service {}", host.egress.unit)]
+        );
+
+        // 3. Bridge without raw.dnsmasq=port=0 shows as drift.
+        let mut open_dns = healthy.clone();
+        open_dns
+            .bridges
+            .get_mut(&host.bridge)
+            .unwrap()
+            .dnsmasq_disabled = false;
+        assert_eq!(
+            instance_host_drift(&host, &open_dns, &unit_dir_str, &user, &group),
+            vec![format!("bridge {} dnsmasq", host.bridge)]
+        );
+
+        // 4. Edited Squid config shows as drift.
+        write_0644(Path::new(&host.egress.config_path), "# tampered\n");
+        assert_eq!(
+            instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
+            vec![format!("file {}", host.egress.config_path)]
+        );
+
+        // Watched paths include all four egress files.
+        let paths = watched_paths(&[Step::InstanceHost(host.clone())]);
+        assert!(paths.contains(&host.egress.ruleset_path));
+        assert!(paths.contains(&host.egress.config_path));
+        assert!(paths.contains(&unit_file(&host.egress.table_unit)));
+        assert!(paths.contains(&unit_file(&host.egress.unit)));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

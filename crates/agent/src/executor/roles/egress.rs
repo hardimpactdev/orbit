@@ -293,6 +293,10 @@ pub fn render_ruleset(cfg: &Config, bridge: &str, gateway: &str) -> String {
 }
 
 /// Renders the oneshot systemd unit that loads the nftables table early at boot.
+///
+/// `PartOf=nftables.service` and `ReloadPropagatedFrom=nftables.service` ensure that reloading
+/// `nftables.service` (`flush ruleset`) re-applies our table immediately, and stopping
+/// `nftables.service` stops this unit (which stops Squid through `BindsTo`).
 pub fn render_table_unit(cfg: &Config) -> String {
     format!(
         "[Unit]\n\
@@ -301,13 +305,15 @@ pub fn render_table_unit(cfg: &Config) -> String {
          After=local-fs.target nftables.service\n\
          Before=network-pre.target wg-quick@{prefix}.service docker.service incus.service {unit}\n\
          Wants=network-pre.target\n\
+         PartOf=nftables.service\n\
+         ReloadPropagatedFrom=nftables.service\n\
          \n\
          [Service]\n\
          Type=oneshot\n\
          RemainAfterExit=yes\n\
          ExecStart=/usr/sbin/nft --file {ruleset}\n\
          ExecReload=/usr/sbin/nft --file {ruleset}\n\
-         ExecStop=/usr/sbin/nft delete table inet {table}\n\
+         ExecStop=-/usr/sbin/nft delete table inet {table}\n\
          \n\
          [Install]\n\
          WantedBy=sysinit.target\n",
@@ -326,6 +332,7 @@ pub fn render_proxy_unit(cfg: &Config) -> String {
          After=network-online.target incus.service {table_unit}\n\
          Wants=network-online.target\n\
          BindsTo={table_unit}\n\
+         PartOf={table_unit}\n\
          \n\
          [Service]\n\
          User={user}\n\
@@ -420,8 +427,10 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
         runner::manager()?;
     }
 
-    // Never restart the table unit: stopping it deletes the table. Start it when stopped, or
-    // reload the table atomically in place when only the ruleset changed.
+    // Never restart the table unit: stopping it deletes the table. Start it when stopped, and
+    // verify the live kernel table with `nft list table` (as Orbit's instance-host.yml does): if
+    // the table was deleted or flushed while the oneshot unit stayed active, or the ruleset file
+    // changed while the unit was already started, re-apply the ruleset atomically in place.
     let table_started = orbit_host::unit_ensure(
         &system,
         &json!({"unit": cfg.table_unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
@@ -429,8 +438,9 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
     .map_err(host_err)?
         > 0;
     changed |= table_started;
-    if ruleset_changed && !table_started {
-        runner::command(&["/usr/sbin/nft", "--file", &cfg.ruleset_path])?;
+    let table_live = table_present(&cfg.table);
+    if should_reload_table(ruleset_changed, table_started, table_live) {
+        runner::command(&[nft_bin(), "--file", &cfg.ruleset_path])?;
         changed = true;
     }
 
@@ -479,8 +489,50 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
     }
 
     wait_listener(gateway, cfg.port, Duration::from_secs(30))?;
-    require_active(&cfg.table_unit, &cfg.unit)?;
+    require_active(&cfg.table_unit, &cfg.unit, &cfg.table)?;
     Ok(changed)
+}
+
+fn nft_bin() -> &'static str {
+    if std::path::Path::new("/usr/sbin/nft").exists() {
+        "/usr/sbin/nft"
+    } else {
+        "nft"
+    }
+}
+
+/// Whether `converge` must apply the ruleset file in place: whenever the live kernel table is
+/// missing (even if the oneshot `RemainAfterExit` unit stayed active), or when the ruleset file
+/// changed and the unit was already started.
+pub(crate) fn should_reload_table(
+    ruleset_changed: bool,
+    table_started: bool,
+    table_live: bool,
+) -> bool {
+    !table_live || (ruleset_changed && !table_started)
+}
+
+/// Whether the live kernel holds the egress nftables `inet` table with its three chains
+/// (`input`, `output`, `squid_out`).
+pub fn table_present(table: &str) -> bool {
+    table_present_with(nft_bin(), table)
+}
+
+pub(crate) fn table_present_with(nft: &str, table: &str) -> bool {
+    let Ok(out) = Command::new(nft)
+        .args(["list", "table", "inet", table])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    body.contains("chain input")
+        && body.contains("chain output")
+        && body.contains("chain squid_out")
 }
 
 /// Waits for `<gateway>:<port>` to appear in `ss -H -ltn4` (without connecting over `lo`, which
@@ -507,8 +559,18 @@ fn wait_listener(gateway: &str, port: u16, timeout: Duration) -> Result<(), Stri
     }
 }
 
-fn require_active(table_unit: &str, proxy_unit: &str) -> Result<(), String> {
-    let out = Command::new("systemctl")
+fn require_active(table_unit: &str, proxy_unit: &str, table: &str) -> Result<(), String> {
+    require_active_with("systemctl", nft_bin(), table_unit, proxy_unit, table)
+}
+
+fn require_active_with(
+    systemctl: &str,
+    nft: &str,
+    table_unit: &str,
+    proxy_unit: &str,
+    table: &str,
+) -> Result<(), String> {
+    let out = Command::new(systemctl)
         .args(["is-active", table_unit, proxy_unit])
         .stdin(Stdio::null())
         .output()
@@ -518,13 +580,17 @@ fn require_active(table_unit: &str, proxy_unit: &str) -> Result<(), String> {
         .lines()
         .map(str::trim)
         .collect();
-    if lines == ["active", "active"] {
-        Ok(())
-    } else {
-        Err(format!(
+    if lines != ["active", "active"] {
+        return Err(format!(
             "instance.host_unavailable: the egress proxy or its nftables table is not running ({lines:?})"
-        ))
+        ));
     }
+    if !table_present_with(nft, table) {
+        return Err(format!(
+            "instance.host_unavailable: the egress nftables table inet {table} is missing"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -622,12 +688,83 @@ mod tests {
         assert!(u.contains("ProtectSystem=strict"));
 
         let tu = render_table_unit(&cfg);
+        assert!(tu.contains("PartOf=nftables.service"));
+        assert!(tu.contains("ReloadPropagatedFrom=nftables.service"));
         assert!(tu.contains(
             "ExecStart=/usr/sbin/nft --file /etc/orbit-omega/instance-egress/egress.nft"
         ));
         assert!(
-            tu.contains("ExecStop=/usr/sbin/nft delete table inet orbit_omega_instance_egress")
+            tu.contains("ExecStop=-/usr/sbin/nft delete table inet orbit_omega_instance_egress")
         );
+        assert!(u.contains("PartOf=orbit-omega-instance-egress-table.service"));
+    }
+
+    #[test]
+    fn missing_or_flushed_egress_table_triggers_reload_and_fails_require_active() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Even when the ruleset file is unchanged and the RemainAfterExit unit is still active,
+        // a missing live table forces a reload.
+        assert!(should_reload_table(false, false, false));
+        assert!(should_reload_table(false, true, false));
+        assert!(should_reload_table(true, false, true));
+        assert!(!should_reload_table(false, false, true));
+        assert!(!should_reload_table(false, true, true));
+
+        let dir = std::env::temp_dir().join(format!("orbit-egress-nft-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_stub = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let systemctl_ok = write_stub("systemctl", "printf 'active\\nactive\\n'");
+        let nft_missing = write_stub("nft-missing", "exit 1");
+        let nft_flushed = write_stub(
+            "nft-flushed",
+            "printf 'table inet orbit_omega_instance_egress {\\n}\\n'",
+        );
+        let nft_present = write_stub(
+            "nft-present",
+            "printf 'table inet orbit_omega_instance_egress {\\n  chain input {}\\n  chain output {}\\n  chain squid_out {}\\n}\\n'",
+        );
+
+        assert!(!table_present_with(&nft_missing, "orbit_omega_instance_egress"));
+        assert!(!table_present_with(&nft_flushed, "orbit_omega_instance_egress"));
+        assert!(table_present_with(&nft_present, "orbit_omega_instance_egress"));
+
+        let err = require_active_with(
+            &systemctl_ok,
+            &nft_missing,
+            "t.service",
+            "p.service",
+            "orbit_omega_instance_egress",
+        )
+        .unwrap_err();
+        assert!(err.contains("orbit_omega_instance_egress is missing"), "{err}");
+
+        let err = require_active_with(
+            &systemctl_ok,
+            &nft_flushed,
+            "t.service",
+            "p.service",
+            "orbit_omega_instance_egress",
+        )
+        .unwrap_err();
+        assert!(err.contains("orbit_omega_instance_egress is missing"), "{err}");
+
+        assert!(
+            require_active_with(
+                &systemctl_ok,
+                &nft_present,
+                "t.service",
+                "p.service",
+                "orbit_omega_instance_egress",
+            )
+            .is_ok()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
