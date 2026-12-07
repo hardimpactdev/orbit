@@ -18,7 +18,7 @@ sequenceDiagram
   %%> - panels, scripts, and coding agents call the HTTP API under `/api/v1` or the MCP server
   %%> - Operations start only through the HTTP API, MCP, or the Gateway itself; agents never start Operations
   %%> Before admission:
-  %%> - the Gateway checks bearer auth, validates inputs, and checks guards before recording anything, returning `401`, `404`, `409`, or `422` on refusal
+  %%> - the Gateway checks bearer auth, validates inputs, and checks guards before recording anything, returning `401`, `404`, `409`, `422` (`validation.failed` with per-field `details`), or `503` (`node.liveness_unknown`) on refusal
   Gateway->>DB: Record Operation<br/>status: running
   %%> What it does:
   %%> - writes a durable Operation row with a UUID, target node, kind, recorded inputs, and `status: running`
@@ -31,8 +31,8 @@ sequenceDiagram
   %%> - closing the HTTP connection never cancels the Operation; the Gateway finishes the work in the background
   Gateway->>NATS: Publish Order<br/>orbit.agent.{node}.orders
   %%> What it does:
-  %%> - publishes one whole-action `Order` (`id: <operation>.<n>`, `kind`, `params`, `expires_at`) to the `ORBIT_ORDERS` work-queue stream with `Nats-Msg-Id` set to `<operation>.<n>` plus a per-send nonce
-  %%> - retries publishing until the action deadline if NATS is briefly unreachable; waits if the node is down until the agent returns or the order expires
+  %%> - publishes one whole-action `Order` (`id: <operation>.<n>`, `kind`, sealed `params`, `expires_at`) to the `ORBIT_ORDERS` work-queue stream with `Nats-Msg-Id` set to `<operation>.<n>` plus a per-send nonce
+  %%> - retries publishing until the action deadline if NATS is briefly unreachable; waits if the node is down until the agent returns or the order expires; after Gateway downtime, a resumed job resends the same order ID and the agent answers from its journal
   NATS->>Agent: Pull Order<br/>durable consumer node-{node}
   %%> What it does:
   %%> - `orbit-agent` pulls one order per free worker slot from its durable consumer
@@ -57,10 +57,10 @@ sequenceDiagram
     %%> Result:
     %%> - marks the Operation `failed` with its `error` message and `finished_at`
   end
-  loop every 2 s until finished
+  loop poll until finished
     Caller->>Gateway: Poll Operation status<br/>GET /api/v1/operations/{id}
     %%> What it does:
-    %%> - polls `operation:show` using `poll_after_seconds` (`2` seconds while `running`)
+    %%> - polls `operation:show` after `poll_after_seconds` (starts at `2` seconds and backs off up to `15` seconds while `running`)
     Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
     %%> Returns:
     %%> - while `running`, keep polling; once `succeeded` or `failed`, `poll_after_seconds` is `null` and `result` or `error` holds the outcome
