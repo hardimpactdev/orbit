@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: websocket.app_list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
+  %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
@@ -16,13 +16,19 @@ sequenceDiagram
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
   %%> - checks `limit` is between 1 and 200 and decodes `cursor` (`422 validation_failed`)
-  G->>D: Read apps by name<br/>websocket_apps
-  %%> What it does:
-  %%> - reads up to `limit + 1` apps ordered by `name` after `cursor` to compute `meta.next_cursor`
-  %%> - loads attached `instance_ids` for each app; makes no node contact and starts no Operation
-  D-->>G: App rows and Instance IDs<br/>secrets omitted
-  %%> Returns:
-  %%> - each row holds `id`, `name`, `app_id`, `key`, `credential_generation`, `created_at`, and `instance_ids`
-  G-->>C: 200 OK<br/>data · meta.next_cursor
-  %%> Returns:
-  %%> - HTTP `200 OK` with `data` and `meta.next_cursor` (`null` on the last page); app secrets are never returned
+  alt refused
+    G--xC: Error reply<br/>401 · 422
+    %%> Failure:
+    %%> - returns `401` (`unauthorized`) or `422` (`validation_failed`)
+  else valid
+    G->>D: Read apps by name<br/>websocket_apps
+    %%> What it does:
+    %%> - reads up to `limit + 1` apps ordered by `name` after `cursor` to compute `meta.next_cursor`
+    %%> - loads attached `instance_ids` for each app; makes no node contact and starts no Operation
+    D-->>G: App rows and Instance IDs<br/>secrets omitted
+    %%> Returns:
+    %%> - each row holds `id`, `name`, `app_id`, `key`, `credential_generation`, `created_at`, and `instance_ids`
+    G-->>C: 200 OK<br/>data · meta.next_cursor
+    %%> Returns:
+    %%> - HTTP `200 OK` with `data` and `meta.next_cursor` (`null` on the last page); app secrets are never returned
+  end

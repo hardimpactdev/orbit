@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: websocket.app_create
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
+  %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=green
   %% lane R icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
@@ -15,55 +15,61 @@ sequenceDiagram
   %%> - `POST /api/v1/websocket-apps` with a bearer token in `Authorization` and JSON body `{"name": "..."}`
   %%> Input:
   %%> - `name`: 1 to 63 lowercase letters or digits joined by single hyphens; `gateway` is reserved
-  Note over G: Authenticate and check runtimes<br/>validate name · online websocket nodes
+  Note over G: Authenticate, validate and check runtimes<br/>name · limit · online websocket nodes
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
-  %%> - valid, non-reserved `name` (`422 validation_failed`); unknown body fields are refused
-  %%> - at least one online node (heartbeat within 15 s) holds an active `websocket` role; otherwise `409 websocket.runtime_unavailable` and nothing is stored
-  Note over G: Issue credentials and start Operation<br/>websocket.app_create · revision + 1
-  %%> What it does:
-  %%> - generates `app_id` (20 chars), public `key` (20 chars), and private `secret` (40 chars)
-  %%> - checks `name` is free (`422 validation_failed`) and the registry holds fewer than 10,000 apps (`409 websocket.app_limit`)
-  %%> - inserts the app (`credential_generation: 1`) and increments `websocket_registry.revision` in one SQLite transaction
-  %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, and `revision` in `input` (never `secret`)
-  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
-  %%> Next:
-  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-  loop every online websocket node
-    G->>A: websocket.registry_apply<br/>orbit.agent.{node}.action
+  %%> - valid, non-reserved, free `name` with no unknown body fields (`422 validation_failed`)
+  %%> - at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`)
+  %%> - fewer than 10,000 apps in the registry (`409 websocket.app_limit`)
+  alt refused
+    G--xC: Error reply<br/>401 · 409 · 422
+    %%> Failure:
+    %%> - nothing is stored and no Operation starts
+  else admitted
+    Note over G: Save app, advance revision and start Operation<br/>websocket.app_create · revision + 1
     %%> What it does:
-    %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and sends it over NATS with a 30 s timeout
-    %%> - includes `check` credentials with `present: true` so the agent verifies Reverb serves the new app
-    A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
-    %%> What it does:
-    %%> - atomically writes the snapshot file served to Reverb and sends `{epoch, revision}` with the notification token
-    %%> - Reverb loads the new revision without dropping existing apps' connections
-    A->>R: Verify app over Pusher API<br/>GET /apps/{app_id}/channels
-    %%> What it does:
-    %%> - polls Reverb every 500 ms (up to 25 s) with an HMAC-SHA256 signed request until Reverb answers HTTP `200`
-    R-->>A: 200 OK · app served
+    %%> - generates `app_id` (20 chars), public `key` (20 chars), and private `secret` (40 chars)
+    %%> - inserts the app (`credential_generation: 1`) and increments `websocket_registry.revision` in one SQLite transaction
+    %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, and `revision` in `input` (never `secret`)
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
-    %%> - confirms Reverb accepts signed requests for the new app
-    A-->>G: ActionResult reply<br/>revision · served: true
-    %%> Returns:
-    %%> - returns `revision`, `app_id`, `served: true`, and `status: 200`, or an error if Reverb did not serve the app within 25 s
-  end
-  alt every node applied revision
-    Note over G: Finish Operation<br/>status: succeeded
-    %%> Result:
-    %%> - marks `websocket.app_create` as `succeeded` with `revision` and per-node results
-  else a node fails or times out
-    Note over G: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `websocket.app_create` as `failed` with the failing node and error message
-  end
-  loop every 2 s until terminal
-    C->>G: operation:show<br/>GET /api/v1/operations/{id}
-    %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    G-->>C: 200 OK<br/>running · succeeded · failed
-    %%> Returns:
-    %%> - the Operation status and final `result` or `error`
+    %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    loop every online websocket node
+      G->>A: websocket.registry_apply<br/>orbit.agent.{node}.action
+      %%> What it does:
+      %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and sends it over NATS with a 30 s timeout
+      %%> - includes `check` credentials with `present: true` so the agent verifies Reverb serves the new app
+      A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
+      %%> What it does:
+      %%> - atomically writes the snapshot file served to Reverb and sends `{epoch, revision}` with the notification token
+      %%> - Reverb loads the new revision without dropping existing apps' connections
+      A->>R: Verify app over Pusher API<br/>GET /apps/{app_id}/channels
+      %%> What it does:
+      %%> - polls Reverb every 500 ms (up to 25 s) with an HMAC-SHA256 signed request until Reverb answers HTTP `200`
+      R-->>A: 200 OK · app served
+      %%> Returns:
+      %%> - confirms Reverb accepts signed requests for the new app
+      A-->>G: ActionResult reply<br/>revision · served: true
+      %%> Returns:
+      %%> - returns `revision`, `app_id`, `served: true`, and `status: 200`, or an error if Reverb did not serve the app within 25 s
+    end
+    alt every node applied revision
+      Note over G: Finish Operation<br/>status: succeeded
+      %%> Result:
+      %%> - marks `websocket.app_create` as `succeeded` with `revision` and per-node results
+    else a node fails or times out
+      Note over G: Record failure<br/>status: failed
+      %%> Result:
+      %%> - marks `websocket.app_create` as `failed` with the failing node and error message
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
   end

@@ -23,6 +23,12 @@ description: "Remove an unused WebSocket app from the Gateway and websocket node
 
 <div className="flow-at" data-chart="websocket/app-destroy"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP`, replaced PHP/WireGuard references with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming, and added an admission refusal branch (`401`, `404`, `409`).
+- Replaced Reverb's 30-second self-pull and runtime report loop with `orbit-gateway` sending `websocket.registry_apply` over NATS (`orbit.agent.{node}.action`) to `orbit-agent` on each online `websocket` node, which publishes the snapshot, hints Reverb (`/internal/orbit/registry-changed`), and verifies over Pusher's HTTP API (`GET /apps/{app_id}/channels`) that Reverb dropped the app.
+- Replaced `websocket.registry_superseded` and 5-minute `websocket.registry_pending` timeout branches with the built per-node 30-second NATS action and 25-second Reverb verification loop.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

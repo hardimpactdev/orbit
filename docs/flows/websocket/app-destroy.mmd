@@ -3,7 +3,7 @@ sequenceDiagram
   %% kind: websocket.app_destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
+  %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=green
   %% lane R icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
@@ -19,48 +19,54 @@ sequenceDiagram
   %%> - the app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
   %%> - no Instance attaches the app (`409 websocket.app_in_use`); detach with `instance:websocket:remove` first
   %%> - at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`)
-  Note over G: Delete app and start Operation<br/>websocket.app_destroy · revision + 1
-  %%> What it does:
-  %%> - deletes the app row and increments `websocket_registry.revision` in one SQLite transaction
-  %%> - starts a `websocket.app_destroy` Operation as `running` with `name`, `app_id`, and `revision` in `input`
-  G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-  %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
-  %%> Next:
-  %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-  loop every online websocket node
-    G->>A: websocket.registry_apply<br/>orbit.agent.{node}.action
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409
+    %%> Failure:
+    %%> - the app stays in the registry and no Operation starts
+  else admitted
+    Note over G: Delete app and start Operation<br/>websocket.app_destroy · revision + 1
     %%> What it does:
-    %%> - reads the updated registry snapshot (without the removed app) from SQLite and sends it over NATS with a 30 s timeout
-    %%> - includes `check` credentials with `present: false` so the agent verifies Reverb dropped the app
-    A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
-    %%> What it does:
-    %%> - atomically writes the snapshot file served to Reverb and sends `{epoch, revision}` with the notification token
-    %%> - Reverb closes only the removed app's connections while other apps keep running
-    A->>R: Verify app dropped<br/>GET /apps/{app_id}/channels
-    %%> What it does:
-    %%> - polls Reverb every 500 ms (up to 25 s) with a signed Pusher API request until Reverb stops answering HTTP `200`
-    R-->>A: Non-200 · app dropped
+    %%> - deletes the app row and increments `websocket_registry.revision` in one SQLite transaction
+    %%> - starts a `websocket.app_destroy` Operation as `running` with `name`, `app_id`, and `revision` in `input`
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
-    %%> - confirms Reverb no longer serves the removed app
-    A-->>G: ActionResult reply<br/>revision · served: false
-    %%> Returns:
-    %%> - returns `revision`, `app_id`, `served: false`, and the HTTP status, or an error if Reverb still served the app after 25 s
-  end
-  alt every node applied revision
-    Note over G: Finish Operation<br/>status: succeeded
-    %%> Result:
-    %%> - marks `websocket.app_destroy` as `succeeded` with `revision` and per-node results
-  else a node fails or times out
-    Note over G: Record failure<br/>status: failed
-    %%> Result:
-    %%> - marks `websocket.app_destroy` as `failed` with the failing node and error message
-  end
-  loop every 2 s until terminal
-    C->>G: operation:show<br/>GET /api/v1/operations/{id}
-    %%> What it does:
-    %%> - polls `operation:show` after `poll_after_seconds` while `running`
-    G-->>C: 200 OK<br/>running · succeeded · failed
-    %%> Returns:
-    %%> - the Operation status and final `result` or `error`
+    %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    loop every online websocket node
+      G->>A: websocket.registry_apply<br/>orbit.agent.{node}.action
+      %%> What it does:
+      %%> - reads the updated registry snapshot (without the removed app) from SQLite and sends it over NATS with a 30 s timeout
+      %%> - includes `check` credentials with `present: false` so the agent verifies Reverb dropped the app
+      A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
+      %%> What it does:
+      %%> - atomically writes the snapshot file served to Reverb and sends `{epoch, revision}` with the notification token
+      %%> - Reverb closes only the removed app's connections while other apps keep running
+      A->>R: Verify app dropped<br/>GET /apps/{app_id}/channels
+      %%> What it does:
+      %%> - polls Reverb every 500 ms (up to 25 s) with a signed Pusher API request until Reverb stops answering HTTP `200`
+      R-->>A: Non-200 · app dropped
+      %%> Returns:
+      %%> - confirms Reverb no longer serves the removed app
+      A-->>G: ActionResult reply<br/>revision · served: false
+      %%> Returns:
+      %%> - returns `revision`, `app_id`, `served: false`, and the HTTP status, or an error if Reverb still served the app after 25 s
+    end
+    alt every node applied revision
+      Note over G: Finish Operation<br/>status: succeeded
+      %%> Result:
+      %%> - marks `websocket.app_destroy` as `succeeded` with `revision` and per-node results
+    else a node fails or times out
+      Note over G: Record failure<br/>status: failed
+      %%> Result:
+      %%> - marks `websocket.app_destroy` as `failed` with the failing node and error message
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
   end
