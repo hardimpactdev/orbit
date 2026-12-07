@@ -833,6 +833,12 @@ async fn user_create(
     let Json(body) = body?;
     validate_user(&body)?;
     let d = find(&slug).await?;
+    // Orbit's rule: PostgreSQL takes a user's password only as printable ASCII.
+    if d.driver == "pgsql" && !body.password.bytes().all(|c| (b' '..=b'~').contains(&c)) {
+        return Err(ApiError::validation(
+            "A PostgreSQL password must contain printable ASCII characters.",
+        ));
+    }
     if d.status != "active" {
         return Err(ApiError::conflict(
             "operation.target_busy",
@@ -1195,6 +1201,14 @@ mod tests {
             ),
             (
                 json!({"username": "a", "password": "p", "read_only": "yes"}),
+                "validation_failed",
+            ),
+            (
+                json!({"username": "a", "password": "pässword"}),
+                "validation_failed",
+            ),
+            (
+                json!({"username": "a", "password": "tab\there"}),
                 "validation_failed",
             ),
             (

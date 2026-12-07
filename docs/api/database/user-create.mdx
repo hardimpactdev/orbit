@@ -10,7 +10,7 @@ description: "Create or update a scoped user login on a managed PostgreSQL datab
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**:
   - `username`: required database login identifier (`1` to `32` ASCII letters, digits, or `_`, not starting with a digit). Reserved system accounts (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, and `pg_*`) are refused.
-  - `password`: required password string (`1` to `1024` characters without NUL or line breaks). Stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
+  - `password`: required password string (`1` to `1024` characters). On a PostgreSQL database it must be printable ASCII (space to `~`); other characters are refused with `422 validation_failed`. Stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
   - `read_only`: optional boolean (default `false`). Grants `SELECT` on tables and sequences when `true`; otherwise grants read-write table and sequence privileges without superuser rights.
   - `replication`: optional boolean (default `false`). Grants PostgreSQL `REPLICATION` when the server has `wal_level=logical`. A replication user is always read-only: `read_only` is stored and granted as `true`.
   - The password is used exactly as given, leading and trailing spaces included.

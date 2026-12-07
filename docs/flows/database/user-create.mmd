@@ -19,7 +19,7 @@ sequenceDiagram
   %%> - `POST /api/v1/database-connections/{database}/users` with a bearer token in `Authorization`
   %%> Input:
   %%> - `username`: 1 to 32 ASCII letters, digits, or `_`, not starting with a digit
-  %%> - `password`: 1 to 1024 characters without NUL or line breaks
+  %%> - `password`: 1 to 1024 characters; printable ASCII only on PostgreSQL
   %%> - optional `read_only` (default `false`) and `replication` (default `false`); `replication` forces `read_only`
   %% deviation: bearer token check (401 unauthorized) and built admission codes (401, 404, 409, 422) replace WireGuard node-access check — bearer auth only
   Note over G: Authenticate, validate and check conflicts<br/>active database · unique login
