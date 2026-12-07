@@ -1,0 +1,41 @@
+---
+title: "firewall-rule:destroy"
+sidebarTitle: "firewall-rule:destroy"
+openapi: "/openapi.json DELETE /api/v1/nodes/{node}/firewall-rules/{firewall_rule}"
+description: "Remove one firewall rule from a node by its id."
+---
+
+Remove one firewall rule from a Linux node, named by its id from [`firewall-rule:list`](/api/firewall-rule/list). The node's agent removes the rule from its table, then the Gateway deletes the record.
+
+```bash
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" $GATEWAY/api/v1/nodes/beast/firewall-rules/12
+```
+
+## Behavior
+
+- **One rule of this node.** Any other id, a rule of another node included, answers `404 firewall_rule.not_found` and sends nothing.
+- **Starts `firewall.remove`.** The rule becomes `removing` and the reply is the Operation. When the node no longer has the rule, the record is deleted and `result.outcome` is `removed`, or `rule_absent` when the table had already lost it. A table left with no rule is deleted from the node.
+- **A failure keeps the record.** When the node cannot remove the rule, it becomes `failed` with its `error_code` (the codes of [`firewall-rule:create`](/api/firewall-rule/create#error-codes)); destroy it again after fixing the cause.
+- **One change per node.** While another `firewall.*` Operation runs on the node, the request answers `409 operation.target_busy` and the rule stays as it was.
+- **Mind the order.** Destroying a deny opens what it blocked; destroying an allow closes what it let through above a deny. To lift a restriction, destroy the deny before the allows.
+- **Only recorded rules.** A line someone added to the node's table by hand has no id; [`firewall-rule:list`](/api/firewall-rule/list) shows it under `live.unmatched`, and the next change to the node's rules replaces the whole table without it.
+
+## Flow
+
+<div className="flow-at" data-chart="firewall-rule/destroy"></div>
+
+<Accordion title="Changes from Orbit">
+- `firewall-rule:destroy` takes the rule's id and replaces `firewall:remove`, which matched by port, protocol and source; so there is no `firewall_rule.ambiguous`. The Operation kind stays `firewall.remove`.
+- Bearer token authentication replaces WireGuard peer identity and node access checks. No Idempotency-Key or `wait`.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `404` | `firewall_rule.not_found` | The node has no rule with this id. |
+| `409` | `operation.target_busy` | Another firewall Operation runs on the node. |
+| `422` | `firewall_rule.platform_unsupported` | The node does not run Linux. |
+| `500` | `internal` | Internal database error. |

@@ -79,7 +79,7 @@ One binary contains two modules:
 
 ### Node firewall
 
-The agent keeps the node's operator firewall rules in one nftables table that it owns whole (`inet orbit_firewall`, or `inet <prefix>_firewall` when using a custom `ORBIT_NAME_PREFIX`). It talks to the kernel over netlink and runs no `nft` or `ufw` program. It never reads or changes another table.
+The agent keeps the node's operator firewall rules in one nftables table that it owns whole (`inet orbit_firewall`, or `inet <prefix>_firewall` when using a custom `ORBIT_NAME_PREFIX`). It talks to the kernel over netlink and runs no `nft` or `ufw` program. It never reads or changes another table. Callers manage the rules through the Gateway's [firewall-rule API](/api/firewall-rule/list); the Gateway records each rule, its label and its drift, and sends the agent the actions below.
 
 A rule allows or denies one port or port range (`8000:8100`) for `tcp`, `udp`, or `any` (both), from `any` source or one address or CIDR. Its identity is the port, protocol, and source. The table checks narrower sources first (one address, then a CIDR, then any), allow or deny alike, and otherwise keeps creation order. Each rule applies to traffic for the node itself and to a container's published port, matched by the port the client used before Docker's address translation. Traffic from Docker's own bridges is not judged by these rules.
 

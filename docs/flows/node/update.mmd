@@ -1,0 +1,25 @@
+sequenceDiagram
+  %% command: node:update
+  %% kind: node.update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  %% path: main
+  C->>GW: node:update<br/>PATCH /api/v1/nodes/{node}
+  %%> Request:
+  %%> - at least one of `name`, `platform`, `wireguard_public_key`
+  Note over GW: Check every field<br/>before writing any
+  %%> Requirements:
+  %%> - valid fields (`422 validation_failed`)
+  %%> - a key only for an operator device, never the hub's or another node's (`409 node.wireguard_key_*`)
+  %%> - a rename only for a node whose agent never connected (`409 node.rename_managed`), with no Operation running (`409 node.busy`)
+  alt refused
+    %% path: refused
+    GW--xC: 404 · 409 · 422
+  else saved
+    %% path: saved
+    Note over GW: One transaction<br/>platform · key · rename of every record
+    GW-->>C: 200 node
+  end

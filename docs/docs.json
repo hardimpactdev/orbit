@@ -112,12 +112,14 @@
               "api/node/list",
               "api/node/add",
               "api/node/show",
+              "api/node/update",
               "api/node/credentials",
               "api/node/remove",
               "api/node/converge",
               "api/node/role-list",
               "api/node/role-add",
               "api/node/role-remove",
+              "api/node/role-relocate",
               "api/node/action",
               "api/node/access-add",
               "api/node/access-remove"
@@ -220,6 +222,14 @@
               "api/tool/apt-repository-show",
               "api/tool/apt-repository-add",
               "api/tool/apt-repository-remove"
+            ]
+          },
+          {
+            "group": "Firewall rules",
+            "pages": [
+              "api/firewall-rule/list",
+              "api/firewall-rule/create",
+              "api/firewall-rule/destroy"
             ]
           },
           {

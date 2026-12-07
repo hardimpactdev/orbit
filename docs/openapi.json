@@ -270,6 +270,86 @@
             }
           }
         }
+      },
+      "patch": {
+        "operationId": "node-update",
+        "summary": "Update a node",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Changes a node's name, platform or WireGuard public key. Answers at once; no Operation runs.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,63}$",
+                    "description": "A new name. Only for a node whose agent never connected."
+                  },
+                  "platform": {
+                    "type": "string",
+                    "enum": [
+                      "linux",
+                      "macos",
+                      "ipados"
+                    ]
+                  },
+                  "wireguard_public_key": {
+                    "type": "string",
+                    "description": "Canonical base64 of 32 bytes. Only for an operator device (`macos` or `ipados`); unique across nodes."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The node as `node:show` returns it, without `drift`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Node"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node's agent has connected, so its name stays (`node.rename_managed`); the node runs Linux (`node.wireguard_key_managed`); the key is the hub's or the node is the vpn node (`node.wireguard_key_hub`); another node has the key (`node.wireguard_key_taken`); or an Operation runs on the node (`node.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
       }
     },
     "/api/v1/nodes/{node}/credentials": {
@@ -7779,6 +7859,325 @@
           }
         }
       }
+    },
+    "/api/v1/nodes/{node}/firewall-rules": {
+      "post": {
+        "operationId": "firewall-rule-create",
+        "summary": "Create a firewall rule",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Records an allow or deny for one port or range on a Linux node and starts `firewall.allow` or `firewall.deny` to apply it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "action",
+                  "port"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "allow",
+                      "deny"
+                    ]
+                  },
+                  "port": {
+                    "type": "string",
+                    "description": "One port or an ordered range `first:last`, 1 to 65535. `80:80` is stored as `80`, and leading zeros are dropped."
+                  },
+                  "protocol": {
+                    "type": "string",
+                    "enum": [
+                      "tcp",
+                      "udp",
+                      "any"
+                    ],
+                    "default": "any"
+                  },
+                  "source": {
+                    "type": "string",
+                    "default": "any",
+                    "description": "`any`, an IPv4 or IPv6 address, or a CIDR. Host bits are masked."
+                  },
+                  "label": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 255
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `firewall.allow` or `firewall.deny` Operation; `input.rule_id` is the rule. An allow that only repeats Orbit's own access returns an Operation that already `succeeded`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "A rule with the same identity has the other action (`firewall_rule.conflict`), a rule for both protocols would sit beside a single-protocol rule (`firewall_rule.overlap`), or another firewall Operation holds the node (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A field is invalid (`validation_failed`), a deny would cover a port Orbit keeps open (`firewall_rule.protected_port`), or the node is not Linux (`firewall_rule.platform_unsupported`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/firewall-rules/{firewall_rule}": {
+      "delete": {
+        "operationId": "firewall-rule-destroy",
+        "summary": "Destroy a firewall rule",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Starts `firewall.remove` for one rule of the node. The record goes when the node no longer has the rule.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "name": "firewall_rule",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The rule id from `firewall-rule:list`."
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `firewall.remove` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No node has this name (`not_found`), or the node has no rule with this id (`firewall_rule.not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another firewall Operation holds the node (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The node is not Linux (`firewall_rule.platform_unsupported`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/firewall-rules": {
+      "get": {
+        "operationId": "firewall-rule-list",
+        "summary": "List firewall rules",
+        "tags": [
+          "Firewall rules"
+        ],
+        "description": "Lists the recorded rules by node, with their stored drift. `managed` and `live` need `node`.",
+        "parameters": [
+          {
+            "name": "node",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "List only this node."
+          },
+          {
+            "name": "managed",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Add the ports Orbit keeps open on the node. Needs `node`."
+          },
+          {
+            "name": "live",
+            "in": "query",
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Read the node's table now, record each rule's drift from it, and add the lines no rule explains. Needs `node`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One entry per node, by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/FirewallNodeRules"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/roles/{role}/relocate": {
+      "post": {
+        "operationId": "node-role-relocate",
+        "summary": "Relocate a role",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Moves `gateway` or `websocket` from its node to `{node}` with one active holder throughout.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "gateway",
+                "websocket"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "force"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "description": "Must be true: consent to the move."
+                  },
+                  "from": {
+                    "type": "string",
+                    "description": "The node the role leaves. Needed when several nodes hold the role."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `node.role_relocate` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`{node}` already has the role (`role.exists`), the role on the source is not `active` (`role.busy`), or another Operation holds either node (`node.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -8360,6 +8759,22 @@
               "null"
             ],
             "description": "Public X25519 seal key (base64) the node's first heartbeat reported, or null before it. Every order's params are sealed to this key."
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "linux",
+              "macos",
+              "ipados"
+            ],
+            "description": "`linux` for a managed node; `macos` or `ipados` for an operator device."
+          },
+          "wireguard_public_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node's WireGuard public key (base64 of 32 bytes). Set with `node:update` for an operator device."
           }
         }
       },
@@ -11274,6 +11689,223 @@
             "minimum": 1,
             "maximum": 540,
             "description": "New timeout in seconds (1 to 540) for the referenced step."
+          }
+        }
+      },
+      "FirewallDrift": {
+        "type": "string",
+        "enum": [
+          "in_sync",
+          "changed_on_node",
+          "missing_on_node",
+          "unmanaged_on_node",
+          "unverifiable"
+        ],
+        "description": "How the node's firewall table compares with a rule, as last read from the node."
+      },
+      "FirewallRule": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The rule id; also its creation order on the node."
+          },
+          "node": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the rule exists. Kept only in the Gateway."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "description": "`any`, an address, or a CIDR in network form."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp",
+              "any"
+            ]
+          },
+          "port": {
+            "type": "string",
+            "description": "One port (`443`) or a range (`8000:8100`)."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "provisioning",
+              "active",
+              "failed",
+              "removing"
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The code of the last failure, when `status` is `failed`."
+          },
+          "drift": {
+            "$ref": "#/components/schemas/FirewallDrift"
+          },
+          "drift_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the drift was last read from the node."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ProtectedPort": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "What keeps the port open: `ssh`, `wireguard`, `nats`, `wireguard-hub`, `private-dns`, `http`, `https`, or `database-server`."
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The role that needs the port, or null for every node."
+          },
+          "port": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp",
+              "udp",
+              "any"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "any"
+            ]
+          }
+        }
+      },
+      "FirewallNodeRules": {
+        "type": "object",
+        "properties": {
+          "node": {
+            "type": "string"
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirewallRule"
+            },
+            "description": "The rules in the order the node's table checks them."
+          },
+          "managed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProtectedPort"
+            },
+            "description": "With `managed=true`: the ports Orbit keeps open on the node."
+          },
+          "agent": {
+            "type": "object",
+            "description": "With `live=true`: the node's agent.",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "online",
+                  "offline",
+                  "not_seen"
+                ]
+              },
+              "since": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          },
+          "live": {
+            "type": "object",
+            "description": "With `live=true`: the node's table, read now.",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "present",
+                  "absent",
+                  "unverifiable"
+                ]
+              },
+              "possibly_outdated": {
+                "type": "boolean",
+                "description": "True when the node could not be read; the rules keep their stored drift."
+              },
+              "error_code": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "unmatched": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "comment": {
+                      "type": "string"
+                    },
+                    "action": {
+                      "type": "string"
+                    },
+                    "protocol": {
+                      "type": "string"
+                    },
+                    "port": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string"
+                    },
+                    "drift": {
+                      "type": "string",
+                      "enum": [
+                        "unmanaged_on_node"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }

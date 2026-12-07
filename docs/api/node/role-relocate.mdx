@@ -1,0 +1,48 @@
+---
+title: "node:role:relocate"
+sidebarTitle: "node:role:relocate"
+openapi: "/openapi.json POST /api/v1/nodes/{node}/roles/{role}/relocate"
+description: "Move the gateway or websocket role to another node, with one active holder throughout."
+---
+
+Move a role from the node that holds it to `{node}`. The role stays active on its current node until the new node has it, so it always has an active holder.
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"force":true,"from":"sabre"}' $GATEWAY/api/v1/nodes/shark/roles/websocket/relocate
+```
+
+## Behavior
+
+- **Roles.** `gateway` and `websocket` relocate. Any other role answers `422 validation_failed`.
+- **Consent.** `force: true` is required.
+- **Source.** `from` names the node the role leaves. Without it, the role's only holder is the source; when several nodes hold the role, `from` is required. The source must hold the role as `active` (`409 role.busy` otherwise) and differ from `{node}`, which must not hold the role (`409 role.exists`). Both nodes run Linux.
+- **Steps.** The Operation `node.role_relocate` (`input: {"role", "from"}`) holds both nodes, then:
+  1. Adds the role on `{node}` (`role.add`), which becomes `active`.
+  2. For `websocket`, applies the WebSocket app registry on `{node}` and checks that Reverb serves the first app.
+  3. Removes the role from the source (`role.remove`, without purging data).
+- **Failure.** When step 1 or 2 fails, the source keeps the role active and the Operation fails; `{node}`'s role is `failed`. When step 3 fails, both nodes hold the role and the source's role is `active` again; remove it with [`node:role:remove`](/api/node/role-remove).
+- **What moves.** The role record and the role's software on the nodes. For `gateway` that is the marker only: the Gateway process, its database and NATS move with a Gateway release, not with this call.
+
+## Flow
+
+<div className="flow-at" data-chart="node/role-relocate"></div>
+
+<Accordion title="Changes from Orbit">
+- `gateway` and `websocket` relocate. `metrics` and `ingress` are not roles here.
+- Several nodes may hold `websocket`, so `from` is required when there is more than one.
+- The move is three agent actions instead of Orbit's Swamp run; private DNS names are not switched here.
+- `from` is a node name; bearer token authentication replaces WireGuard peer identity and node access checks.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has the name in the path or in `from`. |
+| `409` | `role.exists` | `{node}` already holds the role. |
+| `409` | `role.busy` | The role on the source is not `active`. |
+| `409` | `node.busy` | Another Operation holds either node. |
+| `422` | `validation_failed` | Unknown or non-relocatable role, `force` not true, an unknown field, a source that does not hold the role or is `{node}`, several holders without `from`, or a node that is not Linux. |
+| `500` | `internal` | Internal database error. |

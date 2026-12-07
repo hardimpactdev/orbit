@@ -1,0 +1,56 @@
+sequenceDiagram
+  %% command: firewall-rule:create
+  %% kind: firewall.allow
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant N as Target node<br/>orbit-agent
+  %% path: main
+  C->>GW: firewall-rule:create<br/>POST /api/v1/nodes/{node}/firewall-rules
+  %%> Request:
+  %%> - `action` (`allow` or `deny`), `port`, optional `protocol`, `source` and `label`
+  Note over GW: Check and normalise<br/>token · node · fields · Linux
+  %%> Requirements:
+  %%> - verifies the bearer token (`401 unauthorized`) and finds the node (`404 not_found`)
+  %%> - validates and normalises the fields (`422 validation_failed`): `80:80` is `80`, an omitted protocol is `any`, host bits are masked
+  %%> - the node runs Linux (`422 firewall_rule.platform_unsupported`)
+  alt refused
+    %% path: refused
+    GW--xC: 409 · 422
+    %%> When:
+    %%> - another firewall Operation runs on the node (`409 operation.target_busy`)
+    %%> - a deny covers a port Orbit keeps open (`422 firewall_rule.protected_port`)
+    %%> - the identity has the other action (`409 firewall_rule.conflict`) or mixes `any` with one protocol (`409 firewall_rule.overlap`)
+  else allow inside Orbit's own access
+    %% path: repeat
+    GW-->>C: 202 Operation succeeded<br/>outcome: rule_exists
+    %%> Result:
+    %%> - no rule is recorded and no node is contacted
+  else admitted
+    %% path: apply
+    Note over GW: Record the rule<br/>provisioning · firewall.allow or firewall.deny
+    GW-->>C: 202 Accepted<br/>Operation · input.rule_id
+    GW->>B: firewall.allow or firewall.deny<br/>id · port · protocol · source
+    B->>N: Pull the order
+    Note over N: Replace the table<br/>one netlink batch · read back
+    alt applied
+      %% path: applied
+      N-->>B: Receipt: changed
+      B-->>GW: Deliver receipt
+      GW->>B: firewall.list
+      B->>N: Pull the order
+      N-->>GW: Table read back
+      Note over GW: Rule active<br/>drift recorded
+      %%> Result:
+      %%> - `outcome` is `applied`, or `rule_exists` when the table already had the rule
+    else refused or offline
+      %% path: failed
+      N--xGW: Error receipt or no heartbeat
+      Note over GW: Rule failed<br/>error_code: firewall_rule.* or node.offline
+    end
+  end

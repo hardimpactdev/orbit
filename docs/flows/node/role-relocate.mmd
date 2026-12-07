@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% command: node:role:relocate
+  %% kind: node.role_relocate
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane N icon=server pill=target tone=amber
+  %% lane S icon=server pill=source tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant N as Target node<br/>orbit-agent
+  participant S as Source node<br/>orbit-agent
+  %% path: main
+  C->>GW: node:role:relocate<br/>POST /api/v1/nodes/{node}/roles/{role}/relocate
+  Note over GW: Check<br/>role · force · from · holders · Linux · locks
+  alt refused
+    %% path: refused
+    GW--xC: 404 · 409 · 422
+  else admitted
+    %% path: move
+    GW-->>C: 202 Accepted<br/>node.role_relocate
+    GW->>N: role.add
+    N-->>GW: Role installed
+    Note over GW: Target role active
+    opt websocket
+      GW->>N: websocket.registry_apply
+      N-->>GW: Reverb serves the apps
+    end
+    GW->>S: role.remove
+    alt removed
+      %% path: removed
+      S-->>GW: Role removed
+      Note over GW: Source role deleted<br/>Operation succeeded
+    else failed before the removal
+      %% path: failed
+      Note over GW: Source keeps the role active<br/>Operation failed
+    end
+  end

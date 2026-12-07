@@ -27,6 +27,8 @@ A **node** is a Linux machine enrolled in your fleet. Each node record reports:
 | `created_at` | When the node was registered. |
 | `nats_key` | Public half of the NATS nkey the Gateway issued the node. |
 | `seal_key` | Public seal key the node's first heartbeat reported, or `null` before it. |
+| `platform` | `linux` for a node Orbit manages, or `macos` or `ipados` for an operator device. Set with [`node:update`](/api/node/update). |
+| `wireguard_public_key` | The node's WireGuard public key, or `null`. Set with [`node:update`](/api/node/update) for an operator device. |
 | `drift` | Returned by [`node:show`](/api/node/show): per-item comparison of each role and Tool against the node's newest state report. |
 
 ### Enrollment and liveness
@@ -131,7 +133,7 @@ Pass `{"roles": ["app-dev"]}` to converge specific assigned roles, or `{"full": 
 
 In addition to roles, the node agent already carries out four node-level capabilities whose dedicated Gateway HTTP APIs are being built:
 
-- **Firewall rules.** Operator allow and deny rules are kept in one agent-owned `nftables` table, applied atomically and restored on boot. Gateway firewall endpoints are being built (diagnostic reads and rule tests are available on the node).
+- **Firewall rules.** Operator allow and deny rules are kept in one agent-owned `nftables` table, applied atomically and restored on boot. Manage them with [`firewall-rule:create`](/api/firewall-rule/create), [`firewall-rule:destroy`](/api/firewall-rule/destroy) and [`firewall-rule:list`](/api/firewall-rule/list).
 - **Tools.** Optional host packages, signed apt repositories, release binaries, and the self-updating `orbit-agent` core Tool. See [Tools](/concepts/tools).
 - **VPN and private DNS.** WireGuard hub, per-node tunnels, split DNS, and private DNS zones for the `vpn` role. See [VPN and private DNS](/concepts/vpn); Gateway VPN endpoints are being built.
 - **Cluster Routers.** Member TLS certificate requests and Cluster Router forwarding for [Routes](/concepts/routes#serving-a-cluster-through-its-router). Gateway Cluster endpoints are being built.

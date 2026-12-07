@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% command: firewall-rule:destroy
+  %% kind: firewall.remove
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant N as Target node<br/>orbit-agent
+  %% path: main
+  C->>GW: firewall-rule:destroy<br/>DELETE /api/v1/nodes/{node}/firewall-rules/{id}
+  Note over GW: Check<br/>token · node · Linux · rule of this node
+  alt refused
+    %% path: refused
+    GW--xC: 404 · 409 · 422
+    %%> When:
+    %%> - the node has no rule with this id (`404 firewall_rule.not_found`)
+    %%> - another firewall Operation runs on the node (`409 operation.target_busy`)
+    %%> - the node is not Linux (`422 firewall_rule.platform_unsupported`)
+  else admitted
+    %% path: remove
+    Note over GW: Rule removing<br/>firewall.remove
+    GW-->>C: 202 Accepted<br/>Operation
+    GW->>B: firewall.remove<br/>port · protocol · source
+    B->>N: Pull the order
+    Note over N: Replace the table without the rule<br/>no rule left: table deleted
+    alt removed
+      %% path: removed
+      N-->>GW: Receipt: removed or already gone
+      Note over GW: Record deleted<br/>drift of the rest recorded
+    else refused or offline
+      %% path: failed
+      N--xGW: Error receipt or no heartbeat
+      Note over GW: Rule failed<br/>error_code
+    end
+  end

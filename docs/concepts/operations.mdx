@@ -84,7 +84,7 @@ An Operation moves through three states:
 
 If the Gateway recovers after downtime while Operations are in flight, startup recovery handles every `running` record automatically:
 
-- **Resumable Operations** (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.deploy`, `instance.destroy`, `process.create`, `process.start`, `process.stop`, `process.restart`, and `process.destroy`) run their job again and send the same order IDs (`<operation>.<n>`). The agent answers already-finished orders from its results journal and waits for any in-flight order to complete rather than running it twice. `node.add` keeps its original enrollment deadline.
+- **Resumable Operations** (`node.add`, `node.remove`, `node.role_add`, `node.role_relocate`, `node.action`, `firewall.allow`, `firewall.deny`, `firewall.remove`, `instance.create`, `instance.deploy`, `instance.destroy`, `process.create`, `process.start`, `process.stop`, `process.restart`, and `process.destroy`) run their job again and send the same order IDs (`<operation>.<n>`). The agent answers already-finished orders from its results journal and waits for any in-flight order to complete rather than running it twice. `node.add` keeps its original enrollment deadline.
 - **Other kinds** are marked `failed` so nothing remains stuck in `running`.
 
 ## Operation kinds
@@ -95,7 +95,7 @@ Operation kinds use a `<family>.<verb>` naming pattern.
 
 | Family | Operation kinds |
 | --- | --- |
-| Nodes | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.converge`, `node.action` (allowlisted diagnostic actions without secrets) |
+| Nodes | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`, `node.action` (allowlisted diagnostic actions without secrets) |
 | Instances | `instance.create`, `instance.deploy`, `instance.destroy`, `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
 | Processes | `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy` |
 | Routes | `route.create`, `route.destroy`, `route.target_set`, `route.caddy_converge` |

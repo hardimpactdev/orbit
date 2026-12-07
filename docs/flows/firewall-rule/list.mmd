@@ -1,0 +1,25 @@
+sequenceDiagram
+  %% command: firewall-rule:list
+  %% kind: firewall-rule.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant N as Target node<br/>orbit-agent
+  %% path: main
+  C->>GW: firewall-rule:list<br/>GET /api/v1/firewall-rules
+  %%> Request:
+  %%> - optional `node`, `managed` and `live`; the flags need `node` (`422 validation_failed`)
+  alt live=true
+    %% path: live
+    GW->>B: firewall.list
+    B->>N: Pull the order
+    N-->>GW: Table read back
+    Note over GW: Record each rule's drift<br/>lines no rule explains: unmanaged_on_node
+    %%> When the node cannot be read, the rules keep their stored drift and `live.possibly_outdated` is true
+  end
+  GW-->>C: 200 rules by node<br/>drift · managed · live

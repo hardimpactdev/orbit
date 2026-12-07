@@ -1,0 +1,61 @@
+---
+title: "firewall-rule:create"
+sidebarTitle: "firewall-rule:create"
+openapi: "/openapi.json POST /api/v1/nodes/{node}/firewall-rules"
+description: "Allow or deny traffic to one port or port range on a Linux node."
+---
+
+Create one firewall rule on a Linux node: `action: allow` opens a port or range to a source, `action: deny` blocks it. The Gateway records the rule and the node's agent applies it in the node's own nftables table (see [Node firewall](/architecture#node-firewall)). The reply is the Operation that applies it; the rule, its status and its drift are in [`firewall-rule:list`](/api/firewall-rule/list).
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"action":"allow","port":"5432","protocol":"tcp","source":"10.6.0.0/24","label":"office postgres"}' \
+  $GATEWAY/api/v1/nodes/beast/firewall-rules
+```
+
+## Behavior
+
+- **Canonical input.** The Gateway stores and sends each rule in one form: a range of one port (`80:80`) becomes `80`, leading zeros go, an omitted `protocol` is `any` (TCP and UDP), an omitted `source` is `any`, and a CIDR has its host bits masked (`192.0.2.99/24` is `192.0.2.0/24`; `10.0.0.1/32` is `10.0.0.1`). A rule copied from the list can be sent back as it is.
+- **`action` picks the Operation.** `allow` starts `firewall.allow` and `deny` starts `firewall.deny`. `input.rule_id` in the reply is the rule's id.
+- **One rule per identity.** A node holds one rule per port, protocol and source. The same identity with the same action reuses the rule and applies it again (a new `label` replaces the old one); when the table already has it, the Operation succeeds with `result.outcome: rule_exists`. The other action on the same identity answers `409 firewall_rule.conflict`. A rule for both protocols beside a `tcp` or `udp` rule on the same port and source, or the reverse, answers `409 firewall_rule.overlap`.
+- **A deny never cuts the node off.** A deny whose port or range touches a port Orbit keeps open answers `422 firewall_rule.protected_port`, whatever its source and protocol. Those ports are SSH (22 and the node's own SSH port), WireGuard (51820), NATS (4222) on the `gateway` node, the WireGuard hub and private DNS (53) on the `vpn` node, the node's HTTP and HTTPS ports where `app-dev`, `app-prod` or `websocket` serves sites, and each database server's port. [`firewall-rule:list`](/api/firewall-rule/list) shows them with `managed=true`.
+- **Orbit's own access needs no allow.** An allow whose ports lie inside one of those ports records no rule and contacts no node: the reply is an Operation that already succeeded with `result.outcome: rule_exists` and `result.protected: true`.
+- **One change per node.** While another `firewall.*` Operation runs on the node, the request answers `409 operation.target_busy`.
+- **Narrower sources first.** The node checks one address before a CIDR before `any`, allow or deny alike, and otherwise keeps creation order. An allow from one address above a deny from `any` on the same port lets that address through.
+- **Results.** On success the rule becomes `active`, the Gateway reads the node's table back, and `result` holds `rule_id`, `outcome` (`applied` or `rule_exists`), `table`, `rules` (how many the node holds) and `drift`. On failure the rule becomes `failed` with `error_code`, and the Operation fails with the same code; create it again after fixing the cause.
+- **Labels stay in the Gateway.** The node's table names a rule `orbit:rule-<id>`; the label is never sent to the node.
+
+## Flow
+
+<div className="flow-at" data-chart="firewall-rule/create"></div>
+
+<Accordion title="Changes from Orbit">
+- One `firewall-rule:create` with `action` replaces `firewall:allow` and `firewall:deny`; the Operation kinds stay `firewall.allow` and `firewall.deny`.
+- The agent writes the node's own nftables table over netlink instead of UFW, so `firewall_rule.executor_unavailable`, Idempotency-Key and `wait` are not part of this endpoint.
+- Bearer token authentication replaces WireGuard peer identity and node access checks. Nodes are named, not numbered.
+- Error codes are `firewall_rule.*`: `firewall_rule.conflict`, `firewall_rule.overlap`, `firewall_rule.protected_port`, `firewall_rule.platform_unsupported`.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `firewall_rule.conflict` | The node has a rule with the same port, protocol and source and the other action. |
+| `409` | `firewall_rule.overlap` | A rule for both protocols would sit beside a `tcp` or `udp` rule on the same port and source, or the reverse. |
+| `409` | `operation.target_busy` | Another firewall Operation runs on the node. |
+| `422` | `firewall_rule.protected_port` | A deny would cover a port Orbit keeps open on the node. |
+| `422` | `firewall_rule.platform_unsupported` | The node does not run Linux. |
+| `422` | `validation_failed` | A field is missing, invalid or unknown: `action` not `allow` or `deny`, `port` outside 1 to 65535 or not an ordered range, `protocol` not `tcp`, `udp` or `any`, `source` not `any`, an address or a CIDR, or `label` over 255 characters. |
+| `500` | `internal` | Internal database error. |
+
+A failed Operation's `error` starts with its code:
+
+| Code | Meaning |
+| --- | --- |
+| `node.offline` | The node's agent has not sent a heartbeat in the last 15 seconds. |
+| `firewall_rule.conflict`, `firewall_rule.overlap`, `firewall_rule.id_taken`, `firewall_rule.limit` | The node's own rules refused it; `limit` means the node holds 512 rules. |
+| `firewall_rule.apply_failed`, `firewall_rule.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
+| `firewall_rule.read_failed`, `firewall_rule.store_failed` | The node could not read its table or write its rules file. |
+| `firewall_rule.agent_failed` | The agent did not answer, or answered without a code. |
