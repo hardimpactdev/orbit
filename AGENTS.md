@@ -35,6 +35,8 @@ Never ask questions and never end on a question. When a decision is needed, foll
 
 ## Build, test and lint
 
+On Beast and Shark, run every cargo command through `dev/cargo.sh` (same arguments), never `cargo` directly. It queues on the host's shared build slots.
+
 From the repository root:
 
 ```sh

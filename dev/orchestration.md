@@ -22,6 +22,7 @@ Use every machine well, and overload none. Check load before you start an agent,
 
 - **Beast** (14 cores) is overloaded. Start no new build agent there while its 1-minute load is above 14. At most 6 build agents on Beast across all orchestrators; queue the rest or send them to Shark. Never use sudo on Beast.
 - **Shark** (12 cores, `192.168.6.40` from Beast, LAN only) takes builds. Install the Rust toolchain for the user with rustup (no sudo), copy the clone to `~/omega-builds/<task>` with rsync over the LAN, and run cargo there. Keep its load under 12.
+- **Every cargo run on Beast and Shark goes through `dev/cargo.sh`** (for example `dev/cargo.sh test --workspace`). It queues on the host's 2 shared cargo slots and gives each run half the cores, so builds wait instead of overloading the host. Never call `cargo` directly there. Put this in every brief.
 - **Sabre** never builds. It only runs fan-out clones for proofs.
 - **Nick's Mac** (16 cores, GitHub access to hardimpactdev/orbit-omega) runs orchestrators and review agents. Reviewers read code from a fresh clone under `/tmp`; they do not run full builds there. Keep its load under 16.
 - Never use WireGuard addresses for transfers. Never touch the running Orbit's Instances, Processes or nodes, and never restart a host.
