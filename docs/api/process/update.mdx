@@ -41,6 +41,7 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/js
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `operation.target_busy` | Another Operation holds the Process. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.update` request. |
+| `409` | `process.operation_busy` | Another change of the Instance or of another of its Processes ran for the whole 30-second wait. Retry the request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is empty or invalid, names an identity member or `start`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `422` | `process.target_unsupported` | The body changes the runtime. |
 | `500` | `internal` | Internal database error. |

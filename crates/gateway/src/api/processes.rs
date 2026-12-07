@@ -687,9 +687,19 @@ async fn update(
         );
     }
     e.finish()?;
+    let held = find(process_id(&raw)?).await?;
+    if pdb::process_busy(held.id).await? {
+        return Err(busy());
+    }
+    if let Some(i) = held.instance_id {
+        wait_for_instance(&state, i).await?;
+    }
     let (p, previous, op) = crate::api::transaction(async move || {
         let id = process_id(&raw)?;
         let p = find(id).await?;
+        if let Some(i) = p.instance_id {
+            instance_free(i).await?;
+        }
         if let Some(r) = body.get("runtime")
             && r.as_str() != Some(p.runtime.as_str())
         {
@@ -721,7 +731,8 @@ async fn update(
         let op = operations::record(
             &p.node,
             kind::PROCESS_UPDATE,
-            json!({"process": p.id, "name": p.name, "runtime": p.runtime, "fields": fields}),
+            json!({"process": p.id, "name": p.name, "instance_id": p.instance_id,
+                   "runtime": p.runtime, "fields": fields}),
         )
         .await?;
         let p = pdb::get_process(id).await?.expect("the Process exists");
