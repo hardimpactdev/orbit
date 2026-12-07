@@ -36,6 +36,8 @@ orbit-ext-probe = { path = "../ext-probe" }
 orbit-ext-probe-dependent = { path = "../ext-probe-dependent" }
 # Reads the manifests in tests/extension_boundary.rs.
 toml = "0.8"
+# Captures every log line in the .env value test.
+tracing-subscriber.workspace = true
 
 [build-dependencies]
 serde_json.workspace = true

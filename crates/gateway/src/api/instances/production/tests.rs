@@ -591,8 +591,12 @@ async fn env_sync_of_a_production_instance_writes_live_and_keeps_its_values_secr
         None,
     )
     .await;
-    assert_eq!(
-        (st, res["error"]["code"].as_str()),
-        (StatusCode::CONFLICT, Some("env.sync_unsupported"))
-    );
+    // A development Instance takes the in-place sync, never the release's.
+    if st == StatusCode::ACCEPTED {
+        assert_eq!(res["data"]["kind"], "instance.sync_environment", "{res}");
+        settle(&s, &res["data"]).await;
+    } else {
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "env.owner_unavailable", "{res}");
+    }
 }

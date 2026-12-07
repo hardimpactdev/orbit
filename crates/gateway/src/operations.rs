@@ -5,6 +5,7 @@ pub mod attach;
 pub mod auto_deploy;
 pub mod converge;
 pub mod deployments;
+pub mod environment;
 pub mod firewall;
 pub mod ingress_watch;
 pub mod instances;
@@ -102,7 +103,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::PROCESS_UPDATE => PROCESS_ACTION_TIMEOUT,
         action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
         // Restarting the Instance's units may take up to 2 minutes.
-        action::INSTANCE_CONNECTION_ENVIRONMENT => ATTACH_ACTION_TIMEOUT,
+        action::INSTANCE_CONNECTION_ENVIRONMENT | action::INSTANCE_SYNC_ENVIRONMENT => {
+            ATTACH_ACTION_TIMEOUT
+        }
         action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
         action::WEBSOCKET_REGISTRY_APPLY => REGISTRY_ACTION_TIMEOUT,
         _ => ACTION_TIMEOUT,
@@ -348,6 +351,16 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.input["from"].as_str()?.to_owned(),
             op.node.clone(),
         )),
+        environment::KIND => {
+            let keys = serde_json::from_value(op.input["keys"].clone()).ok()?;
+            Box::pin(environment::job(
+                s,
+                int("instance_id")?,
+                op.input["operation"].as_str()?.to_owned(),
+                keys,
+                op.input["force"].as_bool()?,
+            ))
+        }
         k if k.starts_with("schedule.") => {
             schedules::job(s, k, op.input["schedule_id"].as_str()?.to_owned())?
         }

@@ -1,57 +1,469 @@
-//! `env:sync` (`POST /instances/{instance}/environment/sync`) of a production Instance: the live release gets the
-//! `.env` the Gateway renders, its configuration cache again and a web server reload, and its running Processes that
-//! restart on deploy restart (Orbit's production `env:sync`). A development Instance syncs its keys in place through
-//! the env family's `instance.connection_environment`.
+//! `.env` routes: `env:update` (`PUT /instances/{instance}/environment/{key}`) and `env:sync`
+//! (`POST /instances/{instance}/environment/sync`), at Orbit's paths.
+//!
+//! A production Instance syncs through its live release (`env.sync`, Orbit's production `env:sync`): the release gets
+//! the `.env` the Gateway renders, its configuration cache again and a web server reload, and its running Processes
+//! that restart on deploy restart. `env:update` of a production Instance stores the value and starts that sync.
+//!
+//! A development Instance:
+//! `env:update` stores the value encrypted and then runs the sync for that one key, so the Instance's `.env` holds the
+//! new line at once and every other line stays. `env:sync` writes every stored key. Both answer 202 with an
+//! `instance.sync_environment` Operation ([`environment`]). Every other line of `.env` stays, so a key added by hand
+//! survives; `env:sync` with `force: true` writes exactly the stored keys, as Orbit's `--force` replaces the file. The
+//! Operation is a value never shows in a reply, an Operation or a log. A
+//! stored value stays stored when the node's write fails: `env:sync` writes it again.
 
-use axum::{extract::Path, response::Response};
+use axum::{
+    Json, extract::Path, extract::rejection::JsonRejection, http::StatusCode, response::Response,
+};
 use laravel::{container::Inject, routing::Router};
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::Value;
 
-use super::{accepted, find, idb, status};
+use super::attachments::settled_instance;
+use super::{find, status};
 use crate::{
     AppState,
-    api::{ApiError, ApiResult},
-    operations::{self, production as ops},
+    api::{ApiError, ApiResult, accepted},
+    db::instances as idb,
+    operations::{self, environment, production},
 };
 
 pub fn routes(route: &mut Router) {
     route.post("/instances/{instance}/environment/sync", sync);
+    route.put("/instances/{instance}/environment/{key}", update);
 }
 
-async fn sync(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let i = crate::api::transaction(async || {
-        let i = find(&id).await?;
-        if !i.is_production() {
-            return Err(ApiError::conflict(
-                "env.sync_unsupported",
-                format!("instance {} is no production Instance", i.id),
-            ));
-        }
-        if i.status != status::ACTIVE
-            || idb::busy(i.id, &crate::operations::instances::holding_kinds()).await?
-        {
-            return Err(ApiError::conflict(
-                "instance.lifecycle_busy",
-                format!("instance {} is {} or busy", i.id, i.status),
-            ));
-        }
-        if i.release_live.is_none() {
-            return Err(ApiError::conflict(
-                "process.target_inactive",
-                format!("instance {} has no live release", i.id),
-            ));
-        }
-        Ok(i)
-    })
-    .await?;
+fn invalid(e: &environment::Invalid) -> ApiError {
+    let key = e
+        .key
+        .as_deref()
+        .map(|k| format!(", key {k}"))
+        .unwrap_or_default();
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "env.configuration_invalid",
+        format!(
+            "the complete Instance environment configuration is invalid: rule {}{key}",
+            e.rule
+        ),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateBody {
+    value: String,
+}
+
+/// The body without echoing what it held: serde's messages may quote the value.
+fn update_body(body: Result<Json<Value>, JsonRejection>) -> ApiResult<String> {
+    let refused = || ApiError::validation("the body must be a JSON object with one string `value`");
+    let Json(body) = body.map_err(|_| refused())?;
+    serde_json::from_value::<UpdateBody>(body)
+        .map(|b| b.value)
+        .map_err(|_| refused())
+}
+
+/// A production Instance whose live release can take a sync: active, with no other change running.
+async fn production_ready(i: &idb::Instance) -> ApiResult<()> {
+    if i.status != status::ACTIVE
+        || idb::busy(i.id, &operations::instances::holding_kinds()).await?
+    {
+        return Err(ApiError::conflict(
+            "instance.lifecycle_busy",
+            format!("instance {} is {} or busy", i.id, i.status),
+        ));
+    }
+    if i.release_live.is_none() {
+        return Err(ApiError::conflict(
+            "process.target_inactive",
+            format!("instance {} has no live release", i.id),
+        ));
+    }
+    Ok(())
+}
+
+/// Starts the production sync of Instance `i`.
+async fn production_sync(state: &AppState, i: &idb::Instance) -> ApiResult<Response> {
     let id = i.id;
     let op = operations::start(
-        &state,
+        state,
         &i.node,
-        ops::ENV_SYNC,
-        json!({"instance_id": id}),
-        move |s| ops::sync_environment(s, id),
+        production::ENV_SYNC,
+        serde_json::json!({"instance_id": id}),
+        move |s| production::sync_environment(s, id),
     )
     .await?;
     Ok(accepted(op))
+}
+
+async fn update(
+    state: Inject<AppState>,
+    Path((id, key)): Path<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Response> {
+    let value = update_body(body)?;
+    let found = find(&id).await?;
+    let i = if found.is_production() {
+        production_ready(&found).await?;
+        found
+    } else {
+        settled_instance(&id).await?.0
+    };
+    let mut after = i.environment.clone();
+    after.insert(key.clone(), Value::String(value));
+    environment::validate(&after).map_err(|e| invalid(&e))?;
+    if i.is_production() {
+        crate::api::transaction(async || {
+            production_ready(&i).await?;
+            Ok(idb::put_environment(i.id, &key, &after[&key]).await?)
+        })
+        .await?;
+        return production_sync(&state, &i).await;
+    }
+    let keys = vec![key];
+    let input = environment::input(i.id, "update", &keys, false);
+    let op = crate::api::transaction(async || {
+        idb::put_environment(i.id, &keys[0], &after[&keys[0]]).await?;
+        Ok(operations::record(&i.node, environment::KIND, input).await?)
+    })
+    .await?;
+    let instance_id = i.id;
+    operations::run(&state, op.clone(), move |s| {
+        environment::job(s, instance_id, "update".into(), keys, false)
+    });
+    Ok(accepted(op))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SyncBody {
+    /// Write exactly the stored keys, dropping every other line.
+    #[serde(default)]
+    force: bool,
+}
+
+async fn sync(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<SyncBody>>,
+) -> ApiResult<Response> {
+    let force = body.is_some_and(|Json(b)| b.force);
+    let found = find(&id).await?;
+    if found.is_production() {
+        let i = crate::api::transaction(async || {
+            let i = find(&id).await?;
+            production_ready(&i).await?;
+            Ok(i)
+        })
+        .await?;
+        return production_sync(&state, &i).await;
+    }
+    let (i, _) = settled_instance(&id).await?;
+    if i.environment.is_empty() {
+        return Err(ApiError::conflict(
+            "env.configuration_missing",
+            format!("instance {} stores no environment configuration", i.id),
+        ));
+    }
+    let keys: Vec<String> = i.environment.keys().cloned().collect();
+    let instance_id = i.id;
+    let op = operations::start(
+        &state,
+        &i.node,
+        environment::KIND,
+        environment::input(i.id, "sync", &keys, force),
+        move |s| environment::job(s, instance_id, "sync".into(), keys, force),
+    )
+    .await?;
+    Ok(accepted(op))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use axum::http::Method;
+    use chrono::Utc;
+    use laravel::Application;
+    use orbit_proto::action;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::api::instances::tests::instance_on;
+    use crate::api::tests::{assert_operations_hold_none_of, call, finished, state};
+    use crate::bus::fake::{Agent, Run};
+    use crate::db;
+
+    const SECRET: &str = "s3cret-Value-4711";
+
+    /// Every log line the process writes, at every level, from the first test that asks.
+    fn logs() -> Arc<Mutex<Vec<u8>>> {
+        static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+        LOGS.get_or_init(|| {
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            #[derive(Clone)]
+            struct Sink(Arc<Mutex<Vec<u8>>>);
+            impl Write for Sink {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let sink = Sink(Arc::clone(&buffer));
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || sink.clone())
+                .finish();
+            // Another test may have set one first; then its lines are not seen here, and the check below still holds.
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            buffer
+        })
+        .clone()
+    }
+
+    fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+        assert_eq!(kind, action::INSTANCE_SYNC_ENVIRONMENT);
+        let keys: Vec<&str> = params["set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["key"].as_str().unwrap())
+            .collect();
+        Ok(
+            json!({"environment": {"status": "changed", "written": keys, "added": [], "kept": [],
+            "unchanged": [], "removed": []}, "restarted": ["orbit-omega-frankenphp.service"]}),
+        )
+    }
+
+    fn with_agent() -> Application {
+        crate::app::testing_with(|s| {
+            s.bus = Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
+                    .with_agent(Agent::new(answer)),
+            );
+        })
+    }
+
+    /// Node `dev` online with the fake agent's seal key, and an active Instance on it storing `APP_KEY=k`.
+    async fn fleet(s: &crate::api::tests::TestState) -> i64 {
+        db::insert_node("dev", "10.0.0.7", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("dev", "app-dev", "active", Utc::now())
+            .await
+            .unwrap();
+        let agent = s.bus.agent().unwrap();
+        db::record_seal_key("dev", &agent.seal_key("dev"))
+            .await
+            .unwrap();
+        db::record_heartbeat("dev", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await
+    }
+
+    fn runs(s: &crate::api::tests::TestState) -> Vec<Run> {
+        s.bus.agent().unwrap().runs()
+    }
+
+    fn set(run: &Run) -> Vec<(String, String)> {
+        run.params["set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["key"].as_str().unwrap().to_owned(),
+                    p["value"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[laravel::test(app = with_agent)]
+    async fn update_stores_the_value_encrypted_and_writes_only_its_line(app: Application) {
+        let logs = logs();
+        let s = state(&app).await;
+        let id = fleet(&s).await;
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/instances/{id}/environment/MAIL_PASSWORD"),
+            Some(json!({"value": SECRET})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "instance.sync_environment");
+        assert_eq!(
+            res["data"]["input"],
+            json!({"instance_id": id, "operation": "update", "keys": ["MAIL_PASSWORD"], "force": false})
+        );
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["keys"], json!(["MAIL_PASSWORD"]));
+        assert_eq!(done["result"]["key_count"], 2);
+        assert_eq!(done["result"]["changed"], true);
+
+        // The node got that one key and nothing else.
+        let runs = runs(&s);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(set(&runs[0]), [("MAIL_PASSWORD".into(), SECRET.into())]);
+        assert_eq!(runs[0].params["application"], "/srv/workspace");
+
+        // Stored encrypted: the column holds no plain text, the store reads it back.
+        let column: String = db::sql(
+            "SELECT value FROM instance_environment WHERE instance_id = ?1 AND key = 'MAIL_PASSWORD'",
+        )
+        .unwrap()
+        .bind(id)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!column.contains(SECRET));
+        let stored = idb::get(id).await.unwrap().unwrap().environment;
+        assert_eq!(stored["MAIL_PASSWORD"], SECRET);
+        assert_eq!(stored["APP_KEY"], "k");
+
+        // No reply, Operation or log line holds the value.
+        let (_, show) = call(&s, Method::GET, &format!("/api/v1/instances/{id}"), None).await;
+        let (_, list) = call(&s, Method::GET, "/api/v1/operations", None).await;
+        for text in [
+            res.to_string(),
+            done.to_string(),
+            show.to_string(),
+            list.to_string(),
+        ] {
+            assert!(!text.contains(SECRET), "{text}");
+        }
+        assert_operations_hold_none_of(&[SECRET]).await;
+        let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        assert!(!logged.contains(SECRET), "a log line holds the value");
+    }
+
+    #[laravel::test(app = with_agent)]
+    async fn sync_writes_every_stored_key(app: Application) {
+        let s = state(&app).await;
+        let id = fleet(&s).await;
+        let mut env = idb::get(id).await.unwrap().unwrap().environment;
+        env.insert("MAIL_PASSWORD".into(), json!("two words"));
+        idb::set_environment(id, &env, Utc::now()).await.unwrap();
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/environment/sync"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(
+            res["data"]["input"],
+            json!({"instance_id": id, "operation": "sync", "keys": ["APP_KEY", "MAIL_PASSWORD"],
+                "force": false})
+        );
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["operation"], "sync");
+        assert_eq!(
+            set(&runs(&s)[0]),
+            [
+                ("APP_KEY".into(), "k".into()),
+                ("MAIL_PASSWORD".into(), "\"two words\"".into())
+            ]
+        );
+        assert!(!done.to_string().contains("two words"));
+        assert_eq!(runs(&s)[0].params["replace"], false);
+        // Without a body it runs as well.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/environment/sync"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        // `force` makes the file hold exactly the stored keys.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/environment/sync"),
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["input"]["force"], true);
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(runs(&s)[2].params["replace"], true);
+    }
+
+    #[laravel::test(app = with_agent)]
+    async fn refusals_store_nothing_and_name_no_value(app: Application) {
+        let s = state(&app).await;
+        let id = fleet(&s).await;
+        let put = |key: &str| format!("/api/v1/instances/{id}/environment/{key}");
+        for (uri, body, code) in [
+            (
+                put("1BAD"),
+                json!({"value": SECRET}),
+                "env.configuration_invalid",
+            ),
+            (
+                put("GOOD"),
+                json!({"value": format!("{SECRET}\nX=1")}),
+                "env.configuration_invalid",
+            ),
+            (put("GOOD"), json!({"value": 7}), "validation_failed"),
+            (put("GOOD"), json!({}), "validation_failed"),
+            (
+                put("GOOD"),
+                json!({"value": SECRET, "x": SECRET}),
+                "validation_failed",
+            ),
+        ] {
+            let (status, res) = call(&s, Method::PUT, &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+            assert_eq!(res["error"]["code"], code, "{res}");
+            assert!(!res.to_string().contains(SECRET), "{res}");
+        }
+        let (status, _) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/environment/sync"),
+            Some(json!({"force": "yes"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = call(
+            &s,
+            Method::PUT,
+            "/api/v1/instances/99/environment/GOOD",
+            Some(json!({"value": "v"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let creating = instance_on("dev", "blog", "laravel-app", idb::status::CREATING).await;
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/instances/{creating}/environment/GOOD"),
+            Some(json!({"value": "v"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "env.owner_unavailable");
+        assert_eq!(
+            idb::get(id).await.unwrap().unwrap().environment.len(),
+            1,
+            "a refused update stored a key"
+        );
+        assert!(runs(&s).is_empty());
+    }
 }

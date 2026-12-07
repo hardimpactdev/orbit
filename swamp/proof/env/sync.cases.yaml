@@ -83,8 +83,8 @@ cases:
     covers: [refused, force]
     timeout: 600
     summary: >-
-      A hand-edited unmanaged key in the Instance .env is refused without force (or preserved), and force: true replaces
-      the file cleanly.
+      A hand-edited key in the Instance .env survives a sync without force (every other line stays), and force: true
+      writes exactly the stored keys, as Orbit's env:sync --force replaces the file.
     setup:
       - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
@@ -104,7 +104,8 @@ cases:
           expect:
             status: 202
             operation:
-              - {path: status, in: [failed, succeeded]}
+              - {path: status, equals: succeeded}
+              - {path: result.environment.removed, equals: []}
       - api:
           method: POST
           path: "instances/${inst.id}/environment/sync"
@@ -113,6 +114,7 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
+              - {path: result.force, equals: true}
     expect:
       - env_file:
           on: app-dev

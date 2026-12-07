@@ -1,0 +1,187 @@
+//! An Instance's `.env`: `env:update` stores one key and writes its line at once; `env:sync` writes every stored key.
+//!
+//! The values are the Instance's `environment`, one encrypted row per key (`APP_KEY`). Both commands run the same
+//! Operation kind, `instance.sync_environment`: the node writes the named keys' lines into `.env` and leaves every other
+//! line as it is ([`action::INSTANCE_SYNC_ENVIRONMENT`]). The Operation's input holds key names only; the job reads the
+//! values from the store when it runs, also after a Gateway restart. Its result names keys and never a value.
+//!
+//! Admission checks the stored configuration as Orbit's `InstanceEnvironmentValidator` does: key names, value size, the
+//! number of keys and the size of the file they make. Omega stores each value as written, so a value holds no
+//! `{{instance.*}}` placeholder to expand, and a value is one line, as the node's `.env` editor writes it.
+
+use orbit_proto::action;
+use serde_json::{Map, Value, json};
+
+use super::{JobResult, db_err, require_online, send_action};
+use crate::{AppState, db::instances as idb};
+
+/// The Operation kind of `env:update` and `env:sync`.
+pub const KIND: &str = "instance.sync_environment";
+
+/// Orbit's bounds (`InstanceEnvironmentValidator`).
+pub const MAX_KEYS: usize = 1_024;
+pub const MAX_VALUE_BYTES: usize = 65_536;
+pub const MAX_FILE_BYTES: usize = 1_048_576;
+const MAX_KEY_BYTES: usize = 255;
+
+/// The rule a stored configuration breaks, named as Orbit names it in `details.rule`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invalid {
+    pub rule: &'static str,
+    pub key: Option<String>,
+}
+
+impl Invalid {
+    fn new(rule: &'static str, key: Option<&str>) -> Self {
+        Self {
+            rule,
+            key: key.map(str::to_owned),
+        }
+    }
+}
+
+/// A key name: a letter or `_`, then letters, digits or `_`, at most 255.
+pub fn valid_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    key.len() <= MAX_KEY_BYTES
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Checks the whole configuration after a change. Errors name the rule and the key, never a value.
+pub fn validate(values: &Map<String, Value>) -> Result<(), Invalid> {
+    if values.len() > MAX_KEYS {
+        return Err(Invalid::new("key_count", None));
+    }
+    let mut file = 0;
+    for (key, value) in values {
+        if !valid_key(key) {
+            return Err(Invalid::new("key", Some(key)));
+        }
+        let value = value.as_str().unwrap_or_default();
+        if value.len() > MAX_VALUE_BYTES || value.contains(['\0', '\n', '\r']) {
+            return Err(Invalid::new("value", Some(key)));
+        }
+        // Each line: the key, `=`, the value quoted with every byte escaped at worst, and the line break.
+        file += key.len() + 4 + 2 * value.len();
+        if file > MAX_FILE_BYTES {
+            return Err(Invalid::new("file_size", Some(key)));
+        }
+    }
+    Ok(())
+}
+
+/// The node's `set`: each named key with its line text after `=`. Keys no longer stored are skipped. Secrets.
+fn lines(stored: &Map<String, Value>, keys: &[String]) -> Vec<Value> {
+    keys.iter()
+        .filter_map(|k| stored.get(k).map(|v| (k, v)))
+        .map(|(k, v)| json!({"key": k, "value": super::instances::render_value(v)}))
+        .collect()
+}
+
+/// The Operation's input: the Instance, the command, the key names it writes and whether the file holds only those.
+pub fn input(instance_id: i64, command: &str, keys: &[String], force: bool) -> Value {
+    json!({"instance_id": instance_id, "operation": command, "keys": keys, "force": force})
+}
+
+/// Writes `keys` of the Instance's stored values into its `.env` on its node, from the store as it is now; with `force`
+/// the file holds only those keys afterwards (Orbit's `env:sync --force`). Answers the node's report (key names) and the
+/// stored key count.
+pub async fn job(
+    state: AppState,
+    instance_id: i64,
+    command: String,
+    keys: Vec<String>,
+    force: bool,
+) -> JobResult {
+    let i = idb::get(instance_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("instance {instance_id} was removed"))?;
+    require_online(&state, &i.node).await?;
+    let project = crate::db::projects::get_project_by_id(i.project_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| {
+            format!(
+                "project {} of instance {instance_id} was removed",
+                i.project_id
+            )
+        })?;
+    let set = lines(&i.environment, &keys);
+    if set.is_empty() {
+        return Err(format!(
+            "env.configuration_missing: instance {instance_id} stores none of the keys to write"
+        ));
+    }
+    let written: Vec<&str> = set.iter().filter_map(|l| l["key"].as_str()).collect();
+    let params = json!({
+        "instance_id": instance_id,
+        "application": super::instances::application(&i, &project),
+        "set": set,
+        "replace": force,
+    });
+    let out = send_action(&state, &i.node, action::INSTANCE_SYNC_ENVIRONMENT, params).await?;
+    Ok(json!({
+        "instance_id": instance_id,
+        "operation": command,
+        "force": force,
+        "keys": written,
+        "key_count": i.environment.len(),
+        "changed": out["environment"]["status"] == "changed",
+        "environment": out["environment"],
+        "restarted": out["restarted"],
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> Map<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), Value::from(*v)))
+            .collect()
+    }
+
+    #[test]
+    fn validate_follows_orbits_rules_and_names_no_value() {
+        assert_eq!(validate(&map(&[("APP_KEY", "x"), ("_A1", "")])), Ok(()));
+        for (key, rule) in [("1A", "key"), ("A-B", "key"), ("", "key")] {
+            let err = validate(&map(&[(key, "v")])).unwrap_err();
+            assert_eq!((err.rule, err.key.as_deref()), (rule, Some(key)));
+        }
+        assert!(!valid_key(&"A".repeat(256)));
+        assert!(valid_key(&"A".repeat(255)));
+        for value in ["a\nb", "a\rb", "a\0b"] {
+            let err = validate(&map(&[("K", value)])).unwrap_err();
+            assert_eq!((err.rule, err.key.as_deref()), ("value", Some("K")));
+        }
+        let big = "s".repeat(MAX_VALUE_BYTES + 1);
+        assert_eq!(validate(&map(&[("K", &big)])).unwrap_err().rule, "value");
+        let many: Map<String, Value> = (0..=MAX_KEYS)
+            .map(|n| (format!("K{n}"), json!("v")))
+            .collect();
+        assert_eq!(validate(&many).unwrap_err().rule, "key_count");
+        let wide = "w".repeat(MAX_VALUE_BYTES);
+        let file: Map<String, Value> = (0..9).map(|n| (format!("K{n}"), json!(wide))).collect();
+        let err = validate(&file).unwrap_err();
+        assert_eq!(err.rule, "file_size");
+    }
+
+    #[test]
+    fn lines_render_each_named_stored_key() {
+        let stored = map(&[("A", "plain"), ("B", "has space"), ("C", "c")]);
+        let set = lines(&stored, &["B".into(), "A".into(), "GONE".into()]);
+        assert_eq!(
+            set,
+            [
+                json!({"key": "B", "value": "\"has space\""}),
+                json!({"key": "A", "value": "plain"}),
+            ]
+        );
+    }
+}

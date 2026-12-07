@@ -131,6 +131,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             instance::connection_environment(ctx, &req.params)
         }
+        action::INSTANCE_SYNC_ENVIRONMENT => instance::sync_environment(ctx, &req.params),
         action::FIREWALL_ALLOW => firewall::allow(ctx, &req.params),
         action::FIREWALL_DENY => firewall::deny(ctx, &req.params),
         action::FIREWALL_REMOVE => firewall::remove(ctx, &req.params),

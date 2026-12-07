@@ -11,6 +11,8 @@
 //! - `instance.destroy`: the container, the node's mirror of its repository and its sleep state.
 //! - `instance.connection_environment`: an attached database's or websocket app's keys in `.env` and the container's
 //!   path to its server ([`attach`]).
+//! - `instance.sync_environment`: the stored `.env` values written into `.env`, every other line left as it is
+//!   ([`environment`]).
 //! - `instance.sleep`, `instance.wake`, `instance.activity`: hibernation (see [`power`]).
 //! - `instance.transfer_export`, `instance.transfer_import`, `instance.transfer_restore`: moving the container to
 //!   another node (see [`transfer`]).
@@ -19,6 +21,7 @@
 
 mod attach;
 mod env;
+mod environment;
 pub(super) mod incus;
 mod machine;
 pub(super) mod mail;
@@ -38,6 +41,7 @@ use incus::{exec, exec_in, push_file};
 use orbit_incus::Session;
 
 pub use attach::connection_environment;
+pub use environment::sync_environment;
 pub use machine::source_read;
 pub use release::{capacity_read, release_environment, release_read, rollback};
 mod power;

@@ -71,11 +71,16 @@ cases:
           path: "instances/${inst.id}/environment/PROOF_SLICE4_KEY"
           body: {value: "proof-secret-val-938471"}
           expect:
-            status: [200, 202]
+            status: 202
             json:
+              - {path: data.kind, equals: instance.sync_environment}
+              - {path: data.input.keys, equals: [PROOF_SLICE4_KEY]}
               - {path: data.value, absent: true}
               - {path: data.instance_id, absent: true}
               - {path: data.operation, absent: true}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.keys, equals: [PROOF_SLICE4_KEY]}
     expect:
       - env_file:
           on: app-dev

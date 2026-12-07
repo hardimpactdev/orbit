@@ -53,7 +53,7 @@ pub fn routes(route: &mut Router) {
 
 /// The Instance must be active on an online node, with no other lifecycle or attach Operation running (Orbit's
 /// `env.owner_unavailable` and `instance.lifecycle_busy`).
-async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> {
+pub(super) async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> {
     let i = find(id).await?;
     if i.status != status::ACTIVE {
         return Err(ApiError::conflict(

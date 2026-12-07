@@ -241,6 +241,11 @@ pub mod action {
     /// "fingerprint"}]}, "paths": [{"name", "port", "present"}]}`. Opens or closes the container's paths to the servers of
     /// its attached databases, writes and removes their keys in `.env`, and restarts the running units after a change.
     pub const INSTANCE_CONNECTION_ENVIRONMENT: &str = "instance.connection_environment";
+    /// Params `{"instance_id", "application", "set": [{"key", "value"}], "replace"?}`: each value as its `.env` line holds
+    /// it after `=`. Writes each key's line into the Instance's `.env` and leaves every other line as it is; a missing
+    /// `.env` is made. With `replace` the file holds exactly `set` afterwards. After a change, Laravel's cached configuration goes and the running units restart. Answers
+    /// `{"environment": {"status", "written", "added", "kept", "unchanged", "removed"}, "restarted"}`: key names, never a value.
+    pub const INSTANCE_SYNC_ENVIRONMENT: &str = "instance.sync_environment";
     /// Params `{"id", "port", "protocol", "source"}`. Adds or updates one allow rule in the node's
     /// firewall table and makes the table match. Answers `{"table", "changed", "rules"}`.
     pub const FIREWALL_ALLOW: &str = "firewall.allow";
