@@ -305,102 +305,70 @@ pub fn redact_tail_bytes(text: &str, max_bytes: usize) -> String {
     trimmed[start..].to_owned()
 }
 
-/// Whether `s` is a 64-character lowercase hex SHA-256 digest (optionally prefixed with `sha256:`).
-pub fn is_sha256_digest(s: &str) -> bool {
-    let hex = s.strip_prefix("sha256:").unwrap_or(s);
-    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+/// Command-output and failed-step fields inside structured `Ok` action or Operation results, named in
+/// one place as `(kind, path)` pairs (`*` matches any object key or array element).
+///
+/// Only these fields carry raw command or step error text and are passed through
+/// [`redact_credentials`]. Every other `Ok` result field is structured data and keeps its own rules
+/// (for example, database reads redact only the connection password plus [`redact_text`], and
+/// adopted Caddy site text stays intact).
+pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
+    // Agent `node.converge` action: per-role failed-step error.
+    ("node.converge", &["roles", "*", "error"]),
+    // Gateway `node.converge` Operation: per-node role and tool failed-step errors.
+    ("node.converge", &["nodes", "*", "roles", "*", "error"]),
+    (
+        "node.converge",
+        &["nodes", "*", "tools", "repositories", "*", "error"],
+    ),
+    (
+        "node.converge",
+        &["nodes", "*", "tools", "tools", "*", "error"],
+    ),
+    // Agent and Gateway `tool.converge`: per-repository and per-tool failed-step errors.
+    ("tool.converge", &["repositories", "*", "error"]),
+    ("tool.converge", &["tools", "*", "error"]),
+    // Agent `log.streams_apply`: refused stream resolve error (may carry command stderr).
+    ("log.streams_apply", &["refused", "*", "reason"]),
+];
 
-fn is_digest_key(key: Option<&str>) -> bool {
-    matches!(
-        key,
-        Some(
-            "sha256"
-                | "source_sha256"
-                | "binary_sha256"
-                | "caddyfile_sha256"
-                | "digest"
-                | "artifact"
-        )
-    )
-}
-
-fn is_pem_base64_line(line: &str) -> bool {
-    !line.is_empty()
-        && line
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-}
-
-/// Whether `s` is strictly one public PEM Certificate Signing Request with no extra text,
-/// private key material, or escape sequences.
-pub fn is_public_csr(s: &str) -> bool {
-    let trimmed = s.trim();
-    if trimmed.contains('\x1b') {
-        return false;
-    }
-    let mut lines = trimmed.lines().map(|l| l.trim_end_matches('\r'));
-    if lines.next() != Some("-----BEGIN CERTIFICATE REQUEST-----") {
-        return false;
-    }
-    let mut body = false;
-    while let Some(line) = lines.next() {
-        if line == "-----END CERTIFICATE REQUEST-----" {
-            return body && lines.next().is_none();
-        }
-        if !is_pem_base64_line(line) {
-            return false;
-        }
-        body = true;
-    }
-    false
-}
-
-/// Whether `s` is strictly one or more public PEM X.509 certificates with no extra text,
-/// private key material, or escape sequences.
-pub fn is_public_certificate_chain(s: &str) -> bool {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.contains('\x1b') {
-        return false;
-    }
-    let mut in_cert = false;
-    let mut has_body = false;
-    let mut certs = 0usize;
-    for line in trimmed.lines().map(|l| l.trim_end_matches('\r')) {
-        if line == "-----BEGIN CERTIFICATE-----" {
-            if in_cert {
-                return false;
-            }
-            in_cert = true;
-            has_body = false;
-        } else if line == "-----END CERTIFICATE-----" {
-            if !in_cert || !has_body {
-                return false;
-            }
-            in_cert = false;
-            certs += 1;
-        } else if in_cert {
-            if !is_pem_base64_line(line) {
-                return false;
-            }
-            has_body = true;
-        } else if !line.is_empty() {
-            return false;
+/// Redacts every command-output or failed-step field of `value` for action or Operation `kind`
+/// using [`redact_credentials`], leaving all structured data fields intact.
+///
+/// The fields are named in [`COMMAND_OUTPUT_FIELDS`].
+pub fn redact_command_output(kind: &str, value: &mut serde_json::Value) {
+    for &(entry_kind, path) in COMMAND_OUTPUT_FIELDS {
+        if entry_kind == kind {
+            redact_path(value, path);
         }
     }
-    !in_cert && certs > 0
 }
 
-/// Redacts one string value from a structured action or Operation result with [`redact_credentials`],
-/// keeping SHA-256 digests under digest keys and verified public PEM payloads (`csr`, `certificate`).
-pub fn redact_result_field(key: Option<&str>, text: &str) -> String {
-    if (is_digest_key(key) && is_sha256_digest(text))
-        || (key == Some("csr") && is_public_csr(text))
-        || (key == Some("certificate") && is_public_certificate_chain(text))
-    {
-        return text.to_owned();
+fn redact_path(value: &mut serde_json::Value, path: &[&str]) {
+    let Some((&segment, rest)) = path.split_first() else {
+        if let serde_json::Value::String(text) = value {
+            *text = redact_credentials(text);
+        }
+        return;
+    };
+    match (segment, value) {
+        ("*", serde_json::Value::Array(items)) => {
+            for item in items {
+                redact_path(item, rest);
+            }
+        }
+        ("*", serde_json::Value::Object(map)) => {
+            for child in map.values_mut() {
+                redact_path(child, rest);
+            }
+        }
+        (key, serde_json::Value::Object(map)) => {
+            if let Some(child) = map.get_mut(key) {
+                redact_path(child, rest);
+            }
+        }
+        _ => {}
     }
-    redact_credentials(text)
 }
 
 fn redact_after_pem(text: &[u8]) -> Vec<u8> {
@@ -635,40 +603,115 @@ mod credential_tests {
     }
 
     #[test]
-    fn redact_result_field_keeps_digests_and_public_pems_but_redacts_secrets() {
-        let digest = "a".repeat(64);
-        assert_eq!(redact_result_field(Some("sha256"), &digest), digest);
-        assert_eq!(redact_result_field(Some("source_sha256"), &digest), digest);
+    fn redact_command_output_redacts_only_named_command_fields_and_keeps_data_intact() {
+        use serde_json::json;
+
+        let token_hex = "a".repeat(64);
+        let gh_token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+
+        // Converge action: role error is redacted, state digest stays intact.
+        let mut node_converge = json!({
+            "roles": {
+                "app-dev": {
+                    "status": "failed",
+                    "error": format!(
+                        "fatal: https://x-access-token:s3cr3t@github.com/o/r.git \x1b[31m{gh_token}\x1b[0m\n{pem_body}\n-----END PRIVATE KEY-----\nfailed"
+                    ),
+                }
+            },
+            "state": {"roles": {"app-dev": {"applied": token_hex}}}
+        });
+        redact_command_output("node.converge", &mut node_converge);
+        let err = node_converge["roles"]["app-dev"]["error"].as_str().unwrap();
+        assert!(!err.contains("s3cr3t"), "{err}");
+        assert!(!err.contains(gh_token), "{err}");
+        assert!(!err.contains(pem_body), "{err}");
+        assert!(err.contains("failed"), "{err}");
         assert_eq!(
-            redact_result_field(Some("artifact"), &format!("sha256:{digest}")),
-            format!("sha256:{digest}")
-        );
-        // Same 64-hex run under an error or unknown key is treated as a credential.
-        assert_eq!(redact_result_field(Some("error"), &digest), "[REDACTED]");
-        assert_eq!(redact_result_field(None, &digest), "[REDACTED]");
-        // A secret smuggled under a digest key is still redacted.
-        assert_eq!(
-            redact_result_field(Some("sha256"), "https://u:pw@github.com/o/r"),
-            "https://[REDACTED]@github.com/o/r"
+            node_converge["state"]["roles"]["app-dev"]["applied"],
+            token_hex
         );
 
-        let csr = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE REQUEST-----\n";
-        assert_eq!(redact_result_field(Some("csr"), csr), csr);
-        let smuggled_csr =
-            format!("{csr}-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n");
-        assert!(!redact_result_field(Some("csr"), &smuggled_csr).contains("MII"));
-        let trailing_token_csr = format!("{csr}TOKEN=s3cr3t");
-        assert!(!redact_result_field(Some("csr"), &trailing_token_csr).contains("s3cr3t"));
-
-        let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
-        assert_eq!(redact_result_field(Some("certificate"), cert), cert);
+        // Gateway multi-node converge Operation: nested role & tool errors are redacted.
+        let mut gw_converge = json!({
+            "nodes": {
+                "n1": {
+                    "roles": {"app-dev": {"status": "failed", "error": format!("https://u:pw@host {token_hex}")}},
+                    "tools": {
+                        "repositories": [{"name": "r", "status": "failed", "error": format!("\x1b[31m{gh_token}\x1b[0m")}],
+                        "tools": [{"id": 1, "status": "failed", "error": "Bearer supersecrettoken1234"}]
+                    }
+                }
+            }
+        });
+        redact_command_output("node.converge", &mut gw_converge);
         assert_eq!(
-            redact_result_field(
-                Some("certificate"),
-                "-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n"
-            ),
-            "[REDACTED]\n"
+            gw_converge["nodes"]["n1"]["roles"]["app-dev"]["error"],
+            "https://[REDACTED]@host [REDACTED]"
         );
+        assert_eq!(
+            gw_converge["nodes"]["n1"]["tools"]["repositories"][0]["error"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            gw_converge["nodes"]["n1"]["tools"]["tools"][0]["error"],
+            "Bearer [REDACTED]"
+        );
+
+        // Tool converge action & Operation: repository and tool errors are redacted.
+        let mut tool_converge = json!({
+            "repositories": [{"name": "repo", "status": "failed", "error": "https://u:pw@apt.test/repo"}],
+            "tools": [{"id": 1, "package": "pkg", "status": "failed", "error": format!("\x1b[31m{gh_token}\x1b[0m")}],
+            "changed": 0
+        });
+        redact_command_output("tool.converge", &mut tool_converge);
+        assert_eq!(
+            tool_converge["repositories"][0]["error"],
+            "https://[REDACTED]@apt.test/repo"
+        );
+        assert_eq!(tool_converge["tools"][0]["error"], "[REDACTED]");
+
+        // log.streams_apply: refused reasons are redacted.
+        let mut streams = json!({
+            "streams": [],
+            "refused": [{"id": "00", "reason": "https://u:pw@host failed"}]
+        });
+        redact_command_output("log.streams_apply", &mut streams);
+        assert_eq!(
+            streams["refused"][0]["reason"],
+            "https://[REDACTED]@host failed"
+        );
+
+        // Data actions stay completely intact: 64-hex tokens in database.read and Bearer headers in caddy.adopt.
+        let mut db_read = json!({
+            "columns": ["token"],
+            "rows": [{"token": token_hex}],
+            "row_count": 1,
+            "truncated": false
+        });
+        let db_before = db_read.clone();
+        redact_command_output("database.read", &mut db_read);
+        assert_eq!(db_read, db_before);
+
+        let mut caddy = json!({
+            "sha256": token_hex,
+            "served": {"shop.test": token_hex},
+            "sites": [{
+                "name": "api",
+                "text": "api.example.com {\n    reverse_proxy https://backend {\n        header_up Authorization \"Bearer upstream-secret-token-12345\"\n    }\n}\n"
+            }]
+        });
+        let caddy_before = caddy.clone();
+        redact_command_output("caddy.adopt", &mut caddy);
+        assert_eq!(caddy, caddy_before);
+
+        // redact_credentials is idempotent across every secret shape.
+        let sample = format!(
+            "https://u:pw@host Bearer secret12345678 TOKEN=abc \x1b[31m{gh_token}\x1b[0m {token_hex}"
+        );
+        let once = redact_credentials(&sample);
+        assert_eq!(redact_credentials(&once), once);
     }
 }
 

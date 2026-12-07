@@ -511,4 +511,106 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+
+    const BEARER_SITE_TEXT: &str = "api.example.com {\n    reverse_proxy https://10.0.0.4 {\n        header_up Authorization \"Bearer upstream-secret-token-12345\"\n    }\n}\n";
+    const CADDY_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    static PUBLISHED_SITES: std::sync::LazyLock<std::sync::Mutex<Vec<Value>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+    fn bearer_caddy_agent() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+                action::CADDY_ADOPT_INSPECT => Ok(json!({
+                    "adopted": false,
+                    "unit": "caddy.service",
+                    "caddyfile": "/etc/caddy/Caddyfile",
+                    "sha256": CADDY_DIGEST,
+                    "storage": "/var/lib/caddy/.local/share/caddy",
+                    "https_port": 443,
+                    "preamble": "{\n}\n",
+                    "sites": [{
+                        "name": "api.example.com",
+                        "file": "adopted-000-api.example.com.caddy",
+                        "addresses": ["api.example.com"],
+                        "hosts": ["api.example.com"],
+                        "upstreams": ["https://10.0.0.4"],
+                        "text": BEARER_SITE_TEXT
+                    }],
+                    "certificates": []
+                })),
+                action::CADDY_ADOPT => Ok(json!({
+                    "unit": "caddy.service",
+                    "caddyfile": "/etc/caddy/Caddyfile",
+                    "sha256": CADDY_DIGEST,
+                    "backup": "20261207T100000Z",
+                    "backup_path": "/var/lib/orbit/adopted-caddy/backups/20261207T100000Z",
+                    "sites": [{
+                        "name": "api.example.com",
+                        "file": "adopted-000-api.example.com.caddy",
+                        "addresses": ["api.example.com"],
+                        "hosts": ["api.example.com"],
+                        "upstreams": ["https://10.0.0.4"],
+                        "text": BEARER_SITE_TEXT
+                    }],
+                    "certificates": [],
+                    "served": {"api.example.com": CADDY_DIGEST},
+                    "reloaded": true
+                })),
+                action::CADDY_ADOPTED_PUBLISH => {
+                    PUBLISHED_SITES.lock().unwrap().push(params.clone());
+                    Ok(json!({"written": ["adopted-000-api.example.com.caddy"], "reloaded": true}))
+                }
+                _ => Ok(json!({})),
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = bearer_caddy_agent)]
+    async fn caddy_adopt_and_site_update_round_trip_bearer_header_intact(app: Application) {
+        PUBLISHED_SITES.lock().unwrap().clear();
+        let s = state(&app).await;
+        db::insert_node("edge", "h", &["ingress".into()], Utc::now())
+            .await
+            .unwrap();
+        let seal_key = s.bus.agent().unwrap().seal_key("edge");
+        db::record_seal_key("edge", &seal_key).await.unwrap();
+        db::test_heartbeat("edge", Utc::now()).await.unwrap();
+
+        let (status, adopted) =
+            call(&s, Method::POST, "/api/v1/nodes/edge/caddy/adopt", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{adopted}");
+        let done = crate::api::tests::finished(&s, adopted["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let stored = cdb::get("edge").await.unwrap().unwrap();
+        assert_eq!(stored.sites[0]["text"], BEARER_SITE_TEXT);
+
+        let (status, updated) = call(
+            &s,
+            Method::PUT,
+            "/api/v1/nodes/edge/caddy/sites/api.example.com",
+            Some(json!({"upstreams": ["https://10.0.0.9:8443"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{updated}");
+        let done = crate::api::tests::finished(&s, updated["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let published = PUBLISHED_SITES.lock().unwrap();
+        let sent_text = published.last().unwrap()["sites"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            sent_text.contains("header_up Authorization \"Bearer upstream-secret-token-12345\""),
+            "published site text lost Bearer header: {sent_text}"
+        );
+        assert!(
+            sent_text.contains("reverse_proxy https://10.0.0.9:8443"),
+            "published site text did not retarget upstream: {sent_text}"
+        );
+    }
 }

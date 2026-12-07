@@ -59,7 +59,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             }
             Err(error) => json!({
                 "status": "failed",
-                "error": error,
+                "error": orbit_redact::redact_credentials(&error),
                 "duration_ms": started.elapsed().as_millis() as u64,
             }),
         };

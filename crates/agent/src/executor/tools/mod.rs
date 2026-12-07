@@ -363,7 +363,7 @@ pub fn converge_action(ctx: &Context, params: &Value) -> Result<Value, String> {
             }
             Err(e) => json!({
                 "id": tool.id, "package": tool.package, "manager": tool.manager,
-                "status": "failed", "error_code": e.code, "error": e.detail,
+                "status": "failed", "error_code": e.code, "error": orbit_redact::redact_credentials(&e.detail),
             }),
         };
         if let Some(list) = out["tools"].as_array_mut() {
@@ -382,7 +382,7 @@ pub fn converge<S: System>(apt: &Apt<'_, S>, input: &ConvergeInput) -> Result<Va
             Ok(_) => repositories.push(json!({"name": name, "status": "ready"})),
             Err(e) => {
                 failed_repositories.push(name.clone());
-                repositories.push(json!({"name": name, "status": "failed", "error_code": e.code, "error": e.detail}));
+                repositories.push(json!({"name": name, "status": "failed", "error_code": e.code, "error": orbit_redact::redact_credentials(&e.detail)}));
             }
         }
     }
@@ -409,7 +409,7 @@ pub fn converge<S: System>(apt: &Apt<'_, S>, input: &ConvergeInput) -> Result<Va
             }
             Err(e) => json!({
                 "id": tool.id, "package": tool.package, "manager": tool.manager,
-                "status": "failed", "error_code": e.code, "error": e.detail,
+                "status": "failed", "error_code": e.code, "error": orbit_redact::redact_credentials(&e.detail),
             }),
         });
     }
@@ -417,7 +417,7 @@ pub fn converge<S: System>(apt: &Apt<'_, S>, input: &ConvergeInput) -> Result<Va
         repositories.push(match apt.unpublish(name) {
             Ok(_) => json!({"name": name, "status": "removed"}),
             Err(e) => {
-                json!({"name": name, "status": "failed", "error_code": e.code, "error": e.detail})
+                json!({"name": name, "status": "failed", "error_code": e.code, "error": orbit_redact::redact_credentials(&e.detail)})
             }
         });
     }

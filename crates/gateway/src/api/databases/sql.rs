@@ -285,4 +285,48 @@ pub(super) mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(res["error"]["code"], "database.connection_inactive");
     }
+
+    fn query_returning_sanctum_tokens() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, _| {
+                if kind == orbit_proto::action::DATABASE_READ {
+                    Ok(json!({
+                        "columns": ["token"],
+                        "rows": [
+                            {"token": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+                        ],
+                        "row_count": 1,
+                        "truncated": false
+                    }))
+                } else {
+                    Ok(json!({}))
+                }
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = query_returning_sanctum_tokens)]
+    async fn database_query_returns_64_hex_tokens_intact(app: Application) {
+        let s = state(&app).await;
+        active_database().await;
+        let seal_key = s.bus.agent().unwrap().seal_key("db");
+        db::record_seal_key("db", &seal_key).await.unwrap();
+        let (status, accepted) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop/query",
+            Some(json!({"sql": "SELECT token FROM personal_access_tokens"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        let done = crate::api::tests::finished(&s, accepted["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            done["result"]["rows"][0]["token"],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
 }

@@ -368,16 +368,26 @@ fn php_json_len(value: &Value) -> usize {
     encoded.len() + extra
 }
 
-/// The connection's password, never in a result: replaced in every key and string.
+/// Redacts a result as Orbit's `families/database/read.rs` does: the connection's password, then
+/// [`orbit_redact::redact_text`], in every key and string. Unlike command output, 64-hex values
+/// (such as Sanctum SHA-256 hashes in `personal_access_tokens`) stay intact.
 fn redact(value: Value, password: &str) -> Value {
+    let clean = |text: &str| {
+        let text = if password.is_empty() {
+            text.to_owned()
+        } else {
+            text.replace(password, orbit_redact::REDACTED)
+        };
+        orbit_redact::redact_text(&text)
+    };
     match value {
-        Value::String(text) => Value::String(text.replace(password, "[REDACTED]")),
+        Value::String(text) => Value::String(clean(&text)),
         Value::Array(values) => {
             Value::Array(values.into_iter().map(|v| redact(v, password)).collect())
         }
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(key, value)| (key.replace(password, "[REDACTED]"), redact(value, password)))
+                .map(|(key, value)| (clean(&key), redact(value, password)))
                 .collect(),
         ),
         other => other,
@@ -558,10 +568,40 @@ mod tests {
     fn the_password_never_leaves_in_a_result() {
         assert_eq!(
             redact(
-                json!({"rows":[{"pw-123 key":"it is pw-123 and more"}]}),
+                json!({"rows":[{"pw-123 key":"it is pw-123 and more","url":"https://user:pw@host/x"}]}),
                 "pw-123"
             ),
-            json!({"rows":[{"[REDACTED] key":"it is [REDACTED] and more"}]})
+            json!({"rows":[{"[REDACTED] key":"it is [REDACTED] and more","url":"https://[REDACTED]@host/x"}]})
+        );
+    }
+
+    #[test]
+    fn database_read_keeps_64_hex_tokens_intact_through_finalize() {
+        let sanctum_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let shaped = shape(
+            Mode::Query,
+            "",
+            rows(
+                &["token", "note"],
+                vec![vec![
+                    Some(sanctum_hash),
+                    Some("pw-123 https://u:p@example.com/db"),
+                ]],
+                false,
+            ),
+        )
+        .unwrap();
+        let redacted = redact(shaped, "pw-123");
+        let finalized = crate::executor::finalize(
+            uuid::Uuid::new_v4(),
+            orbit_proto::action::DATABASE_READ,
+            Ok(redacted),
+        );
+        assert!(finalized.ok);
+        assert_eq!(finalized.output["rows"][0]["token"], sanctum_hash);
+        assert_eq!(
+            finalized.output["rows"][0]["note"],
+            "[REDACTED] https://[REDACTED]@example.com/db"
         );
     }
 

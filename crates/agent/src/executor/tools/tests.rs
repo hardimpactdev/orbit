@@ -20,6 +20,7 @@ struct Fake {
     /// The bytes the key URL serves.
     key: RefCell<Option<Vec<u8>>>,
     update_fails: RefCell<bool>,
+    update_error: RefCell<Option<String>>,
     gpg_missing: RefCell<bool>,
     /// The bytes a release URL serves.
     tarball: RefCell<Option<Vec<u8>>>,
@@ -143,6 +144,9 @@ impl System for Fake {
         self.calls.borrow_mut().push(argv.to_vec());
         let has = |a: &str| argv.iter().any(|x| x == a);
         if has("update") {
+            if let Some(err) = self.update_error.borrow().clone() {
+                return Err(err);
+            }
             return if *self.update_fails.borrow() {
                 Err("E: Failed to fetch".into())
             } else {
@@ -837,6 +841,30 @@ fn converge_publishes_first_judges_each_tool_and_refreshes_once() {
     assert_eq!(fake.ran("update"), 1, "one index refresh for every Tool");
     let out = converge(&apt, &input).unwrap();
     assert_eq!(out["changed"], 0, "a repeat changes nothing");
+}
+
+#[test]
+fn converge_redacts_secrets_in_failed_step_error() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let secret = "s3cr3t-apt-pass";
+    let token = "ghp_0123456789abcdefghijABCDEFGHIJ";
+    *fake.update_error.borrow_mut() = Some(format!(
+        "E: Failed to fetch https://user:{secret}@apt.example.com/dists/resolute \x1b[31m{token}\x1b[0m"
+    ));
+    let input: ConvergeInput = serde_json::from_value(json!({
+        "tools": [{"id": 1, "manager": "apt", "package": "ripgrep", "package_owned": true}]
+    }))
+    .unwrap();
+    let out = converge(&apt, &input).unwrap();
+    let err = out["tools"][0]["error"].as_str().unwrap();
+    assert!(!err.contains(secret), "{err}");
+    assert!(!err.contains(token), "{err}");
+    assert!(!err.contains('\x1b'), "{err}");
+    assert!(
+        err.contains("https://[REDACTED]@apt.example.com/dists/resolute"),
+        "{err}"
+    );
 }
 
 #[test]

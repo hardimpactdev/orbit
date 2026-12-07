@@ -162,51 +162,22 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     finalize(req.id, &req.kind, result)
 }
 
-/// Redacts every string in an action's result (`Ok` and `Err`) before it enters the journal or
-/// receipts stream, so no action can leak a secret by returning `Ok` with failed-step output.
-fn finalize(id: uuid::Uuid, kind: &str, result: Result<serde_json::Value, String>) -> ActionResult {
+/// Redacts `Err` output and the named command-output fields in `Ok` results
+/// ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) with [`orbit_redact::redact_credentials`] before they
+/// enter the journal or receipts stream. Data results stay intact and keep their own redaction
+/// rules (for example, `database.read` redacts only its connection password plus `redact_text`).
+pub(crate) fn finalize(
+    id: uuid::Uuid,
+    kind: &str,
+    result: Result<serde_json::Value, String>,
+) -> ActionResult {
     match result {
         Ok(mut output) => {
-            redact_output(kind, &mut output);
+            orbit_redact::redact_command_output(kind, &mut output);
             ActionResult::success(id, output)
         }
         // One place for every action: a failed step's output can carry a secret, and the error reaches the Gateway.
         Err(error) => ActionResult::failure(id, orbit_redact::redact_credentials(&error)),
-    }
-}
-
-fn redact_output(kind: &str, value: &mut serde_json::Value) {
-    redact_output_at(kind, None, value);
-}
-
-fn redact_output_at(kind: &str, key: Option<&str>, value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(text) => {
-            let field_key = match key {
-                Some("csr") if kind != action::TLS_CERTIFICATE_REQUEST => None,
-                Some("certificate") if kind != action::WEBSOCKET_REGISTRY_APPLY => None,
-                other => other,
-            };
-            *text = orbit_redact::redact_result_field(field_key, text);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_output_at(kind, None, item);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            let served_fingerprints = key == Some("served")
-                && matches!(kind, action::CADDY_ADOPT | action::CADDY_ADOPT_INSPECT);
-            for (k, v) in map.iter_mut() {
-                let child_key = if served_fingerprints {
-                    Some("sha256")
-                } else {
-                    Some(k.as_str())
-                };
-                redact_output_at(kind, child_key, v);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 
@@ -575,47 +546,60 @@ pub(crate) mod tests {
         let ctx = ctx();
         let secret = "s3cr3t-converge-url";
         let colored_token = "ghp_0123456789abcdefghijABCDEFGHIJ";
-        let req = req_with(
-            action::TOOL_CONVERGE,
-            json!({
-                "tools": [{
-                    "id": 1,
-                    "manager": format!("https://x-access-token:{secret}@github.com/o/r.git \x1b[31m{colored_token}\x1b[0m"),
-                    "package": "foo"
-                }]
-            }),
-        );
-        let res = dispatch(&ctx, &req);
-        assert!(
-            res.ok,
-            "tool.converge returns Ok with per-tool errors: {res:?}"
+        let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        let step_error = format!(
+            "fatal: unable to access 'https://x-access-token:{secret}@github.com/o/r.git/'\n\
+             \x1b[31m{colored_token}\x1b[0m\n\
+             {pem_body}\n-----END PRIVATE KEY-----\nstep failed"
         );
 
         let journal = journal::Journal::open(&ctx.journal_dir).unwrap();
+
+        // 1. tool.converge Ok output carrying per-repository and per-tool step errors.
+        let tool_res = finalize(
+            Uuid::new_v4(),
+            action::TOOL_CONVERGE,
+            Ok(json!({
+                "repositories": [{
+                    "name": "private-repo",
+                    "status": "failed",
+                    "error_code": "tool.repository_failed",
+                    "error": step_error
+                }],
+                "tools": [{
+                    "id": 1,
+                    "package": "foo",
+                    "manager": "apt",
+                    "status": "failed",
+                    "error_code": "tool.manager_failed",
+                    "error": step_error
+                }],
+                "changed": 0
+            })),
+        );
+        assert!(tool_res.ok);
         let order_id = "op-redact.tool.converge.0";
-        journal.put(order_id, action::TOOL_CONVERGE, &res).unwrap();
+        journal
+            .put(order_id, action::TOOL_CONVERGE, &tool_res)
+            .unwrap();
         let raw_journal =
             std::fs::read_to_string(ctx.journal_dir.join(format!("{order_id}.json"))).unwrap();
-        let receipt = orbit_proto::Receipt {
+        let raw_receipt = serde_json::to_string(&orbit_proto::Receipt {
             order: order_id.into(),
-            result: res.clone(),
-        };
-        let raw_receipt = serde_json::to_string(&receipt).unwrap();
-
+            result: tool_res,
+        })
+        .unwrap();
         for (label, text) in [("journal", &raw_journal), ("receipt", &raw_receipt)] {
             assert!(!text.contains(secret), "{label} leaked URL secret: {text}");
             assert!(
                 !text.contains(colored_token),
                 "{label} leaked colored token: {text}"
             );
-            assert!(
-                text.contains("https://[REDACTED]@github.com/o/r.git"),
-                "{label} missing redacted URL: {text}"
-            );
+            assert!(!text.contains(pem_body), "{label} leaked PEM body: {text}");
+            assert!(text.contains("step failed"), "{label} dropped tail: {text}");
         }
 
-        // Also verify node.converge Ok output carrying a credentialed URL, colored token, and PEM tail.
-        let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        // 2. node.converge Ok output carrying a credentialed URL, colored token, and PEM tail.
         let node_res = finalize(
             Uuid::new_v4(),
             action::NODE_CONVERGE,
@@ -623,11 +607,7 @@ pub(crate) mod tests {
                 "roles": {
                     "app-dev": {
                         "status": "failed",
-                        "error": format!(
-                            "fatal: unable to access 'https://x-access-token:{secret}@github.com/o/r.git/'\n\
-                             \x1b[31m{colored_token}\x1b[0m\n\
-                             {pem_body}\n-----END PRIVATE KEY-----\nstep failed"
-                        ),
+                        "error": step_error,
                         "duration_ms": 12
                     }
                 },
@@ -659,10 +639,40 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ok_result_redaction_preserves_public_pems_and_sha256_digests() {
+    fn ok_data_results_stay_intact_through_finalize() {
         let digest = "a".repeat(64);
         let csr = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE REQUEST-----\n";
         let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
+        let site_text = "api.example.com {\n    reverse_proxy https://backend.internal {\n        header_up Authorization \"Bearer upstream-secret-token-12345\"\n    }\n}\n";
+
+        // database.read keeps 64-hex Sanctum tokens intact.
+        let db = finalize(
+            Uuid::new_v4(),
+            action::DATABASE_READ,
+            Ok(json!({
+                "columns": ["token"],
+                "rows": [{"token": digest}],
+                "row_count": 1,
+                "truncated": false
+            })),
+        );
+        assert_eq!(db.output["rows"][0]["token"], digest);
+
+        // caddy.adopt and caddy.adopt_inspect keep site text (including Bearer headers) and fingerprints intact.
+        for kind in [action::CADDY_ADOPT, action::CADDY_ADOPT_INSPECT] {
+            let adopt = finalize(
+                Uuid::new_v4(),
+                kind,
+                Ok(json!({
+                    "sha256": digest,
+                    "served": {"shop.test": digest},
+                    "sites": [{"name": "api", "text": site_text}]
+                })),
+            );
+            assert_eq!(adopt.output["sha256"], digest, "{kind}");
+            assert_eq!(adopt.output["served"]["shop.test"], digest, "{kind}");
+            assert_eq!(adopt.output["sites"][0]["text"], site_text, "{kind}");
+        }
 
         let tls = finalize(
             Uuid::new_v4(),
@@ -684,22 +694,5 @@ pub(crate) mod tests {
             Ok(json!({"transfer": "op-1", "sha256": digest, "bytes": 10})),
         );
         assert_eq!(export.output["sha256"], digest);
-
-        let adopt = finalize(
-            Uuid::new_v4(),
-            action::CADDY_ADOPT,
-            Ok(json!({"sha256": digest, "served": {"shop.test": digest}})),
-        );
-        assert_eq!(adopt.output["sha256"], digest);
-        assert_eq!(adopt.output["served"]["shop.test"], digest);
-
-        // Private keys smuggled into csr/certificate or another action's csr are still redacted.
-        let smuggled = finalize(
-            Uuid::new_v4(),
-            action::NODE_CONVERGE,
-            Ok(json!({"csr": csr, "certificate": cert})),
-        );
-        assert_eq!(smuggled.output["csr"], "[REDACTED]\n");
-        assert_eq!(smuggled.output["certificate"], "[REDACTED]\n");
     }
 }

@@ -151,7 +151,10 @@ fn parse_list(ctx: &Context, params: &Value) -> Result<(Vec<StreamSpec>, Vec<Val
         match spec {
             Ok(spec) if seen.insert(spec.id.clone()) => streams.push(spec),
             Ok(_) => {}
-            Err(reason) => refused.push(json!({"id": id, "reason": reason})),
+            Err(reason) => refused.push(json!({
+                "id": id,
+                "reason": orbit_redact::redact_credentials(&reason),
+            })),
         }
     }
     streams.truncate(MAX_STREAMS);

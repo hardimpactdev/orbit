@@ -303,49 +303,21 @@ fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'stati
     }));
 }
 
-/// Redacts secrets from every string in an Operation's `Ok` result before it is stored or shown.
-fn redact_result(kind: &str, value: &mut Value) {
-    redact_result_at(kind, None, value);
-}
-
-fn redact_result_at(kind: &str, key: Option<&str>, value: &mut Value) {
-    match value {
-        Value::String(text) => {
-            let field_key = match key {
-                Some("csr") if kind != kind::ACTION => None,
-                Some("certificate") => None,
-                other => other,
-            };
-            *text = orbit_redact::redact_result_field(field_key, text);
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_result_at(kind, None, item);
-            }
-        }
-        Value::Object(map) => {
-            let served_fingerprints = key == Some("served") && kind.starts_with("caddy.");
-            for (k, v) in map.iter_mut() {
-                let child_key = if served_fingerprints {
-                    Some("sha256")
-                } else {
-                    Some(k.as_str())
-                };
-                redact_result_at(kind, child_key, v);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-/// Ends `op` with its job's outcome and logs it. Output and failure text are redacted first with
+/// Ends `op` with its job's outcome and logs it. Failure text and the named command-output fields in
+/// `Ok` results ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) are redacted with
 /// [`orbit_redact::redact_credentials`], so a secret in a failed step's output (an agent's stderr,
-/// an SSH bootstrap error, or an `Ok` result carrying step errors) reaches neither the log, the
-/// store, nor operation:show.
+/// an SSH bootstrap error, or a converge step error) reaches neither the log, the store, nor
+/// `operation:show`. Data results (such as `database.read` rows and `caddy.adopt` site text) stay
+/// intact.
 fn conclude(op: &mut Operation, outcome: JobResult) {
     match outcome {
         Ok(mut result) => {
-            redact_result(&op.kind, &mut result);
+            let kind = if op.kind == kind::ACTION {
+                op.input["kind"].as_str().unwrap_or(&op.kind)
+            } else {
+                &op.kind
+            };
+            orbit_redact::redact_command_output(kind, &mut result);
             op.status = Status::Succeeded;
             op.result = (!result.is_null()).then_some(result);
         }
@@ -1174,6 +1146,62 @@ mod tests {
             stored.contains("https://[REDACTED]@github.com/o/r.git"),
             "{stored}"
         );
+    }
+
+    #[test]
+    fn conclude_preserves_database_read_tokens_and_caddy_adopt_data() {
+        let sanctum_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let mut db_op = Operation {
+            id: Uuid::new_v4(),
+            kind: "database.read".into(),
+            node: "db".into(),
+            input: json!({"slug": "shop", "database": "shop", "mode": "query"}),
+            status: Status::Running,
+            result: None,
+            error: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        conclude(
+            &mut db_op,
+            Ok(json!({
+                "columns": ["token"],
+                "rows": [{"token": sanctum_hash}],
+                "row_count": 1,
+                "truncated": false
+            })),
+        );
+        assert_eq!(db_op.status, Status::Succeeded);
+        assert_eq!(
+            db_op.result.as_ref().unwrap()["rows"][0]["token"],
+            sanctum_hash
+        );
+
+        let site_text = "api.example.com {\n    reverse_proxy https://backend {\n        header_up Authorization \"Bearer upstream-secret-token-12345\"\n    }\n}\n";
+        let mut caddy_op = Operation {
+            id: Uuid::new_v4(),
+            kind: "caddy.adopt".into(),
+            node: "edge".into(),
+            input: json!({"unit": "caddy.service"}),
+            status: Status::Running,
+            result: None,
+            error: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        conclude(
+            &mut caddy_op,
+            Ok(json!({
+                "sha256": sanctum_hash,
+                "served": {"api.example.com": sanctum_hash},
+                "sites": [{"name": "api", "text": site_text}]
+            })),
+        );
+        assert_eq!(caddy_op.status, Status::Succeeded);
+        let result = caddy_op.result.as_ref().unwrap();
+        assert_eq!(result["sha256"], sanctum_hash);
+        assert_eq!(result["served"]["api.example.com"], sanctum_hash);
+        assert_eq!(result["sites"][0]["text"], site_text);
     }
 
     #[test]
