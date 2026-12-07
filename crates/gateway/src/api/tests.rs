@@ -382,6 +382,11 @@ fn refusing_database() -> Application {
         let agent = crate::bus::fake::Agent::new(|kind, params| {
             if kind == orbit_proto::action::ROLE_ADD && params["role"] == "database" {
                 Err("apt-get install failed".into())
+            } else if kind == orbit_proto::action::WEBSOCKET_REGISTRY_APPLY {
+                Ok(
+                    json!({"epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
+                    "listener": {"bridge_address": null, "certificate": "PEM"}}),
+                )
             } else {
                 Ok(json!({}))
             }
@@ -397,7 +402,7 @@ fn refusing_database() -> Application {
 #[laravel::test(app = refusing_database)]
 async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: Application) {
     let state = state(&app).await;
-    let body = json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP,
+    let body = json!({"name": "n", "host": "10.0.0.9", "ssh_host_fingerprint": FP,
         "roles": ["app-dev", "database", "websocket"]});
     let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
     // The agent starts with the key node.add issues; that key clears any seal key recorded before it.
@@ -442,6 +447,8 @@ async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: App
     assert_eq!(added["status"], "succeeded", "{added}");
     let role = db::get_role("n", "websocket").await.unwrap().unwrap();
     assert_eq!(role.status, "active");
+    // The new websocket role took the current registry.
+    assert_eq!(added["result"]["registry"]["nodes"][0]["node"], "n");
     let (status, res) = call(
         &state,
         Method::DELETE,

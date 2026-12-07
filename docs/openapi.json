@@ -2464,7 +2464,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `operation.target_busy`, `database.environment_conflict`, or `websocket.runtime_unavailable`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `operation.target_busy`, `database.environment_conflict`, or `websocket.registry_pending`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2544,7 +2544,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.runtime_unavailable`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.registry_pending`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2611,7 +2611,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.runtime_unavailable`).",
+            "description": "Conflict (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.registry_pending`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4938,7 +4938,7 @@
         "tags": [
           "Websockets"
         ],
-        "description": "Returns the registry's epoch and revision, and the epoch and revision each websocket node last applied with the addresses of Reverb's listener for Instances. Certificates and secrets are never returned.",
+        "description": "Returns the registry's epoch and revision, the epoch and revision each websocket node last applied with the addresses of Reverb's listener for Instances, and the websocket nodes that still owe the current revision. Certificates and secrets are never returned.",
         "responses": {
           "200": {
             "description": "The registry and each websocket node's applied revision.",
@@ -4955,7 +4955,8 @@
                       "required": [
                         "epoch",
                         "revision",
-                        "nodes"
+                        "nodes",
+                        "pending"
                       ],
                       "properties": {
                         "epoch": {
@@ -5002,6 +5003,13 @@
                               }
                             }
                           }
+                        },
+                        "pending": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Nodes with an active `websocket` role that have not confirmed the current epoch and revision. Each takes it within 30 seconds of being online."
                         }
                       }
                     }
@@ -5012,6 +5020,44 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/v1/websocket-sync": {
+      "post": {
+        "operationId": "websocket-sync",
+        "summary": "Send the WebSocket registry to every websocket node again",
+        "tags": [
+          "Websockets"
+        ],
+        "description": "Starts a `websocket.sync` Operation that sends the current registry snapshot to every online `websocket` node at once, with no app change and no new revision. Each node confirms once its Reverb reports that epoch at that revision or a later one. An offline `websocket` node still owes the revision; the Operation names it and fails `websocket.registry_pending`.",
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `websocket.sync` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Conflict (`websocket.runtime_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }

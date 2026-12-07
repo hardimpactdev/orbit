@@ -51,8 +51,27 @@ sequenceDiagram
     Note over G: Close the Operation, failed<br/>websocket.registry_pending
     %%> the saved app stays; websocket:sync sends the current revision again
     %%> deviation: the bound is the order's budget (25 s check), not Orbit's 5 minutes of missing reports
+  else a websocket Node was offline
+    Note over G: Close the Operation, failed<br/>websocket.registry_pending
+    %%> the offline Node owes revision N (websocket:registry:show lists it in pending); it gets no order now
+  end
+  loop every 30 s
+    G->>B: websocket.sync for online Nodes that owe the current revision
+    %%> deviation (Orbit: Reverb pulls every 30 s): the Gateway pushes; a returning Node drops destroyed apps and serves new ones
   end
 ```
+
+An Instance reaches an app only through a websocket Node that confirmed the app's last change (the revision that created
+or last rotated it, or later in the same epoch); with none, `instance:websocket:add` is refused `websocket.registry_pending`.
+
+## Sync (`websocket:sync`)
+
+Orbit's `docs/cli/websocket/sync.mmd`: no app change and no new revision; every required runtime confirms the current
+revision. Here the Gateway sends `websocket.registry_apply` without an app check to every online websocket Node; the
+agent publishes the snapshot and waits until Reverb's runtime report (at most 15 s old, Orbit's rule) names that epoch at
+that revision or later. The same apply runs after `role.add` of `websocket` (also within `node:add` and
+`node:role:relocate`), for each websocket Node `node:converge` converges, and every 30 s for online Nodes that owe the
+current revision.
 
 Destroy is the same chart with the app absent from the snapshot and the check expecting no 200; Reverb closes that app's
 sockets with code `4001`. An app attached to an Instance cannot be destroyed.
@@ -61,7 +80,7 @@ sockets with code `4001`. An app attached to an Instance cannot be destroyed.
 
 | # | Order | Input | On the node | Check | Reports | Repeat |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `websocket.registry_apply` (per websocket node) | Full snapshot (`schema_version`, `epoch`, `revision`, apps), the app to check, present or absent | Write the snapshot atomically to the file Reverb's local registry endpoint serves (0640); notify Reverb; signed `GET /apps/<id>/channels` | 200 when present; not 200 when absent; within 25 s | Applied revision | Yes. A revision lower than the file's is refused, so a late resend never rolls the registry back |
+| 1 | `websocket.registry_apply` (per websocket node) | Full snapshot (`schema_version`, `epoch`, `revision`, apps), the app to check, present or absent, or no check (sync, role add, converge, catch-up) | Write the snapshot atomically to the file Reverb's local registry endpoint serves (0640); notify Reverb; signed `GET /apps/<id>/channels`, or read Reverb's runtime report | 200 when present; not 200 when absent; with no check, a serving report of the epoch at the revision or later, at most 15 s old; within 25 s | Applied revision | Yes. A revision lower than the file's is refused, so a late resend never rolls the registry back |
 
 ## Attach to an Instance (`instance:websocket:add`)
 
@@ -90,7 +109,9 @@ sequenceDiagram
 
 - The agent applies the registry (`websocket.registry_apply`) and checks the app; Orbit's Reverb pulls from the Gateway and
   reports its applied revision with its boot identity. Slice 2 decided "no registry or runtime reports yet".
-- The pending bound is the order's 25 s check, not 5 minutes of missing reports.
+- The pending bound is the order's 25 s check, not 5 minutes of missing reports. An offline Node fails the change at once
+  with `websocket.registry_pending`.
+- Reverb does not pull from the Gateway every 30 s; the Gateway sends the registry every 30 s to online Nodes that owe it.
 - `instance:websocket:add` writes `.env` in a short Operation; no `--public`.
 - HTTP/MCP caller; no node-access check by WireGuard identity.
 

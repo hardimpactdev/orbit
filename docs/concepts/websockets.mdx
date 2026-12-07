@@ -6,7 +6,7 @@ description: "How Orbit runs one Reverb server per websocket node, isolates one 
 Orbit provides managed realtime messaging for your applications by running **one Reverb server per `websocket` node**, serving isolated **websocket apps**—with **one websocket app per Project**. Reverb serves your Projects' apps; Orbit's own live fleet record updates stream directly over NATS (see [Live events](/concepts/live-events)).
 
 <Note>
-  **What is built vs. being built:** `websocket:app:create/list/show/destroy/rotate`, `websocket:registry:show`, and `instance:websocket:add/remove` (on development and production Instances) are built. Reverb's registry pulls, boots, and runtime reports go to the node's own agent, not the Gateway. Public websocket routing (`public: true` on an app's public Route) and per-node sealed credentials in orders are being built.
+  **What is built vs. being built:** `websocket:app:create/list/show/destroy/rotate`, `websocket:registry:show`, `websocket:sync`, and `instance:websocket:add/remove` (on development and production Instances) are built. Reverb's registry pulls, boots, and runtime reports go to the node's own agent, not the Gateway. Public websocket routing (`public: true` on an app's public Route) and per-node sealed credentials in orders are being built.
 </Note>
 
 ## Websocket nodes and apps
@@ -34,8 +34,9 @@ Reverb isolates channels per app. Clients connect with an app's public `key` and
 All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations). Each change advances the Gateway's registry revision and sends the updated snapshot to every online `websocket` node at once, where `orbit-agent` publishes the snapshot to Reverb without cycling the Reverb process and verifies with a signed request that Reverb serves, dropped, or rotated the app—leaving existing connections for other apps open.
 
 - **Create:** [`websocket:app:create`](/api/websocket/app-create) registers a new app, generates its `app_id`, `key`, and encrypted `secret`, advances the registry revision, and verifies that every `websocket` node activates it.
-- **Rotate secret:** [`websocket:app:rotate`](/api/websocket/app-rotate) keeps the public `key`, generates a new signing `secret`, increments `credential_generation`, updates the stored `REVERB_*` keys for every attached Instance in the same transaction, closes only that app's existing sockets, and verifies on every `websocket` node that Reverb accepts the new secret and rejects the previous one. Attached Instances pick up the new secret in `.env` on their next environment sync.
+- **Rotate secret:** [`websocket:app:rotate`](/api/websocket/app-rotate) keeps the public `key`, generates a new signing `secret`, increments `credential_generation`, updates the stored `REVERB_*` keys for every attached Instance in the same transaction, closes only that app's existing sockets, and verifies on every `websocket` node that Reverb accepts the new secret and rejects the previous one. Each attached Instance then gets the new secret in `.env`, and its running units restart.
 - **Destroy:** [`websocket:app:destroy`](/api/websocket/app-destroy) refuses the reserved `gateway` app (`409 websocket.app_reserved`) and any app still attached to an Instance (`409 websocket.app_in_use`). Once detached everywhere, it deletes the app, advances the registry revision, and drops only that app's connections on every `websocket` node.
+- **Nodes that miss a change:** A `websocket` node that is offline during a change still owes the new revision. The Operation fails `websocket.registry_pending` and names it, and the Gateway sends the node the current registry within 30 seconds of its return, so it serves new apps and stops serving destroyed ones. A node that takes the `websocket` role, or that [`node:converge`](/api/node/converge) converges, gets the current registry at once. [`websocket:sync`](/api/websocket/sync) sends it to every `websocket` node on demand. Instances reach an app only through a node that confirmed the app's last change.
 - **Registry status:** [`websocket:registry:show`](/api/websocket/registry-show) reports the registry's `epoch` and `revision` together with each `websocket` node's last applied revision and private listener addresses, without returning secrets or certificates.
 
 | Endpoint | Operation kind | Purpose |
@@ -45,7 +46,8 @@ All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](
 | [`websocket:app:show`](/api/websocket/app-show) | — | Inspect one websocket app and see which Instance IDs attach it. |
 | [`websocket:app:rotate`](/api/websocket/app-rotate) | `websocket.app_rotate` | Issue a new app secret, update attached Instances' stored keys, and verify revocation of the previous secret on every `websocket` node. |
 | [`websocket:app:destroy`](/api/websocket/app-destroy) | `websocket.app_destroy` | Remove an unused websocket app from the Gateway and every `websocket` node. Refused (`409 websocket.app_in_use`) while any Instance still attaches it. |
-| [`websocket:registry:show`](/api/websocket/registry-show) | — | Show the registry's epoch and revision and the revision each `websocket` node last applied. |
+| [`websocket:registry:show`](/api/websocket/registry-show) | — | Show the registry's epoch and revision, the revision each `websocket` node last applied, and the nodes that still owe it. |
+| [`websocket:sync`](/api/websocket/sync) | `websocket.sync` | Send the current registry to every `websocket` node again and wait until each Reverb reports it. |
 
 ## Attaching a websocket app to an Instance
 

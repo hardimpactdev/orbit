@@ -256,10 +256,11 @@ async fn fleet(agent: &Agent) -> i64 {
         .await
         .unwrap()
         .unwrap();
+    let registry = wdb::version().await.unwrap();
     wdb::record_node(&wdb::NodeRecord {
         node: "n".into(),
-        epoch: "e0".into(),
-        revision: 1,
+        epoch: registry.epoch,
+        revision: registry.revision,
         address: "10.0.0.7".into(),
         bridge_address: Some("10.253.0.1".into()),
         certificate: "CERT".into(),

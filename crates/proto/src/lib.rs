@@ -136,8 +136,9 @@ pub mod action {
     pub const WEBSOCKET_APP_ROTATE: &str = "websocket.app_rotate";
     /// No params. The boot and report the node's Reverb last gave (`websocket:runtime:boot` and `:report`).
     pub const WEBSOCKET_RUNTIME_READ: &str = "websocket.runtime_read";
-    /// Params `{"snapshot", "check": {"app_id", "key", "secret", "present"}}`. Publishes the
-    /// websocket registry to Reverb and checks that Reverb serves (or dropped) the app.
+    /// Params `{"snapshot", "check": {"app_id", "key", "secret", "present"} | null, "listener"}`. Publishes the
+    /// websocket registry to Reverb and checks that Reverb serves (or dropped) the app; with no check, that Reverb
+    /// reports the snapshot's revision.
     pub const WEBSOCKET_REGISTRY_APPLY: &str = "websocket.registry_apply";
     /// One whole action: the Instance's container (from the Instance image, or a copy of its default's seed `source`),
     /// its branch checked out, its `.env`, the Project's setup steps, its Process units, FrankenPHP and the Processes

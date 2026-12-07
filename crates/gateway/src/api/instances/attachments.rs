@@ -102,24 +102,29 @@ fn env_after(
 }
 
 /// The container's whole access after a change ([`attach::access`]): `prefixes` are the database attachments and
-/// `websocket` whether an app is attached, after the change.
+/// `websocket` the app attached after the change. The Instance reaches the app only through a websocket node that
+/// confirmed the app's last change; with none, the change is refused `websocket.registry_pending`.
 async fn access_after(
     i: &Instance,
     prefixes: &[String],
     env: &Map<String, Value>,
-    websocket: bool,
+    websocket: Option<&wdb::App>,
     suffix: &str,
 ) -> ApiResult<Value> {
-    let records = if websocket {
-        wdb::node_records().await?
-    } else {
-        Vec::new()
+    let records = match websocket {
+        Some(app) => wdb::confirmed(app.revision).await?,
+        None => Vec::new(),
     };
     let listener = attach::listener_for(&i.node, &records);
-    if websocket && listener.is_none() {
+    if let Some(app) = websocket
+        && listener.is_none()
+    {
         return Err(ApiError::conflict(
-            "websocket.runtime_unavailable",
-            "no websocket node has applied the registry yet",
+            "websocket.registry_pending",
+            format!(
+                "no websocket node has confirmed websocket app {} (registry revision {}); run websocket:sync",
+                app.name, app.revision
+            ),
         ));
     }
     Ok(attach::access(&i.node, prefixes, env, listener, suffix))
@@ -271,12 +276,12 @@ async fn database_add_change(
     if !after.iter().any(|p| p == prefix) {
         after.push(prefix.to_owned());
     }
-    let websocket = wdb::target(i.id).await?.is_some();
+    let websocket = wdb::target(i.id).await?;
     let access = access_after(
         i,
         &after,
         &env_after(&i.environment, &values, &[]),
-        websocket,
+        websocket.as_ref(),
         &state.domain_suffix,
     )
     .await?;
@@ -361,12 +366,12 @@ async fn database_remove_change(
         .into_iter()
         .filter(|p| p != prefix)
         .collect();
-    let websocket = wdb::target(i.id).await?.is_some();
+    let websocket = wdb::target(i.id).await?;
     let access = access_after(
         i,
         &after,
         &env_after(&i.environment, &Map::new(), &keys),
-        websocket,
+        websocket.as_ref(),
         &state.domain_suffix,
     )
     .await?;
@@ -451,7 +456,7 @@ async fn websocket_add_change(
         i,
         &prefixes(i).await?,
         &env_after(&i.environment, &values, &[]),
-        true,
+        Some(a),
         &state.domain_suffix,
     )
     .await?;
@@ -514,7 +519,7 @@ async fn websocket_remove_change(
         i,
         &prefixes(i).await?,
         &env_after(&i.environment, &Map::new(), &forget),
-        false,
+        None,
         &state.domain_suffix,
     )
     .await?;
@@ -1004,14 +1009,33 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(code(&res), "websocket.attachment_missing");
 
-        // No websocket node has applied the registry: there is no listener to reach.
+        // No websocket node has confirmed the app: there is no listener that serves it.
         let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/shop"), None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
-        assert_eq!(code(&res), "websocket.runtime_unavailable");
+        assert_eq!(code(&res), "websocket.registry_pending");
+        db::set_role("dev", "websocket", "active", Utc::now())
+            .await
+            .unwrap();
+        let registry = wdb::version().await.unwrap();
+        // A node that confirmed an earlier revision does not serve the app yet.
+        let mut record = wdb::NodeRecord {
+            node: "dev".into(),
+            epoch: registry.epoch,
+            revision: app.revision - 1,
+            address: "10.0.0.1".into(),
+            bridge_address: Some("10.253.0.1".into()),
+            certificate: "PEM".into(),
+            applied_at: Utc::now(),
+        };
+        wdb::record_node(&record).await.unwrap();
+        let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/shop"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(code(&res), "websocket.registry_pending");
+        record.revision = app.revision;
         wdb::record_node(&wdb::NodeRecord {
             node: "dev".into(),
-            epoch: "e".into(),
-            revision: 3,
+            epoch: record.epoch,
+            revision: record.revision,
             address: "10.0.0.1".into(),
             bridge_address: Some("10.253.0.1".into()),
             certificate: "PEM".into(),

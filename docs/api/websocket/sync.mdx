@@ -1,0 +1,34 @@
+---
+title: "websocket:sync"
+sidebarTitle: "websocket:sync"
+openapi: "/openapi.json POST /api/v1/websocket-sync"
+description: "Send the current WebSocket registry to every websocket node again and wait for each Reverb to report it."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header. MCP callers use the `websocket-sync` tool.
+- **Guards**: At least one online node (heartbeat within 15 seconds) must hold an active `websocket` role (`409 websocket.runtime_unavailable`), and each online one must have a private IPv4 `host` (`422 validation_failed`).
+- **Execution**:
+  1. Reads the registry's `epoch` and `revision`. A sync changes no app and does not advance the revision.
+  2. Starts a `websocket.sync` Operation with `epoch`, `revision`, `nodes` (the online `websocket` nodes) and `pending` (the offline ones) in `input`, and returns HTTP `202 Accepted`.
+  3. Sends a `websocket.registry_apply` order with the current snapshot and no app check to every online node at once. On each node, `orbit-agent` refuses a snapshot of the same epoch with a lower revision than it holds (`websocket.registry_superseded`), publishes the snapshot for Reverb and hints Reverb to pull it. The node confirms once Reverb's runtime report, at most 15 seconds old, says it serves that epoch at that revision or a later one (within 25 seconds).
+  4. Records each node's applied revision. The Operation succeeds with `{"revision", "nodes"}` when every `websocket` node confirmed. It fails with the failing nodes' errors, or `websocket.registry_pending` when an offline node still owes the revision.
+- **Catch-up**: The Gateway runs the same sync by itself every 30 seconds for each online `websocket` node that still owes the current revision ([`websocket:registry:show`](/api/websocket/registry-show) lists them in `pending`), unless a WebSocket Operation already runs. So a node that was offline during an app change serves the new app, and stops serving a destroyed app, within 30 seconds of being back online.
+- **Role changes**: [`node:role:add`](/api/node/role-add), [`node:add`](/api/node/add) and [`node:role:relocate`](/api/node/role-relocate) send the current registry to a node that takes the `websocket` role, and [`node:converge`](/api/node/converge) sends it to each `websocket` node it converges, the same way.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
+
+<Accordion title="Changes from Orbit">
+- Reverb does not pull the registry from the Gateway or report to it. `orbit-gateway` sends the snapshot to each node's `orbit-agent`, which serves it to Reverb and confirms with Reverb's runtime report on the node. The Gateway's 30-second catch-up replaces Reverb's 30-second pull.
+- No `--wait` or `--operation-key`; callers poll the Operation.
+- A node that does not confirm within 25 seconds fails the Operation at once, instead of after 5 minutes of missing reports.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `409` | `websocket.runtime_unavailable` | No online node has an active `websocket` role. |
+| `422` | `validation_failed` | An online `websocket` node has no private IPv4 `host`. |
+| `500` | `internal` | Internal database error. |

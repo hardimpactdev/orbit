@@ -511,6 +511,8 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
     apply_role(&state, &node, &role).await
 }
 
+/// Sends `role.add` and records the role active, or failed. A websocket role then takes the current app registry: the
+/// agent installs Reverb with an empty one, so without it Reverb serves no app until the next app change.
 async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
     let res = match require_online(state, node).await {
         Ok(()) => send_action(state, node, action::ROLE_ADD, json!({"role": role})).await,
@@ -520,7 +522,19 @@ async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
     db::set_role(node, role, status, Utc::now())
         .await
         .map_err(db_err)?;
-    res.map_err(|e| format!("role {role}: {e}"))
+    let mut out = res.map_err(|e| format!("role {role}: {e}"))?;
+    if role == "websocket" {
+        let registry = crate::api::websockets::apply_on(state.clone(), node.to_owned())
+            .await
+            .map_err(|e| format!("websocket registry on {node}: {e}"))?;
+        match out.as_object_mut() {
+            Some(map) => {
+                map.insert("registry".into(), registry);
+            }
+            None => out = json!({"role": out, "registry": registry}),
+        }
+    }
+    Ok(out)
 }
 
 /// The `role.remove` params: with `purge`, the agent also deletes the data the role keeps.

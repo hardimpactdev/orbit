@@ -1,5 +1,5 @@
 //! `node.role_relocate`: moves a role from one node to another with one active holder throughout. The target takes the
-//! role first (`role.add`); for `websocket` it then applies the app registry, so Reverb serves every app there; only then
+//! role first (`role.add`; for `websocket` that includes the app registry, so Reverb serves every app there); only then
 //! does the source give the role up (`role.remove`, without purge). A failure before the removal leaves the role active
 //! on the source, so the role is never without a holder.
 //!
@@ -35,14 +35,11 @@ pub async fn job(state: AppState, role: String, from: String, to: String) -> Job
         let cfg = ingress_watch::Config::from_env()?;
         return ingress(state, from, to, cfg).await;
     }
-    let target = apply_role(&state, &to, &role).await?;
-    let registry = if role == "websocket" {
-        crate::api::websockets::apply_on(state.clone(), to.clone())
-            .await
-            .map_err(|e| format!("websocket registry on {to}: {e}"))?
-    } else {
-        Value::Null
-    };
+    let mut target = apply_role(&state, &to, &role).await?;
+    let registry = target
+        .as_object_mut()
+        .and_then(|t| t.remove("registry"))
+        .unwrap_or(Value::Null);
     db::set_role(&from, &role, "removing", Utc::now())
         .await
         .map_err(db_err)?;

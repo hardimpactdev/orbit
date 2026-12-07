@@ -42,6 +42,27 @@ pub struct Runtime {
     pub reported_at: Option<String>,
 }
 
+/// How fresh a report must be to confirm a revision (Orbit's `ReadWebSocketApplyStatusAction`).
+pub const REPORT_FRESH_SECS: i64 = 15;
+
+impl Runtime {
+    /// Whether Reverb confirmed `revision` of registry `epoch` (Orbit's rule): its last report, within
+    /// [`REPORT_FRESH_SECS`] of `now`, says it serves that epoch at that revision or a later one.
+    pub fn confirms(&self, epoch: &str, revision: i64, now: chrono::DateTime<Utc>) -> bool {
+        let fresh = self
+            .reported_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| (now - at.with_timezone(&Utc)).num_seconds() < REPORT_FRESH_SECS);
+        fresh
+            && self.state.as_deref() == Some("serving")
+            && self.epoch.as_deref() == Some(epoch)
+            && self
+                .applied_revision
+                .is_some_and(|applied| applied >= revision)
+    }
+}
+
 /// An answer to Reverb: the status and, for a refusal, Orbit's error code.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reply {
@@ -362,6 +383,32 @@ mod tests {
             boot(&mut r, &json!({"boot_id": BOOT})).code,
             Some("websocket.boot_superseded")
         );
+    }
+
+    #[test]
+    fn only_a_fresh_serving_report_of_the_revision_confirms_it() {
+        let mut r = Runtime::default();
+        let now = Utc::now();
+        assert!(!r.confirms("e1", 3, now));
+        boot(&mut r, &json!({"boot_id": BOOT}));
+        assert_eq!(
+            report(&mut r, &report_body(1, 3), ("e1", 3)),
+            Reply::ok(true)
+        );
+        assert!(r.confirms("e1", 3, now));
+        assert!(r.confirms("e1", 2, now));
+        assert!(
+            !r.confirms("e1", 4, now),
+            "a later revision is not confirmed yet"
+        );
+        assert!(!r.confirms("e2", 3, now), "another epoch is not confirmed");
+        let later = Utc::now() + chrono::TimeDelta::seconds(REPORT_FRESH_SECS);
+        assert!(
+            !r.confirms("e1", 3, later),
+            "a stale report confirms nothing"
+        );
+        r.state = Some("starting".into());
+        assert!(!r.confirms("e1", 3, now));
     }
 
     #[test]

@@ -11,6 +11,9 @@
 //! it sends anything ([`db::put_operation_plan`]), and takes two order ids per node up front, in node order. After a
 //! Gateway restart the job ([`resume`]) sends the stored work under the same ids: the agent answers an order it already
 //! ran from its journal. A resumed job that stored no plan yet waits for the nodes' next reports first.
+//!
+//! A websocket node that owes the current app registry revision ([`crate::db::websockets::owing`]) also takes it
+//! (`websocket.registry_apply`), whether or not its other items match, so a node that missed an app change serves it.
 
 use std::time::{Duration, Instant};
 
@@ -280,17 +283,26 @@ async fn apply(
         "unchanged": work.unchanged,
         "observed_at": observed_at,
     });
+    let websocket = target.roles.iter().any(|(role, _)| role == "websocket")
+        && crate::db::websockets::owing()
+            .await
+            .map_err(db_err)?
+            .contains(&target.node);
     if work.is_empty() {
         record_roles(target, &work.unchanged, None).await?;
-        out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
-        return Ok(out);
+        if !websocket {
+            out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+            return Ok(out);
+        }
     }
     match online(state, &target.node).await? {
         None => return Err("node was removed".into()),
         Some(false) => return Err("node is offline".into()),
         Some(true) => {}
     }
-    out["status"] = json!("converged");
+    if !work.is_empty() {
+        out["status"] = json!("converged");
+    }
     if !work.roles.is_empty() {
         let res = send_order(
             state,
@@ -315,6 +327,11 @@ async fn apply(
         let ids: Vec<i64> = work.tools.iter().filter_map(|t| t["id"].as_i64()).collect();
         let tools = tools::tools_by_id(&target.node, &ids).await?;
         out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
+    }
+    if websocket {
+        out["registry"] = crate::api::websockets::apply_on(state.clone(), target.node.clone())
+            .await
+            .map_err(|e| format!("websocket registry: {e}"))?;
     }
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)

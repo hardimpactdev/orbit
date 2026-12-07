@@ -8,8 +8,8 @@ description: "Show the WebSocket registry's epoch and revision, and the revision
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the registry's `epoch` and `revision` plus each recorded `websocket` node's applied `epoch`, `revision`, Reverb listener addresses (`address`, `bridge_address`), and `applied_at`, ordered by node name. Makes no node contact and starts no Operation.
-- **Records**: [`websocket:app:create`](/api/websocket/app-create), [`websocket:app:destroy`](/api/websocket/app-destroy), and [`websocket:app:rotate`](/api/websocket/app-rotate) send the registry to all online `websocket` nodes at once and update each node's applied revision. A node record never moves backward to a lower revision within the same epoch.
+- **Execution**: Reads the registry's `epoch` and `revision` plus each recorded `websocket` node's applied `epoch`, `revision`, Reverb listener addresses (`address`, `bridge_address`), and `applied_at`, ordered by node name, and `pending`: the nodes with an active `websocket` role that have not confirmed the current epoch and revision. Makes no node contact and starts no Operation.
+- **Records**: [`websocket:app:create`](/api/websocket/app-create), [`websocket:app:destroy`](/api/websocket/app-destroy), [`websocket:app:rotate`](/api/websocket/app-rotate) and [`websocket:sync`](/api/websocket/sync) send the registry to all online `websocket` nodes at once and update each node's applied revision. A pending node takes the current revision within 30 seconds of being online. A node record never moves backward to a lower revision within the same epoch.
 - **Redaction**: App secrets and the listener's root certificate are never returned.
 
 ## Flow

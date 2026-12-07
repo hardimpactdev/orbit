@@ -17,11 +17,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::future::BoxFuture;
-use laravel::routing::Router;
+use laravel::{container::Inject, routing::Router};
 use orbit_extension::ToolCall;
 use serde_json::{Value, json};
 
 use crate::{
+    AppState,
     api::{ApiError, ApiResult, extensions as ext},
     db,
     extensions::registry,
@@ -34,12 +35,15 @@ pub fn routes(route: &mut Router) {
 }
 
 type CoreCall = fn(Value) -> BoxFuture<'static, ApiResult<Value>>;
+type StateCall = fn(AppState, Value) -> BoxFuture<'static, ApiResult<Value>>;
 
 enum Call {
     /// Answers the `data` of the API's body.
     Core(CoreCall),
     /// Answers the API's whole body, such as a page with its `meta`.
     CoreBody(CoreCall),
+    /// Answers the `data` of the API's body; the call starts work, so it takes the Gateway's state.
+    CoreState(StateCall),
     Extension(ToolCall),
 }
 
@@ -118,6 +122,14 @@ fn catalogue() -> Vec<Entry> {
             read_only: true,
             extension: None,
             call: Call::Core(|arguments| Box::pin(crate::api::activity::show_tool(arguments))),
+        },
+        Entry {
+            name: "websocket-sync",
+            description: "Send the current WebSocket registry to every websocket node again and wait for each node's Reverb to report it, without a new revision or a restart. Starts a websocket.sync Operation; refuses with websocket.runtime_unavailable when no websocket node is online.",
+            input_schema: json!({"type": "object", "properties": {}}),
+            read_only: false,
+            extension: None,
+            call: Call::CoreState(|state, _| Box::pin(crate::api::websockets::sync_tool(state))),
         },
     ];
     entries.extend(github_tools());
@@ -216,7 +228,7 @@ fn error_result(error: &ApiError) -> Value {
     tool_result(body.to_string(), true)
 }
 
-async fn handle(body: Bytes) -> Response {
+async fn handle(state: Inject<AppState>, body: Bytes) -> Response {
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return rpc_error(
             StatusCode::BAD_REQUEST,
@@ -249,7 +261,7 @@ async fn handle(body: Bytes) -> Response {
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
         },
-        "tools/call" => call(id, params).await,
+        "tools/call" => call(&state, id, params).await,
         _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
     }
 }
@@ -274,7 +286,7 @@ async fn list() -> ApiResult<Vec<Value>> {
         .collect())
 }
 
-async fn call(id: &Value, params: &Value) -> Response {
+async fn call(state: &AppState, id: &Value, params: &Value) -> Response {
     let name = params["name"].as_str().unwrap_or_default();
     let Some(entry) = catalogue().into_iter().find(|e| e.name == name) else {
         return rpc_error(
@@ -297,6 +309,9 @@ async fn call(id: &Value, params: &Value) -> Response {
     let outcome = match entry.call {
         Call::Core(call) => call(arguments).await.map(|data| json!({ "data": data })),
         Call::CoreBody(call) => call(arguments).await,
+        Call::CoreState(call) => call(state.clone(), arguments)
+            .await
+            .map(|data| json!({ "data": data })),
         Call::Extension(call) => call(arguments).await.map_err(ApiError::from),
     };
     rpc_result(

@@ -1,4 +1,6 @@
-//! `websocket.registry_apply`: Reverb serves the registry the Gateway sent.
+//! `websocket.registry_apply`: Reverb serves the registry the Gateway sent. With an app `check`, Reverb must serve (or
+//! drop) that app; without one (`websocket:sync`, a role add or converge), Reverb must report the snapshot's revision
+//! (Orbit's runtime report, [`crate::observer::websocket_runtime::Runtime::confirms`]).
 //! `websocket.app_rotate`: the same, for a registry that holds an app's new secret: Reverb accepts the new secret and
 //! refuses the previous one (Orbit's `websocket:app:rotate`; the Gateway issues the secret and advances the revision).
 //! `websocket.runtime_read`: the boot and report Reverb last gave the node (`observer::websocket_runtime`).
@@ -309,12 +311,15 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
 pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
     let snapshot = &params["snapshot"];
     let check_value = &params["check"];
+    let listener: Listener = serde_json::from_value(params["listener"].clone())
+        .map_err(|e| format!("params.listener: {e}"))?;
+    if check_value.is_null() {
+        return confirm_revision(ctx, snapshot, &listener);
+    }
     let check = check_param(check_value)?;
     let present = check_value["present"]
         .as_bool()
         .ok_or("params.check.present must be a boolean")?;
-    let listener: Listener = serde_json::from_value(params["listener"].clone())
-        .map_err(|e| format!("params.listener: {e}"))?;
     let port = ctx.roles.websocket_port;
     let mut status = 0;
     apply(ctx, snapshot, |_| {
@@ -338,6 +343,30 @@ pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
         "app_id": check.app_id,
         "served": present,
         "status": status,
+        "listener": listener,
+    }))
+}
+
+/// The registry without an app check: done once Reverb reports the snapshot's epoch at its revision or later.
+fn confirm_revision(ctx: &Context, snapshot: &Value, listener: &Listener) -> Result<Value, String> {
+    check_snapshot(snapshot)?;
+    let epoch = snapshot["epoch"].as_str().unwrap_or_default();
+    let revision = snapshot["revision"].as_i64().unwrap_or_default();
+    apply(ctx, snapshot, |_| {
+        let runtime = crate::observer::websocket_runtime::load(&ctx.roles);
+        (!runtime.confirms(epoch, revision, chrono::Utc::now())).then(|| {
+            format!(
+                "Reverb did not report revision {revision} (last report: {} at revision {})",
+                runtime.state.as_deref().unwrap_or("none"),
+                runtime.applied_revision.unwrap_or_default()
+            )
+        })
+    })?;
+    let listener = converge_listener(ctx, listener)?;
+    Ok(json!({
+        "epoch": snapshot["epoch"],
+        "revision": snapshot["revision"],
+        "confirmed": true,
         "listener": listener,
     }))
 }

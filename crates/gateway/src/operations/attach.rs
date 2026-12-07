@@ -128,8 +128,8 @@ pub fn database_values(
         .collect()
 }
 
-/// The websocket node an Instance on `instance_node` uses: its own node when that applies the registry, else the first
-/// one by name.
+/// The websocket node an Instance on `instance_node` uses, from `records` (the nodes that confirmed the app,
+/// [`wdb::confirmed`]): its own node when that is one of them, else the first one by name.
 pub fn listener_for<'a>(
     instance_node: &str,
     records: &'a [wdb::NodeRecord],
@@ -192,10 +192,9 @@ pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Val
         .into_iter()
         .map(|t| t.prefix)
         .collect();
-    let records = if wdb::target(i.id).await?.is_some() {
-        wdb::node_records().await?
-    } else {
-        Vec::new()
+    let records = match wdb::target(i.id).await? {
+        Some(app) => wdb::confirmed(app.revision).await?,
+        None => Vec::new(),
     };
     Ok(access(
         &i.node,
@@ -502,6 +501,7 @@ mod tests {
             secret: crate::db::encrypt("sec".to_owned()).await.unwrap(),
             credential_generation: 1,
             created_at: Utc::now(),
+            revision: 2,
         };
         let v = reverb_values(&app, "omega");
         assert_eq!(v.keys().count(), REVERB_KEYS.len());

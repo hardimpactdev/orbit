@@ -234,6 +234,8 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 // Automatic deployment of production Instances, every minute at second 30.
                 operations::auto_deploy::run(deploys).await;
             });
+            // Websocket nodes that missed a registry change take it once they are online.
+            laravel::task::spawn(crate::api::websockets::catch_up((*state).clone()));
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         })

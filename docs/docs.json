@@ -309,6 +309,7 @@
               "api/websocket/app-list",
               "api/websocket/app-show",
               "api/websocket/registry-show",
+              "api/websocket/sync",
               "api/websocket/app-destroy",
               "api/websocket/app-rotate"
             ]

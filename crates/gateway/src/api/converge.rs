@@ -168,6 +168,21 @@ mod tests {
         for (role, status) in roles {
             db::set_role(name, role, status, Utc::now()).await.unwrap();
         }
+        // A websocket node in sync holds the current app registry.
+        if roles.iter().any(|(role, _)| *role == "websocket") {
+            let v = crate::db::websockets::version().await.unwrap();
+            crate::db::websockets::record_node(&crate::db::websockets::NodeRecord {
+                node: name.into(),
+                epoch: v.epoch,
+                revision: v.revision,
+                address: "10.0.0.7".into(),
+                bridge_address: None,
+                certificate: "PEM".into(),
+                applied_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        }
     }
 
     /// The node reports `roles` installed, each in sync or not.

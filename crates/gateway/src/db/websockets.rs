@@ -22,6 +22,9 @@ pub struct App {
     pub secret: Encrypted<String>,
     pub credential_generation: i64,
     pub created_at: DateTime<Utc>,
+    /// The registry revision of the app's last change (create or rotate): a node that confirmed it serves the app as
+    /// stored.
+    pub revision: i64,
 }
 
 fn row(r: &AnyRow) -> Result<App> {
@@ -33,6 +36,7 @@ fn row(r: &AnyRow) -> Result<App> {
         secret: r.try_get::<Encrypted<String>>(4)?,
         credential_generation: r.try_get(5)?,
         created_at: time(r, 6)?,
+        revision: r.try_get(7)?,
     })
 }
 
@@ -80,9 +84,9 @@ pub async fn create(
         if count >= APP_LIMIT {
             return Ok(Err(CreateRefused::Limit));
         }
-        sql("INSERT INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5)")?.bind(name).bind(app_id).bind(key).bind(&encrypt(secret.to_owned()).await?).bind(ts(now)).update().await?;
         let v = advance().await?;
+        sql("INSERT INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at, revision)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)")?.bind(name).bind(app_id).bind(key).bind(&encrypt(secret.to_owned()).await?).bind(ts(now)).bind(v.revision).update().await?;
         Ok(Ok(v))
     })
     .await
@@ -145,6 +149,11 @@ pub async fn rotate(
             }
         }
         let version = advance().await?;
+        sql("UPDATE websocket_apps SET revision = ?2 WHERE id = ?1")?
+            .bind(app)
+            .bind(version.revision)
+            .update()
+            .await?;
         Ok(Some(Rotated {
             version,
             credential_generation,
@@ -162,12 +171,12 @@ async fn advance() -> Result<Version> {
 }
 
 pub async fn get(name: &str) -> Result<Option<App>> {
-    sql("SELECT id, name, app_id, key, secret, credential_generation, created_at FROM websocket_apps WHERE name = ?1")?.bind(name).select_one().await?.as_ref().map(row).transpose()
+    sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps WHERE name = ?1")?.bind(name).select_one().await?.as_ref().map(row).transpose()
 }
 
 /// Apps by name, after `after`.
 pub async fn list(after: Option<&str>, limit: usize) -> Result<Vec<App>> {
-    sql("SELECT id, name, app_id, key, secret, credential_generation, created_at FROM websocket_apps WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
+    sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
 
 /// The Instances that attach an app (`instance:websocket:add`), by id.
@@ -184,7 +193,7 @@ pub async fn attached_instance_ids(app: i64) -> Result<Vec<i64>> {
 /// The app an Instance attaches; an Instance holds at most one.
 pub async fn target(instance_id: i64) -> Result<Option<App>> {
     sql(
-        "SELECT a.id, a.name, a.app_id, a.key, a.secret, a.credential_generation, a.created_at
+        "SELECT a.id, a.name, a.app_id, a.key, a.secret, a.credential_generation, a.created_at, a.revision
          FROM websocket_app_targets t JOIN websocket_apps a ON a.id = t.websocket_app_id
          WHERE t.instance_id = ?1",
     )?
@@ -228,7 +237,7 @@ pub async fn snapshot() -> Result<Value> {
     laravel::db::transaction(async |_| {
         let v = version().await?;
 
-        let apps = sql("SELECT id, name, app_id, key, secret, credential_generation, created_at FROM websocket_apps ORDER BY app_id")?.select().await?
+        let apps = sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps ORDER BY app_id")?.select().await?
             .iter()
             .map(|a| {
                 row(a).map(|a| {
@@ -304,6 +313,49 @@ pub async fn node_records() -> Result<Vec<NodeRecord>> {
         .iter()
         .map(node_row)
         .collect()
+}
+
+/// Whether a record confirms `revision` of the registry `epoch`.
+fn confirms(r: &NodeRecord, epoch: &str, revision: i64) -> bool {
+    r.epoch == epoch && r.revision >= revision
+}
+
+/// The nodes with an active websocket role whose record confirms the current epoch at `revision` or later: the nodes
+/// that serve every app change up to `revision`. An Instance's app is reached only through one of these.
+pub async fn confirmed(revision: i64) -> Result<Vec<NodeRecord>> {
+    let v = version().await?;
+    let active = role_holders().await?;
+    Ok(node_records()
+        .await?
+        .into_iter()
+        .filter(|r| active.contains(&r.node) && confirms(r, &v.epoch, revision))
+        .collect())
+}
+
+/// The nodes where the websocket role is active, by name.
+pub async fn role_holders() -> Result<Vec<String>> {
+    sql("SELECT node FROM node_roles WHERE role = 'websocket' AND status = 'active' ORDER BY node")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect()
+}
+
+/// The nodes with an active websocket role that still owe the current revision: no record, another epoch, or a lower
+/// revision. Each takes the registry when it is online ([`crate::api::websockets::catch_up`]).
+pub async fn owing() -> Result<Vec<String>> {
+    let v = version().await?;
+    let records = node_records().await?;
+    Ok(role_holders()
+        .await?
+        .into_iter()
+        .filter(|n| {
+            !records
+                .iter()
+                .any(|r| &r.node == n && confirms(r, &v.epoch, v.revision))
+        })
+        .collect())
 }
 
 #[cfg(test)]
