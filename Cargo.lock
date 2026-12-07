@@ -2749,6 +2749,7 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "libc",
+ "orbit-firewall",
  "orbit-proto",
  "pbkdf2",
  "serde",
@@ -2758,6 +2759,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "orbit-firewall"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

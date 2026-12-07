@@ -44,6 +44,35 @@ Every managed Linux node runs `orbit-agent` as a systemd service (`orbit-agent.s
 - **Observer (`observer/`).** Tracks node liveness and publishes periodic heartbeats to NATS. A node counts as online when its last heartbeat arrived within the last 15 seconds. Heartbeats from unregistered node names are ignored until the node is added with [`node:add`](/api/node/add).
 - **Executor (`executor/`).** Subscribes to the node's action subject and carries out whole, self-contained actions on the machine, such as applying a role, creating an Instance, or disabling its own systemd unit during `node.remove`. The Gateway decides what should happen; the agent owns how to execute it on the node.
 
+### Node firewall
+
+The agent keeps the node's operator firewall rules in one nftables table that it owns whole: `inet orbit_firewall`, or `inet orbit_omega_firewall` when `ORBIT_NAME_PREFIX` is `orbit-omega`. It talks to the kernel over netlink and runs no `nft` or `ufw` program. It never reads or changes another table.
+
+A rule allows or denies one port or port range (`8000:8100`) for `tcp`, `udp` or `any` (both), from `any` source or one address or CIDR. Its identity is the port, protocol and source. The table checks narrower sources first (one address, then a CIDR, then any), allow or deny alike, and otherwise keeps creation order. Each rule applies to traffic for the node itself and to a container's published port, matched by the port the client used before Docker's address translation. Traffic from Docker's own bridges is not judged by these rules.
+
+The table only judges new connections: loopback and established connections pass. Both chains keep policy accept, so a port without a rule stays as it was. A deny drops the traffic even when another firewall on the node would accept it.
+
+Each change replaces the whole table in one kernel transaction, so the node never holds half a change. The agent reads the table back before it reports success. It keeps the rules in `/var/lib/orbit/agent/firewall/rules.json` (root only) and loads them again when it starts, because the kernel forgets its tables at reboot. A node that never had a rule has no file, and the agent leaves its firewall alone.
+
+| Action | Params | Result |
+| --- | --- | --- |
+| `firewall.allow`, `firewall.deny` | `id`, `port`, `protocol`, `source` | `table`, `changed` (false when the table already held the rule), `rules` |
+| `firewall.remove` | `port`, `protocol`, `source` | `table`, `removed` (false when no rule matched), `changed`, `rules` |
+| `firewall.list` | none | `table`, `present`, `in_sync`, `rules` in table order, `live` (the rules read back from the table) |
+
+| Error code | Meaning |
+| --- | --- |
+| `firewall.input_invalid` | A field is missing or unknown, or `id` is 0. |
+| `firewall.port_invalid` | The port is not 1 to 65535, or the range is not `first:last` with first below last. |
+| `firewall.protocol_invalid` | The protocol is not `tcp`, `udp` or `any`. |
+| `firewall.source_invalid` | The source is not `any` or a canonical address or CIDR, such as `10.0.0.0/8` or `2001:db8::1`. |
+| `firewall.rule_conflict` | A rule with the same identity has the other action. |
+| `firewall.rule_overlap` | A rule for both protocols would sit beside a `tcp` or `udp` rule on the same port and source. |
+| `firewall.rule_id_taken` | Another rule already has this `id`. |
+| `firewall.rule_limit` | The node already holds 512 rules. |
+| `firewall.apply_failed`, `firewall.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
+| `firewall.read_failed`, `firewall.store_failed` | The table or the rules file could not be read or written. |
+
 ## Node bootstrap with Swamp
 
 Before a machine can talk to the Gateway over NATS, Orbit prepares it over SSH with Swamp (`swamp/`). You provide a new machine with SSH root access and the runtime folder in place. Orbit handles the rest:

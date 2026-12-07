@@ -82,5 +82,6 @@ On nodes shared with the running Orbit, this Orbit uses these config values so n
 - Install prefix, user and unit names: `orbit-omega` (agent unit `orbit-omega-agent.service`, so `ORBIT_AGENT_UNIT=orbit-omega-agent.service`).
 - NATS subjects: `ORBIT_SUBJECT_PREFIX=omega` on the Gateway and every agent.
 - Instance domain suffix: `.omega`.
+- nftables table: the agent derives it from the install prefix, so `orbit-omega` gives `inet orbit_omega_firewall`. It never touches the running Orbit's tables.
 
 When this Orbit replaces the current one, only these values change.

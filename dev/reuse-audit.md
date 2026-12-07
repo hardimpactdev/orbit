@@ -104,7 +104,7 @@ Verdicts: **port as is** (copy the code with at most a shim), **adapt** (take th
 | Logs | `agent:logs/journalctl.rs`, `agent:logs/mod.rs` | `executor/process` | adapt | One cut rule for `process:logs` and for live tails. |
 | SCRAM verifier | `gw:families/database/user_create.rs` (`scram`) | `executor/database.rs` | keep new | Duplicate. Keep one copy and add the old test vectors. |
 | GitHub App token | `gw:github_app.rs` | `gateway/src/github.rs` | port as is | See `github:token`. |
-| Firewall | `crates:firewall`, `crates:host/src/nft.rs`, `gw:firewall_*` | — | later | Not in slices 1 to 4. |
+| Firewall | `crates:firewall` on `feat/gateway-rust-migration` (`nl`, `nft`, `kernel`, `policy`, `store`), `gw:firewall_policy.rs` | `crates/firewall`, `agent/src/executor/firewall.rs` | ported (slice 5) | The netlink encoder as is; the rule matches and read-back; `FirewallRuleOrder`. Left out: the ufw path, the whole-node policy (enforce and shadow, confirm, generations, `WireGuard` floor). |
 
 ## Port list (biggest win first)
 

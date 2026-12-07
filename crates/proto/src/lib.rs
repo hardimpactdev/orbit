@@ -99,6 +99,17 @@ pub mod action {
     /// "fingerprint"}]}, "paths": [{"name", "port", "present"}]}`. Opens or closes the container's paths to the servers of
     /// its attached databases, writes and removes their keys in `.env`, and restarts the running units after a change.
     pub const INSTANCE_CONNECTION_ENVIRONMENT: &str = "instance.connection_environment";
+    /// Params `{"id", "port", "protocol", "source"}`. Adds or updates one allow rule in the node's
+    /// firewall table and makes the table match. Answers `{"table", "changed", "rules"}`.
+    pub const FIREWALL_ALLOW: &str = "firewall.allow";
+    /// Params `{"id", "port", "protocol", "source"}`. As [`FIREWALL_ALLOW`], for a deny rule.
+    pub const FIREWALL_DENY: &str = "firewall.deny";
+    /// Params `{"port", "protocol", "source"}`. Removes the rule with this identity. Answers
+    /// `{"table", "removed", "changed", "rules"}`.
+    pub const FIREWALL_REMOVE: &str = "firewall.remove";
+    /// No params. The node's rules in order and the table read back. Answers
+    /// `{"table", "present", "in_sync", "rules", "live"}`.
+    pub const FIREWALL_LIST: &str = "firewall.list";
 }
 
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.

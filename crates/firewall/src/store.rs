@@ -1,0 +1,324 @@
+//! The node's operator rules on disk and in the kernel, and the whole actions on them.
+//!
+//! The rules file (`rules.json` in a root-only folder) is the node's record of its rules, as ufw keeps
+//! `/etc/ufw/user.rules`: nftables forgets every table at reboot, so the agent loads the file again when it starts
+//! ([`Firewall::restore`]). Each action reads the file, changes the set, renders the whole table, replaces it in one
+//! atomic netlink batch, reads it back, and only then writes the file. A repeat finds the table already right and
+//! changes nothing.
+//!
+//! The agent touches exactly one table, the one it is configured with, and no other.
+//!
+//! Ported from the old Orbit agent's `crates/firewall/src/store.rs` (the atomic write and the `Netfilter` seam). Left
+//! out: generations, pending and confirm, rollback and the boot fallback, which belong to the whole-node policy.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::Failure;
+use crate::nft::{Expr, Ruleset};
+use crate::policy;
+use crate::rules::{self, FirewallRule, Verdict};
+
+/// One action at a time per process: each reads the file and the table, then writes both.
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// The rules file's name.
+pub const RULES_FILE: &str = "rules.json";
+
+/// One rule of the live table: its chain, its comment and its expressions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRule {
+    /// The chain.
+    pub chain: String,
+    /// The comment.
+    pub comment: String,
+    /// The expressions, as far as [`crate::nft`] reads them back.
+    pub exprs: Vec<Expr>,
+}
+
+/// What the kernel holds of one table, read back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Live {
+    /// Whether the table exists.
+    pub present: bool,
+    /// The table's comment.
+    pub comment: Option<String>,
+    /// Its rules, chain by chain, in order.
+    pub rules: Vec<LiveRule>,
+}
+
+/// How the store reaches the kernel: the node's netlink in production, a double in the tests.
+pub trait Netfilter {
+    /// Replaces the ruleset's table in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.apply_failed` when the kernel refuses the batch; nothing changed then.
+    fn replace(&self, ruleset: &Ruleset) -> Result<(), Failure>;
+    /// Deletes one table when it exists.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.apply_failed`.
+    fn remove(&self, table: &str) -> Result<(), Failure>;
+    /// Reads one table.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.read_failed`.
+    fn read(&self, table: &str) -> Result<Live, Failure>;
+}
+
+/// The rules file's content.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    rules: Vec<FirewallRule>,
+}
+
+/// The firewall of one node: its table, its rules folder, and the kernel.
+#[derive(Debug, Clone)]
+pub struct Firewall<N> {
+    /// The kernel.
+    pub netfilter: N,
+    /// The `inet` table the agent owns, such as `orbit_firewall`.
+    pub table: String,
+    /// The root-only folder of the rules file.
+    pub dir: PathBuf,
+}
+
+impl<N: Netfilter> Firewall<N> {
+    /// `firewall.allow` and `firewall.deny`: adds or updates one rule, then makes the table match.
+    ///
+    /// Answers `{"table", "changed", "rules"}`; `changed` is false when the table already held the rule.
+    ///
+    /// # Errors
+    ///
+    /// The input's codes ([`rules::rule_input`]), admission's ([`rules::admit`]), and those of [`Firewall::converge`].
+    pub fn ensure(&self, action: Verdict, params: &Value) -> Result<Value, Failure> {
+        let rule = rules::rule_input(action, params)?;
+        let _guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = self.load()?.unwrap_or_default();
+        let next = rules::admit(&stored.rules, rule)?;
+        let changed = self.converge(&next)?;
+        self.save(&next)?;
+        Ok(json!({"table": self.table, "changed": changed, "rules": next.len()}))
+    }
+
+    /// `firewall.remove`: removes the rule with this identity, then makes the table match. With no rule left the
+    /// table goes too.
+    ///
+    /// Answers `{"table", "removed", "changed", "rules"}`; `removed` is false when no rule had the identity.
+    ///
+    /// # Errors
+    ///
+    /// The input's codes ([`rules::identity_input`]) and those of [`Firewall::converge`].
+    pub fn remove(&self, params: &Value) -> Result<Value, Failure> {
+        let identity = rules::identity_input(params)?;
+        let _guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = self.load()?.unwrap_or_default();
+        let before = stored.rules.len();
+        let next: Vec<FirewallRule> = stored
+            .rules
+            .into_iter()
+            .filter(|r| r.identity() != identity)
+            .collect();
+        let removed = next.len() != before;
+        let changed = self.converge(&next)?;
+        self.save(&next)?;
+        Ok(
+            json!({"table": self.table, "removed": removed, "changed": changed, "rules": next.len()}),
+        )
+    }
+
+    /// `firewall.list`: the node's rules in the order the table checks them, and what the table holds.
+    ///
+    /// Answers `{"table", "present", "in_sync", "rules", "live"}`: `rules` are the recorded rules, `live` the table's
+    /// input rules read back from their expressions, and `in_sync` whether the table is the one the rules render as.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.store_failed` or `firewall.read_failed`.
+    pub fn list(&self) -> Result<Value, Failure> {
+        let _guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = self.load()?.unwrap_or_default();
+        let ruleset = self.ruleset(&stored.rules)?;
+        let live = self.netfilter.read(&self.table)?;
+        let in_sync = match &ruleset {
+            None => !live.present,
+            Some(ruleset) => matches(&live, ruleset),
+        };
+        let described: Vec<policy::LiveRule> = live
+            .rules
+            .iter()
+            .filter_map(|r| policy::describe(&r.chain, &r.comment, &r.exprs))
+            .collect();
+        Ok(json!({
+            "table": self.table,
+            "present": live.present,
+            "in_sync": in_sync,
+            "rules": rules::order(&stored.rules),
+            "live": described,
+        }))
+    }
+
+    /// At agent start: loads the rules file into the table again. Answers `None` when the node has no rules file,
+    /// which means the agent has never managed its firewall; then it touches nothing.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Firewall::converge`].
+    pub fn restore(&self) -> Result<Option<bool>, Failure> {
+        let _guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.load()? {
+            None => Ok(None),
+            Some(stored) => self.converge(&stored.rules).map(Some),
+        }
+    }
+
+    /// The table the rules render as; `None` when there are no rules.
+    fn ruleset(&self, rules: &[FirewallRule]) -> Result<Option<Ruleset>, Failure> {
+        if rules.is_empty() {
+            return Ok(None);
+        }
+        let (input, forward) = rules::table_rules(rules);
+        policy::render(&self.table, &input, &forward)
+            .map(Some)
+            .map_err(Failure::from)
+    }
+
+    /// Makes the kernel's table match the rules and answers whether it changed anything. A table that already matches
+    /// is left as it is, so its counters stay.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.input_invalid` for a configured table name outside the shape, `firewall.read_failed`,
+    /// `firewall.apply_failed`, and `firewall.verify_failed` when the table read back is not the one loaded.
+    pub fn converge(&self, rules: &[FirewallRule]) -> Result<bool, Failure> {
+        if !policy::table_name(&self.table) {
+            return Err(Failure::from("firewall.input_invalid"));
+        }
+        let ruleset = self.ruleset(rules)?;
+        let live = self.netfilter.read(&self.table)?;
+        match ruleset {
+            None => {
+                if !live.present {
+                    return Ok(false);
+                }
+                self.netfilter.remove(&self.table)?;
+                if self.netfilter.read(&self.table)?.present {
+                    return Err(Failure::new(
+                        "firewall.verify_failed",
+                        "the table is still there",
+                    ));
+                }
+                Ok(true)
+            }
+            Some(ruleset) => {
+                if matches(&live, &ruleset) {
+                    return Ok(false);
+                }
+                self.netfilter.replace(&ruleset)?;
+                if !matches(&self.netfilter.read(&self.table)?, &ruleset) {
+                    return Err(Failure::new(
+                        "firewall.verify_failed",
+                        "the table read back differs",
+                    ));
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// The rules file; `None` when it does not exist.
+    fn load(&self) -> Result<Option<Stored>, Failure> {
+        let path = self.dir.join(RULES_FILE);
+        let text = match fs::read(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(Failure::new(
+                    "firewall.store_failed",
+                    format!("{}: {e}", path.display()),
+                ));
+            }
+        };
+        let stored: Stored = serde_json::from_slice(&text).map_err(|e| {
+            Failure::new("firewall.store_failed", format!("{}: {e}", path.display()))
+        })?;
+        Ok(Some(stored))
+    }
+
+    fn save(&self, rules: &[FirewallRule]) -> Result<(), Failure> {
+        let stored = Stored {
+            rules: rules.to_vec(),
+        };
+        let bytes = serde_json::to_vec_pretty(&stored).expect("rules serialise");
+        write_atomic(&self.dir, RULES_FILE, &bytes).map_err(|e| {
+            Failure::new(
+                "firewall.store_failed",
+                format!("{}: {e}", self.dir.display()),
+            )
+        })
+    }
+}
+
+/// Whether the live table is this ruleset: the same comment (the hash of its rules) and the same rules by chain and
+/// comment, in order.
+fn matches(live: &Live, ruleset: &Ruleset) -> bool {
+    live.present
+        && live.comment.as_deref() == Some(ruleset.comment.as_str())
+        && live
+            .rules
+            .iter()
+            .map(|r| (r.chain.as_str(), r.comment.as_str()))
+            .eq(ruleset
+                .rules
+                .iter()
+                .map(|r| (r.chain.as_str(), r.comment.as_str())))
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// Writes `name` in `dir` through a synced temporary file and a rename, creating `dir` (mode 0700) when needed. The
+/// file is mode 0600.
+fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    if !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
+    }
+    let tmp = dir.join(format!(".{name}.tmp"));
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, dir.join(name))?;
+    sync_dir(dir)
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

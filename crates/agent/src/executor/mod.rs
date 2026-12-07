@@ -4,6 +4,7 @@
 //! action module and add one arm to `dispatch`.
 
 mod database;
+pub mod firewall;
 mod instance;
 mod node_remove;
 mod ping;
@@ -65,6 +66,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             instance::connection_environment(ctx, &req.params)
         }
+        action::FIREWALL_ALLOW => firewall::allow(ctx, &req.params),
+        action::FIREWALL_DENY => firewall::deny(ctx, &req.params),
+        action::FIREWALL_REMOVE => firewall::remove(ctx, &req.params),
+        action::FIREWALL_LIST => firewall::list(ctx, &req.params),
         other => Err(format!("unknown action kind: {other}")),
     };
     match result {
@@ -222,6 +227,44 @@ pub(crate) mod tests {
         assert!(res.ok, "{res:?}");
         assert_eq!(res.output["unit"], "next-agent.service");
         assert_eq!(res.output["systemd"], node_remove::under_systemd());
+    }
+
+    #[test]
+    fn firewall_actions_check_their_input_before_the_kernel() {
+        let ctx = ctx();
+        let rule = json!({"id": 1, "port": "25", "protocol": "tcp", "source": "any"});
+        for (kind, key, value, code) in [
+            (
+                "firewall.allow",
+                "port",
+                json!("smtp"),
+                "firewall.port_invalid",
+            ),
+            (
+                "firewall.deny",
+                "source",
+                json!("10.0.0.1/8"),
+                "firewall.source_invalid",
+            ),
+            (
+                "firewall.deny",
+                "protocol",
+                json!("icmp"),
+                "firewall.protocol_invalid",
+            ),
+            ("firewall.allow", "id", json!(0), "firewall.input_invalid"),
+        ] {
+            let mut params = rule.clone();
+            params[key] = value;
+            let res = dispatch(&ctx, &req_with(kind, params));
+            assert_eq!(res.error.as_deref(), Some(code), "{kind} {key}");
+        }
+        let res = dispatch(&ctx, &req_with("firewall.remove", rule));
+        assert_eq!(
+            res.error.as_deref(),
+            Some("firewall.input_invalid"),
+            "remove takes no id"
+        );
     }
 
     #[test]

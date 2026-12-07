@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 orbit-proto = { path = "../proto" }
+orbit-firewall = { path = "../firewall" }
 anyhow.workspace = true
 async-nats.workspace = true
 chrono.workspace = true

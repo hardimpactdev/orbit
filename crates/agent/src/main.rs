@@ -114,14 +114,16 @@ async fn main() -> anyhow::Result<()> {
         config.node.clone(),
         started_at,
     ));
+    let ctx = executor::Context {
+        started_at,
+        agent_unit: config.agent_unit,
+        roles: config.roles,
+    };
+    executor::firewall::restore(&ctx);
     let executor = tokio::spawn(executor::run(
         client,
         subject::action(&config.subject_prefix, &config.node),
-        executor::Context {
-            started_at,
-            agent_unit: config.agent_unit,
-            roles: config.roles,
-        },
+        ctx,
     ));
 
     tokio::select! {
