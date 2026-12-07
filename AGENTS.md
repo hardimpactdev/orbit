@@ -8,7 +8,7 @@
 ## Code and boundaries
 
 - Fix the root cause from first principles. Add no fallback, compatibility path, or legacy branch.
-- Keep one rule in one place. Keep operation logic in `crates/gateway`; `crates/agent` runs node-local primitives and observes.
+- Keep one rule in one place. The Gateway records state, starts Operations and sends actions; the agent carries out whole actions (such as `instance.create`) in `executor/` and reports node state in `observer/`.
 - Keep secrets out of logs, errors, and command arguments.
 - Follow the `rust-best-practices` skill when writing Rust and `rust-review` when reviewing it.
 - Every behavior change has a test that fails without it. Update `docs/` with the change (see the `writing-documentation` skill).
