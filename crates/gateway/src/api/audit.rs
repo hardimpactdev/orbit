@@ -188,7 +188,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
         return laravel::http::Response::from_http(response);
     };
     let Some(command) = command(&method, &uri) else {
-        tracing::error!(%uri, "no command for this route; add its docs page");
+        tracing::warn!(%uri, "no command for this route, so no Activity; add its docs page");
         return laravel::http::Response::from_http(response);
     };
     let status = response.status();

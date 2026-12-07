@@ -36,7 +36,10 @@ pub fn routes(route: &mut Router) {
 type CoreCall = fn(Value) -> BoxFuture<'static, ApiResult<Value>>;
 
 enum Call {
+    /// Answers the `data` of the API's body.
     Core(CoreCall),
+    /// Answers the API's whole body, such as a page with its `meta`.
+    CoreBody(CoreCall),
     Extension(ToolCall),
 }
 
@@ -95,6 +98,26 @@ fn catalogue() -> Vec<Entry> {
             call: Call::Core(|arguments| {
                 Box::pin(async move { ext::disable(&slug_argument(&arguments)?).await })
             }),
+        },
+        Entry {
+            name: "activity-list",
+            description: "List Activity records (one per API call) newest first: changes and failures, or reads too with include_reads. Filters: since, target_type with target_id, caller_node, command, status, request_id; limit (1-200, default 25) and cursor from meta.next_cursor.",
+            input_schema: crate::api::activity::list_schema(),
+            read_only: true,
+            extension: None,
+            call: Call::CoreBody(|arguments| Box::pin(crate::api::activity::list_tool(arguments))),
+        },
+        Entry {
+            name: "activity-show",
+            description: "Show one Activity record in full, with its request id, caller address and redacted properties.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {"activity": {"type": "integer", "minimum": 1, "description": "The Activity id from activity-list."}},
+                "required": ["activity"],
+            }),
+            read_only: true,
+            extension: None,
+            call: Call::Core(|arguments| Box::pin(crate::api::activity::show_tool(arguments))),
         },
     ];
     for extension in registry().iter() {
@@ -212,6 +235,7 @@ async fn call(id: &Value, params: &Value) -> Response {
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     let outcome = match entry.call {
         Call::Core(call) => call(arguments).await.map(|data| json!({ "data": data })),
+        Call::CoreBody(call) => call(arguments).await,
         Call::Extension(call) => call(arguments).await.map_err(ApiError::from),
     };
     rpc_result(

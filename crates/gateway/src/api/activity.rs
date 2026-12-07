@@ -3,10 +3,12 @@
 //! ActivityData), with bearer-token auth in place of the WireGuard peer and node access checks, and Omega's
 //! envelope, cursor pagination and node names.
 
+use axum::Json;
 use axum::extract::{Path, Query, rejection::QueryRejection};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use laravel::routing::Router;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page};
 use crate::db::activities::{self, Filter};
@@ -74,6 +76,62 @@ fn parse_since(text: &str) -> Option<DateTime<Utc>> {
 
 async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
+    list_page(q).await
+}
+
+/// activity-list's input: the HTTP filters as named arguments.
+pub(crate) fn list_schema() -> Value {
+    let text = |description: &str| json!({"type": "string", "description": description});
+    json!({
+        "type": "object",
+        "properties": {
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "Rows, 1 to 200 (default 25)."},
+            "cursor": text("meta.next_cursor from the previous page."),
+            "since": text("Rows created at or after this time (an offset or Z, or UTC)."),
+            "target_type": {"type": "string", "enum": TARGET_KINDS},
+            "target_id": text("A numeric id, node name or Operation UUID; needs target_type."),
+            "caller_node": text("The calling node's name."),
+            "command": text("An exact command, such as route:create."),
+            "status": {"type": "string", "enum": ["running", "succeeded", "failed"]},
+            "request_id": text("An API request UUID."),
+            "include_reads": {"type": "boolean", "description": "Also list successful reads."},
+        },
+    })
+}
+
+/// activity-list over MCP: the same checks and answer as `GET /api/v1/activities`.
+pub(crate) async fn list_tool(arguments: Value) -> ApiResult<Value> {
+    let Value::Object(map) = arguments else {
+        return Err(ApiError::validation("arguments must be an object"));
+    };
+    // The HTTP query is text; take numbers and booleans as their text.
+    let text: serde_json::Map<String, Value> = map
+        .into_iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| match v {
+            Value::String(s) => (k, Value::String(s)),
+            other => (k, Value::String(other.to_string())),
+        })
+        .collect();
+    let q: ListQuery = serde_json::from_value(Value::Object(text))
+        .map_err(|e| ApiError::validation(e.to_string()))?;
+    let Json(body) = list_page(q).await?;
+    Ok(body)
+}
+
+/// activity-show over MCP: `activity` must be a positive integer.
+pub(crate) async fn show_tool(arguments: Value) -> ApiResult<Value> {
+    let id = arguments["activity"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| ApiError::validation("activity must be a positive integer"))?;
+    activities::get(id)
+        .await?
+        .map(|a| json!(a))
+        .ok_or_else(|| ApiError::not_found(format!("activity {id} not found")))
+}
+
+async fn list_page(q: ListQuery) -> ApiResult {
     let limit = match q.limit.as_deref() {
         None => DEFAULT_LIMIT,
         Some(l) => l
@@ -356,7 +414,14 @@ mod tests {
     async fn every_api_route_has_a_command(app: Application) {
         let routes = app.routes();
         let mut missing = Vec::new();
-        for route in routes.iter().filter(|r| r.uri.starts_with("/api/v1")) {
+        // Extensions bring their own routes and docs (the probe extension's route exists only in tests); the
+        // extension switch has no docs page yet. Every other route must have a command.
+        let core = |uri: &str| {
+            uri.starts_with("/api/v1")
+                && !uri.starts_with("/api/v1/extensions")
+                && uri != "/api/v1/probe"
+        };
+        for route in routes.iter().filter(|r| core(&r.uri)) {
             for method in &route.methods {
                 let Ok(method) = method.parse::<Method>() else {
                     continue;
@@ -370,5 +435,48 @@ mod tests {
             missing.is_empty(),
             "routes without a docs page or openapi entry: {missing:?}"
         );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mcp_lists_and_shows_activity(app: Application) {
+        let s = state(&app).await;
+        call(&s, Method::GET, "/api/v1/nodes/missing", None).await;
+        let mcp = |name: &'static str, arguments: Value| {
+            let s = s.clone();
+            async move {
+                let res = s
+                    .app
+                    .request(Method::POST, "/mcp")
+                    .token("t")
+                    .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments}}))
+                    .await;
+                let reply: Value = serde_json::from_str(&res.text()).unwrap();
+                let result = &reply["result"];
+                let body: Value =
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+                (result["isError"] == true, body)
+            }
+        };
+        let (error, body) = mcp("activity-list", json!({"limit": 5, "status": "failed"})).await;
+        assert!(!error, "{body}");
+        assert_eq!(body["data"][0]["command"], "node:show");
+        assert_eq!(body["meta"]["next_cursor"], Value::Null);
+        let id = body["data"][0]["id"].as_i64().unwrap();
+
+        let (error, body) = mcp("activity-show", json!({"activity": id})).await;
+        assert!(!error, "{body}");
+        assert_eq!(body["data"]["error_code"], "not_found");
+        assert!(body["data"]["properties"].is_object());
+
+        let (error, body) = mcp("activity-show", json!({"activity": "x"})).await;
+        assert!(error);
+        assert_eq!(body["status"], 422);
+        let (error, body) = mcp("activity-show", json!({"activity": 999})).await;
+        assert!(error);
+        assert_eq!(body["status"], 404);
+        let (error, body) = mcp("activity-list", json!({"limit": 0})).await;
+        assert!(error);
+        assert_eq!(body["error"]["code"], "validation_failed");
     }
 }

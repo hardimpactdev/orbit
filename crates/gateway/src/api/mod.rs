@@ -1,6 +1,6 @@
 //! HTTP API. Each resource family lives in its own module and adds its routes in `routes`.
 
-mod activity;
+pub(crate) mod activity;
 mod audit;
 mod converge;
 pub(crate) mod databases;

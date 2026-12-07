@@ -17,6 +17,7 @@ Errors are `{"error": {"code", "message"}}`. The full schemas are in `docs/opena
 | `GET /api/v1/gateway/status` | | `version`, `nats_connected`, `nodes {total, online}` |
 
 Node status: `online` is true while the newest heartbeat is younger than the online window; `health` adds drift.
+MCP (`POST /mcp`) has the tools `activity-list` (the same filters as arguments) and `activity-show` (`{"activity": <id>}`).
 Activity lists changes and failures; a successful read appears only with `include_reads=true`.
 `target_type=node&target_id=<name>` also matches Activity whose target node is that node.
 
