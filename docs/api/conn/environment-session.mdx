@@ -1,0 +1,46 @@
+---
+title: "conn:environment:session"
+sidebarTitle: "conn:environment:session"
+openapi: "/openapi.json GET /api/v1/conn/environments/{environment}/session"
+description: "Read the calling node's held bearer session for an Instance's Conn Server, or start conn.session_hold to mint one."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication and access**: Requires a bearer token in the `Authorization` header (`401 unauthorized`) and a node access grant to the node serving the Instance's Conn Server (`403 node_access.required`).
+- **Existing held session (`200 OK`)**: If the calling node already holds an active session on this environment, returns HTTP `200 OK` immediately with `Cache-Control: no-store` and `environment_id`, `url`, `pairing_id`, `token_type` (`Bearer`), `access_token`, and `expires_at`. Makes no node contact and starts no Operation. Present `access_token` directly to `url` as a bearer token.
+- **Minting a held session (`202 Accepted`, `conn.session_hold`)**:
+  1. Checks that the environment belongs to a container Instance (`409 conn.environment_not_instance`), the Instance is not being removed (`409 instance.removal_conflict`), the container is running (`409 conn.environment_asleep`), the Gateway's admin session is valid (`409 conn.session_expired`), and the serving node's `orbit-agent` reports hold support (`409 conn.executor_unavailable`).
+  2. Acquires the per-environment lock. If a `conn.session_hold` Operation is already open for this caller and environment, returns that same Operation with HTTP `202 Accepted` so concurrent first reads start only one Operation.
+  3. Records a held pairing row with a unique client label, starts a `conn.session_hold` Operation, and returns HTTP `202 Accepted`.
+  4. Sends the hold action over NATS (`orbit.agent.<node>.action`) to `orbit-agent` on the serving node, which mints a pairing link with `until-revoked` TTL and Orbit-held provenance on the Instance's Conn Server, redeems it on loopback, and returns the bearer sealed to the Gateway key.
+  5. Stores the bearer encrypted on the pairing row and marks `conn.session_hold` as `succeeded`. The bearer never appears in plain text in Operation inputs, results, logs, or Activity.
+  6. If the outcome is uncertain (`conn.session_outcome_unknown`) or the pairing was withdrawn while the hold ran, the Gateway withdraws the pairing without serving it and starts `conn.pairing_revoke`.
+- **Tracking and retries**: Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`, then call `conn:environment:session` again to read the `200 OK` bearer. Repeated calls always reflect current state. On a `401` from the Conn Server, call this endpoint again.
+- **Revocation (`conn.pairing_revoke`)**: Removing the caller's access grant to the serving node via [`node:access:remove`](/api/node/access-remove), or withdrawing a held pairing after an uncertain hold, withdraws the held session immediately in SQLite and starts a `conn.pairing_revoke` Operation. `orbit-agent` lists live sessions and links on the Conn Server, revokes those matching the pairing's held subject and exact client label, and records `revoked_at` on success.
+
+## Flow
+
+<div className="flow-at" data-chart="conn/environment-session"></div>
+
+### conn.pairing_revoke
+
+<div className="flow-at" data-chart="conn/pairing-revoke"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `node_access.required` | The calling node has no access grant to the node serving this Conn Server. |
+| `404` | `not_found` | No Conn Server environment matches `{environment}`. |
+| `409` | `conn.environment_not_instance` | The environment does not belong to a container Instance. |
+| `409` | `conn.environment_asleep` | The Instance container is stopped and the caller holds no session yet. |
+| `409` | `conn.session_expired` | The Gateway's admin session on this Conn Server has ended. |
+| `409` | `conn.executor_unavailable` | The serving node's `orbit-agent` is offline or does not report session-hold support. |
+| `409` | `instance.removal_conflict` | The Instance is being removed. |
+| `500` | `internal` | Internal database error. |
