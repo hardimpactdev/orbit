@@ -25,6 +25,7 @@ sequenceDiagram
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every node when absent) and `full`; the Operation's node is `*`
+  %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
   %% deviation: bearer token check (401 unauthorized) replaces WireGuard NodeAccessAuthorizer (node_access.required) — bearer auth only
   Note over GW: Validate, hold the nodes<br/>token · scope · all or none
   %%> Requirements:
@@ -39,11 +40,11 @@ sequenceDiagram
   else invalid body, unassigned role, or no node
     %% path: unassigned-role
     GW--xC: Refused<br/>422 validation.failed
-  else node busy
+  else node busy or key conflict
     %% path: target-busy
-    GW--xC: Refused<br/>409 operation.target_busy · node.busy
+    GW--xC: Refused<br/>409 operation.target_busy · node.busy · operation.idempotency_conflict
     %%> Result:
-    %%> - another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), or a role was left `pending` or `removing` with no Operation (`node.busy`); no node is held
+    %%> - another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
   else admitted
     %% path: admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
@@ -65,7 +66,7 @@ sequenceDiagram
       %%> - the node's status is `unchanged`; its roles become `active`
     else items differ or websocket registry owed, each node in parallel
       %% path: converge
-      GW->>B: Publish node.converge order<br/>orbit.agent.{node}.orders
+      GW->>B: Publish node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
       B->>N: Pull node.converge order
       loop each role, in order
         Note over N: node.role_converge<br/>skip if in sync now
@@ -77,7 +78,7 @@ sequenceDiagram
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt Tools differ
-        GW->>B: Publish tool.converge order<br/>orbit.agent.{node}.orders
+        GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
         B->>N: Pull tool.converge order
         N-->>B: Publish receipt<br/>Tool outcomes
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts

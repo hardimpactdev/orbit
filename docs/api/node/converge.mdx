@@ -14,6 +14,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 To converge several nodes, or every node, in one Operation, use `POST /api/v1/nodes/converge`, described in [Converge several nodes](#converge-several-nodes).
 
+- **Idempotency**: Both `POST /api/v1/nodes/{node}/converge` and `POST /api/v1/nodes/converge` accept an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.converge` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
+
 ## Request body
 
 The body is optional. An empty body converges every assigned role and Tool.
@@ -48,7 +51,7 @@ Every node's agent reports its state at least every 30 seconds and right after e
 - A node with no report from the last 75 seconds matches nothing, so every item runs.
 - A `websocket` node that owes the current app registry revision also receives `websocket.registry_apply` (90-second timeout), even when its roles and Tools all match, so a node that missed an app change catches up.
 
-For the items that differ, Orbit publishes one sealed `node.converge` order over NATS JetStream (`orbit.agent.<node>.orders`, answered by a receipt on `orbit.agent.<node>.receipts`, 30-minute timeout) and, when Tools differ, one sealed `tool.converge` order, as [`tool:converge`](/api/tool/converge#what-happens) sends. The Gateway stores each node's plan before sending orders and uses deterministic order IDs, so `node.converge` resumes automatically after Gateway downtime. The agent checks again under the node's role lock, skips a role that matches by now, and runs the rest in order. Within a role, each step checks first and acts only when its result is not in place, so a role with one changed file rewrites that file and reloads or cycles only the services that depend on it.
+For the items that differ, Orbit publishes one sealed `node.converge` order over NATS JetStream (`orbit.agent.<node>.orders`, order ID `<operation>.node.converge.node-<i>`, answered by a receipt on `orbit.agent.<node>.receipts`, 30-minute timeout) and, when Tools differ, one sealed `tool.converge` order (`<operation>.tool.converge.node-<i>`), as [`tool:converge`](/api/tool/converge#what-happens) sends (and `<operation>.websocket.registry-apply.<step>` when a `websocket` node owes the current registry). The Gateway stores each node's plan before sending orders and uses deterministic `<operation>.<kind>.<step>` order IDs, so `node.converge` resumes automatically after Gateway downtime. The agent checks again under the node's role lock, skips a role that matches by now, and runs the rest in order. Within a role, each step checks first and acts only when its result is not in place, so a role with one changed file rewrites that file and reloads or cycles only the services that depend on it.
 
 ### Agent changes go to one node first
 
@@ -78,9 +81,10 @@ A role that matches or converges becomes `active`, including one that was `faile
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No node has this name, or a node in `nodes` does not exist. |
-| `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds a target node. No node is converged. |
+| `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds a target node (`"Another Operation owns this target."`). No node is converged. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.converge` request. |
 | `409` | `node.busy` | A target node has a role left `pending` or `removing` with no Operation running for it. No node is converged. |
-| `422` | `validation.failed` | The body is invalid, has an unknown field, names a role the node does not have, or there is no node to converge. |
+| `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, has an unknown field, names a role the node does not have, there is no node to converge, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
 A node that needs work but is offline fails with `node is offline`. A Tool that fails records its own code on the Tool, as in [`tool:converge`](/api/tool/converge).
@@ -96,6 +100,7 @@ A node that needs work but is offline fails with `node is offline`. A Tool that 
 - Converges a list of nodes, or every node, in parallel in one `node.converge` Operation through `POST /api/v1/nodes/converge` instead of one node at a time. It replaces `fleet:converge`.
 - Tools converge with the roles. The agent is a Tool, so a new agent version rolls out through converge: one node first, then the rest. Orbit's `fleet:rollout` is gone.
 - Removed `base`: `node:add` sets up the node's base layer (`node.setup`) when the node is added, and converge has no base phase.
+- Added `Idempotency-Key` safe retries (`409 operation.idempotency_conflict`, `422 validation.failed`), `poll_after_seconds` backoff, and step-keyed `<operation>.<kind>.<step>` order IDs (`<operation>.node.converge.node-<i>`, `<operation>.tool.converge.node-<i>`).
 - Removed the CI seed listener, the CLI plan and run-folder cleanup; kept Orbit's WireGuard network phase and role certificate/fleet-site/DNS steps in the charts as not built yet.
 </Accordion>
 

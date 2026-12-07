@@ -625,7 +625,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), or a target node has a role left `pending` or `removing` with no Operation (`node.busy`). No node is converged.",
+            "description": "Another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), a target node has a role left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6993,7 +6993,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), or a target node has a role left `pending` or `removing` with no Operation (`node.busy`). No node is converged.",
+            "description": "Another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), a target node has a role left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7003,14 +7003,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, or there is no node to converge (`validation.failed`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -9633,7 +9626,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`), the role on the source is not `active` (`role.busy`), the `ingress` source has no active Caddy adoption (`ingress.sites_unknown`), or another Operation holds either node (`operation.target_busy`).",
+            "description": "`{node}` already has the role (`role.exists`), the `ingress` source has no active Caddy adoption (`ingress.sites_unknown`), another node lifecycle, role or converge Operation holds either node (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9643,7 +9636,14 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Validation failed (`validation.failed`: unknown, non-relocatable, or protected `vpn` role, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
