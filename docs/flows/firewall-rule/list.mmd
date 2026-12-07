@@ -4,22 +4,42 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   %% path: main
   C->>GW: firewall-rule:list<br/>GET /api/v1/firewall-rules
-  %%> Request:
-  %%> - optional `node`, `managed` and `live`; the flags need `node` (`422 validation_failed`)
-  alt live=true
-    %% path: live
-    GW->>B: firewall.list
-    B->>N: Pull the order
-    N-->>GW: Table read back
-    Note over GW: Record each rule's drift<br/>lines no rule explains: unmanaged_on_node
-    %%> When the node cannot be read, the rules keep their stored drift and `live.possibly_outdated` is true
+  %%> Input:
+  %%> - without flags: the rules of every node, one entry per node
+  %%> - `node`, `managed`, `live`; `managed` and `live` need `node` (`422 validation_failed` naming the flag)
+  Note over GW: Read the recorded rules<br/>per node, in table order
+  %%> What it does:
+  %%> - reads each rule: port, protocol, source, action, label, status, error code and its stored drift
+  %%> - in the order the node's table checks them, so the first matching line wins
+  %%> - without `live`, never contacts a node; works while the node is unreachable
+  opt managed
+    %% path: managed
+    Note over GW: Add the protected ports<br/>name · role
+    %%> What it does:
+    %%> - adds the ports Orbit keeps open on the node: SSH, WireGuard, NATS on the gateway node, each role's ports; each names its role
   end
-  GW-->>C: 200 rules by node<br/>drift · managed · live
+  opt live
+    %% path: live
+    GW->>N: Read the table<br/>firewall.list
+    N-->>GW: Lines read back
+    Note over GW: Compare<br/>in_sync · changed · missing · unmanaged
+    %%> What it does:
+    %%> - a rule whose lines match is `in_sync`; a line with the rule's name that differs is `changed_on_node`; no line is `missing_on_node`
+    %%> - a line no rule explains is listed under `live.unmatched` as `unmanaged_on_node`
+    %%> - records each rule's drift, so later lists carry it
+  end
+  alt node read, or no live
+    %% path: agents-online
+    GW-->>C: 200 rules by node
+  else live and the node cannot be read
+    %% path: agent-offline
+    GW-->>C: 200 rules by node<br/>possibly outdated
+    %%> Result:
+    %%> - the agent's state says `offline` since a time; the rules keep their stored drift, and `live.possibly_outdated` is true
+  end

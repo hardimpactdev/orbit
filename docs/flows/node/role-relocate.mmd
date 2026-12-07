@@ -5,34 +5,54 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane N icon=server pill=target tone=amber
-  %% lane S icon=server pill=source tone=amber
+  %% lane S icon=server pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
-  participant N as Target node<br/>orbit-agent
-  participant S as Source node<br/>orbit-agent
+  participant N as Target node<br/>gets the role
+  participant S as Source node<br/>gives up the role
   %% path: main
   C->>GW: node:role:relocate<br/>POST /api/v1/nodes/{node}/roles/{role}/relocate
-  Note over GW: Check<br/>role · force · from · holders · Linux · locks
+  %%> Input:
+  %%> - the target node and the role: `gateway` or `websocket`
+  %%> - `from` names the source; without it, the role's only holder is the source
+  Note over GW: Validate, hold both nodes
+  %%> Requirements:
+  %%> - the role is relocatable and assigned, `active` on the source (`409 role.busy`), and `from` owns the move (`422 validation_failed`)
+  %%> - the target does not hold the role (`409 role.exists`); both nodes run Linux
+  %%> - consent: `force: true`
+  %%> - no other Operation holds either node (`409 node.busy`)
   alt refused
     %% path: refused
     GW--xC: 404 · 409 · 422
   else admitted
     %% path: move
-    GW-->>C: 202 Accepted<br/>node.role_relocate
-    GW->>N: role.add
-    N-->>GW: Role installed
-    Note over GW: Target role active
-    opt websocket
-      GW->>N: websocket.registry_apply
-      N-->>GW: Reverb serves the apps
+    Note over GW: Target role pending<br/>node.role_relocate
+    GW-->>C: 202 Accepted<br/>Operation ID
+    GW->>N: Apply the role<br/>role.add
+    %%> What it does:
+    %%> - installs what the role needs on the target, as `node:role:add` does
+    opt role is websocket
+      GW->>N: Apply the app registry<br/>websocket.registry_apply
+      %%> What it does:
+      %%> - Reverb on the target serves every WebSocket app; the check signs a request for the first app
     end
-    GW->>S: role.remove
-    alt removed
-      %% path: removed
-      S-->>GW: Role removed
-      Note over GW: Source role deleted<br/>Operation succeeded
-    else failed before the removal
+    %%> Order:
+    %%> - the target serves before anything leaves the source, so the role always has an active holder
+    GW->>S: Give up the role<br/>role.remove
+    %%> What it does:
+    %%> - removes the role from the source without purging its data
+    alt every step succeeds
+      %% path: succeeded
+      Note over GW: Role on the target<br/>source role deleted
+    else a step fails
       %% path: failed
-      Note over GW: Source keeps the role active<br/>Operation failed
+      Note over GW: Operation failed
+      %%> Result:
+      %%> - before the removal: the source keeps the role `active`; the target's role is `failed`
+      %%> - at the removal: both nodes hold the role, the source's `active` again; remove it with `node:role:remove`
+    end
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
     end
   end

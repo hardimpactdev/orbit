@@ -316,7 +316,7 @@
         },
         "responses": {
           "200": {
-            "description": "The node as `node:show` returns it, without `drift`.",
+            "description": "The node as `node:show` returns it, without `drift`. When nothing changed, `meta.skipped` is `node.unchanged`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -324,6 +324,17 @@
                   "properties": {
                     "data": {
                       "$ref": "#/components/schemas/Node"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string",
+                          "enum": [
+                            "node.unchanged"
+                          ]
+                        }
+                      }
                     }
                   }
                 }
@@ -337,7 +348,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node's agent has connected, so its name stays (`node.rename_managed`); the node runs Linux (`node.wireguard_key_managed`); the key is the hub's or the node is the vpn node (`node.wireguard_key_hub`); another node has the key (`node.wireguard_key_taken`); or an Operation runs on the node (`node.busy`).",
+            "description": "The node's agent has connected or it holds a role, so it keeps its platform (`node.platform_managed`); its agent has connected, so its name stays (`node.rename_managed`); the node runs Linux (`node.wireguard_key_managed`); the key is the hub's or the node is the vpn node (`node.wireguard_key_hub`); another node has the key (`node.wireguard_key_taken`); or an Operation runs on the node (`node.busy`).",
             "content": {
               "application/json": {
                 "schema": {

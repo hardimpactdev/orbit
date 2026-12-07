@@ -107,6 +107,7 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
         ("gw", "22"),
         ("gw", "20:30"),
         ("gw", "51820"),
+        ("gw", "51819:51821"),
         ("gw", "4222"),
     ] {
         let (status, res) = create(&state, node, json!({"action": "deny", "port": port})).await;
@@ -147,6 +148,21 @@ async fn an_allow_inside_orbits_own_access_records_no_rule(app: Application) {
     assert_eq!(res["data"]["status"], "succeeded");
     assert_eq!(res["data"]["result"]["outcome"], "rule_exists");
     assert!(fdb::list(None).await.unwrap().is_empty());
+
+    // A range past SSH is an ordinary allow: no skip and no refusal (proof case range-beyond-protected-port).
+    let (status, res) = create(&state, "web", json!({"action": "allow", "port": "20:30"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["status"], "running");
+    assert!(res["data"]["input"]["rule_id"].is_i64());
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+
+    // Protected access does not get past another firewall change on the node (busy-protected-port).
+    operations::record("web", "firewall.allow", json!({"rule_id": 99}))
+        .await
+        .unwrap();
+    let (status, res) = create(&state, "web", json!({"action": "allow", "port": "22"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "operation.target_busy");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -173,6 +189,53 @@ async fn one_rule_per_identity_and_one_change_per_node(app: Application) {
     let (status, res) = create(&state, "n1", json!({"action": "allow", "port": "5432"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(res["error"]["code"], "firewall_rule.overlap");
+    // The other creation order and the other action overlap too (protocol-overlap).
+    let (_, res) = create(&state, "n1", json!({"action": "deny", "port": "6000"})).await;
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    let (status, res) = create(
+        &state,
+        "n1",
+        json!({"action": "deny", "port": "6000", "protocol": "udp"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "firewall_rule.overlap");
+    // A refusal records no rule and no Operation.
+    let ops = db::list_operations(
+        &db::OperationFilter {
+            node: Some("n1"),
+            kind: None,
+            status: None,
+            before: None,
+        },
+        50,
+    )
+    .await
+    .unwrap()
+    .len();
+    let (status, _) = create(
+        &state,
+        "n1",
+        json!({"action": "deny", "port": "5432", "protocol": "tcp"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(fdb::list(Some("n1")).await.unwrap().len(), 2);
+    assert_eq!(
+        db::list_operations(
+            &db::OperationFilter {
+                node: Some("n1"),
+                kind: None,
+                status: None,
+                before: None
+            },
+            50
+        )
+        .await
+        .unwrap()
+        .len(),
+        ops
+    );
 
     // The same identity and action reuses the rule; a new label replaces the old one.
     let (status, res) = create(
@@ -184,7 +247,7 @@ async fn one_rule_per_identity_and_one_change_per_node(app: Application) {
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     assert_eq!(res["data"]["input"]["rule_id"], id);
     finished(&state, res["data"]["id"].as_str().unwrap()).await;
-    assert_eq!(fdb::list(Some("n1")).await.unwrap().len(), 1);
+    assert_eq!(fdb::list(Some("n1")).await.unwrap().len(), 2);
 
     // While a firewall Operation runs on the node, another change waits.
     operations::record("n1", "firewall.deny", json!({"rule_id": 99}))

@@ -4,53 +4,81 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   %% path: main
   C->>GW: firewall-rule:create<br/>POST /api/v1/nodes/{node}/firewall-rules
-  %%> Request:
-  %%> - `action` (`allow` or `deny`), `port`, optional `protocol`, `source` and `label`
-  Note over GW: Check and normalise<br/>token · node · fields · Linux
+  %%> Input:
+  %%> - `action` (`allow` or `deny`) and the destination `port` or port range
+  %%> - optionally the `source` address or CIDR, the `protocol` and a `label`
+  %%> Not accepted:
+  %%> - service names such as `smtp` as the port
+  Note over GW: Validate, record the rule
   %%> Requirements:
-  %%> - verifies the bearer token (`401 unauthorized`) and finds the node (`404 not_found`)
-  %%> - validates and normalises the fields (`422 validation_failed`): `80:80` is `80`, an omitted protocol is `any`, host bits are masked
-  %%> - the node runs Linux (`422 firewall_rule.platform_unsupported`)
-  alt refused
-    %% path: refused
-    GW--xC: 409 · 422
-    %%> When:
-    %%> - another firewall Operation runs on the node (`409 operation.target_busy`)
-    %%> - a deny covers a port Orbit keeps open (`422 firewall_rule.protected_port`)
-    %%> - the identity has the other action (`409 firewall_rule.conflict`) or mixes `any` with one protocol (`409 firewall_rule.overlap`)
-  else allow inside Orbit's own access
-    %% path: repeat
-    GW-->>C: 202 Operation succeeded<br/>outcome: rule_exists
+  %%> - the bearer token (`401 unauthorized`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
+  %%> - the port and source are valid (`422 validation_failed`); the Gateway sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
+  %%> - no other firewall change runs on the node; the Gateway holds one per node (`409 operation.target_busy`)
+  %%> - a deny includes no protected port, whatever its source and protocol: SSH 22 and the node's SSH port, WireGuard, NATS on the gateway node, a port one of the node's roles needs (`422 firewall_rule.protected_port`), so a deny never cuts the node off
+  %%> - an opposite action for the same port, protocol and source is refused (`409 firewall_rule.conflict`); a both-protocol rule beside a single-protocol rule on the same port and source is refused, for either action (`409 firewall_rule.overlap`)
+  %%> Allowed:
+  %%> - overlapping rules with a different scope, such as a broad deny with an allow for one source
+  %%> - a repeat of an active or failed rule reuses its record and checks the node in a new Operation; a new label replaces the old one
+  alt allow repeats protected access
+    %% path: protected
+    Note over GW: Skipped — already applied<br/>rule_exists
+    %%> What it does:
+    %%> - the ports lie inside one protected port; a range extending beyond it takes the operator-rule path
     %%> Result:
-    %%> - no rule is recorded and no node is contacted
-  else admitted
-    %% path: apply
+    %%> - records a succeeded Operation without a rule, order or node contact
+    GW-->>C: 202 Accepted<br/>succeeded Operation
+  else operator rule
+    %% path: rule
     Note over GW: Record the rule<br/>provisioning · firewall.allow or firewall.deny
-    GW-->>C: 202 Accepted<br/>Operation · input.rule_id
-    GW->>B: firewall.allow or firewall.deny<br/>id · port · protocol · source
-    B->>N: Pull the order
-    Note over N: Replace the table<br/>one netlink batch · read back
-    alt applied
-      %% path: applied
-      N-->>B: Receipt: changed
-      B-->>GW: Deliver receipt
-      GW->>B: firewall.list
-      B->>N: Pull the order
-      N-->>GW: Table read back
-      Note over GW: Rule active<br/>drift recorded
+    %%> Result:
+    %%> - the new or reused rule is recorded as `provisioning`, and the Operation with `input.rule_id`
+    %%> - nothing has happened on the node yet
+    GW-->>C: 202 Accepted<br/>Operation ID
+    GW->>N: Send the order<br/>firewall.allow or firewall.deny · NATS
+    %%> Inputs:
+    %%> - `id`, `port`, `protocol`, `source`; the label stays in the Gateway
+    %%> How:
+    %%> - one order on the node's JetStream consumer, its params sealed to the node's key
+    Note over N: Plan the table<br/>rules file · narrow-first order
+    %%> What it does:
+    %%> - adds the rule to the node's rules, or finds it already there
+    %%> - places narrower sources above broader ones, allow or deny, so an exception for one address wins over a rule for anywhere
+    %%> - renders the whole `inet orbit_firewall` table: one line per protocol on the input hook, and one on the forward hook for a container's published port
+    alt changes needed
+      Note over N: Replace the table<br/>one netlink batch
+      %%> What it does:
+      %%> - replaces the table in one kernel transaction, so the node never holds half a change; then writes the rules file
+    else already applied
+      Note over N: Skipped — already applied<br/>changed: false
       %%> Result:
-      %%> - `outcome` is `applied`, or `rule_exists` when the table already had the rule
-    else refused or offline
-      %% path: failed
-      N--xGW: Error receipt or no heartbeat
-      Note over GW: Rule failed<br/>error_code: firewall_rule.* or node.offline
+      %%> - the table already matches; it is left as it is, counters included
     end
+    Note over N: Check the table<br/>read it back
+    %%> Failure:
+    %%> - a table that differs from the one loaded fails with `firewall.verify_failed`
+    alt table matches
+      N-->>GW: Receipt: applied<br/>changed
+      Note over GW: Rule active<br/>read the table · drift
+      %%> Result:
+      %%> - the rule becomes `active` and the Operation succeeds; `changed: false` reports `outcome: rule_exists`
+      %%> - the Gateway reads the table back with `firewall.list` and records each rule's drift
+    else refused, apply or check fails, node offline
+      N--xGW: Receipt: failed<br/>firewall.*
+      %%> Result:
+      %%> - the rule is marked `failed` with `error_code` (`firewall_rule.*`, or `node.offline`), so the list shows the failure, and the Operation fails
+      %%> On the node:
+      %%> - a refused batch changed nothing
+      %%> Retry:
+      %%> - create the same rule again after fixing the cause; it is a new Operation
+    end
+  end
+  loop every 2 s until terminal
+    C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+    GW-->>C: status + result
   end

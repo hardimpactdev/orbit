@@ -16,7 +16,7 @@ use laravel::{container::Inject, routing::Router};
 use serde_json::{Map, Value, json};
 
 use super::{
-    ApiError, ApiResult, accepted, data,
+    ApiError, ApiResult, accepted,
     nodes::{check_role, claim, find_node, valid_name, view},
 };
 use crate::{
@@ -82,9 +82,11 @@ async fn update(
             "The request body must contain at least one of name, platform, or wireguard_public_key.",
         ));
     }
+    // A value equal to the stored one is no change.
     let name = string(&body, "name")?.filter(|n| *n != current.name);
-    let platform = string(&body, "platform")?;
-    let key = string(&body, "wireguard_public_key")?;
+    let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
+    let key = string(&body, "wireguard_public_key")?
+        .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
     if let Some(n) = name
         && !valid_name(n)
     {
@@ -105,6 +107,16 @@ async fn update(
     {
         return Err(ApiError::validation(
             "The WireGuard public key must be canonical base64 for exactly 32 bytes.",
+        ));
+    }
+    // Orbit's rule: enrollment observes a managed node's platform, so only a node whose agent never connected and that
+    // holds no role takes one here.
+    if platform.is_some() && (current.seal_key.is_some() || !current.roles.is_empty()) {
+        return Err(ApiError::conflict(
+            "node.platform_managed",
+            format!(
+                "only an unmanaged node, whose agent never connected and that holds no role, takes a platform; node {node} is managed"
+            ),
         ));
     }
     let hub = |n: &db::Node| n.roles.iter().any(|r| r.role == "vpn");
@@ -150,7 +162,9 @@ async fn update(
                 ));
             }
             if db::get_node(new).await?.is_some() {
-                return Err(ApiError::validation("The name has already been taken."));
+                return Err(ApiError::validation(format!(
+                    "The name [{new}] is already registered."
+                )));
             }
             let held = claim(&state, &node)?;
             if sdb::has_running_operation(&node).await? {
@@ -163,6 +177,7 @@ async fn update(
         }
         None => None,
     };
+    let unchanged = name.is_none() && platform.is_none() && key.is_none();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
         if let Some(p) = platform {
@@ -179,7 +194,12 @@ async fn update(
     .await?;
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
-    Ok(data(view(&state, n, &tools, false)))
+    let mut reply = json!({"data": view(&state, n, &tools, false)});
+    if unchanged {
+        // Orbit's `UpdateNodeResult::Unchanged`: nothing was written.
+        reply["meta"] = json!({"skipped": "node.unchanged"});
+    }
+    Ok(Json(reply))
 }
 
 async fn relocate(

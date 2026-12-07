@@ -68,9 +68,34 @@ async fn an_operator_device_takes_a_platform_a_key_and_a_new_name(app: Applicati
     let (status, _) = call(&state, Method::GET, "/api/v1/nodes/ipad", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // A repeat of the same values changes nothing.
-    let (status, res) = patch(&state, "nicks-ipad", json!({"name": "nicks-ipad"})).await;
+    // A repeat of the same values writes nothing and says so.
+    let (status, res) = patch(
+        &state,
+        "nicks-ipad",
+        json!({"name": "nicks-ipad", "platform": "ipados", "wireguard_public_key": key(1)}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["meta"]["skipped"], "node.unchanged");
+    let (_, res) = patch(&state, "nicks-ipad", json!({"platform": "macos"})).await;
+    assert!(res.get("meta").is_none(), "{res}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn only_an_unmanaged_node_takes_a_platform(app: Application) {
+    let state = state(&app).await;
+    node("web", &["app-dev"]).await;
+    node("n1", &[]).await;
+    db::test_heartbeat("n1", Utc::now()).await.unwrap();
+    for name in ["web", "n1"] {
+        let (status, res) = patch(&state, name, json!({"platform": "macos"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {res}");
+        assert_eq!(res["error"]["code"], "node.platform_managed");
+    }
+    // Its own platform again is no change, so it is not refused.
+    let (status, res) = patch(&state, "web", json!({"platform": "linux"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["meta"]["skipped"], "node.unchanged");
 }
 
 #[laravel::test(app = crate::app::testing)]

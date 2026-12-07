@@ -8,18 +8,27 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   %% path: main
   C->>GW: node:update<br/>PATCH /api/v1/nodes/{node}
-  %%> Request:
-  %%> - at least one of `name`, `platform`, `wireguard_public_key`
-  Note over GW: Check every field<br/>before writing any
+  %%> Input:
+  %%> - the node, and at least one of `name`, `platform`, `wireguard_public_key`
+  %%> - every change is a record; no node is contacted
+  Note over GW: Validate, lock the node
   %%> Requirements:
-  %%> - valid fields (`422 validation_failed`)
-  %%> - a key only for an operator device, never the hub's or another node's (`409 node.wireguard_key_*`)
-  %%> - a rename only for a node whose agent never connected (`409 node.rename_managed`), with no Operation running (`409 node.busy`)
-  alt refused
-    %% path: refused
+  %%> - the bearer token (`401 unauthorized`) and the node (`404 not_found`)
+  %%> - every value passes its check, and the body has no unknown field (`422 validation_failed`); a new name is not registered yet
+  %%> - only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`)
+  %%> - only an operator device takes a WireGuard key (`409 node.wireguard_key_managed`); never the vpn node or the hub's key (`409 node.wireguard_key_hub`), never another node's (`409 node.wireguard_key_taken`)
+  %%> - a node whose agent has connected keeps its name (`409 node.rename_managed`); a rename holds the node, and no Operation may run on it (`409 node.busy`)
+  alt settings refused
+    %% path: settings-refused
     GW--xC: 404 · 409 · 422
-  else saved
-    %% path: saved
-    Note over GW: One transaction<br/>platform · key · rename of every record
-    GW-->>C: 200 node
+    %%> Result:
+    %%> - nothing changes
+  else records change
+    %% path: records
+    Note over GW: Save the records<br/>one transaction
+    %%> What it does:
+    %%> - saves the platform, the key and the name; a rename moves every record of the node with it
+    %%> Skipped:
+    %%> - when every value equals the stored one, nothing is written and the reply says `meta.skipped: node.unchanged`
+    GW-->>C: 200 OK<br/>the node
   end

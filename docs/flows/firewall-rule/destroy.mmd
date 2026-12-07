@@ -4,36 +4,42 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   %% path: main
   C->>GW: firewall-rule:destroy<br/>DELETE /api/v1/nodes/{node}/firewall-rules/{id}
-  Note over GW: Check<br/>token · node · Linux · rule of this node
-  alt refused
-    %% path: refused
-    GW--xC: 404 · 409 · 422
-    %%> When:
-    %%> - the node has no rule with this id (`404 firewall_rule.not_found`)
-    %%> - another firewall Operation runs on the node (`409 operation.target_busy`)
-    %%> - the node is not Linux (`422 firewall_rule.platform_unsupported`)
-  else admitted
-    %% path: remove
-    Note over GW: Rule removing<br/>firewall.remove
-    GW-->>C: 202 Accepted<br/>Operation
-    GW->>B: firewall.remove<br/>port · protocol · source
-    B->>N: Pull the order
-    Note over N: Replace the table without the rule<br/>no rule left: table deleted
-    alt removed
-      %% path: removed
-      N-->>GW: Receipt: removed or already gone
-      Note over GW: Record deleted<br/>drift of the rest recorded
-    else refused or offline
-      %% path: failed
-      N--xGW: Error receipt or no heartbeat
-      Note over GW: Rule failed<br/>error_code
-    end
+  %%> Input:
+  %%> - the node and the rule's id from `firewall-rule:list`
+  Note over GW: Validate, mark removing
+  %%> Requirements:
+  %%> - the bearer token (`401 unauthorized`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
+  %%> - the node has a rule with this id (`404 firewall_rule.not_found`); no order is sent otherwise
+  %%> - no other firewall change runs on the node (`409 operation.target_busy`); the rule stays as it was
+  %%> Result:
+  %%> - the rule is recorded as `removing` and the `firewall.remove` Operation starts; nothing has happened on the node yet
+  GW-->>C: 202 Accepted<br/>Operation ID
+  GW->>N: Send the order<br/>firewall.remove · NATS
+  %%> Inputs:
+  %%> - `port`, `protocol`, `source`: the rule's identity
+  Note over N: Plan the table<br/>without the rule
+  %%> What it does:
+  %%> - drops the rule from the node's rules; a rule already gone changes nothing
+  %%> - renders the whole table again, so a line deleted on the node by hand is put right too; with no rule left, the table goes
+  Note over N: Replace and check<br/>one netlink batch · read back
+  alt removed or already gone
+    N-->>GW: Receipt: removed<br/>or rule_absent
+    Note over GW: Delete the record<br/>drift of the rest recorded
+    %%> Result:
+    %%> - the record is deleted and the Operation succeeds with `outcome: removed`, or `rule_absent` when the table had lost it
+  else refused or node offline
+    N--xGW: Receipt: failed
+    Note over GW: Rule failed<br/>error_code
+    %%> Result:
+    %%> - the rule and its line stay; destroy it again after fixing the cause
+  end
+  loop every 2 s until terminal
+    C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+    GW-->>C: status + result
   end
