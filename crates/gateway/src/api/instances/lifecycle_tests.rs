@@ -198,6 +198,219 @@ async fn a_default_with_copies_does_not_transfer(app: Application) {
     assert_eq!(code(&res), "instance.default_has_copies");
 }
 
+fn transfer_agent_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, _params| match kind {
+            action::INSTANCE_TRANSFER_EXPORT => {
+                Ok(json!({"transfer": "t", "sha256": "a".repeat(64), "bytes": 1024}))
+            }
+            action::INSTANCE_TRANSFER_IMPORT => {
+                Ok(json!({"container": "instance-1", "address": "10.253.1.20"}))
+            }
+            action::INSTANCE_CONNECTION_ENVIRONMENT => Ok(json!({
+                "environment": {"status": "changed"},
+                "access": {"changed": true},
+                "restarted": [],
+            })),
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Ported from `php:NativeInstanceTransferIntent.php:33-52`: transfer refuses without stored `.env` configuration and
+/// re-renders `.env` and network access (database endpoints, websocket listener hosts and CA trust) for the destination
+/// node before waking and cutting over.
+#[laravel::test(app = transfer_agent_app)]
+async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    dev_node("a", "10.0.0.5", true).await;
+    dev_node("b", "10.0.0.6", true).await;
+    for node in ["a", "b"] {
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+    }
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+
+    // Empty environment configuration is refused at admission (`env.configuration_missing`).
+    idb::set_environment(id, &serde_json::Map::new(), Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "env.configuration_missing");
+
+    // Attach a PostgreSQL database on node `a` (local bridge on `a`, private address `10.0.0.5` from `b`) and a
+    // websocket app with Reverb listeners on both `a` and `b`.
+    let now = Utc::now();
+    let sid = db::databases::upsert_server("pg", "pgsql", "a", "18", 5433, now)
+        .await
+        .unwrap()
+        .unwrap();
+    db::databases::set_server_active(sid, "10.0.0.5", Some("10.253.0.1"), now)
+        .await
+        .unwrap();
+    let db_id = db::databases::insert_database(
+        &db::databases::NewDatabase {
+            slug: "shop-dev",
+            driver: "pgsql",
+            server_id: sid,
+            database: "shop_dev",
+            locale: None,
+            username: "shop_dev",
+            password: "pw-transfer-secret",
+            acl_rules: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::databases::set_database_status(db_id, "active", now)
+        .await
+        .unwrap();
+    db::databases::set_target(id, "DB", db_id, now)
+        .await
+        .unwrap();
+
+    let ws_version =
+        db::websockets::create("shop-ws", "app1", "key1", "reverb-transfer-secret", now)
+            .await
+            .unwrap()
+            .unwrap();
+    let ws_app = db::websockets::get("shop-ws").await.unwrap().unwrap();
+    db::websockets::set_target(id, ws_app.id, now)
+        .await
+        .unwrap();
+
+    let initial_env: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "APP_KEY": "base64:keep",
+        "DB_CONNECTION": "pgsql",
+        "DB_HOST": "10.253.0.1",
+        "DB_PORT": "5433",
+        "DB_DATABASE": "shop_dev",
+        "DB_USERNAME": "shop_dev",
+        "DB_PASSWORD": "pw-transfer-secret",
+    }))
+    .unwrap();
+    idb::set_environment(id, &initial_env, now).await.unwrap();
+
+    // Without any confirmed websocket listener, transfer is refused at admission (`websocket.registry_pending`).
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "websocket.registry_pending");
+
+    for n in ["a", "b"] {
+        db::set_role(n, "websocket", "active", now).await.unwrap();
+    }
+    db::websockets::record_node(&db::websockets::NodeRecord {
+        node: "a".into(),
+        epoch: ws_version.epoch.clone(),
+        revision: ws_version.revision,
+        address: "10.0.0.5".into(),
+        bridge_address: Some("10.253.0.1".into()),
+        certificate: "-----BEGIN CERTIFICATE-----\nCERT-A\n-----END CERTIFICATE-----\n".into(),
+        applied_at: now,
+    })
+    .await
+    .unwrap();
+    db::websockets::record_node(&db::websockets::NodeRecord {
+        node: "b".into(),
+        epoch: ws_version.epoch,
+        revision: ws_version.revision,
+        address: "10.0.0.6".into(),
+        bridge_address: Some("10.253.1.1".into()),
+        certificate: "-----BEGIN CERTIFICATE-----\nCERT-B\n-----END CERTIFICATE-----\n".into(),
+        applied_at: now,
+    })
+    .await
+    .unwrap();
+
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    super::tests::settle(&s, &res["data"]).await;
+
+    let (_, op) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/operations/{}", res["data"]["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(op["data"]["status"], "succeeded", "{op}");
+
+    // Verify action order and destination `.env` + network access payload.
+    let runs = agent.runs();
+    let kinds: Vec<(&str, &str)> = runs
+        .iter()
+        .map(|r| (r.node.as_str(), r.kind.as_str()))
+        .collect();
+    let import_at = kinds
+        .iter()
+        .position(|x| *x == ("b", action::INSTANCE_TRANSFER_IMPORT))
+        .unwrap();
+    let env_at = kinds
+        .iter()
+        .position(|x| *x == ("b", action::INSTANCE_CONNECTION_ENVIRONMENT))
+        .unwrap();
+    let wake_at = kinds
+        .iter()
+        .position(|x| *x == ("b", action::INSTANCE_WAKE))
+        .unwrap();
+    assert!(import_at < env_at && env_at < wake_at, "{kinds:?}");
+
+    let env_run = &runs[env_at];
+    let set = env_run.params["environment"]["set"].as_array().unwrap();
+    let db_host = set
+        .iter()
+        .find(|e| e["key"] == "DB_HOST")
+        .map(|e| e["value"].as_str().unwrap());
+    // On destination `b`, the PostgreSQL server on `a` is reached via `a`'s private address, not `a`'s bridge.
+    assert_eq!(db_host, Some("10.0.0.5"));
+    assert_eq!(
+        env_run.params["access"]["endpoints"],
+        json!([
+            {"address": "10.0.0.5", "port": 5433},
+            {"address": "10.253.1.1", "port": 8443},
+        ])
+    );
+    assert_eq!(
+        env_run.params["access"]["hosts"],
+        json!([{"address": "10.253.1.1", "name": "reverb.orbit"}])
+    );
+    assert_eq!(
+        env_run.params["access"]["trust"][0]["certificate"],
+        "-----BEGIN CERTIFICATE-----\nCERT-B\n-----END CERTIFICATE-----\n"
+    );
+
+    // Stored environment reflects the destination host as well, and no secret leaked into Operations.
+    let moved = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(moved.node, "b");
+    assert_eq!(moved.environment["DB_HOST"], "10.0.0.5");
+    crate::api::tests::assert_operations_hold_none_of(&[
+        "pw-transfer-secret",
+        "reverb-transfer-secret",
+    ])
+    .await;
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn move_to_takes_the_processes_and_routes_along(app: Application) {
     let _ = state(&app).await;

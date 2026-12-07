@@ -196,6 +196,13 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         if sha256 != p.sha256 || bytes != p.bytes {
             return Err("instance.transfer_archive_mismatch: the received export is not the one that was sent".into());
         }
+        // Ensure the Instance's own ACL exists on the destination before import/start: the exported container's eth0
+        // names it (`16de962`), and `instance.connection_environment` populates its egress rules right after import.
+        super::attach::own_acl(
+            &ctx.roles,
+            p.instance_id,
+            &std::collections::BTreeSet::new(),
+        )?;
         incus::command(
             MOVE_SECONDS,
             &[
@@ -227,6 +234,12 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
                     120,
                     json!({"state": "absent", "force": true}),
                 );
+                let _ = orbit_incus::acl_ensure(&json!({
+                    "project": "default",
+                    "name": super::super::roles::access::instance_acl(&ctx.roles, p.instance_id),
+                    "state": "absent",
+                    "timeout_ms": 60_000,
+                }));
                 Err(e)
             }
         }

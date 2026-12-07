@@ -74,6 +74,16 @@ async fn start(
                 "copies of a default run on its node and use its seed; destroy them first",
             ));
         }
+        // Ported from `php:NativeInstanceTransferIntent.php:50-53`: destination `.env` renders from stored values.
+        if i.environment.is_empty() {
+            return Err(ApiError::conflict(
+                "env.configuration_missing",
+                "Import or store environment configuration before a transfer.",
+            ));
+        }
+        operations::attach::for_node(&i, &body.node, &state.domain_suffix)
+            .await
+            .map_err(operations::attach::NodeRenderError::into_api_error)?;
         let (Some(container), Some(address)) = (i.container.clone(), i.address.clone()) else {
             return Err(ApiError::conflict(
                 "instance.lifecycle_conflict",

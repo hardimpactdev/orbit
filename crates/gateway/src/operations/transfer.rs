@@ -3,11 +3,14 @@
 //!
 //! 1. `instance.transfer_export` on the source: the container stops and its export goes into the transfer bucket.
 //! 2. `instance.transfer_import` on the destination: the export becomes a started container there.
-//! 3. `instance.wake` on the destination: waits until the Instance serves.
-//! 4. The records move (Instance, Processes, Routes); `route.caddy_converge` on the destination, then on the source.
-//! 5. `instance.destroy` on the source.
+//! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL, `/etc/hosts`,
+//!    CA trust) for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
+//! 4. `instance.wake` on the destination: waits until the Instance serves.
+//! 5. The records move (Instance, stored `.env`, Processes, Routes); `route.caddy_converge` on the destination, then
+//!    on the source.
+//! 6. `instance.destroy` on the source.
 //!
-//! A failure in steps 1 to 4 moves the records back, renders both nodes' Routes again, deletes the destination's
+//! A failure in steps 1 to 5 moves the records back, renders both nodes' Routes again, deletes the destination's
 //! container when the import made one, and runs `instance.transfer_restore` on the source, which starts the container
 //! again; then the Gateway waits until it serves. Every forward step, the rollback start, and every rollback step are
 //! recorded in `operation_steps` with distinct step keys (`forward.*`, `rollback.*`) and distinct order steps, so a
@@ -17,7 +20,9 @@ use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
-use super::{JobResult, db_err, load_step, power, record_step, require_online, send_step};
+use super::{
+    JobResult, attach, db_err, instances, load_step, power, record_step, require_online, send_step,
+};
 use crate::{
     AppState,
     db::instances::{self as idb, Instance},
@@ -28,6 +33,7 @@ pub const TRANSFER: &str = "instance.transfer";
 // Operation step keys recorded in `operation_steps`.
 const STEP_EXPORT: &str = "forward.export";
 const STEP_IMPORT: &str = "forward.import";
+const STEP_ENVIRONMENT: &str = "forward.environment";
 const STEP_WAKE: &str = "forward.wake";
 const STEP_MOVE_INSTANCE: &str = "forward.move_instance";
 const STEP_MOVE_CONN: &str = "forward.move_conn";
@@ -146,7 +152,7 @@ async fn finish_rollback(state: &AppState, plan: &Plan, rollback: &Value) -> Job
 }
 
 async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
-    let i = load(plan.instance_id).await?;
+    let (i, p) = instances::load(plan.instance_id).await?;
     let id = json!(plan.instance_id);
     let exported = match load_step(STEP_EXPORT).await? {
         Some(done) => done,
@@ -193,6 +199,31 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             .ok_or(format!("import: the answer has no {k}"))
     };
     let (container, address) = (field("container")?, field("address")?);
+    // Re-render `.env` and network access (ACL, `/etc/hosts`, CA trust) for the destination node
+    // (`php:NativeInstanceTransferIntent.php:33-52`) before waking and cutting over traffic.
+    let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
+        .await
+        .map_err(attach::NodeRenderError::into_op_error)?;
+    if load_step(STEP_ENVIRONMENT).await?.is_none() {
+        let set: Vec<Value> = dest_env
+            .iter()
+            .map(|(k, v)| json!({"key": k, "value": instances::render_value(v)}))
+            .collect();
+        send_step(
+            state,
+            &plan.destination,
+            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            "environment",
+            json!({
+                "instance_id": plan.instance_id,
+                "application": instances::application(&i, &p),
+                "environment": {"set": set, "remove": []},
+                "access": dest_access,
+            }),
+        )
+        .await?;
+        record_step(STEP_ENVIRONMENT, &json!({})).await?;
+    }
     // Ready: the imported container serves before any visit goes to it.
     if load_step(STEP_WAKE).await?.is_none() {
         send_step(
@@ -206,13 +237,18 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         record_step(STEP_WAKE, &json!({})).await?;
     }
     if load_step(STEP_MOVE_INSTANCE).await?.is_none() {
-        idb::move_to(
-            plan.instance_id,
-            &plan.destination,
-            &container,
-            &address,
-            Utc::now(),
-        )
+        let now = Utc::now();
+        laravel::db::transaction(async |_| {
+            idb::move_to(
+                plan.instance_id,
+                &plan.destination,
+                &container,
+                &address,
+                now,
+            )
+            .await?;
+            idb::set_environment(plan.instance_id, &dest_env, now).await
+        })
         .await
         .map_err(db_err)?;
         record_step(STEP_MOVE_INSTANCE, &json!({})).await?;
@@ -276,21 +312,33 @@ async fn roll_back(
 ) -> Result<(), String> {
     if moved {
         if load_step(STEP_ROLLBACK_RECORDS).await?.is_none() {
-            idb::move_to(
-                plan.instance_id,
-                &plan.source,
-                &plan.container,
-                &plan.address,
-                Utc::now(),
-            )
+            let i = load(plan.instance_id).await?;
+            let (source_env, _) = attach::for_node(&i, &plan.source, &state.domain_suffix)
+                .await
+                .map_err(attach::NodeRenderError::into_op_error)?;
+            let source_host = match plan.conn_from {
+                Some(_) => Some(host(&plan.source).await?),
+                None => None,
+            };
+            let now = Utc::now();
+            laravel::db::transaction(async |_| {
+                idb::move_to(
+                    plan.instance_id,
+                    &plan.source,
+                    &plan.container,
+                    &plan.address,
+                    now,
+                )
+                .await?;
+                idb::set_environment(plan.instance_id, &source_env, now).await?;
+                if let (Some(port), Some(host)) = (plan.conn_from, source_host.as_deref()) {
+                    crate::db::conn::relocate(plan.instance_id, &plan.source, host, port, now)
+                        .await?;
+                }
+                Ok(())
+            })
             .await
             .map_err(db_err)?;
-            if let Some(port) = plan.conn_from {
-                let host = host(&plan.source).await?;
-                crate::db::conn::relocate(plan.instance_id, &plan.source, &host, port, Utc::now())
-                    .await
-                    .map_err(db_err)?;
-            }
             record_step(STEP_ROLLBACK_RECORDS, &json!({})).await?;
         }
         if load_step(STEP_ROLLBACK_CONVERGE_DEST).await?.is_none() {

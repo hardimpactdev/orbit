@@ -205,6 +205,100 @@ pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Val
     ))
 }
 
+/// Why an Instance's `.env` and network access cannot be rendered for a destination node.
+#[derive(Debug)]
+pub enum NodeRenderError {
+    Database(laravel::Error),
+    NetworkUnavailable(String),
+    WebsocketPending(String),
+}
+
+impl NodeRenderError {
+    pub fn into_api_error(self) -> crate::api::ApiError {
+        match self {
+            Self::Database(err) => err.into(),
+            Self::NetworkUnavailable(msg) => crate::api::ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "database.network_unavailable",
+                msg,
+            ),
+            Self::WebsocketPending(msg) => {
+                crate::api::ApiError::conflict("websocket.registry_pending", msg)
+            }
+        }
+    }
+
+    pub fn into_op_error(self) -> String {
+        match self {
+            Self::Database(err) => db_err(err),
+            Self::NetworkUnavailable(msg) => format!("database.network_unavailable: {msg}"),
+            Self::WebsocketPending(msg) => format!("websocket.registry_pending: {msg}"),
+        }
+    }
+}
+
+/// Re-renders the Instance's stored `.env` values and whole container network access (`endpoints`, `hosts`, `trust`)
+/// for `target_node` (`php:NativeInstanceTransferIntent.php:33-52`). Each attached database's host becomes the bridge
+/// address when `target_node` runs its server, else the server's private address; an attached websocket app picks the
+/// listener for `target_node`.
+pub async fn for_node(
+    i: &Instance,
+    target_node: &str,
+    suffix: &str,
+) -> Result<(Map<String, Value>, Value), NodeRenderError> {
+    let mut env = i.environment.clone();
+    let targets = ddb::targets(i.id)
+        .await
+        .map_err(NodeRenderError::Database)?;
+    let mut prefixes = Vec::with_capacity(targets.len());
+    for t in targets {
+        let server = ddb::get_server_by_id(t.database.server_id)
+            .await
+            .map_err(NodeRenderError::Database)?
+            .ok_or_else(|| {
+                NodeRenderError::NetworkUnavailable(format!(
+                    "database {} has no server",
+                    t.database.slug
+                ))
+            })?;
+        let host = server_address(
+            target_node,
+            &server.node,
+            server.address.as_deref(),
+            server.bridge_address.as_deref(),
+        )
+        .ok_or_else(|| {
+            NodeRenderError::NetworkUnavailable(format!(
+                "database server {} records no address node {target_node} can reach",
+                server.slug
+            ))
+        })?;
+        env.extend(database_values(&t.prefix, &t.database, &server, host));
+        prefixes.push(t.prefix);
+    }
+    let ws = wdb::target(i.id).await.map_err(NodeRenderError::Database)?;
+    let records = match &ws {
+        Some(app) => wdb::confirmed(app.revision)
+            .await
+            .map_err(NodeRenderError::Database)?,
+        None => Vec::new(),
+    };
+    let listener = if let Some(app) = &ws {
+        let l = listener_for(target_node, &records).ok_or_else(|| {
+            NodeRenderError::WebsocketPending(format!(
+                "no websocket node has confirmed websocket app {} (registry revision {}); run websocket:sync",
+                app.name, app.revision
+            ))
+        })?;
+        env.extend(reverb_values(app, suffix));
+        Some(l)
+    } else {
+        None
+    };
+    let access = access(target_node, &prefixes, &env, listener, suffix);
+    Ok((env, access))
+}
+
 /// The websocket app's keys (Orbit's projection without `--public`): Reverb's private listener `reverb.<suffix>:8443`
 /// over https. The secret is a secret.
 pub fn reverb_values(app: &App, suffix: &str) -> Map<String, Value> {
