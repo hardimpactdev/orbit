@@ -211,6 +211,23 @@ pub async fn set_installed(id: i64, version: Option<&str>, now: DateTime<Utc>) -
     Ok(())
 }
 
+/// Puts back the intent of `before` after the agent rolled the Tool back to it: installed, with
+/// `code` kept as the last error.
+pub async fn restore(before: &Tool, code: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE tools SET desired_version = ?2, apt_repository_id = ?3, release = ?4, status = 'installed',
+             installed_version = ?5, failed_operation = NULL, error_code = ?6, updated_at = ?7 WHERE id = ?1")?
+    .bind(before.id)
+    .bind(&before.desired_version)
+    .bind(before.apt_repository_id)
+    .bind(release_text(before.release.as_ref()))
+    .bind(&before.installed_version)
+    .bind(code)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(())
+}
+
 /// Records a failed step.
 pub async fn set_failed(id: i64, operation: &str, code: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE tools SET status = 'failed', failed_operation = ?2, error_code = ?3, updated_at = ?4 WHERE id = ?1")?
@@ -259,6 +276,23 @@ pub async fn dependents(id: i64) -> Result<Vec<i64>> {
         .await?
         .iter()
         .map(|r| r.try_get(0))
+        .collect()
+}
+
+/// The Processes that run this Tool's program, as the agent's `processes` input takes them.
+pub async fn dependent_processes(id: i64) -> Result<Vec<Value>> {
+    sql("SELECT id, name, instance_id FROM processes WHERE tool_id = ?1 ORDER BY id")?
+        .bind(id)
+        .select()
+        .await?
+        .iter()
+        .map(|r| {
+            let mut out = serde_json::json!({"process_id": r.try_get::<i64>(0)?, "name": r.try_get::<String>(1)?});
+            if let Some(instance) = r.try_get::<Option<i64>>(2)? {
+                out["instance_id"] = instance.into();
+            }
+            Ok(out)
+        })
         .collect()
 }
 

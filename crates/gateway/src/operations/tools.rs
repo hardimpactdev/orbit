@@ -80,6 +80,7 @@ pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
         "package_owned": tool.owned,
         "repository": repository,
         "repository_packages": packages,
+        "processes": tdb::dependent_processes(tool.id).await.map_err(db_err)?,
     });
     if let Some(release) = &tool.release {
         out["release"] = json!(release);
@@ -95,7 +96,16 @@ async fn load(id: i64) -> Result<Tool, String> {
 }
 
 /// tool.install and tool.update: sends the Tool and records the answer. `claim` holds the node.
-pub async fn write(state: AppState, id: i64, verb: &'static str, claim: Claim) -> JobResult {
+/// `previous` is the installed Tool before this write changed its intent: when a Process that runs
+/// the Tool fails its check and the agent rolls the Tool back (`tool.upgrade_rolled_back`), the
+/// previous version runs again, so its intent comes back too (`dev/upgrade-contract.md`).
+pub async fn write(
+    state: AppState,
+    id: i64,
+    verb: &'static str,
+    previous: Option<Tool>,
+    claim: Claim,
+) -> JobResult {
     let tool = load(id).await?;
     let kind = if verb == "install" {
         action::TOOL_INSTALL
@@ -111,9 +121,20 @@ pub async fn write(state: AppState, id: i64, verb: &'static str, claim: Claim) -
         Err(e) => Err(e),
     };
     drop(claim);
-    record(&tool, verb, &res).await?;
+    match (&res, previous) {
+        (Err(e), Some(before)) if error_code(e) == ROLLED_BACK => {
+            tdb::restore(&before, ROLLED_BACK, Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
+        _ => record(&tool, verb, &res).await?,
+    }
     res
 }
+
+/// The agent's answer when a Process failed its check on the new version and the previous one runs
+/// again.
+pub const ROLLED_BACK: &str = "tool.upgrade_rolled_back";
 
 /// When `out` is an agent swap, waits for its outcome; the answer then reports the version that
 /// runs.

@@ -285,6 +285,12 @@ async fn a_tool_a_process_runs_is_not_removed(app: Application) {
     )
     .await;
     assert_eq!(shown["data"]["processes"], json!([process.id]));
+    // The agent restarts and checks the Processes that run the Tool after a change.
+    let input = crate::operations::tools::input(&tool, false).await.unwrap();
+    assert_eq!(
+        input["processes"],
+        json!([{"process_id": process.id, "name": "p"}])
+    );
     let (status, answer) = call(
         &state,
         Method::DELETE,
@@ -654,4 +660,47 @@ async fn an_agent_change_goes_to_one_node_first_and_stops_there_when_it_fails(ap
         done["error"],
         "n1: node is offline; n2: not converged: the agent change failed on node n1 first"
     );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_rolled_back_upgrade_keeps_the_previous_intent(app: Application) {
+    let _state = state(&app).await;
+    node("n1").await;
+    let pin: tdb::Release = serde_json::from_value(release()).unwrap();
+    let tool = tdb::insert(
+        &tdb::NewTool {
+            node: "n1",
+            manager: "release",
+            package: "conn-server",
+            desired_version: Some("1.0"),
+            apt_repository_id: None,
+            release: Some(&pin),
+            status: "installed",
+            installed_version: Some("1.0"),
+            owned: true,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mut newer = pin.clone();
+    newer.sha256 = "b".repeat(64);
+    tdb::set_intent(
+        tool.id,
+        Some("1.1"),
+        None,
+        Some(&newer),
+        "updating",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tdb::restore(&tool, crate::operations::tools::ROLLED_BACK, Utc::now())
+        .await
+        .unwrap();
+    let back = tdb::get(tool.id).await.unwrap().unwrap();
+    assert_eq!(back.status, "installed");
+    assert_eq!(back.desired_version.as_deref(), Some("1.0"));
+    assert_eq!(back.release, Some(pin));
+    assert_eq!(back.error_code.as_deref(), Some("tool.upgrade_rolled_back"));
 }
