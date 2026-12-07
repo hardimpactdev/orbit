@@ -58,8 +58,10 @@ fn sites_folder(s: &Settings) -> String {
     format!("{}/caddy/sites", s.etc())
 }
 
-/// The file name of an adopted site: its name with anything outside `[a-z0-9.-]` as `_`.
-pub fn file_name(name: &str) -> String {
+/// The file name of an adopted site: its position, then its name with anything outside `[a-z0-9.-]` as `_`. Caddy keeps
+/// routes of the same specificity in the order it reads them, and the sites folder is read in name order, so the
+/// position keeps the Caddyfile's order.
+pub fn file_name(position: usize, name: &str) -> String {
     let slug: String = name
         .to_ascii_lowercase()
         .chars()
@@ -71,7 +73,7 @@ pub fn file_name(name: &str) -> String {
             }
         })
         .collect();
-    format!("{SITE_PREFIX}{slug}.caddy")
+    format!("{SITE_PREFIX}{position:03}-{slug}.caddy")
 }
 
 /// What `systemctl show` tells about the node's Caddy unit.
@@ -364,10 +366,10 @@ fn adapt(server: &caddy::Server, config: &str) -> Result<Value, String> {
 }
 
 /// The site view the Gateway records.
-fn site_view(site: &caddyfile::Site) -> Value {
+fn site_view(position: usize, site: &caddyfile::Site) -> Value {
     json!({
         "name": site.name(),
-        "file": file_name(&site.name()),
+        "file": file_name(position, &site.name()),
         "addresses": site.addresses,
         "hosts": site.hosts(),
         "upstreams": site.upstreams(),
@@ -403,18 +405,19 @@ fn current_server(s: &Settings, unit: &str) -> Result<caddy::Server, String> {
 pub fn inspect(ctx: &Context, params: &Value) -> Result<Value, String> {
     let unit = unit_param(params)?;
     let s = &ctx.roles;
+    let adopted = caddy::adopted(s);
     let server = current_server(s, &unit)?;
     let text = fs::read_to_string(&server.caddyfile)
         .map_err(|e| format!("caddy.adopt_unavailable: read {}: {e}", server.caddyfile))?;
     let mut parsed =
         caddyfile::parse(&text).map_err(|e| format!("caddy.adopt_unsupported: {e}"))?;
-    if server.adopted {
+    if adopted {
         // After adoption the sites live in their own files; read them back as one list.
         parsed.sites = adopted_sites(s)?;
     }
     let storage = storage(&parsed.preamble, &server.home);
     Ok(json!({
-        "adopted": server.adopted,
+        "adopted": adopted,
         "unit": server.unit,
         "caddyfile": server.caddyfile,
         "sha256": sha256_hex(text.as_bytes()),
@@ -424,7 +427,7 @@ pub fn inspect(ctx: &Context, params: &Value) -> Result<Value, String> {
         "storage": storage,
         "https_port": https_port(&parsed.preamble),
         "preamble": parsed.preamble,
-        "sites": parsed.sites.iter().map(site_view).collect::<Vec<_>>(),
+        "sites": parsed.sites.iter().enumerate().map(|(i, site)| site_view(i, site)).collect::<Vec<_>>(),
         "certificates": certificates(&storage)?,
     }))
 }
@@ -596,9 +599,9 @@ pub fn adopt(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let parsed = caddyfile::parse(&text).map_err(|e| format!("caddy.adopt_unsupported: {e}"))?;
     let mut desired = BTreeMap::new();
-    for site in &parsed.sites {
+    for (position, site) in parsed.sites.iter().enumerate() {
         if desired
-            .insert(file_name(&site.name()), site.text.clone())
+            .insert(file_name(position, &site.name()), site.text.clone())
             .is_some()
         {
             return Err(format!(
@@ -697,7 +700,7 @@ pub fn adopt(ctx: &Context, params: &Value) -> Result<Value, String> {
         "caddyfile": server.caddyfile,
         "sha256": new_sha,
         "unit": server.unit,
-        "sites": parsed.sites.iter().map(site_view).collect::<Vec<_>>(),
+        "sites": parsed.sites.iter().enumerate().map(|(i, site)| site_view(i, site)).collect::<Vec<_>>(),
         "certificates": certificates(&storage)?,
         "served": after,
         "reloaded": true,
@@ -724,7 +727,7 @@ pub fn publish(ctx: &Context, params: &Value) -> Result<Value, String> {
         _ => return Err("caddy.input_invalid: params.mark must be a node name".into()),
     };
     let mut desired = BTreeMap::new();
-    for v in list {
+    for (position, v) in list.iter().enumerate() {
         let name = v["name"]
             .as_str()
             .ok_or("caddy.input_invalid: site.name is required")?;
@@ -737,7 +740,7 @@ pub fn publish(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .map_err(|e| format!("caddy.input_invalid: {e}"))?,
             None => site.text,
         };
-        if desired.insert(file_name(name), text).is_some() {
+        if desired.insert(file_name(position, name), text).is_some() {
             return Err(format!("caddy.input_invalid: site {name} is sent twice"));
         }
     }
@@ -848,8 +851,19 @@ mod tests {
 
     #[test]
     fn site_files_are_named_by_the_site() {
-        assert_eq!(file_name("route-389"), "adopted-route-389.caddy");
-        assert_eq!(file_name("*.Old.test"), "adopted-_.old.test.caddy");
+        assert_eq!(file_name(0, "route-389"), "adopted-000-route-389.caddy");
+        assert_eq!(file_name(12, "*.Old.test"), "adopted-012-_.old.test.caddy");
+        // The folder is read in name order, which is the Caddyfile's order.
+        let mut names = vec![file_name(10, "a"), file_name(2, "z"), file_name(0, "m")];
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "adopted-000-m.caddy",
+                "adopted-002-z.caddy",
+                "adopted-010-a.caddy"
+            ]
+        );
     }
 
     #[test]

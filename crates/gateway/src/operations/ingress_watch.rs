@@ -170,6 +170,9 @@ async fn ask(name: &str, address: Ipv4Addr) -> Option<String> {
     let out = tokio::process::Command::new("curl")
         .args([
             "-sk",
+            // The request goes to the address the public resolver named, never through a proxy.
+            "--noproxy",
+            "*",
             "--max-time",
             "10",
             "-o",

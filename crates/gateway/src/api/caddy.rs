@@ -14,6 +14,7 @@
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, rejection::JsonRejection},
     response::Response,
 };
@@ -69,6 +70,14 @@ async fn admit(node: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// An optional JSON object body: empty (with or without a JSON content type) is the default.
+fn optional<T: serde::de::DeserializeOwned + Default>(body: &[u8]) -> ApiResult<T> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|e| ApiError::validation(format!("body: {e}")))
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct AdoptBody {
@@ -90,9 +99,9 @@ fn unit_name(unit: &str) -> bool {
 async fn adopt(
     state: Inject<AppState>,
     Path(node): Path<String>,
-    body: Option<Json<AdoptBody>>,
+    body: Bytes,
 ) -> ApiResult<Response> {
-    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let body: AdoptBody = optional(&body)?;
     let unit = body.unit.unwrap_or_else(|| "caddy.service".into());
     if !unit_name(&unit) {
         return Err(ApiError::validation("unit must be a systemd service name"));
@@ -286,9 +295,9 @@ struct RestoreBody {
 async fn restore(
     state: Inject<AppState>,
     Path(node): Path<String>,
-    body: Option<Json<RestoreBody>>,
+    body: Bytes,
 ) -> ApiResult<Response> {
-    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let body: RestoreBody = optional(&body)?;
     admit(&node).await?;
     let backups = cdb::backups(&node).await?;
     let backup = match body.backup {
@@ -353,6 +362,20 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_body_is_the_default_even_with_a_json_content_type() {
+        assert_eq!(optional::<AdoptBody>(b"").unwrap().unit, None);
+        assert_eq!(optional::<AdoptBody>(b" \n").unwrap().unit, None);
+        assert_eq!(
+            optional::<AdoptBody>(br#"{"unit":"caddy.service"}"#)
+                .unwrap()
+                .unit
+                .as_deref(),
+            Some("caddy.service")
+        );
+        assert!(optional::<RestoreBody>(br#"{"x":1}"#).is_err());
+    }
+
+    #[test]
     fn retarget_moves_one_site_and_keeps_the_others_byte_for_byte() {
         let out = retarget(&sites(), "route-389", &["https://10.0.0.4:8443".into()]).unwrap();
         assert_eq!(out[0]["upstreams"], json!(["https://10.0.0.4:8443"]));
@@ -394,6 +417,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         db::test_heartbeat("edge", Utc::now()).await.unwrap();
+        let (status, _) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/edge/caddy/adopt",
+            Some(json!({"units": "caddy.service"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (status, res) = call(&s, Method::POST, "/api/v1/nodes/edge/caddy/adopt", None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "caddy.adopt");
