@@ -32,8 +32,8 @@ description: "Create a Project record in the Gateway."
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Removed the remote repository fact read, task settings (`task_check`, `task_workspace_routed`), and `node_id` (replaced by `node` name) to match `orbit-gateway`.
-- Added the optional `instructions` field directly on the Project record instead of storing agent instructions in Project Documents.
+- Replaced `node_id` with `node` name and added the optional `instructions` field directly on the Project record instead of storing agent instructions in Project Documents.
+- Kept the remote repository fact read in the chart as not built yet; task settings (`task_check`, `task_workspace_routed`) are not built yet.
 - Added the idempotent retry branch (`200 OK`) and built conflict error codes (`project.identity_conflict`, `project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, `project.codes_exhausted`).
 </Accordion>
 

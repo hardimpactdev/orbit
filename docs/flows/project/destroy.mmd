@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/project/destroy.mmd
   %% command: project:destroy
   %% kind: project.destroy
   autonumber
@@ -6,18 +7,21 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Remove a Project<br/>DELETE /api/v1/projects/{project}
   %%> Request:
   %%> - `DELETE /api/v1/projects/{project}` with a bearer token and Project `slug`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate request<br/>bearer token
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
+  %% not built yet: task-group guard refusing project:destroy while task groups remain
   G->>D: Load Project and count Instances<br/>projects · instances
   %%> Checks:
   %%> - looks up the Project by `slug` (`404 not_found` when absent)
-  %%> - refuses while any Instance remains (`409 project.has_instances`)
+  %%> - refuses while any Instance remains (`409 project.has_instances`); refusing while task groups remain is being built
   D-->>G: Project row and Instance count
   alt allowed
     G->>D: Delete the record<br/>projects · processes · setup steps
@@ -26,6 +30,7 @@ sequenceDiagram
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
     D-->>G: Deleted
+    %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Project<br/>data
     %%> Result:
     %%> - the deleted Project record in `data`

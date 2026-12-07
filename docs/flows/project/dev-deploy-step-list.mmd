@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/project/dev-deploy-step-list.mmd
   %% command: project:dev-deploy-step:list
   %% kind: project.dev_deploy_step.list
   autonumber
@@ -6,6 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: project:dev-deploy-step:list<br/>GET /api/v1/projects/{project}/dev-deploy-steps
@@ -13,9 +15,11 @@ sequenceDiagram
   %%> - `GET /api/v1/projects/{project}/dev-deploy-steps` with a bearer token
   %%> - path parameter: `project` (slug)
   %%> - MCP: `tools/call project-dev-deploy-step-list`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate<br/>bearer token
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
+  %% deviation: reads encrypted commands from project_dev_deploy_steps instead of projects.dev_deploy_steps — encrypted SQLite table
   G->>D: Load Project and dev deploy steps<br/>projects · project_dev_deploy_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found` if absent)
@@ -24,6 +28,7 @@ sequenceDiagram
   %%> - no node contact, no Operation, no JetStream order
   alt allowed
     D-->>G: Ordered dev deploy steps
+    %% deviation: returns data[] without meta wrapper — standard list API envelope for bounded step lists
     G-->>C: 200 OK<br/>data[]
   else refused
     G--xC: Error reply<br/>401 · 404 · 500

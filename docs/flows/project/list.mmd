@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/project/list.mmd
   %% command: project:list
   %% kind: project.list
   autonumber
@@ -6,17 +7,21 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
+  %% deviation: filters by node name with cursor pagination (limit, cursor) instead of numeric node_id — nodes are keyed by name and lists are cursor-paginated
   C->>G: List Projects<br/>GET /api/v1/projects
   %%> Request:
   %%> - `GET /api/v1/projects` with a bearer token
   %%> - optional query parameters: `node`, `limit` (`1` to `200`, default `50`), and `cursor`
+  %% deviation: bearer token check (401 unauthorized) and query validation (422 validation_failed) replace WireGuard peer and node-access checks (403) — bearer auth only
   Note over G: Authenticate and parse query<br/>bearer token · limit · cursor
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
   %%> - validates `limit` (`1` to `200`) and decodes `cursor` (`422 validation_failed`)
   alt allowed
+    %% not built yet: derived instance_count field on project:list rows
     G->>D: Read the records<br/>projects · name, id
     %%> What it does:
     %%> - reads Projects ordered by `name`, then `id`

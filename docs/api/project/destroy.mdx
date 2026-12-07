@@ -20,7 +20,7 @@ description: "Delete a Project that has no Instances."
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Removed the PHP/Rust proxy contrast and task-group check; documents the `project.has_instances` guard and cascading removal of Project processes and setup steps in `orbit-gateway`.
+- Removed the PHP/Rust proxy contrast; documents the `project.has_instances` guard and cascading removal of Project processes and setup steps in `orbit-gateway` (the task-group guard is not built yet).
 </Accordion>
 
 ## Error codes

@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/project/dev-deploy-step-update.mmd
   %% command: project:dev-deploy-step:update
   %% kind: project.dev_deploy_step.update
   autonumber
@@ -6,6 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: project:dev-deploy-step:update<br/>PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}
@@ -13,10 +15,12 @@ sequenceDiagram
   %%> - `PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}` with a bearer token
   %%> - body: at least one of `command`, `timeout_seconds`, `required`, `inputs` (`null` or `[]` clears), `before`, or `after`
   %%> - MCP: `tools/call project-dev-deploy-step-update`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate and validate fields<br/>token · at least one field · rules
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
   %%> - rejects empty updates, unknown JSON fields, or invalid `command`, `timeout_seconds`, or `inputs` (`422 validation_failed`)
+  %% deviation: reads and writes project_dev_deploy_steps with APP_KEY-encrypted commands and returns 404 development_deploy_step.not_found when step is absent — matches built handler
   G->>D: Load Project and current steps<br/>projects · project_dev_deploy_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and finds the step by `name` (`404 development_deploy_step.not_found`) in one transaction
@@ -32,6 +36,7 @@ sequenceDiagram
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
     D-->>G: Saved
+    %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 OK<br/>data
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500

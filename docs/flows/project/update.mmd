@@ -1,17 +1,25 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/project/update.mmd
   %% command: project:update
   %% kind: project.update
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
-  %% lane D icon=database pill=target tone=amber
+  %% lane D icon=database pill=records tone=amber
+  %% lane GH icon=server pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Laravel API — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
+  participant GH as Git remote<br/>default branch
+  %% deviation: drops engine_composed rollout switch (all Operations run natively without Swamp) and adds nullable instructions field on Project — matches built Project schema
+  %% not built yet: task settings (task_check, task_workspace_routed) on project:update
   C->>G: Update a Project<br/>PATCH /api/v1/projects/{project}
   %%> Request:
   %%> - `PATCH /api/v1/projects/{project}` with a bearer token and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`)
   %%> - omitted fields stay unchanged; unknown fields and `null` values (other than `instructions: null`, which clears instructions) are refused (`422 validation_failed`)
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check — bearer auth only
   Note over G: Authenticate and load Project<br/>bearer token · lookup by slug
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -25,12 +33,19 @@ sequenceDiagram
   %%> - on repository Projects, `code` cannot be combined with source fields (`422 project.code_update_separate`); combining `code` with `name` or `instructions` is allowed
   %%> - changing away from a package type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
   alt valid and unique
-    G->>D: Check conflicts and save<br/>projects
+    %% not built yet: remote default-branch read on source change (type, source_access, slug, repository_url, default_branch, or root)
+    opt a source change: type, source access, slug, repository, branch or root
+      G->>GH: Read the default branch (being built)<br/>with the new source settings
+      %%> Status:
+      %%> - being built: reading the Git remote with the new source settings before committing the change
+      GH-->>G: branch head · source facts
+    end
+    %% not built yet: Instance source, checkout, Route, web root, and runtime reconciliation on source change
+    G->>D: Check conflicts and save<br/>projects · reconcile sources when changed
     %%> What it does:
     %%> - checks uniqueness of changed `slug` (`409 project.slug_conflict`), `code` (`409 project.code_conflict`), and normalized `repository_identity` (`409 project.repository_identity_conflict`)
     %%> - saves the updated Project row in one transaction
-    %%> Not included:
-    %%> - no Git remote read, no Instance reconciliation, no node contact, no Operation
+    %%> - reconciling development sources, checkouts, Routes, web roots, and runtimes on a source change is being built
     D-->>G: Updated Project
     G-->>C: 200 OK<br/>data
     %%> Result:

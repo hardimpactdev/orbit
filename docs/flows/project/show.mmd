@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/project/show.mmd
   %% command: project:show
   %% kind: project.show
   autonumber
@@ -6,15 +7,19 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Show a Project<br/>GET /api/v1/projects/{project}
   %%> Request:
   %%> - `GET /api/v1/projects/{project}` with a bearer token and Project `slug`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate request<br/>bearer token
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
   alt allowed
+    %% deviation: returns stored instructions field instead of derived agent_instructions from Project Documents; returns data without meta wrapper — matches built Project schema
+    %% not built yet: derived task_check and merge_check fields on project:show
     G->>D: Read the record<br/>projects by slug
     %%> What it does:
     %%> - looks up the Project by `slug` (`404 not_found` when absent)

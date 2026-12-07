@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/project/dev-deploy-step-create.mmd
   %% command: project:dev-deploy-step:create
   %% kind: project.dev_deploy_step.create
   autonumber
@@ -6,6 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: project:dev-deploy-step:create<br/>POST /api/v1/projects/{project}/dev-deploy-steps
@@ -13,6 +15,7 @@ sequenceDiagram
   %%> - `POST /api/v1/projects/{project}/dev-deploy-steps` with a bearer token
   %%> - body: `name`, `command`, optional `timeout_seconds` (`1` to `900`, default `300`), `required` (default `true`), `inputs` (up to 16 paths, or `null`), and `before` or `after`
   %%> - MCP: `tools/call project-dev-deploy-step-create`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate and validate fields<br/>token · name · command · timeout · inputs
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
@@ -25,12 +28,14 @@ sequenceDiagram
   %%> Checks:
   %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step (otherwise appended last), at most 32 steps, and total timeout within 3,600 s (`422 validation_failed`)
   alt valid
+    %% deviation: stores steps in project_dev_deploy_steps with APP_KEY-encrypted commands instead of JSON column projects.dev_deploy_steps — encrypted SQLite table
     G->>D: Save ordered dev deploy steps<br/>project_dev_deploy_steps (command encrypted)
     %%> What it does:
     %%> - encrypts each step's `command` with `APP_KEY` and saves the updated ordered list in one transaction
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
     D-->>G: Saved
+    %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 201 Created<br/>data
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500

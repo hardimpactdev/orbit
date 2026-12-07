@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/project/create.mmd
   %% command: project:create
   %% kind: project.create
   autonumber
@@ -6,12 +7,16 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
+  %% deviation: uses node name instead of node_id and adds instructions field directly on Project (replacing Project Documents) — matches built Project schema
+  %% not built yet: task_check and task_workspace_routed fields on project:create
   C->>G: Create a Project<br/>POST /api/v1/projects
   %%> Request:
   %%> - `POST /api/v1/projects` with a bearer token
   %%> - body: `slug`, `type`, optional `name`, `code`, and `instructions` (1 to 32,768 bytes of UTF-8 text or `null`), plus either repository fields (`repository_url`, `root`, optional `source_access`, `default_branch`) or `node` for `generic`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate and validate<br/>bearer token · fields
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
@@ -24,12 +29,17 @@ sequenceDiagram
     %%> - derives a unique three-letter `code` from `slug` (or the first free code from `AAA` to `ZZZ`) when omitted
     D-->>G: Lookup result
     alt new Project
+      %% not built yet: remote repository fact read before inserting a repository Project
+      Note over G: Read repository facts (being built)<br/>remote default branch · source facts
+      %%> Status:
+      %%> - being built: reading the repository's remote facts before writing the Project row
       G->>D: Write the record<br/>projects
       %%> What it does:
       %%> - inserts the new Project row in one transaction
       %%> Not included:
-      %%> - no Git remote read, no node contact, no Operation, no JetStream order
+      %%> - no node contact, no Operation, no JetStream order
       D-->>G: Saved Project
+      %% deviation: returns data without meta wrapper and adds 200 OK idempotent retry branch — standard API envelope and idempotent create
       G-->>C: 201 Created<br/>data
       %%> Result:
       %%> - the created Project record in `data`

@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/project/dev-deploy-step-destroy.mmd
   %% command: project:dev-deploy-step:destroy
   %% kind: project.dev_deploy_step.destroy
   autonumber
@@ -6,6 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: project:dev-deploy-step:destroy<br/>DELETE /api/v1/projects/{project}/dev-deploy-steps/{step}
@@ -13,9 +15,11 @@ sequenceDiagram
   %%> - `DELETE /api/v1/projects/{project}/dev-deploy-steps/{step}` with a bearer token
   %%> - path parameters: `project` (slug), `step` (name)
   %%> - MCP: `tools/call project-dev-deploy-step-destroy`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate<br/>bearer token
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
+  %% deviation: reads and deletes from project_dev_deploy_steps and returns 404 development_deploy_step.not_found when step is absent — matches built handler
   G->>D: Load Project and current steps<br/>projects · project_dev_deploy_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and finds the step by `name` (`404 development_deploy_step.not_found`) in one transaction
@@ -26,6 +30,7 @@ sequenceDiagram
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
     D-->>G: Removed
+    %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 OK<br/>data (removed step)
   else refused
     G--xC: Error reply<br/>401 · 404 · 500
