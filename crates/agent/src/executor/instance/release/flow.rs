@@ -151,6 +151,9 @@ pub trait Releases {
     fn build_bytes(&mut self) -> Result<u64, String>;
     /// Seals preparation as `built-<operation>`, clones the candidate from it and starts it.
     fn clone_candidate(&mut self, artifact: &str) -> Result<(), String>;
+    /// Gives the candidate the attachments' access again. It keeps preparation's NIC, ACL and trusted authorities, but
+    /// its image's hosts template writes `/etc/hosts` anew on copy, which drops the attachments' hosts lines.
+    fn candidate_access(&mut self, sha: &str) -> Result<(), String>;
     fn park_preparation(&mut self) -> Result<(), String>;
     /// Starts the retained release again with the current `.env` and units (rollback). Answers the units.
     fn reawaken(&mut self, sha: &str) -> Result<Vec<Unit>, String>;
@@ -318,6 +321,7 @@ fn forward(
                 if m.digest(Some(&j.sha))? != artifact {
                     return Err(invalid("the cloned artifact differs from the build"));
                 }
+                m.candidate_access(&j.sha)?;
                 j.cloned = true;
                 save(m, j).map(Outcome::Done)
             })?;

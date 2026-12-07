@@ -922,6 +922,18 @@ impl Releases for Node<'_> {
         Ok(())
     }
 
+    fn candidate_access(&mut self, sha: &str) -> Result<(), String> {
+        let name = self.name(sha);
+        attach::converge(
+            self.s(),
+            self.id,
+            &self.project,
+            &name,
+            &self.plan()?.access,
+        )
+        .map(drop)
+    }
+
     fn park_preparation(&mut self) -> Result<(), String> {
         // Orbit freezes preparation into swap (or stops it without swap); slice 6 adds the freeze with the production
         // power family (ADR 0265). Until then it stops, Orbit's swapless path.

@@ -139,6 +139,9 @@ impl Releases for Fake {
         self.seal = false;
         Ok(())
     }
+    fn candidate_access(&mut self, sha: &str) -> Result<(), String> {
+        self.call(&format!("candidate_access:{sha}"))
+    }
     fn park_preparation(&mut self) -> Result<(), String> {
         self.call("park_preparation")?;
         self.prep = Some(false);
@@ -335,6 +338,7 @@ fn a_first_deploy_builds_clones_switches_and_parks_preparation() {
             "step:migrate",
             "clone_candidate",
             "seal_deleted",
+            "candidate_access:c1",
             "park_preparation",
             "ready:c1:true",
             "route_switch:c1",
