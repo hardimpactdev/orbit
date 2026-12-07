@@ -562,13 +562,12 @@ def sqlite_facts(run, args):
 def project_fixture(run, args):
     """Create a disposable Project via POST /api/v1/projects and optional setup steps."""
     slug = str(args.get('slug') or f"proof-{args['as']}-{os.urandom(3).hex()}")
-    body = {
-        'slug': slug,
-        'type': args.get('type', 'generic'),
-        'repository_url': args.get('repository_url', 'https://github.com/laravel/prompts.git'),
-        'default_branch': args.get('default_branch', 'main'),
-        'root': args.get('root', '.'),
-    }
+    ptype = args.get('type', 'laravel-package')
+    body = {'slug': slug, 'type': ptype}
+    if ptype != 'generic':
+        body['repository_url'] = args.get('repository_url', 'https://github.com/laravel/prompts.git')
+        body['default_branch'] = args.get('default_branch', 'main')
+        body['root'] = args.get('root', '.')
     if args.get('node'):
         body['node'] = args['node']
     reply = run.fleet.api({'method': 'POST', 'path': '/api/v1/projects', 'body': body})

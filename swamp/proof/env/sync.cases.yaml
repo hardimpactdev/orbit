@@ -32,7 +32,7 @@ cases:
       POST /api/v1/instances/{id}/environment/sync admits instance.sync_environment (202 -> succeeded via NATS -> agent),
       writes stored keys to /srv/workspace/.env in the dev Instance container, and a repeat sync succeeds cleanly.
     setup:
-      - project_fixture: {as: proj, type: generic, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
       - api:
           method: PUT
@@ -86,7 +86,7 @@ cases:
       A hand-edited unmanaged key in the Instance .env is refused without force (or preserved), and force: true replaces
       the file cleanly.
     setup:
-      - project_fixture: {as: proj, type: generic, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
       - api:
           method: PUT
