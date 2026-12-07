@@ -266,23 +266,44 @@ async fn node_add_fails_after_timeout(app: Application) {
     assert_eq!(done["error"], "no heartbeat from node slow within 0s");
 }
 
-/// A node.add that fails on its first role leaves no role `pending`: each one is `failed`, which
+/// An agent that installs every role but `database`.
+fn refusing_database() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            if kind == orbit_proto::action::ROLE_ADD && params["role"] == "database" {
+                Err("apt-get install failed".into())
+            } else {
+                Ok(json!({}))
+            }
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A node.add that fails on one role leaves no later role `pending`: each role it did not install is `failed`, which
 /// role add retries and role remove clears.
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = refusing_database)]
 async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: Application) {
     let state = state(&app).await;
-    let body = json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP, "roles": ["app-dev", "database"]});
+    let body = json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP,
+        "roles": ["app-dev", "database", "websocket"]});
     let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
-    // A heartbeat without a seal key: no order can be sealed, so node.add fails before any role.
+    // The agent starts with the key node.add issues; that key clears any seal key recorded before it.
+    while db::get_node("n").await.unwrap().unwrap().nats_key.is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let agent = state.bus.agent().unwrap();
+    db::record_seal_key("n", &agent.seal_key("n"))
+        .await
+        .unwrap();
     db::record_heartbeat("n", "0.1.0", Utc::now())
         .await
         .unwrap();
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "failed", "{done}");
-    assert!(
-        done["error"].as_str().unwrap().starts_with("node.setup:"),
-        "{done}"
-    );
+    assert_eq!(done["error"], "role database: apt-get install failed");
 
     let statuses: Vec<_> = db::list_roles("n")
         .await
@@ -293,19 +314,24 @@ async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: App
     assert_eq!(
         statuses,
         [
-            ("app-dev".into(), "failed".into()),
-            ("database".into(), "failed".to_string())
+            ("app-dev".into(), "active".into()),
+            ("database".into(), "failed".into()),
+            ("websocket".into(), "failed".to_string())
         ]
     );
+    // The failed roles take the API's role calls: websocket installs, database leaves.
     let (status, res) = call(
         &state,
         Method::POST,
         "/api/v1/nodes/n/roles",
-        Some(json!({"role": "database"})),
+        Some(json!({"role": "websocket"})),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    let added = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(added["status"], "succeeded", "{added}");
+    let role = db::get_role("n", "websocket").await.unwrap().unwrap();
+    assert_eq!(role.status, "active");
     let (status, res) = call(
         &state,
         Method::DELETE,
@@ -314,6 +340,9 @@ async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: App
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let removed = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(removed["status"], "succeeded", "{removed}");
+    assert!(db::get_role("n", "database").await.unwrap().is_none());
 }
 
 #[laravel::test(app = zero_timeout)]

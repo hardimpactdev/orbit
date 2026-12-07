@@ -61,6 +61,12 @@ impl Bus {
         self
     }
 
+    /// Tests: the agent [`Bus::with_agent`] set.
+    #[cfg(test)]
+    pub fn agent(&self) -> Option<&std::sync::Arc<fake::Agent>> {
+        self.agent.as_ref()
+    }
+
     /// Makes the orders and receipts streams and the Gateway's receipts consumer, or keeps them.
     pub async fn setup(&self) -> anyhow::Result<jetstream::consumer::PullConsumer> {
         let work_queue = |name: String, subjects: String| js_stream::Config {
@@ -303,8 +309,11 @@ pub mod fake {
         pub params: Value,
     }
 
+    /// Each action's output, or its error.
+    pub type Answer = fn(&str, &Value) -> Result<Value, String>;
+
     pub struct Agent {
-        answer: fn(&str, &Value) -> Value,
+        answer: Answer,
         keys: Mutex<HashMap<String, SealKey>>,
         /// Carry orders out but send no receipt, as when the Gateway is gone before the receipt arrives.
         hold: AtomicBool,
@@ -314,8 +323,7 @@ pub mod fake {
     }
 
     impl Agent {
-        /// `answer` is each action's output.
-        pub fn new(answer: fn(&str, &Value) -> Value) -> Arc<Self> {
+        pub fn new(answer: Answer) -> Arc<Self> {
             Arc::new(Self {
                 answer,
                 keys: Mutex::default(),
@@ -364,14 +372,17 @@ pub mod fake {
                         .open(node, key)
                         .expect("the order opens with the node's key")
                 };
-                let output = (self.answer)(&order.kind, &params);
+                let outcome = (self.answer)(&order.kind, &params);
                 self.runs.lock().unwrap().push(Run {
                     node: node.to_owned(),
                     order: order.id.clone(),
                     kind: order.kind.clone(),
                     params,
                 });
-                let done = ActionResult::success(uuid::Uuid::nil(), output);
+                let done = match outcome {
+                    Ok(output) => ActionResult::success(uuid::Uuid::nil(), output),
+                    Err(error) => ActionResult::failure(uuid::Uuid::nil(), error),
+                };
                 journal.insert(order.id.clone(), done.clone());
                 done
             };

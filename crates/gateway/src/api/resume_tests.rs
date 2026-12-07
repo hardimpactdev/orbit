@@ -15,8 +15,8 @@ use crate::bus::fake::{Agent, Run};
 use crate::db::{self, databases as ddb, instances as idb, routes as rdb, websockets as wdb};
 
 /// The agent's answer to each action, as far as the Gateway reads it.
-fn answer(kind: &str, params: &Value) -> Value {
-    match kind {
+fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+    Ok(match kind {
         action::DATABASE_SERVER_CREATE => {
             json!({"addresses": ["10.0.0.8"], "bridge_address": null})
         }
@@ -29,7 +29,7 @@ fn answer(kind: &str, params: &Value) -> Value {
             json!({"environment": {"status": "changed"}, "access": {"changed": true}})
         }
         _ => json!({}),
-    }
+    })
 }
 
 /// Runs the request `setup` answers on a Gateway and stops that Gateway while the agent holds the receipt of its
