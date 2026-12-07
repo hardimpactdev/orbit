@@ -80,7 +80,10 @@ pub fn routes(route: &mut Router) {
     route.post("/database-connections/{database}/users", user_create);
     route.get("/database-connections/{database}/tables", sql::tables);
     route.post("/database-connections/{database}/query", sql::query);
-    route.post("/database-connections/{database}/import", import::import);
+    route
+        .post("/database-connections/{database}/import", import::import)
+        .middleware(import::LimitBody::none())
+        .middleware(import::upload_timeout());
 }
 
 // ---- names ----

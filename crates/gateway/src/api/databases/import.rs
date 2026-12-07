@@ -27,6 +27,8 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt as _};
 use laravel::container::Inject;
+pub(super) use laravel::http::middleware::LimitBody;
+use laravel::http::middleware::Timeout;
 use orbit_proto::action;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -46,6 +48,11 @@ pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
 const POLL: Duration = Duration::from_secs(2);
 /// The agent ends every load within 3600 s; after that and a margin a load without a result is lost.
 const LOAD_BUDGET: Duration = Duration::from_secs(3600 + 120);
+/// How long the upload may take. The route reads its body as a stream, so it lifts the framework's 2 MB body limit
+/// ([`LimitBody::none`]) and its 30-second timeout; [`DUMP_MAX`] bounds the body instead.
+pub(super) fn upload_timeout() -> Timeout {
+    Timeout::after(Duration::from_secs(3600))
+}
 /// How long an object stays in the bucket when no import deletes it (a Gateway that stopped mid-import).
 const OBJECT_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
@@ -470,6 +477,15 @@ mod tests {
             .unwrap();
         let res = send(b"SELECT 1;").await;
         assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(res.text().contains("database.import_unsupported"));
+        // A dump past the framework's 2 MB body limit reaches the handler.
+        let res = s
+            .app
+            .request(Method::POST, "/api/v1/database-connections/shop/import")
+            .token("t")
+            .body(vec![b';'; 3 * 1024 * 1024])
+            .await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{}", res.text());
         assert!(res.text().contains("database.import_unsupported"));
     }
 }
