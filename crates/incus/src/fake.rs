@@ -17,7 +17,7 @@ use crate::read::encode;
 
 /// One request the fake answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Call {
+pub struct Call {
     /// The HTTP method.
     pub method: String,
     /// The path and query, as the client sent them.
@@ -30,6 +30,7 @@ pub(crate) struct Call {
     pub response: Value,
 }
 
+#[derive(Debug)]
 struct Doc {
     body: Value,
     version: u32,
@@ -39,6 +40,7 @@ struct Doc {
     next_get: Option<Value>,
 }
 
+#[derive(Debug)]
 struct State {
     docs: BTreeMap<String, Doc>,
     calls: Vec<Call>,
@@ -47,15 +49,27 @@ struct State {
 }
 
 /// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
-pub(crate) struct Fake {
+#[derive(Debug)]
+pub struct Fake {
     _dir: tempfile::TempDir,
     socket: String,
     state: Arc<Mutex<State>>,
 }
 
+impl Default for Fake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Fake {
     /// An empty Incus on a socket in a scratch folder.
-    pub(crate) fn new() -> Self {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the scratch directory or unix socket cannot be created.
+    #[must_use]
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("a scratch folder");
         let socket = dir.path().join("unix.socket");
         let listener = UnixListener::bind(&socket).expect("the fake socket");
@@ -80,7 +94,8 @@ impl Fake {
     }
 
     /// The socket path an order names.
-    pub(crate) fn socket(&self) -> String {
+    #[must_use]
+    pub fn socket(&self) -> String {
         self.socket.clone()
     }
 
@@ -88,7 +103,11 @@ impl Fake {
     ///
     /// A network that omits `project` takes the project in the query, as Incus fills that field from the project that
     /// holds the network. A body that already names one, such as `default` for a shared bridge, keeps it.
-    pub(crate) fn insert(&self, target: &str, mut body: Value) {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn insert(&self, target: &str, mut body: Value) {
         stamp_network_project(target, &mut body);
         let target = canonical_target(target);
         self.state.lock().expect("state").docs.insert(
@@ -103,7 +122,11 @@ impl Fake {
     }
 
     /// After the next successful `PUT` or `PATCH` of `target`, one `GET` answers `body` and stores nothing of it.
-    pub(crate) fn answer_after_write(&self, target: &str, body: Value) {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn answer_after_write(&self, target: &str, body: Value) {
         self.state
             .lock()
             .expect("state")
@@ -112,7 +135,11 @@ impl Fake {
     }
 
     /// The next `GET` of `target` answers no `ETag`.
-    pub(crate) fn hide_etag(&self, target: &str) {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn hide_etag(&self, target: &str) {
         let target = canonical_target(target);
         if let Some(doc) = self.state.lock().expect("state").docs.get_mut(&target) {
             doc.etag = false;
@@ -120,7 +147,12 @@ impl Fake {
     }
 
     /// The document at `target`, after the primitive ran.
-    pub(crate) fn doc(&self, target: &str) -> Option<Value> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn doc(&self, target: &str) -> Option<Value> {
         let target = canonical_target(target);
         self.state
             .lock()
@@ -131,7 +163,12 @@ impl Fake {
     }
 
     /// Every request, in order.
-    pub(crate) fn calls(&self) -> Vec<Call> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn calls(&self) -> Vec<Call> {
         self.state.lock().expect("state").calls.clone()
     }
 }
