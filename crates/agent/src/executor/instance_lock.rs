@@ -1,0 +1,113 @@
+//! One change of an Instance's Processes at a time. The agent runs several orders at once, and an Instance's create or
+//! deploy removes every Process unit its order does not list; so a `process.*` order and an Instance phase on the
+//! same Instance run one after the other. The Gateway already holds the second request until the first Operation ends;
+//! this lock is the agent's own defence.
+
+use std::collections::HashSet;
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+
+use orbit_proto::action;
+use serde_json::Value;
+
+/// The Instances an order holds now.
+struct Held {
+    ids: Mutex<HashSet<u64>>,
+    freed: Condvar,
+}
+
+static HELD: LazyLock<Held> = LazyLock::new(|| Held {
+    ids: Mutex::default(),
+    freed: Condvar::new(),
+});
+
+/// The Instance whose Processes the order changes: an Instance's create, deploy or destroy, and a `process.*` change
+/// of an Instance's Process. None for every other order, and for a node's own Process.
+pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
+    let changes = matches!(
+        kind,
+        action::INSTANCE_CREATE
+            | action::INSTANCE_DEPLOY
+            | action::INSTANCE_DESTROY
+            | action::PROCESS_CREATE
+            | action::PROCESS_UPDATE
+            | action::PROCESS_START
+            | action::PROCESS_STOP
+            | action::PROCESS_RESTART
+            | action::PROCESS_DESTROY
+            | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
+    );
+    changes.then(|| params["instance_id"].as_u64()).flatten()
+}
+
+/// The hold on one Instance; dropping it lets the next order of that Instance run.
+#[must_use = "the Instance is free again as soon as the guard drops"]
+pub struct Guard(u64);
+
+/// Waits until no other order holds Instance `id`, then holds it.
+pub fn hold(id: u64) -> Guard {
+    let mut ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
+    while ids.contains(&id) {
+        ids = HELD.freed.wait(ids).unwrap_or_else(PoisonError::into_inner);
+    }
+    ids.insert(id);
+    Guard(id)
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        HELD.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+        HELD.freed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_changes_of_an_instances_processes_hold_it() {
+        let i = json!({"instance_id": 7, "process_id": 3});
+        assert_eq!(instance_of(action::INSTANCE_DEPLOY, &i), Some(7));
+        assert_eq!(instance_of(action::PROCESS_CREATE, &i), Some(7));
+        assert_eq!(instance_of(action::PROCESS_STOP, &i), Some(7));
+        // A node's own Process and a read hold nothing.
+        assert_eq!(
+            instance_of(action::PROCESS_CREATE, &json!({"process_id": 3})),
+            None
+        );
+        assert_eq!(instance_of(action::PROCESS_LOGS, &i), None);
+        assert_eq!(instance_of(action::INSTANCE_LOGS, &i), None);
+    }
+
+    #[test]
+    fn a_second_order_of_the_instance_waits_and_another_instance_does_not() {
+        // Ids no other test uses: the set is shared by the whole process.
+        let first = hold(900_001);
+        let done = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let _second = hold(900_001);
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        drop(hold(900_002));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the second order ran while the first held the Instance"
+        );
+        drop(first);
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
+    }
+}

@@ -92,5 +92,6 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` (starts 
 | `404` | `not_found` | The target node or Instance does not exist. |
 | `409` | `process.name_taken` | Another Process of this owner already uses this name. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.create` request. |
+| `409` | `process.operation_busy` | Another change of the Instance or of another of its Processes ran for the whole 30-second wait. Retry the request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object, has duplicate or unsupported keys, names `runtime: "docker"` on an Instance, one or more fields are invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

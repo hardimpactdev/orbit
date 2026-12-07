@@ -752,3 +752,102 @@ fn logs_redact_the_instance_env_and_secret_patterns() {
     assert!(text.contains("env production"), "{text}");
     assert!(text.contains("postgres://[REDACTED]@db:5432/app"), "{text}");
 }
+
+/// A Gateway whose Process admission waits 300 ms instead of Orbit's 30 s.
+fn short_hold() -> Application {
+    crate::app::testing_with(|s| s.process_admission_wait = std::time::Duration::from_millis(300))
+}
+
+async fn finish(op: &db::Operation) {
+    let mut done = op.clone();
+    done.status = db::Status::Failed;
+    done.finished_at = Some(Utc::now());
+    db::finish_operation(&done).await.unwrap();
+}
+
+/// Orbit's Process admission lock: a change of an Instance's Process waits while the Instance's deploy runs and answers
+/// `process.operation_busy` when the deploy outlasts the wait; it is admitted once the deploy ends within the wait.
+#[laravel::test(app = short_hold)]
+async fn an_instance_process_change_waits_for_the_instance_deploy(app: Application) {
+    let s = with_node(&app).await;
+    with_instance().await;
+    let deploy = crate::operations::record("n1", "instance.deploy", json!({"instance_id": 5}))
+        .await
+        .unwrap();
+    let mut b = body();
+    b["target_type"] = json!("instance");
+    b["target_id"] = json!(5);
+    b["name"] = json!("monitor");
+    let t = std::time::Instant::now();
+    let (status, res) = call(&s, Method::POST, P, Some(b.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "process.operation_busy");
+    assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+    assert!(
+        db::processes::find_by_name(&db::processes::Owner::Instance(5), "monitor")
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused create recorded its Process"
+    );
+    // The deploy ends while the create waits: the create goes ahead.
+    laravel::task::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        finish(&deploy).await;
+    });
+    let (status, res) = call(&s, Method::POST, P, Some(b)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["input"]["instance_id"], 5);
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
+}
+
+/// The other direction, and the Process itself: an Instance's deploy and destroy wait for a change of one of its
+/// Processes and then answer the shared busy code, a change of another of its Processes waits too, and a second change
+/// of the same Process refuses at once.
+#[laravel::test(app = short_hold)]
+async fn instance_changes_wait_for_a_change_of_its_processes(app: Application) {
+    let s = with_node(&app).await;
+    with_instance().await;
+    let new = |name: &str| db::processes::NewProcess {
+        node: "n1".into(),
+        instance_id: Some(5),
+        project_process_id: None,
+        name: name.into(),
+        runtime: "systemd".into(),
+        spec: serde_json::Map::new(),
+        desired_state: "running".into(),
+    };
+    let web = db::processes::insert_process(&new("web"), Utc::now())
+        .await
+        .unwrap();
+    let queue = db::processes::insert_process(&new("queue"), Utc::now())
+        .await
+        .unwrap();
+    let running = crate::operations::record(
+        "n1",
+        "process.start",
+        json!({"process": web.id, "name": "web", "instance_id": 5}),
+    )
+    .await
+    .unwrap();
+    for (method, uri, busy) in [
+        (Method::POST, "/api/v1/instances/5/deploy".to_owned(), "operation.target_busy"),
+        (Method::DELETE, "/api/v1/instances/5".to_owned(), "operation.target_busy"),
+        (Method::POST, format!("{P}/{}/stop", queue.id), "process.operation_busy"),
+    ] {
+        let t = std::time::Instant::now();
+        let (status, res) = call(&s, method, &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {res}");
+        assert_eq!(code(&res), busy, "{uri}");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(300), "{uri} did not wait");
+    }
+    let t = std::time::Instant::now();
+    let (status, res) = call(&s, Method::POST, &format!("{P}/{}/stop", web.id), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "operation.target_busy");
+    assert!(t.elapsed() < std::time::Duration::from_millis(300));
+    finish(&running).await;
+    let (status, res) = call(&s, Method::POST, &format!("{P}/{}/stop", queue.id), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
+}

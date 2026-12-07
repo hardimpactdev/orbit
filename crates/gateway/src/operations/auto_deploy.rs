@@ -430,7 +430,7 @@ pub async fn admit(
                 format!("{commit} is blocked"),
             )));
         }
-        if idb::busy(id, &ops::holding_kinds()).await? {
+        if idb::busy(id, &ops::busy_kinds()).await? {
             return Ok(Err((
                 "operation.target_busy",
                 format!("instance {id} is busy"),

@@ -159,6 +159,9 @@ impl Config {
     }
 }
 
+/// Orbit's wait for the other change of an Instance's Processes.
+const PROCESS_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Shared state for HTTP handlers and background loops.
 #[derive(Clone)]
 pub struct AppState {
@@ -171,6 +174,9 @@ pub struct AppState {
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// How long node.add waits for the node's first heartbeat.
     pub node_add_timeout: chrono::TimeDelta,
+    /// How long a change of an Instance's Processes, or of the Instance while its Processes change, waits for the
+    /// other change to end before it answers `process.operation_busy` (Orbit's Process admission lock: 30 s).
+    pub process_admission_wait: std::time::Duration,
     /// The domain every private Route ends in (`ORBIT_DOMAIN_SUFFIX`), such as `orbit`.
     pub domain_suffix: Arc<str>,
     /// The node ports the Instances' Conn Servers are published on (`ORBIT_CONN_PORTS`).
@@ -216,6 +222,7 @@ impl AppState {
             token: config.token.as_str().into(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
+            process_admission_wait: PROCESS_ADMISSION_WAIT,
             domain_suffix: config.domain_suffix.as_str().into(),
             conn_ports: config.conn_ports,
             node_states: converge::NodeStates::default(),
@@ -250,6 +257,7 @@ impl AppState {
             token: "t".into(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(600),
+            process_admission_wait: PROCESS_ADMISSION_WAIT,
             domain_suffix: "orbit".into(),
             conn_ports: (3800, 3999),
             node_states: converge::NodeStates::default(),

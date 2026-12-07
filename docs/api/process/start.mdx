@@ -36,5 +36,6 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` (starts 
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `operation.target_busy` | Another Operation already holds this Process. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.start` request. |
+| `409` | `process.operation_busy` | Another change of the Instance or of another of its Processes ran for the whole 30-second wait. Retry the request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the `process` path parameter is not a positive integer, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

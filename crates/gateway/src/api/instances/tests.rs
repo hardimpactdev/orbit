@@ -820,3 +820,167 @@ async fn setup_keeps_step_commands_out_of_operation_params_and_show(app: Applica
         .unwrap();
     assert_eq!(run.params["steps"][0]["command"], step.command);
 }
+
+/// Gives the test Gateway an agent that answers each action with `answer`.
+fn with_agent(s: &mut crate::AppState, answer: crate::bus::fake::Answer) {
+    let agent = crate::bus::fake::Agent::new(answer);
+    s.bus = std::sync::Arc::new(
+        crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+    );
+}
+
+/// The agent finds the default at its commit with its seed: it only converges and starts the Processes it is sent.
+fn unchanged(kind: &str, params: &Value) -> Result<Value, String> {
+    if kind != orbit_proto::action::INSTANCE_DEPLOY {
+        return Ok(json!({}));
+    }
+    let started: Vec<Value> = params["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| json!({"process_id": p["process_id"], "state": "active"}))
+        .collect();
+    Ok(json!({"deployed": false, "commit": "abc1234", "seed": "seed-abc1234", "started": started}))
+}
+
+/// The agent's deploy fails after the Processes phase.
+fn refused(kind: &str, _: &Value) -> Result<Value, String> {
+    if kind == orbit_proto::action::INSTANCE_DEPLOY {
+        Err("check: deployment.processes_inactive: queue is not active".into())
+    } else {
+        Ok(json!({}))
+    }
+}
+
+fn unchanged_app() -> Application {
+    crate::app::testing_with(|s| with_agent(s, unchanged))
+}
+
+fn refused_app() -> Application {
+    crate::app::testing_with(|s| with_agent(s, refused))
+}
+
+/// The default on an online node `dev` with three Project processes: `web` new, `queue` changed since its Process
+/// was installed, and `gone` moved to production while its Process still runs. Answers the default's id.
+async fn default_with_definitions(s: &TestState) -> i64 {
+    online_dev(s).await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_seed(id, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    let project = idb::get(id).await.unwrap().unwrap().project_id;
+    let define = |name: &'static str, env: &'static str, command: &'static str| async move {
+        db::projects::save_project_process(
+            &db::projects::ProjectProcess {
+                id: format!("id-{name}"),
+                project_id: project,
+                name: name.into(),
+                environments: vec![env.into()],
+                spec: json!({"runtime": "systemd", "command": [command]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    };
+    define("web", "development", "/bin/web").await;
+    define("queue", "development", "/bin/queue-new").await;
+    define("gone", "production", "/bin/gone").await;
+    for (name, command) in [("queue", "/bin/queue-old"), ("gone", "/bin/gone")] {
+        let p = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "dev".into(),
+                instance_id: Some(id),
+                project_process_id: Some(format!("id-{name}")),
+                name: name.into(),
+                runtime: "systemd".into(),
+                spec: json!({"command": [command], "working_directory": "/srv/workspace"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(p.id, "active", None, Some("active"), Utc::now())
+            .await
+            .unwrap();
+    }
+    id
+}
+
+/// The Instance's Processes, sorted by name: name, status and command.
+async fn processes_of(id: i64) -> Vec<(String, String, Value)> {
+    let mut all: Vec<_> =
+        db::processes::list_processes(&db::processes::Owner::Instance(id), None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.name, p.status, p.spec["command"].clone()))
+            .collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
+/// A deploy that finds no new commit still applies the changed Project processes, as Orbit's deploy of the default
+/// does: the agent converged the units to the order's list, so the new Process is active, the changed one has its new
+/// spec, and the moved one is gone.
+#[laravel::test(app = unchanged_app)]
+async fn a_deploy_without_a_new_commit_applies_changed_process_definitions(app: Application) {
+    let s = state(&app).await;
+    let id = default_with_definitions(&s).await;
+    let (st, body) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let done = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["deployed"], false);
+    assert_eq!(done["result"]["processes_removed"], json!(["gone"]));
+    let got = processes_of(id).await;
+    assert_eq!(
+        got,
+        [
+            ("queue".into(), "active".into(), json!(["/bin/queue-new"])),
+            ("web".into(), "active".into(), json!(["/bin/web"])),
+        ]
+    );
+    // The order carried the plan: both wanted Processes, not the moved one.
+    let runs = s.bus.agent().unwrap().runs();
+    let mut sent: Vec<_> = runs
+        .iter()
+        .find(|r| r.kind == orbit_proto::action::INSTANCE_DEPLOY)
+        .unwrap()
+        .params["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_owned())
+        .collect();
+    sent.sort();
+    assert_eq!(sent, ["queue", "web"]);
+}
+
+/// A failed deploy leaves every Process record as it was: no new Process, the old spec, the moved one still active.
+#[laravel::test(app = refused_app)]
+async fn a_failed_deploy_leaves_the_process_records_unchanged(app: Application) {
+    let s = state(&app).await;
+    let id = default_with_definitions(&s).await;
+    let before = processes_of(id).await;
+    let (st, body) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let done = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let after = processes_of(id).await;
+    assert_eq!(after, before);
+    assert_eq!(
+        after,
+        [
+            ("gone".into(), "active".into(), json!(["/bin/gone"])),
+            ("queue".into(), "active".into(), json!(["/bin/queue-old"])),
+        ]
+    );
+}

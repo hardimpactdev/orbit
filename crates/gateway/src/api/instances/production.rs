@@ -355,6 +355,7 @@ async fn clone(
 
 /// Starts instance.rollback of a production Instance with a retained release.
 async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+    super::wait_for_processes(&state, find(&id).await?.id).await?;
     let i = crate::api::transaction(async || {
         let i = find(&id).await?;
         if !i.is_production() {
@@ -364,7 +365,7 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
             ));
         }
         if i.status != status::ACTIVE
-            || idb::busy(i.id, &crate::operations::instances::holding_kinds()).await?
+            || idb::busy(i.id, &crate::operations::instances::busy_kinds()).await?
         {
             return Err(ApiError::conflict(
                 "operation.target_busy",

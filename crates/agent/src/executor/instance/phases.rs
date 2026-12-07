@@ -305,7 +305,8 @@ pub struct DeployPlan<'a> {
 }
 
 /// `instance.deploy` of a Project's default: start, fetch, probe; then checkout, setup steps, Processes, start, check
-/// and the seed retake. Nothing more when the workspace is at the commit and the seed holds it.
+/// and the seed retake. When the workspace is at the commit and the seed holds it, only the Processes converge to the
+/// order's list and start, so a changed Project process applies without a new commit (Orbit's deploy of the default).
 pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, String> {
     let mut phases = Phases::default();
     phases.run("start", || m.start_container().map(Outcome::Done))?;
@@ -344,10 +345,15 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Stri
         Ok(Outcome::Done((head == commit, seeded)))
     })?;
     if current == (true, true) {
+        let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
+        let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
         return Ok(json!({
             "deployed": false,
             "commit": commit,
             "seed": seed_name,
+            "processes": installed,
+            "units": started["units"],
+            "started": started["processes"],
             "phases": phases.into_value(),
         }));
     }
@@ -944,14 +950,25 @@ mod tests {
     }
 
     #[test]
-    fn a_deploy_of_an_unchanged_default_stops_after_the_probe() {
+    fn a_deploy_of_an_unchanged_default_only_converges_its_processes() {
         let steps = steps();
         let mut m = fresh();
         deployed(&mut m, &steps);
         let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
         assert_eq!(out["deployed"], false);
         assert_eq!(out["seed"], "seed-c1");
-        assert_eq!(m.calls, ["start_container", "fetch"]);
+        // No checkout, step, check or seed: the Process units converge to the order's list and start.
+        assert_eq!(
+            m.calls,
+            [
+                "start_container",
+                "fetch",
+                "install_processes",
+                "start_units"
+            ]
+        );
+        assert_eq!(out["started"], json!([]));
+        assert_eq!(out["phases"]["processes"]["state"], "done");
     }
 
     /// A new commit that changes only `package.json`: composer is skipped, npm and the step without inputs run, and the

@@ -137,7 +137,7 @@ async fn settled(id: &str, inactive: &'static str) -> ApiResult<Instance> {
             "This accepts only a development Instance.",
         ));
     }
-    if idb::busy(i.id, &ops::holding_kinds()).await? {
+    if idb::busy(i.id, &ops::busy_kinds()).await? {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             "The Instance is busy with another lifecycle operation.",
@@ -590,11 +590,12 @@ async fn record(id: &str) -> ApiResult<Value> {
 /// Starts instance.destroy. Refuses while another Operation runs on the Instance, and for a default that still has
 /// copies (Orbit's `instance.default_has_copies`).
 async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+    wait_for_processes(&state, find(&id).await?.id).await?;
     let i = crate::api::transaction(async || {
         let i = find(&id).await?;
         if i.status == status::CREATING
             || i.status == status::DESTROYING
-            || idb::busy(i.id, &ops::holding_kinds()).await?
+            || idb::busy(i.id, &ops::busy_kinds()).await?
         {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -623,7 +624,19 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
     Ok(accepted(op))
 }
 
-/// Every Operation kind that holds an Instance while it runs.
+/// Orbit's Process admission lock from the Instance's side: a change of the Instance waits up to 30 s while a change of
+/// one of its Processes runs. Then the transaction that records the change checks [`ops::busy_kinds`] and answers its
+/// own busy code (`operation.target_busy`, or `instance.lifecycle_busy`) when the Process change still runs.
+pub(crate) async fn wait_for_processes(state: &AppState, instance_id: i64) -> ApiResult<()> {
+    ops::wait_until_free(
+        instance_id,
+        &operations::kind::PROCESS,
+        state.process_admission_wait,
+    )
+    .await?;
+    Ok(())
+}
+
 // ---- deploy ----
 
 #[derive(Debug, Default, Deserialize)]
@@ -655,6 +668,7 @@ async fn deploy(
             ));
         }
     };
+    wait_for_processes(&state, find(&id).await?.id).await?;
     let i = crate::api::transaction(async || {
         let i = find(&id).await?;
         if !i.is_default() && !i.is_production() {
@@ -663,7 +677,7 @@ async fn deploy(
                 "only a Project's default and production Instances deploy; other Instances copy the default's seed",
             ));
         }
-        if i.status != status::ACTIVE || idb::busy(i.id, &ops::holding_kinds()).await? {
+        if i.status != status::ACTIVE || idb::busy(i.id, &ops::busy_kinds()).await? {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("instance {} is {} or busy", i.id, i.status),

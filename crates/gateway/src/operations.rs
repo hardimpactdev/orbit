@@ -130,6 +130,15 @@ pub mod kind {
     pub const PROCESS_RESTART: &str = "process.restart";
     pub const PROCESS_DESTROY: &str = "process.destroy";
     pub const PROCESS_UPDATE: &str = "process.update";
+    /// Every kind that changes a Process. An Instance's Process names its Instance as `instance_id` in the input.
+    pub const PROCESS: [&str; 6] = [
+        PROCESS_CREATE,
+        PROCESS_UPDATE,
+        PROCESS_START,
+        PROCESS_STOP,
+        PROCESS_RESTART,
+        PROCESS_DESTROY,
+    ];
 }
 
 pub type JobResult = Result<Value, String>;

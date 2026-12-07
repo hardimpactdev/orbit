@@ -11,6 +11,7 @@ mod converge;
 mod database;
 pub mod firewall;
 mod instance;
+mod instance_lock;
 pub mod journal;
 pub mod logs;
 pub mod node_remove;
@@ -67,6 +68,7 @@ pub struct Context {
 
 /// Runs one action by its kind.
 pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
+    let _instance = instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold);
     let result = match req.kind.as_str() {
         action::PING => ping::ping(ctx, &req.params),
         action::ROLE_ADD => role::add(ctx, &req.params),

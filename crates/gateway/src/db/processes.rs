@@ -182,15 +182,26 @@ pub async fn delete_process(id: i64) -> Result<()> {
     Ok(())
 }
 
+/// The Instance Operations that plan an Instance's Processes and resume after a Gateway restart: their job finishes
+/// the Processes it recorded `creating`.
+const PLANNING_KINDS: &str =
+    r#"["instance.create", "instance.deploy", "instance.rollback", "instance.clone"]"#;
+
 /// After a Gateway restart: a Process whose create was cut off is `failed`.
 pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
-    // A Process whose process.create resumed stays as it is: its job finishes it.
-    sql("UPDATE processes SET status = 'failed', updated_at = ?1 WHERE status = 'creating'
-         AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running' AND kind = 'process.create'
-                         AND json_extract(params, '$.process') = processes.id)")?
-        .bind(ts(now))
-        .update()
-        .await?;
+    // A Process whose process.create resumed stays as it is, and so does one of an Instance whose create or deploy
+    // resumed: their jobs finish it.
+    sql(
+        "UPDATE processes SET status = 'failed', updated_at = ?1 WHERE status = 'creating'
+         AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+             AND ((kind = 'process.create' AND json_extract(params, '$.process') = processes.id)
+               OR (kind IN (SELECT value FROM json_each(?2))
+                   AND json_extract(params, '$.instance_id') = processes.instance_id)))",
+    )?
+    .bind(ts(now))
+    .bind(PLANNING_KINDS)
+    .update()
+    .await?;
     Ok(())
 }
 
@@ -283,6 +294,41 @@ mod tests {
         crate::db::instances::delete(4).await.unwrap();
         assert!(get_process(i.id).await.unwrap().is_none());
         assert!(get_process(p.id).await.unwrap().is_some());
+    }
+
+    /// A Gateway restart in the middle of an Instance's deploy: the deploy resumes and finishes the Processes it
+    /// recorded `creating`, so they stay `creating`; another Instance's cut-off Process is `failed`.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_restart_keeps_the_creating_processes_of_a_resumed_deploy() {
+        with_instance().await;
+        sql("INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (5, 1, 'n1', 'feature', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');")
+        .unwrap()
+        .unprepared()
+        .await
+        .unwrap();
+        let deploying = insert_process(&new("n1", Some(4), "queue"), Utc::now())
+            .await
+            .unwrap();
+        let other = insert_process(&new("n1", Some(5), "queue"), Utc::now())
+            .await
+            .unwrap();
+        crate::operations::record(
+            "n1",
+            "instance.deploy",
+            serde_json::json!({"instance_id": 4}),
+        )
+        .await
+        .unwrap();
+        fail_unfinished(Utc::now()).await.unwrap();
+        assert_eq!(
+            get_process(deploying.id).await.unwrap().unwrap().status,
+            "creating"
+        );
+        assert_eq!(
+            get_process(other.id).await.unwrap().unwrap().status,
+            "failed"
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

@@ -135,7 +135,7 @@ async fn plan(
     i: &Instance,
     p: &Project,
     commit: &str,
-    prepared: &jobs::Prepared,
+    prepared: &jobs::InstancePlan,
 ) -> Result<Value, String> {
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
@@ -260,8 +260,14 @@ pub async fn deploy(
         crate::github::source_token(&state.github_api, p, crate::github::Access::Read)
             .await?
             .map(|t| t.token);
-    let prepared = jobs::prepare_instance_processes(&target(i, p)).await?;
-    let mut params = plan(state, i, p, &commit, &prepared).await?;
+    let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
+    let mut params = match plan(state, i, p, &commit, &prepared).await {
+        Ok(params) => params,
+        Err(e) => {
+            jobs::abandon_instance_plan(&prepared).await?;
+            return Err(e);
+        }
+    };
     params["source_token"] = json!(source_token);
     let res = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await;
     finish(state, i, &prepared, res, started, Some(capacity_secs)).await
@@ -290,8 +296,14 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
         .release_old
         .clone()
         .ok_or("rollback.release_not_retained: the Instance has no retained release")?;
-    let prepared = jobs::prepare_instance_processes(&target(&i, &p)).await?;
-    let mut params = plan(state, &i, &p, &old, &prepared).await?;
+    let prepared = jobs::plan_instance_processes(&target(&i, &p)).await?;
+    let mut params = match plan(state, &i, &p, &old, &prepared).await {
+        Ok(params) => params,
+        Err(e) => {
+            jobs::abandon_instance_plan(&prepared).await?;
+            return Err(e);
+        }
+    };
     // A rollback runs no deploy steps.
     params["steps"] = json!([]);
     params["after_steps"] = json!([]);
@@ -345,7 +357,7 @@ pub async fn sync_environment(state: AppState, id: i64) -> JobResult {
 async fn finish(
     state: &AppState,
     i: &Instance,
-    prepared: &jobs::Prepared,
+    prepared: &jobs::InstancePlan,
     res: JobResult,
     started: Instant,
     capacity_secs: Option<f64>,
@@ -378,7 +390,8 @@ async fn finish(
     let out = match res {
         Ok(out) => out,
         Err(e) => {
-            jobs::record_installed(&prepared.records, None).await?;
+            // The live release did not change, so neither do the records.
+            jobs::abandon_instance_plan(prepared).await?;
             return Err(match read {
                 Ok(_) => e,
                 Err(r) => {
@@ -388,8 +401,12 @@ async fn finish(
         }
     };
     let read = read.map_err(|e| format!("deployment.selection_unconfirmed: {e}"))?;
-    jobs::record_installed(&prepared.records, Some(&out["started"])).await?;
-    let removed = jobs::finish_removed(&prepared.removing).await?;
+    let started_units = &out["started"];
+    let removed = laravel::db::transaction(async |_| {
+        jobs::apply_instance_plan(prepared, started_units).await
+    })
+    .await
+    .map_err(db_err)?;
     let mut phases = out["phases"].clone();
     if let Some(s) = capacity_secs {
         phases["capacity"] = json!({"state": "done", "seconds": s});

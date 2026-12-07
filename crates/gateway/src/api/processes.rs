@@ -138,6 +138,37 @@ fn busy() -> ApiError {
     )
 }
 
+/// Orbit's answer when another change of the Instance held it for the whole wait.
+pub(crate) fn operation_busy() -> ApiError {
+    ApiError::conflict(
+        "process.operation_busy",
+        "Another Process operation is active for this Instance. Retry the request.",
+    )
+}
+
+/// Orbit's Process admission lock: a change of an Instance's Process waits up to 30 s while the Instance's create,
+/// deploy or another lifecycle change, or a change of another of its Processes, runs; then answers
+/// `process.operation_busy`. Inside the transaction that records the Operation, [`instance_free`] checks again.
+async fn wait_for_instance(state: &AppState, instance_id: i64) -> ApiResult<()> {
+    let kinds = operations::instances::busy_kinds();
+    if operations::instances::wait_until_free(instance_id, &kinds, state.process_admission_wait)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(operation_busy())
+    }
+}
+
+/// No other Operation holds the Instance: checked in the transaction that records a change of its Process.
+async fn instance_free(instance_id: i64) -> ApiResult<()> {
+    let kinds = operations::instances::busy_kinds();
+    if db::instances::busy(instance_id, &kinds).await? {
+        return Err(operation_busy());
+    }
+    Ok(())
+}
+
 /// Resolves an owner to its node; an unknown owner is 404.
 async fn owner_node(owner: &Owner) -> ApiResult<String> {
     match owner {
@@ -441,10 +472,14 @@ async fn create(
     let runtime = body.get("runtime").cloned();
     let mut body = validate_create(body)?;
     let start = body.start;
+    if let Owner::Instance(i) = body.owner {
+        wait_for_instance(&state, i).await?;
+    }
     // The name check, the Process and its Operation are one transaction.
     let (p, op) = super::transaction(async move || {
         let node = owner_node(&body.owner).await?;
         if let Owner::Instance(i) = body.owner {
+            instance_free(i).await?;
             let app = operations::instances::application_of(i)
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("instance {i} not found")))?;
@@ -487,7 +522,7 @@ async fn create(
         crate::db::tools::set_process_tool(p.id, tool).await?;
         let input = json!({
             "process": p.id, "name": p.name, "target_type": target_type,
-            "target_id": target_id, "start": body.start,
+            "target_id": target_id, "instance_id": instance_id, "start": body.start,
         });
         let op = operations::record(&node, kind::PROCESS_CREATE, input).await?;
         Ok((p, op))
@@ -721,21 +756,37 @@ fn check_environment(e: &mut Errors, env: &Value) {
 
 // ---- start, stop, restart, destroy ----
 
-/// Checks the Process is free and records its Operation under one lock.
+/// Checks the Process is free and records its Operation under one lock. Another change of the same Process refuses at
+/// once; an Instance's Process first waits for the other changes of its Instance ([`wait_for_instance`]).
 async fn begin(
+    state: &AppState,
     raw: &str,
     kind: &str,
     check: impl FnOnce(&Process) -> ApiResult<()>,
 ) -> ApiResult<(Process, db::Operation)> {
+    let id = process_id(raw)?;
+    let p = find(id).await?;
+    check(&p)?;
+    if pdb::process_busy(id).await? {
+        return Err(busy());
+    }
+    if let Some(i) = p.instance_id {
+        wait_for_instance(state, i).await?;
+    }
     crate::api::transaction(async move || {
-        let id = process_id(raw)?;
         let p = find(id).await?;
-        check(&p)?;
         if pdb::process_busy(id).await? {
             return Err(busy());
         }
-        let op =
-            operations::record(&p.node, kind, json!({"process": p.id, "name": p.name})).await?;
+        if let Some(i) = p.instance_id {
+            instance_free(i).await?;
+        }
+        let op = operations::record(
+            &p.node,
+            kind,
+            json!({"process": p.id, "name": p.name, "instance_id": p.instance_id}),
+        )
+        .await?;
         Ok((p, op))
     })
     .await
@@ -747,7 +798,7 @@ async fn control(
     kind: &'static str,
     agent: &'static str,
 ) -> ApiResult<Response> {
-    let (p, op) = begin(&raw, kind, |_| Ok(())).await?;
+    let (p, op) = begin(&state, &raw, kind, |_| Ok(())).await?;
     operations::run(&state, op.clone(), move |s| jobs::control(s, p.id, agent));
     Ok(accepted(op))
 }
@@ -792,7 +843,7 @@ async fn destroy(
             })?),
         }
     };
-    let (p, op) = begin(&raw, kind::PROCESS_DESTROY, |p| {
+    let (p, op) = begin(&state, &raw, kind::PROCESS_DESTROY, |p| {
         match (p.instance_id, confirm) {
             (Some(_), None) => Err(ApiError::validation(
                 "instance_id",

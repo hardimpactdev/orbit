@@ -35,6 +35,7 @@ description: "Stop and remove a Process and its unit."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `operation.target_busy` | Another Operation already holds this Process. |
+| `409` | `process.operation_busy` | Another change of the Instance or of another of its Processes ran for the whole 30-second wait. Retry the request. |
 | `409` | `process.instance_mismatch` | `instance_id` does not name the Process's owner. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.destroy` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `instance_id` is missing for an Instance's Process, the body or path is invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |

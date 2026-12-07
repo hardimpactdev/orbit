@@ -318,7 +318,6 @@ async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -
         }
     };
     // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
-    let prepared = jobs::prepare_instance_processes(&process_target(&i, &p)).await?;
     let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
     // The App's write token for the repository: the node fetches with it, and the workspace pushes and opens pull
     // requests with it until the refresher ([`crate::github::refresh`]) replaces it.
@@ -327,6 +326,7 @@ async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -
             .await?
             .map(|t| t.token);
     let conn = conn_params(&i, &p).await?;
+    let plan = jobs::plan_instance_processes(&process_target(&i, &p)).await?;
     let params = json!({
         "instance_id": i.id,
         "instance_name": i.name,
@@ -338,7 +338,7 @@ async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -
         "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
         "steps": steps,
         "web": web(&i, &p),
-        "processes": jobs::instance_params(&prepared.records),
+        "processes": jobs::instance_params(&plan.records),
         "seed": i.is_default(),
         "seed_archive": seed_archive,
         "conn": conn,
@@ -346,11 +346,14 @@ async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -
     let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
         Ok(made) => made,
         Err(e) => {
-            jobs::record_installed(&prepared.records, None).await?;
+            jobs::fail_instance_plan(&plan).await?;
             return Err(e);
         }
     };
-    jobs::record_installed(&prepared.records, Some(&made["started"])).await?;
+    let units = &made["started"];
+    laravel::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
+        .await
+        .map_err(db_err)?;
     let field = |k: &str| {
         made[k]
             .as_str()
@@ -446,8 +449,9 @@ async fn conn_url(id: i64) -> Result<Option<String>, String> {
         .map(|c| c.url))
 }
 
-/// instance.deploy: the default's whole `instance.deploy`. On success the seed and the Processes are recorded and the
-/// Processes marked `removing` go; a failure changes no record but the Operation, so clones keep the last seed.
+/// instance.deploy: the default's whole `instance.deploy`. The Process plan travels with the order; on success the seed
+/// and the Processes are recorded in one transaction, also when the default stayed at its commit and only the Processes
+/// converged. A failure changes no record but the Operation, so clones keep the last seed.
 ///
 /// Each run is one row of the Instance's deployment history; `origin` names who started it.
 pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: String) -> JobResult {
@@ -497,6 +501,38 @@ pub fn holding_kinds() -> Vec<&'static str> {
     kinds
 }
 
+/// Every Operation kind that holds an Instance at admission: its lifecycle changes ([`holding_kinds`]) and the changes
+/// of its Processes. A change of an Instance's Process waits for the same kinds (Orbit's Process admission lock is one
+/// per Instance).
+pub fn busy_kinds() -> Vec<&'static str> {
+    let mut kinds = holding_kinds();
+    kinds.extend(super::kind::PROCESS);
+    kinds
+}
+
+/// How often a held request reads the running Operations again.
+const HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Orbit's Process admission lock: waits while a running Operation of `kinds` holds Instance `id`, up to `wait`.
+/// Answers whether the Instance came free. The caller checks again inside the transaction that records its Operation.
+pub async fn wait_until_free(
+    id: i64,
+    kinds: &[&str],
+    wait: std::time::Duration,
+) -> crate::db::Result<bool> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if !idb::busy(id, kinds).await? {
+            return Ok(true);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(HOLD_POLL.min(deadline - now)).await;
+    }
+}
+
 async fn deploy_default(
     state: &AppState,
     i: &Instance,
@@ -511,7 +547,6 @@ async fn deploy_default(
         .branch
         .clone()
         .ok_or("instance.default_missing: the default has no branch yet")?;
-    let prepared = jobs::prepare_instance_processes(&process_target(&i, &p)).await?;
     // As Orbit's deploy-default: the Project's dev deploy steps, not its setup steps.
     let steps = crate::db::steps::dev_deploy_steps(p.id)
         .await
@@ -520,6 +555,7 @@ async fn deploy_default(
         crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
             .await?
             .map(|t| t.token);
+    let plan = jobs::plan_instance_processes(&process_target(&i, &p)).await?;
     let params = json!({
         "instance_id": i.id,
         "instance_name": i.name,
@@ -530,34 +566,36 @@ async fn deploy_default(
         "application": application(&i, &p),
         "steps": steps,
         "web": web(&i, &p),
-        "processes": jobs::instance_params(&prepared.records),
+        "processes": jobs::instance_params(&plan.records),
     });
-    let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
-    let commit = out["commit"]
-        .as_str()
-        .ok_or("deploy: the answer has no commit")?
-        .to_owned();
-    let seed = out["seed"]["snapshot"]
-        .as_str()
-        .or(out["seed"].as_str())
-        .ok_or("deploy: the answer has no seed")?
-        .to_owned();
-    idb::set_seed(id, &seed, &commit, Utc::now())
-        .await
-        .map_err(db_err)?;
-    let deployed = out["deployed"].as_bool() == Some(true);
-    let removed = if deployed {
-        jobs::record_installed(&prepared.records, Some(&out["started"])).await?;
-        jobs::finish_removed(&prepared.removing).await?
-    } else {
-        // Nothing moved: the units stay as they were, so do the records.
-        for p in &prepared.removing {
-            crate::db::processes::set_state(p.id, "active", None, None, Utc::now())
-                .await
-                .map_err(db_err)?;
-        }
-        Vec::new()
+    let answer = async {
+        let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
+        let commit = out["commit"]
+            .as_str()
+            .ok_or("deploy: the answer has no commit")?
+            .to_owned();
+        let seed = out["seed"]["snapshot"]
+            .as_str()
+            .or(out["seed"].as_str())
+            .ok_or("deploy: the answer has no seed")?
+            .to_owned();
+        Ok::<_, String>((out, commit, seed))
     };
+    let (out, commit, seed) = match answer.await {
+        Ok(answer) => answer,
+        Err(e) => {
+            jobs::abandon_instance_plan(&plan).await?;
+            return Err(e);
+        }
+    };
+    let deployed = out["deployed"].as_bool() == Some(true);
+    // Whether or not the default moved, the agent converged its Processes to the plan.
+    let removed = laravel::db::transaction(async |_| {
+        idb::set_seed(id, &seed, &commit, Utc::now()).await?;
+        jobs::apply_instance_plan(&plan, &out["started"]).await
+    })
+    .await
+    .map_err(db_err)?;
     Ok(json!({
         "instance_id": i.id,
         "deployed": deployed,

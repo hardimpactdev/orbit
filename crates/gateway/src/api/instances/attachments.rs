@@ -51,8 +51,9 @@ pub fn routes(route: &mut Router) {
 }
 
 /// The Instance must be active on an online node, with no other lifecycle or attach Operation running (Orbit's
-/// `env.owner_unavailable` and `instance.lifecycle_busy`).
+/// `env.owner_unavailable` and `instance.lifecycle_busy`). A change of one of its Processes is waited for first.
 pub(super) async fn settled_instance(state: &AppState, id: &str) -> ApiResult<(Instance, String)> {
+    super::wait_for_processes(state, find(id).await?.id).await?;
     let i = find(id).await?;
     if i.status != status::ACTIVE {
         return Err(ApiError::conflict(
@@ -72,7 +73,7 @@ pub(super) async fn settled_instance(state: &AppState, id: &str) -> ApiResult<(I
             format!("node {} of instance {} is offline", i.node, i.id),
         )
     })?;
-    if idb::busy(i.id, &ops::holding_kinds()).await? {
+    if idb::busy(i.id, &ops::busy_kinds()).await? {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             format!("another change of instance {} is running", i.id),
