@@ -349,7 +349,7 @@ class Fleet:
             while time.monotonic() < wait_until:
                 data = (existing.get('body') or {}).get('data') if isinstance(existing.get('body'), dict) else None
                 if isinstance(data, dict) and data.get('online'):
-                    return data
+                    return self.ensure_roles(name, roles, data=data, timeout=max(timeout, 1800))
                 time.sleep(1.0)
                 existing = self.api({'method': 'GET', 'path': f'/api/v1/nodes/{name}'})
             rem = self.api({'method': 'DELETE', 'path': f'/api/v1/nodes/{name}', 'follow': 'data.id', 'seconds': 120})
@@ -388,9 +388,35 @@ class Fleet:
             show = self.api({'method': 'GET', 'path': f'/api/v1/nodes/{name}'})
             data = (show.get('body') or {}).get('data') if isinstance(show.get('body'), dict) else None
             if show['status'] == 200 and isinstance(data, dict) and data.get('online'):
-                return data
+                return self.ensure_roles(name, roles, data=data, timeout=max(timeout, 1800))
             time.sleep(1.0)
         raise FleetError(f'node {name} did not report online within 60s after node:add')
+
+    def ensure_roles(self, name, roles, data=None, timeout=1800):
+        """Ensure every requested role is active on an online node via POST /api/v1/nodes/{name}/roles."""
+        if not roles:
+            return data
+        if data is None:
+            show = self.api({'method': 'GET', 'path': f'/api/v1/nodes/{name}'})
+            data = (show.get('body') or {}).get('data') if isinstance(show.get('body'), dict) else None
+        states = {r.get('role'): r.get('status') for r in (data or {}).get('roles') or [] if isinstance(r, dict)}
+        for role in roles:
+            if states.get(role) == 'active':
+                continue
+            reply = self.api({
+                'method': 'POST',
+                'path': f'/api/v1/nodes/{name}/roles',
+                'body': {'role': role},
+                'follow': 'data.id',
+                'seconds': timeout,
+            }, timeout=30)
+            if reply['status'] != 202:
+                raise FleetError(f'node:role:add {name} {role} returned HTTP {reply["status"]}: {reply.get("body")}')
+            op = reply.get('operation') or {}
+            if op.get('status') != 'succeeded':
+                raise FleetError(f'node.role_add {name} {role} ended {op.get("status")}: {op.get("error") or reply.get("operation_error")}')
+        show = self.api({'method': 'GET', 'path': f'/api/v1/nodes/{name}'})
+        return (show.get('body') or {}).get('data') if isinstance(show.get('body'), dict) else data
 
     def fingerprint(self):
         status = self.api({'method': 'GET', 'path': '/api/v1/gateway/status'}).get('body', {}).get('data')

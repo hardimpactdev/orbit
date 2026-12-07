@@ -245,7 +245,11 @@ def check_reply(run, label, args, answer, document):
             failures += [f'{label} Operation: {f}' for f in check_json(op, expect['operation'])]
     if not failures:
         for path, name in (args.get('save') or {}).items():
-            run.names[name] = json_value(document if isinstance(document, dict) else {}, path)
+            if str(path).startswith('operation.'):
+                op_doc = answer.get('operation') if isinstance(answer.get('operation'), dict) else {}
+                run.names[name] = json_value(op_doc, str(path)[len('operation.'):])
+            else:
+                run.names[name] = json_value(document if isinstance(document, dict) else {}, path)
     return failures
 
 
@@ -268,7 +272,7 @@ def _op_ids(run):
     'api',
     ('setup', 'act', 'expect'),
     {'method', 'path'},
-    {'query', 'body', 'raw_body', 'headers', 'token', 'as', 'key', 'expect', 'save', 'follow_path'},
+    {'query', 'body', 'raw_body', 'headers', 'token', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds'},
 )
 def api(run, args):
     """Send one HTTP request to the inner Gateway API (or root path starting with `/`)."""
@@ -298,7 +302,7 @@ def api(run, args):
         'token': args.get('token', 'gateway'),
         'as': args.get('as'),
         'follow': (args.get('follow_path') or 'data.id') if 'operation' in expect else None,
-        'seconds': API_OPERATION_SECONDS,
+        'seconds': int(args.get('operation_seconds') or API_OPERATION_SECONDS),
     }
     try:
         answer = run.fleet.api(request)
@@ -529,11 +533,19 @@ def env_file(run, args):
     return check_json(facts, args.get('expect') or [])
 
 
+SQLITE_HELPER = (
+    "import json, sqlite3, sys; "
+    "con = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True, timeout=3.0); "
+    "con.row_factory = sqlite3.Row; "
+    "print(json.dumps([dict(r) for r in con.execute(sys.argv[2]).fetchall()]))"
+)
+
+
 @registry.step('sqlite_facts', ('expect',), {'query'}, {'expect', 'lacks_substring', 'db'}, lock='read')
 def sqlite_facts(run, args):
     """Run a read-only SQLite query against gateway:/var/lib/orbit/gateway.db and check safe facts."""
     db_path = str(args.get('db', '/var/lib/orbit/gateway.db'))
-    cmd = shlex.join(['sqlite3', '-readonly', '-cmd', '.timeout 3000', '-json', db_path, str(args['query'])])
+    cmd = shlex.join(['python3', '-c', SQLITE_HELPER, db_path, str(args['query'])])
     done = run.fleet.sh('gateway', cmd, timeout=30)
     if done.returncode != 0:
         raise Infra(f'sqlite_facts: {done.stderr.strip()[-240:]}')
@@ -785,3 +797,6 @@ def cleanup(run):
     for proc in reversed(run.background):
         proc.finish(CLEANUP_SECONDS)
     run.background.clear()
+
+# Register family-specific step modules (following Orbit's swamp/proof/runner/step_ops/).
+import step_ops.production  # noqa: E402, F401
