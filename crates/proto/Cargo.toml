@@ -1,0 +1,5 @@
+[package]
+name = "orbit-omega-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
