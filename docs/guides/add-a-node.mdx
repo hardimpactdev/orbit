@@ -195,11 +195,13 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 
     This returns HTTP `202 Accepted` with a `node.role_add` Operation. Poll `operation:show` until it finishes. If applying a role fails, its status becomes `failed` and you can retry by calling `node:role:add` again.
 
-    To remove an `active` or `failed` role while keeping its data (such as database volumes), call [`node:role:remove`](/api/node/role-remove) (MCP tool: `node-role-remove`), which returns a `node.role_remove` Operation:
+    To remove an `active` or `failed` role while keeping its data (such as database volumes), call [`node:role:remove`](/api/node/role-remove) (MCP tool: `node-role-remove`) with `force: true`, which returns a `node.role_remove` Operation. Without `force: true` the request is refused with `422` `validation.failed` (`details.reason: destructive_consent_required`):
 
     ```bash
     curl -sS -X DELETE "https://gateway.orbit/api/v1/nodes/app-dev/roles/database" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+      -H "Authorization: Bearer $ORBIT_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"force": true}'
     ```
 
     To also delete the role's data during removal, pass both `purge_data` and `force` as `true` (`purge_data: true` without `force: true` is refused with `422` `validation.failed`):

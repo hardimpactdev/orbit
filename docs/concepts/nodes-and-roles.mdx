@@ -125,7 +125,7 @@ Additional admission rules protect fleet-wide invariants and serialize changes p
 
 - **Singleton roles.** `gateway`, `vpn`, and `websocket` are singleton roles held by at most one node in the fleet at a time (in any status). Requesting one already held by another node returns `422 validation.failed` on [`node:role:add`](/api/node/role-add) or `422 node.role_conflict` on [`node:add`](/api/node/add).
 - **Protected roles.** `vpn` is protected after enrollment: it is given at [`node:add`](/api/node/add) and can never be added, removed, or relocated later through [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), or [`node:role:relocate`](/api/node/role-relocate) (`422 validation.failed`, `"Role [vpn] is protected from generic mutation."`).
-- **One role or converge Operation per node.** Only one role or converge Operation (`node.role_add`, `node.role_remove`, `node.role_relocate`, or `node.converge`) runs per node at a time. A competing role request returns `409 operation.target_busy` (and [`node:converge`](/api/node/converge) returns `409 node.busy`).
+- **One node Operation per node.** Only one node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, or `node.converge`) runs per node at a time. A competing request returns `409 operation.target_busy` ("Another Operation owns this target."). The claim survives a Gateway stop and start. [`node:converge`](/api/node/converge) returns `409 node.busy` only for a role left `pending` or `removing` with no Operation running for it.
 - **Relocation requirements.** [`node:role:relocate`](/api/node/role-relocate) holds both the source and target nodes (`409 operation.target_busy` if either is held) and requires the source node's role to be `active` (`422 validation.failed` otherwise).
 
 ### Role status and failed roles
@@ -153,12 +153,12 @@ Guard rules keep role state consistent:
 
 - Adding a role that is already `active` returns `409` (`role.exists`).
 - Adding or removing a role that is `pending` or `removing` returns `409` (`node_role.claim_busy`).
-- Starting a role change while another converge or role change holds the node returns `409` (`operation.target_busy`), and starting [`node:converge`](/api/node/converge) while a node is held returns `409` (`node.busy`).
+- Starting a node, role or converge change while another node lifecycle, role or converge Operation holds the node returns `409` (`operation.target_busy`). [`node:converge`](/api/node/converge) returns `409` (`node.busy`) only for a role left `pending` or `removing` with no Operation.
 - If [`node:role:remove`](/api/node/role-remove) fails on the node, the role returns to the status it had before removal started (`active` or `failed`).
 
 ## Node converge and drift
 
-**Node converge** brings a node's roles and Tools back to what Orbit expects. Start it with [`node:converge`](/api/node/converge): for one node with `POST /api/v1/nodes/{node}/converge`, or for a list of nodes or every node with `POST /api/v1/nodes/converge`. Both return HTTP `202` with an Operation and hold a node lock while running (`409 node.busy`).
+**Node converge** brings a node's roles and Tools back to what Orbit expects. Start it with [`node:converge`](/api/node/converge): for one node with `POST /api/v1/nodes/{node}/converge`, or for a list of nodes or every node with `POST /api/v1/nodes/converge`. Both return HTTP `202` with an Operation and hold the per-node claim while running (`409 operation.target_busy` for a competing request).
 
 Converge is fast because it skips everything that already matches:
 

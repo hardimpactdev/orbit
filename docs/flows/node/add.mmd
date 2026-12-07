@@ -30,7 +30,7 @@ sequenceDiagram
   alt refused
     GW--xC: Error reply<br/>401 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `409` (`node.exists` or `operation.idempotency_conflict`), or `422` (`node.role_conflict` or `validation.failed` with message `The request data is invalid.` and per-field `details`); no Operation starts
+    %%> - `401` (`unauthorized`), `409` (`node.exists`, `operation.target_busy` while another node Operation holds the name, or `operation.idempotency_conflict`), or `422` (`node.role_conflict` or `validation.failed` with message `The request data is invalid.` and per-field `details`); no Operation starts
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
@@ -97,8 +97,8 @@ sequenceDiagram
         B-->>GW: Deliver receipt
         Note over GW: Record role status<br/>active or failed
         %%> Result:
-        %%> - marks the role `active` on success, or `failed` on error and stops applying further roles
-        %%> - when the role is `websocket`, pushes the current app registry (`websocket.registry_apply`) right after `role.add` succeeds
+        %%> - for `websocket`, pushes the current app registry (`websocket.registry_apply`) after `role.add` succeeds, before the role is marked
+        %%> - marks the role `active` only when every step succeeded (for `websocket`, the registry push too), or `failed` on error and stops applying further roles
       end
     end
     %% not built yet: private DNS publication during node:add

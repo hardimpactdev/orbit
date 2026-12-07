@@ -274,7 +274,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "A node with this name already exists (`node.exists`), or `Idempotency-Key` belongs to another `node.add` request (`operation.idempotency_conflict`).",
+            "description": "A node with this name already exists (`node.exists`), another node lifecycle, role or converge Operation holds this node name (`operation.target_busy`, `Another Operation owns this target.`), or `Idempotency-Key` belongs to another `node.add` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -734,7 +734,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node already has this role (`role.exists`), the role is `pending` or `removing` (`node_role.claim_busy`), another role or converge Operation holds this node (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`).",
+            "description": "The node already has this role (`role.exists`), the role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds this node (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -783,7 +783,7 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
@@ -792,8 +792,7 @@
                 "properties": {
                   "force": {
                     "type": "boolean",
-                    "default": false,
-                    "description": "Consent to a destructive removal. Must be `true` when `purge_data` is `true`."
+                    "description": "Consent to the removal. Must be `true`; without it the request answers `422` (`validation.failed`, `details.reason: destructive_consent_required`). Also required when `purge_data` is `true`."
                   },
                   "purge_data": {
                     "type": "boolean",
@@ -802,9 +801,11 @@
                   }
                 },
                 "example": {
-                  "force": true,
-                  "purge_data": true
-                }
+                  "force": true
+                },
+                "required": [
+                  "force"
+                ]
               }
             }
           }
@@ -837,7 +838,7 @@
             }
           },
           "409": {
-            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket` or `ingress` role while it serves Routes).",
+            "description": "The role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_remove` request (`operation.idempotency_conflict`), or the role still serves records on the node (`instance.host_busy`, `node.has_database_servers`, `node.has_routes` when the role is the node's last active `app-dev`, `app-prod`, `websocket` or `ingress` role while it serves Routes).",
             "content": {
               "application/json": {
                 "schema": {
