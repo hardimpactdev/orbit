@@ -1,91 +1,58 @@
 ---
 title: "Concepts"
-description: "Core architecture and terminology for Orbit Omega Slice 1: Gateway, agent, NATS, nodes, roles, Operations, and the dev Instance topology."
+description: "Core architecture of Orbit: the Gateway, node agent, NATS, nodes, roles, and Operations."
 ---
 
-These are the core concepts of Orbit Omega in Slice 1.
+These are the core concepts of Orbit.
 
 ## Gateway
 
-The **Gateway** (`orbit-omega-gateway`, in `crates/gateway`) is the single control plane for an Orbit Omega fleet. It runs on the gateway node's host and owns:
+The **Gateway** is the control plane for an Orbit fleet. It runs on the gateway node and owns:
 
-- **State**: Stored locally in SQLite in WAL mode.
-- **API surfaces**: Exposes the versioned HTTP API under `/api/v1` and an MCP server for agents and tools. There is no CLI.
-- **Authentication and authorization**: Identifies callers by their WireGuard peer address and enforces directed node-access grants.
-- **Orchestration**: Admits long-running [Operations](#operations), dispatches signed work to node agents over [NATS](#nats), and records results and audit activity.
+- **State**: Keeps nodes, roles, and Operations in SQLite (WAL mode).
+- **API**: Serves the versioned HTTP API under `/api/v1` and an MCP server. There is no CLI.
+- **Authentication**: Requires a bearer token in the `Authorization` header for every `/api/v1` request.
+- **Orchestration**: Records asynchronous [Operations](#operations), sends actions to node agents over [NATS](#nats), and stores the results.
 
 ## Node agent
 
-Every managed Linux node runs **`orbit-omega-agent`** (`crates/agent`), a single Rust binary split into two internal modules:
+Every managed Linux node runs the **agent** as a systemd unit. The single Rust binary has two modules:
 
-- **`observer/`**: Watches local node health, liveness, services, and events, publishing observations back to the Gateway over NATS.
-- **`executor/`**: Subscribes to signed orders from the Gateway over NATS, applies node-side changes (such as role phases), and publishes receipts back over NATS.
+- **Observer**: Watches local liveness and health, and publishes periodic heartbeats to the Gateway over NATS.
+- **Executor**: Subscribes to actions from the Gateway over NATS, applies node changes such as adding or removing roles, and sends back the result.
 
-Because a brand-new node has no agent yet, initial node bootstrap (`node:add`) connects over SSH to pin the host key, create the `orbit-omega` user, disable root SSH login, install `orbit-omega-agent`, and join WireGuard. Once the agent is online, ongoing work runs through the executor over NATS.
+When a node is added with [`node:add`](/api/node/add), the Gateway records the node and waits for its agent's first heartbeat. Once the agent is online, the Gateway drives node work through the executor over NATS.
 
 ## NATS
 
-**NATS** is the message bus connecting the Gateway and every `orbit-omega-agent`. Shared message types and subject definitions live in `crates/proto`.
+**NATS** is the message bus between the Gateway and every node agent. Shared message types and NATS subjects live in one protocol crate.
 
-Every Orbit Omega subject lives under the **`omega.>`** prefix. This keeps Omega's messaging isolated from the legacy Orbit when both run side by side on the same machines.
+Each agent publishes heartbeats on its own heartbeat subject. The Gateway sends actions as request/reply messages on each node's action subject.
 
 ## Nodes
 
-A **Node** is a machine enrolled in an Orbit Omega fleet. Each Node has a numeric ID, a unique name, WireGuard identity, platform and architecture metadata, a pinned SSH host key fingerprint, and a set of assigned [roles](#roles).
+A **node** is a machine enrolled in an Orbit fleet. Each node has a unique name (1 to 63 letters, digits, `-`, or `_`), a host address, assigned [roles](#roles), agent version, and liveness state.
 
-To coexist safely with the legacy Orbit on shared hosts, every Omega resource on a node is namespaced with `orbit-omega`:
-
-- Managed Linux user: `orbit-omega`
-- Systemd units, filesystem paths, Incus project, and Caddy import folder: prefixed or named `orbit-omega`
-- Instance domains: `<name>.omega`
+A node counts as online when its last heartbeat arrived within the liveness window. Heartbeats from unknown node names are ignored until the node is added with [`node:add`](/api/node/add).
 
 ## Roles
 
-A **role** is a named responsibility assigned to a Linux Node via `node:role:add` (or during `node:add`). Slice 1 defines five roles:
+A **role** is a named responsibility assigned to a node during [`node:add`](/api/node/add) or via [`node:role:add`](/api/node/role-add). Orbit defines five roles:
 
 | Role | Responsibility |
 | --- | --- |
-| `gateway` | Runs `orbit-omega-gateway`, NATS, and the Gateway SQLite database. |
-| `app-dev` | Hosts development Instances on `<name>.omega` domains. |
-| `app-prod` | Hosts production Instances. |
-| `database` | Runs managed database services for Instances. |
+| `gateway` | Runs the Gateway, NATS, and the Gateway SQLite database. |
+| `app-dev` | Hosts development instances. |
+| `app-prod` | Hosts production instances. |
+| `database` | Runs managed database services. |
 | `websocket` | Runs realtime websocket services. |
+
+Each role assignment on a node has a status: `pending`, `active`, `removing`, or `failed`.
 
 ## Operations
 
-An **Operation** is a durable record in the Gateway's SQLite database representing asynchronous work — for example `node.add`, `node.remove`, `node.role_add`, `node.role_converge`, or `node.role_remove`.
+An **Operation** is a durable record in the Gateway's SQLite database for asynchronous work, such as `node.add`, `node.remove`, `node.role_add`, or `node.role_remove`.
 
-- **Admission (`202 Accepted`)**: Starting an Operation immediately records it and returns a compact handle containing `id`, `kind`, `status`, and `poll_after_seconds`.
-- **Optional server-side wait (`?wait=1..60`)**: Callers (such as MCP tools or agents) can pass `wait` in seconds. If the Operation finishes before the timeout, the Gateway returns HTTP `200` with the full terminal Operation (`operation:show` shape). Otherwise it returns HTTP `202` with the handle.
-- **Idempotency**: Operation-starting endpoints accept an `Idempotency-Key` header (`idempotency_key` over MCP). Replaying the same key with the same input returns the existing Operation; reusing it with different input returns `409 operation.idempotency_conflict`.
-- **Lifecycle**: An Operation moves through `queued`, `running`, or `waiting` into a terminal state: `succeeded`, `failed`, `cancelled`, or `interrupted`.
-- **Inspection**: Callers list Operations with [`operation:list`](/api/operation/list) and inspect full status, steps, input, result, and errors with [`operation:show`](/api/operation/show).
-
-## Dev Instance topology
-
-Slice 1 builds the first Orbit Omega **dev Instance** on **Beast**: an outer container hosting a complete inner fleet of three containers.
-
-```mermaid
-flowchart TB
-  subgraph Beast["Beast host"]
-    subgraph Outer["Outer Omega dev Instance container"]
-      GW["gateway<br/>orbit-omega-gateway · NATS · SQLite"]
-      DEV["app-dev<br/>orbit-omega-agent<br/>roles: app-dev, database, websocket"]
-      PROD["app-prod<br/>orbit-omega-agent<br/>role: app-prod"]
-
-      GW <-->|"NATS (omega.>)"| DEV
-      GW <-->|"NATS (omega.>)"| PROD
-    end
-  end
-```
-
-| Inner container | Software | Roles |
-| --- | --- | --- |
-| `gateway` | `orbit-omega-gateway`, NATS, SQLite (WAL) | `gateway` |
-| `app-dev` | `orbit-omega-agent` | `app-dev`, `database`, `websocket` |
-| `app-prod` | `orbit-omega-agent` | `app-prod` |
-
-This dev Instance is built for fast iteration and repeatable bases:
-
-1. **Refresh from repo**: Sync the workspace directly from the repository (`dev/` sync, build, and restart scripts) without waiting on Git pushes or CI.
-2. **Freeze and snapshot**: Once converged, the outer container can be frozen and snapshotted as a clean base image for later slices and experiments.
+- **Admission (`202 Accepted`)**: Starting an Operation records it as `running` and returns the Operation record with `poll_after_seconds`.
+- **Lifecycle**: An Operation starts in `running` and ends in `succeeded` or `failed`. Once it finishes, `finished_at` is set and `poll_after_seconds` is `null`.
+- **Inspection**: List Operations with [`operation:list`](/api/operation/list) and read one with [`operation:show`](/api/operation/show).

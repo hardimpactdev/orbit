@@ -1,24 +1,23 @@
 ---
 title: "operation:show"
 sidebarTitle: "operation:show"
-openapi: "/openapi.json GET /api/v1/operations/{operation}"
-description: "Target contract for GET /api/v1/operations/{operation} — show one Operation with its input, steps, result, and error."
+openapi: "/openapi.json GET /api/v1/operations/{id}"
+description: "Show one Operation by UUID with its input, status, result, and error."
 ---
 
-<Warning>
-  **Target contract**: This page describes the target shape for `operation:show`. The Rust Gateway handler is being built at the same time.
-</Warning>
+<Note>
+  **Target contract**: This endpoint is being built.
+</Note>
 
 ## Behavior
 
-- **Execution**: Checks WireGuard peer identity and node access, then reads the Operation and its `steps` from Gateway SQLite records. Returns the full record (`input`, `status`, `sequence`, `steps`, `result`, `error`, `poll_after_seconds`). Starts no work and contacts no Nodes.
-- **Target shape changes**: Drops the unused `after_sequence` query parameter. Callers that still send `after_sequence` receive a `parameter.unknown` warning in `meta.warnings` with the hint to use `status` and `sequence` in the reply.
-- **Audit**: Successful reads are sampled into the Activity log (once per caller and path every 60 seconds).
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the Operation record from the Gateway database by UUID. Makes no node contact and starts no Operation.
+- **Polling**: While `status` is `running`, `poll_after_seconds` tells callers how many seconds to wait before reading again. Once `status` is `succeeded` or `failed`, `poll_after_seconds` is `null`.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown` | The caller's address is not an active WireGuard Node. |
-| `403` | `node_access.required` | The calling Node has no access grant to the serving Node. |
-| `404` | `http.404` | No Operation has this ID. |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Operation has this UUID. |

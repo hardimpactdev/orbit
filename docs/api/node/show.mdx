@@ -2,23 +2,21 @@
 title: "node:show"
 sidebarTitle: "node:show"
 openapi: "/openapi.json GET /api/v1/nodes/{node}"
-description: "Target contract for GET /api/v1/nodes/{node} — show one Node including its role assignments and directed access grants."
+description: "Show one node with its roles, agent version, and online status."
 ---
 
-<Warning>
-  **Target contract**: This page describes the target shape for `node:show`. The Rust Gateway handler is being built at the same time.
-</Warning>
+<Note>
+  **Target contract**: This endpoint is being built.
+</Note>
 
 ## Behavior
 
-- **Execution**: Checks WireGuard peer identity and node access, then reads the Node record, role `assignments`, agent liveness, and directed `access` grants (`can_access`, `accessible_by`) from Gateway SQLite records. No Node contact and no Operation.
-- **Target shape changes**: Drops the legacy `roles` array from the Node row (matching [`node:list`](/api/node/list)); callers read `assignments[].role` instead.
-- **Audit**: Successful reads are sampled into the Activity log (once per caller and path every 60 seconds).
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the node record and its role assignments from the Gateway database. Makes no node contact and starts no Operation.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown` | The caller's address is not an active WireGuard Node. |
-| `403` | `node_access.required` | The calling Node has no access grant to the serving Node. |
-| `404` | `http.404` | No Node has this ID. |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |

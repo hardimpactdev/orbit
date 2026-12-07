@@ -1,38 +1,33 @@
 ---
 title: "Introduction"
 sidebarTitle: "Introduction"
-description: "What Orbit Omega is: a fresh restart of Orbit built on a Rust Gateway and a Rust node agent communicating over NATS."
+description: "Orbit is a self-hosted platform for managing servers and software with a Rust Gateway and node agent over NATS."
 ---
 
-Orbit Omega is a fresh restart of Orbit: a self-hosted platform for managing servers and running software on machines you own. It replaces the legacy stack with a Rust Gateway (`orbit-omega-gateway`) and a single Rust node agent binary (`orbit-omega-agent`) that talk over NATS.
+Orbit is a self-hosted platform for managing servers and running software on machines you own. A Rust Gateway coordinates the fleet, and a Rust node agent runs on each managed Linux machine. Both talk over NATS.
 
 <Note>
-  Orbit Omega is under active development in **Slice 1**. API reference pages in this site document the **target** shapes while the Rust Gateway is being built in parallel.
+  Orbit is under active development. API reference pages describe the target contract while the Gateway is being built.
 </Note>
 
-## How Orbit Omega is built
+## How Orbit is built
 
-- **Rust Gateway (`crates/gateway`)**: Serves the HTTP API and MCP server directly, stores fleet state in SQLite (WAL mode), verifies peer identity and access, and coordinates asynchronous Operations over NATS.
-- **Rust node agent (`crates/agent`)**: One `orbit-omega-agent` binary per managed Linux node with two modules — `observer/` reports live state and events, and `executor/` carries out signed orders from the Gateway.
-- **NATS (`crates/proto`)**: All control-plane and agent traffic flows over NATS subjects under `omega.>`.
-- **No CLI**: Orbit Omega has no command-line client. Operators, panels, Conn, and coding agents call the HTTP API (`/api/v1`) or MCP directly.
-- **Side-by-side isolation**: Orbit Omega runs alongside the legacy Orbit on the same machines without touching its files, systemd units, or Instances. Every name on a node carries `orbit-omega` (user, units, paths, Incus project, Caddy folder), NATS subjects use `omega.>`, and Omega Instances use the `<name>.omega` domain suffix.
-
-## Slice 1 scope
-
-Slice 1 brings up the core control plane, the first Omega dev Instance on **Beast** (an outer container holding an inner fleet of `gateway`, `app-dev`, and `app-prod` containers), and the initial target API surface for Gateway status, Nodes, Node roles, and Operations.
+- **Gateway**: Serves the HTTP API (`/api/v1`) and MCP server. It stores fleet state in SQLite (WAL mode), checks bearer token authentication, and runs asynchronous Operations over NATS.
+- **Node agent**: Runs as a single Rust binary and systemd unit on each managed Linux node. Its observer reports heartbeats and live state. Its executor carries out actions sent by the Gateway.
+- **NATS**: Carries heartbeats, events, and actions between the Gateway and every node agent.
+- **No CLI**: Orbit has no command-line client. Panels, tools, and coding agents call the HTTP API or MCP directly.
 
 <CardGroup cols={2}>
   <Card title="Concepts" icon="book-open" href="/concepts">
-    Gateway, agent (observer and executor), NATS, nodes, roles, Operations, and the Slice 1 dev Instance topology.
+    The Gateway, node agent, NATS, nodes, roles, and Operations.
   </Card>
   <Card title="Using the API" icon="code" href="/api/overview">
-    HTTP API and MCP conventions, authentication, response envelopes, warnings, and Operation handles.
+    Bearer authentication, response envelopes, pagination, Operations, and error codes.
   </Card>
   <Card title="Nodes API" icon="server" href="/api/node/list">
-    Target endpoints for registering, listing, inspecting, removing Nodes, and managing Node roles.
+    Endpoints for adding, listing, inspecting, and removing nodes and roles.
   </Card>
   <Card title="Operations API" icon="activity" href="/api/operation/list">
-    Target endpoints for listing and inspecting tracked asynchronous Operations.
+    Endpoints for listing and inspecting asynchronous Operations.
   </Card>
 </CardGroup>

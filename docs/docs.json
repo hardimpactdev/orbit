@@ -1,8 +1,8 @@
 {
   "$schema": "https://mintlify.com/docs.json",
   "theme": "mint",
-  "name": "Orbit Omega",
-  "description": "Self-hosted platform built on a Rust Gateway and Rust node agent communicating over NATS.",
+  "name": "Orbit",
+  "description": "Self-hosted platform with a Rust Gateway and node agent communicating over NATS.",
   "colors": {
     "primary": "#20231f",
     "light": "#f4f2ec",
@@ -104,12 +104,12 @@
   "navbar": {
     "primary": {
       "type": "github",
-      "href": "https://github.com/hardimpactdev/orbit-omega"
+      "href": "https://github.com/hardimpactdev/orbit"
     }
   },
   "footer": {
     "socials": {
-      "github": "https://github.com/hardimpactdev/orbit-omega"
+      "github": "https://github.com/hardimpactdev/orbit"
     }
   },
   "api": {

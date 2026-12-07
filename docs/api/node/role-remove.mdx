@@ -2,31 +2,26 @@
 title: "node:role:remove"
 sidebarTitle: "node:role:remove"
 openapi: "/openapi.json DELETE /api/v1/nodes/{node}/roles/{role}"
-description: "Target contract for DELETE /api/v1/nodes/{node}/roles/{role} — remove a role from a Node."
+description: "Remove a role from a node."
 ---
 
-<Warning>
-  **Target contract**: This page describes the target shape for `node:role:remove`. The Rust Gateway handler is being built at the same time.
-</Warning>
+<Note>
+  **Target contract**: This endpoint is being built.
+</Note>
 
 ## Behavior
 
-- **MCP tool**: `node-role-remove` (destructive; passes `Idempotency-Key` as `idempotency_key` and uses bounded server-side wait).
+- **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**:
-  1. Verifies peer identity, node access, `Idempotency-Key` replay, strict JSON booleans (`force`, `purge_data`, `offline`), and role guards.
-  2. Records `node.role_remove` and dispatches signed removal orders to the Node's executor over NATS (`omega.>`) — or removes only Gateway records when `offline: true` — then projects the assignment.
-- **Target shape changes**: Drops the redundant `role` body field because `{role}` is already in the path. Callers still sending `role` in the body receive a `parameter.unknown` warning in `meta.warnings` while the field is ignored.
-- **Operation handle & `wait`**:
-  - By default returns HTTP `202` with only the compact handle (`id`, `kind`, `status`, `poll_after_seconds`) and `meta { request_id, warnings }`. Follow progress with [`operation:show`](/api/operation/show).
-  - With `?wait=1..60`, holds the reply until the Operation ends (HTTP `200` with the full `operation:show` shape) or the wait expires (HTTP `202` with the handle).
+  1. Checks that the node exists, holds the role, and is not already changing it.
+  2. Marks the role as `removing`, starts a `node.role_remove` Operation, and returns HTTP `202 Accepted`.
+  3. Sends a removal action to the node agent's executor over NATS. On success the role record is deleted. On failure (including when the node is offline) the role keeps its previous status.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown` | The caller's address is not an active WireGuard Node. |
-| `403` | `node_access.required` | The calling Node has no access grant to the serving Node. |
-| `404` | `http.404` | No Node has this ID, or the Node does not have this role. |
-| `409` | `operation.target_busy` | Another Operation holds the same target. |
-| `409` | `operation.idempotency_conflict` | The `Idempotency-Key` already belongs to another target or input. |
-| `422` | `validation.failed` | A flag is not a JSON boolean, or `Idempotency-Key` is malformed. |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name, or the node does not hold this role. |
+| `409` | `role.busy` | The role is currently `pending` or `removing`. |

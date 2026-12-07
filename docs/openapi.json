@@ -1,19 +1,19 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Orbit Omega Gateway API (Target)",
-    "version": "target",
-    "description": "Target HTTP API specification for Orbit Omega Slice 1. The Rust Gateway is being built alongside this contract."
+    "title": "Orbit Gateway API",
+    "version": "0.1.0",
+    "description": "HTTP API for the Orbit Gateway. This contract is being built."
   },
   "servers": [
     {
-      "url": "https://gateway.omega",
-      "description": "The Orbit Omega Gateway on the private WireGuard network."
+      "url": "http://127.0.0.1:8080",
+      "description": "Orbit Gateway HTTP API"
     }
   ],
   "security": [
     {
-      "wireguardPeer": []
+      "bearerAuth": []
     }
   ],
   "paths": {
@@ -24,31 +24,28 @@
         "tags": [
           "Gateway"
         ],
-        "security": [],
-        "description": "Returns the Gateway name, version, and status, and the release the Gateway runs from. This endpoint needs no WireGuard identity. For an active WireGuard peer it also returns `auto_release`, whether automatic releases are enabled or paused, and `desired_fleet_state`, the object `gateway:desired-fleet-state` returns, as last cached; it is null until the state is resolved and for any other caller. This endpoint never waits for Git or GitHub.",
+        "description": "Returns the Gateway version, uptime, NATS connection state, database health, and node counts.",
         "responses": {
           "200": {
-            "description": "The request succeeded.",
+            "description": "Gateway status.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "required": [
+                    "data"
+                  ],
                   "properties": {
                     "data": {
-                      "$ref": "#/components/schemas/GatewayStatus",
-                      "description": "The record or records this endpoint returns."
-                    },
-                    "meta": {
-                      "$ref": "#/components/schemas/Meta"
+                      "$ref": "#/components/schemas/GatewayStatus"
                     }
-                  },
-                  "required": [
-                    "data",
-                    "meta"
-                  ]
+                  }
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -56,219 +53,22 @@
     "/api/v1/nodes": {
       "get": {
         "operationId": "node-list",
-        "summary": "List Nodes",
+        "summary": "List nodes",
         "tags": [
           "Nodes"
         ],
-        "description": "List nodes registered with the active gateway.",
-        "responses": {
-          "200": {
-            "description": "The request succeeded.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/Node"
-                      },
-                      "description": "The record this endpoint returns."
-                    },
-                    "meta": {
-                      "$ref": "#/components/schemas/Meta"
-                    }
-                  },
-                  "required": [
-                    "data",
-                    "meta"
-                  ]
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks Node access to the target (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeListError"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "operationId": "node-add",
-        "summary": "Add a Node",
-        "tags": [
-          "Nodes"
-        ],
+        "description": "Lists registered nodes ordered by name with cursor pagination.",
         "parameters": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "description": "A retry key, 1 to 128 characters from A-Z a-z 0-9 . _ : -. The same key with the same input returns the existing Operation with 202; with other input it answers 409 operation.idempotency_conflict. Over MCP, pass it as the argument `idempotency_key`.",
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
-            }
+            "$ref": "#/components/parameters/Limit"
           },
           {
-            "name": "wait",
-            "in": "query",
-            "required": false,
-            "description": "Seconds to wait, from 1 to 60. HTTP returns the 202 handle by default. MCP waits on the server. An Operation that ends in time returns 200 with the `operation-show` shape. A timeout returns the 202 handle.",
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 60
-            },
-            "example": 30
+            "$ref": "#/components/parameters/Cursor"
           }
         ],
-        "description": "Records node.add and answers 202 with the Operation handle. The Gateway bootstraps the Node over SSH (host key, managed user, agent, WireGuard), then its new executor applies the roles.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "name": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z0-9_-]+$",
-                    "maxLength": 63,
-                    "description": "Node name"
-                  },
-                  "public_ssh_host": {
-                    "type": "string",
-                    "maxLength": 255,
-                    "description": "The host the Gateway reaches over SSH to bootstrap the Node. Required for a Linux Node."
-                  },
-                  "platform": {
-                    "type": "string",
-                    "enum": [
-                      "linux",
-                      "macos"
-                    ],
-                    "description": "linux for Ubuntu service Nodes, or macos for tools on an existing account; no default account or address"
-                  },
-                  "architecture": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "Node machine architecture; defaults to the architecture observed on the machine and must match it when given",
-                    "maxLength": 32
-                  },
-                  "tld": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$(?![\\s\\S])",
-                    "maxLength": 253,
-                    "description": "Node TLD; required for production clone preview domains"
-                  },
-                  "public_ssh_port": {
-                    "type": "integer",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "description": "The SSH port; omitted means 22."
-                  },
-                  "user": {
-                    "type": "string",
-                    "description": "Bootstrap SSH user; root for a new Linux node, the managed user for an existing one; macOS requires the account",
-                    "maxLength": 32,
-                    "pattern": "^[a-z_][a-z0-9_-]*$"
-                  },
-                  "orbit_user": {
-                    "type": "string",
-                    "description": "Managed user; Linux defaults to orbit, and macOS requires the same existing account as user",
-                    "maxLength": 32,
-                    "pattern": "^[a-z_][a-z0-9_-]*$"
-                  },
-                  "roles": {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "enum": [
-                        "gateway",
-                        "vpn",
-                        "router",
-                        "ingress",
-                        "app-dev",
-                        "app-prod",
-                        "metrics",
-                        "database",
-                        "websocket",
-                        "analytics",
-                        "ci-runner",
-                        "swamp",
-                        "agent"
-                      ]
-                    },
-                    "description": "Roles to add after the Node joins; empty or omitted means none."
-                  },
-                  "cluster_id": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ],
-                    "minimum": 1,
-                    "description": "The Cluster the Node joins, or null for none."
-                  },
-                  "wireguard_ip": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "Stable WireGuard address; Linux allocates when omitted. macOS requires the existing one and does not replace it",
-                    "maxLength": 15,
-                    "format": "ipv4"
-                  },
-                  "lan_ip": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "format": "ipv4",
-                    "description": "Optional LAN IPv4 address; on the hub's private network it also selects the hub's LAN endpoint",
-                    "maxLength": 15
-                  },
-                  "dns_server_override": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "A DNS server IP the Node uses instead of Orbit's, or null.",
-                    "maxLength": 45
-                  },
-                  "host_key_fingerprint": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "pattern": "^SHA256:[A-Za-z0-9+/]{43}$(?![\\s\\S])",
-                    "description": "Approved SSH SHA256 host key fingerprint"
-                  }
-                },
-                "required": [
-                  "name"
-                ]
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
-            "description": "With `wait`, the Operation ended before the timeout. `data` is the ended Operation as `operation-show` returns it. `meta` contains the request id and warnings.",
+            "description": "A page of nodes.",
             "content": {
               "application/json": {
                 "schema": {
@@ -279,121 +79,101 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object",
-                      "description": "The ended Operation, as operation-show returns it.",
-                      "allOf": [
-                        {
-                          "$ref": "#/components/schemas/Operation"
-                        }
-                      ],
-                      "properties": {
-                        "status": {
-                          "type": "string",
-                          "enum": [
-                            "succeeded",
-                            "failed",
-                            "cancelled",
-                            "interrupted"
-                          ]
-                        }
-                      },
-                      "required": [
-                        "status"
-                      ]
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Node"
+                      }
                     },
                     "meta": {
-                      "$ref": "#/components/schemas/Meta"
+                      "$ref": "#/components/schemas/CursorMeta"
                     }
                   }
-                },
-                "example": {
-                  "data": {
-                    "id": 8120,
-                    "kind": "node.add",
-                    "target_type": "node",
-                    "target_id": 1,
-                    "input": {},
-                    "status": "succeeded",
-                    "sequence": 3,
-                    "current_step": null,
-                    "failed_step": null,
-                    "error_code": null,
-                    "result": {},
-                    "cancel_requested": false,
-                    "attempts": 1,
-                    "triggered_by": null,
-                    "caller_node_id": 1,
-                    "caller_node_name": "gateway",
-                    "created_at": "2026-12-06T08:00:00+00:00",
-                    "started_at": "2026-12-06T08:00:00+00:00",
-                    "finished_at": "2026-12-06T08:00:30+00:00",
-                    "poll_after_seconds": null,
-                    "assistance": null,
-                    "error": null,
-                    "current_step_started_at": null,
-                    "current_step_observed_at": null,
-                    "steps": [],
-                    "overdue_since": null,
-                    "hold_wait_reason": null,
-                    "ready_at": null
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "node-add",
+        "summary": "Add a node",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Registers a node with its initial roles and starts a `node.add` Operation that waits for the agent's first heartbeat.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "host"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[A-Za-z0-9_-]+$",
+                    "description": "Unique node name (1 to 63 letters, digits, `-`, or `_`).",
+                    "example": "app-dev"
                   },
-                  "meta": {
-                    "request_id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
-                    "warnings": []
+                  "host": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Hostname or IP address for the node.",
+                    "example": "10.0.0.2"
+                  },
+                  "roles": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/RoleName"
+                    },
+                    "description": "Initial roles to apply once the node agent connects. Optional.",
+                    "example": [
+                      "app-dev"
+                    ]
                   }
                 }
               }
             }
-          },
+          }
+        },
+        "responses": {
           "202": {
-            "description": "Accepted. The Operation that adds the Node; follow it with `operation-show`. With `wait`, an Operation that ends in time answers 200 with the Operation as `operation-show` returns it.",
+            "description": "Accepted. Returns the running `node.add` Operation.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NodeAddReply"
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
           },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks access to the serving Node (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeAddError"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "The Gateway could not admit the start and recorded nothing.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeAddError"
-                }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "A guard refused the start and the Gateway recorded nothing; `error.code` names the guard.",
+            "description": "A node with this name already exists (`node.exists`).",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NodeAddError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
           },
           "422": {
-            "description": "The body is invalid or the target cannot run this.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeAddError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -401,260 +181,78 @@
     "/api/v1/nodes/{node}": {
       "get": {
         "operationId": "node-show",
-        "summary": "Show a Node",
+        "summary": "Show a node",
         "tags": [
           "Nodes"
         ],
+        "description": "Returns one node record with its roles and online status.",
         "parameters": [
           {
-            "name": "node",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "description": "Numeric Node ID.",
-            "example": 1
+            "$ref": "#/components/parameters/NodeName"
           }
         ],
-        "description": "Show a node registered with the active gateway.",
         "responses": {
           "200": {
-            "description": "The request succeeded.",
+            "description": "The node record.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "required": [
+                    "data"
+                  ],
                   "properties": {
                     "data": {
-                      "$ref": "#/components/schemas/NodeDetail",
-                      "description": "The record this endpoint returns."
-                    },
-                    "meta": {
-                      "$ref": "#/components/schemas/Meta"
+                      "$ref": "#/components/schemas/Node"
                     }
-                  },
-                  "required": [
-                    "data",
-                    "meta"
-                  ]
+                  }
                 }
               }
             }
           },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks Node access to the target (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeShowError"
-                }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No record matches the path parameters.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeShowError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/NotFound"
           }
         }
       },
       "delete": {
         "operationId": "node-remove",
-        "summary": "Remove a Node",
+        "summary": "Remove a node",
         "tags": [
           "Nodes"
         ],
+        "description": "Starts a `node.remove` Operation. Stops the agent if the node is online, then deletes the node and its roles.",
         "parameters": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "description": "A retry key, 1 to 128 characters from A-Z a-z 0-9 . _ : -. The same key with the same input returns the existing Operation with 202; with other input it answers 409 operation.idempotency_conflict. Over MCP, pass it as the argument `idempotency_key`.",
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
-            }
-          },
-          {
-            "name": "wait",
-            "in": "query",
-            "required": false,
-            "description": "Seconds to wait, from 1 to 60. HTTP returns the 202 handle by default. MCP waits on the server. An Operation that ends in time returns 200 with the `operation-show` shape. A timeout returns the 202 handle.",
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 60
-            },
-            "example": 30
-          },
-          {
-            "name": "node",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "description": "Numeric Node ID.",
-            "example": 1
+            "$ref": "#/components/parameters/NodeName"
           }
         ],
-        "description": "Records node.remove and answers 202 with the Operation handle. The Node's roles are shed, its WireGuard peer revoked and its record deleted; with `offline` the Node is not contacted.",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "force": {
-                    "type": "boolean",
-                    "description": "Confirm a removal that sheds roles or data. Omitted means false."
-                  },
-                  "offline": {
-                    "type": "boolean",
-                    "description": "Remove a Node Orbit cannot reach: shed its records without contacting it. Omitted means false."
-                  }
-                },
-                "required": []
-              }
-            }
-          }
-        },
         "responses": {
-          "200": {
-            "description": "With `wait`, the Operation ended before the timeout. `data` is the ended Operation as `operation-show` returns it. `meta` contains the request id and warnings.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "data",
-                    "meta"
-                  ],
-                  "properties": {
-                    "data": {
-                      "type": "object",
-                      "description": "The ended Operation, as operation-show returns it.",
-                      "allOf": [
-                        {
-                          "$ref": "#/components/schemas/Operation"
-                        }
-                      ],
-                      "properties": {
-                        "status": {
-                          "type": "string",
-                          "enum": [
-                            "succeeded",
-                            "failed",
-                            "cancelled",
-                            "interrupted"
-                          ]
-                        }
-                      },
-                      "required": [
-                        "status"
-                      ]
-                    },
-                    "meta": {
-                      "$ref": "#/components/schemas/Meta"
-                    }
-                  }
-                },
-                "example": {
-                  "data": {
-                    "id": 8120,
-                    "kind": "node.remove",
-                    "target_type": "node",
-                    "target_id": 1,
-                    "input": {},
-                    "status": "succeeded",
-                    "sequence": 3,
-                    "current_step": null,
-                    "failed_step": null,
-                    "error_code": null,
-                    "result": {},
-                    "cancel_requested": false,
-                    "attempts": 1,
-                    "triggered_by": null,
-                    "caller_node_id": 1,
-                    "caller_node_name": "gateway",
-                    "created_at": "2026-12-06T08:00:00+00:00",
-                    "started_at": "2026-12-06T08:00:00+00:00",
-                    "finished_at": "2026-12-06T08:00:30+00:00",
-                    "poll_after_seconds": null,
-                    "assistance": null,
-                    "error": null,
-                    "current_step_started_at": null,
-                    "current_step_observed_at": null,
-                    "steps": [],
-                    "overdue_since": null,
-                    "hold_wait_reason": null,
-                    "ready_at": null
-                  },
-                  "meta": {
-                    "request_id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
-                    "warnings": []
-                  }
-                }
-              }
-            }
-          },
           "202": {
-            "description": "Accepted. The Operation that removes the Node; follow it with `operation-show`. With `wait`, an Operation that ends in time answers 200 with the Operation as `operation-show` returns it.",
+            "description": "Accepted. Returns the running `node.remove` Operation.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NodeRemoveReply"
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
           },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks access to the serving Node (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRemoveError"
-                }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No Node has this id.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRemoveError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "A guard refused the start and the Gateway recorded nothing; `error.code` names the guard.",
+            "description": "The node is already being removed (`node.busy`).",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NodeRemoveError"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "The body is invalid or the target cannot run this.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRemoveError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -665,306 +263,105 @@
     "/api/v1/nodes/{node}/roles": {
       "get": {
         "operationId": "node-role-list",
-        "summary": "List the roles of a Node",
+        "summary": "List node roles",
         "tags": [
           "Nodes"
         ],
+        "description": "Lists role assignments and statuses for one node.",
         "parameters": [
           {
-            "name": "node",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "description": "Numeric Node ID.",
-            "example": 1
+            "$ref": "#/components/parameters/NodeName"
           }
         ],
-        "description": "List role assignments for one node.",
         "responses": {
           "200": {
-            "description": "The request succeeded.",
+            "description": "The node's role assignments.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "required": [
+                    "data"
+                  ],
                   "properties": {
                     "data": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/NodeRoleAssignment"
-                      },
-                      "description": "The record this endpoint returns."
-                    },
-                    "meta": {
-                      "$ref": "#/components/schemas/Meta"
+                        "$ref": "#/components/schemas/NodeRole"
+                      }
                     }
-                  },
-                  "required": [
-                    "data",
-                    "meta"
-                  ]
+                  }
                 }
               }
             }
           },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks Node access to the target (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRoleListError"
-                }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No record matches the path parameters.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRoleListError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/NotFound"
           }
         }
       },
       "post": {
         "operationId": "node-role-add",
-        "summary": "Add a role to a Node",
+        "summary": "Add a role to a node",
         "tags": [
           "Nodes"
         ],
+        "description": "Marks a role as `pending` and starts a `node.role_add` Operation to apply it on the node.",
         "parameters": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "description": "A retry key, 1 to 128 characters from A-Z a-z 0-9 . _ : -. The same key with the same input returns the existing Operation with 202; with other input it answers 409 operation.idempotency_conflict. Over MCP, pass it as the argument `idempotency_key`.",
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
-            }
-          },
-          {
-            "name": "wait",
-            "in": "query",
-            "required": false,
-            "description": "Seconds to wait, from 1 to 60. HTTP returns the 202 handle by default. MCP waits on the server. An Operation that ends in time returns 200 with the `operation-show` shape. A timeout returns the 202 handle.",
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 60
-            },
-            "example": 30
-          },
-          {
-            "name": "node",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "description": "Numeric Node ID.",
-            "example": 1
+            "$ref": "#/components/parameters/NodeName"
           }
         ],
-        "description": "Records node.role_add (or node.role_converge with `converge_existing`) and answers 202 with the Operation handle. The Node's executor applies the role.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {
-                  "role": {
-                    "type": "string",
-                    "enum": [
-                      "gateway",
-                      "vpn",
-                      "router",
-                      "ingress",
-                      "app-dev",
-                      "app-prod",
-                      "metrics",
-                      "database",
-                      "websocket",
-                      "analytics",
-                      "ci-runner",
-                      "swamp",
-                      "agent"
-                    ],
-                    "description": "The role to add."
-                  },
-                  "converge_existing": {
-                    "type": "boolean",
-                    "description": "Re-apply a role the Node already has instead of adding it (starts node.role_converge). Omitted means false."
-                  },
-                  "full": {
-                    "type": "boolean",
-                    "description": "With converge_existing: run every phase, also one whose input did not change."
-                  },
-                  "postgres_process_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "The PostgreSQL Process the analytics role uses. Required for role analytics."
-                  },
-                  "clickhouse_process_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "The ClickHouse Process the analytics role uses. Required for role analytics."
-                  },
-                  "clients": {
-                    "type": "array",
-                    "maxItems": 4,
-                    "items": {
-                      "type": "integer",
-                      "minimum": 1
-                    },
-                    "description": "The Node ids a router or vpn role serves; empty or omitted means none."
-                  }
-                },
                 "required": [
                   "role"
-                ]
+                ],
+                "properties": {
+                  "role": {
+                    "$ref": "#/components/schemas/RoleName"
+                  }
+                }
               }
             }
           }
         },
         "responses": {
-          "200": {
-            "description": "With `wait`, the Operation ended before the timeout. `data` is the ended Operation as `operation-show` returns it. `meta` contains the request id and warnings.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "data",
-                    "meta"
-                  ],
-                  "properties": {
-                    "data": {
-                      "type": "object",
-                      "description": "The ended Operation, as operation-show returns it.",
-                      "allOf": [
-                        {
-                          "$ref": "#/components/schemas/Operation"
-                        }
-                      ],
-                      "properties": {
-                        "status": {
-                          "type": "string",
-                          "enum": [
-                            "succeeded",
-                            "failed",
-                            "cancelled",
-                            "interrupted"
-                          ]
-                        }
-                      },
-                      "required": [
-                        "status"
-                      ]
-                    },
-                    "meta": {
-                      "$ref": "#/components/schemas/Meta"
-                    }
-                  }
-                },
-                "example": {
-                  "data": {
-                    "id": 8120,
-                    "kind": "node.role_add",
-                    "target_type": "node",
-                    "target_id": 1,
-                    "input": {},
-                    "status": "succeeded",
-                    "sequence": 3,
-                    "current_step": null,
-                    "failed_step": null,
-                    "error_code": null,
-                    "result": {},
-                    "cancel_requested": false,
-                    "attempts": 1,
-                    "triggered_by": null,
-                    "caller_node_id": 1,
-                    "caller_node_name": "gateway",
-                    "created_at": "2026-12-06T08:00:00+00:00",
-                    "started_at": "2026-12-06T08:00:00+00:00",
-                    "finished_at": "2026-12-06T08:00:30+00:00",
-                    "poll_after_seconds": null,
-                    "assistance": null,
-                    "error": null,
-                    "current_step_started_at": null,
-                    "current_step_observed_at": null,
-                    "steps": [],
-                    "overdue_since": null,
-                    "hold_wait_reason": null,
-                    "ready_at": null
-                  },
-                  "meta": {
-                    "request_id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
-                    "warnings": []
-                  }
-                }
-              }
-            }
-          },
           "202": {
-            "description": "Accepted. The Operation that adds the role; follow it with `operation-show`. With `wait`, an Operation that ends in time answers 200 with the Operation as `operation-show` returns it.",
+            "description": "Accepted. Returns the running `node.role_add` Operation.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NodeRoleAddReply"
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
           },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks access to the serving Node (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRoleAddError"
-                }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No Node has this id.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRoleAddError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "A guard refused the start and the Gateway recorded nothing; `error.code` names the guard.",
+            "description": "The node already has this role (`role.exists`) or the role is changing (`role.busy`).",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NodeRoleAddError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
           },
           "422": {
-            "description": "The body is invalid or the target cannot run this.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRoleAddError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -972,224 +369,49 @@
     "/api/v1/nodes/{node}/roles/{role}": {
       "delete": {
         "operationId": "node-role-remove",
-        "summary": "Remove a role from a Node",
+        "summary": "Remove a role from a node",
         "tags": [
           "Nodes"
         ],
+        "description": "Marks a role as `removing` and starts a `node.role_remove` Operation to remove it from the node.",
         "parameters": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "description": "A retry key, 1 to 128 characters from A-Z a-z 0-9 . _ : -. The same key with the same input returns the existing Operation with 202; with other input it answers 409 operation.idempotency_conflict. Over MCP, pass it as the argument `idempotency_key`.",
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 128,
-              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
-            }
-          },
-          {
-            "name": "wait",
-            "in": "query",
-            "required": false,
-            "description": "Seconds to wait, from 1 to 60. HTTP returns the 202 handle by default. MCP waits on the server. An Operation that ends in time returns 200 with the `operation-show` shape. A timeout returns the 202 handle.",
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 60
-            },
-            "example": 30
-          },
-          {
-            "name": "node",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "description": "Numeric Node ID.",
-            "example": 1
+            "$ref": "#/components/parameters/NodeName"
           },
           {
             "name": "role",
             "in": "path",
             "required": true,
+            "description": "Role name to remove.",
             "schema": {
-              "type": "string",
-              "maxLength": 32,
-              "enum": [
-                "gateway",
-                "vpn",
-                "router",
-                "ingress",
-                "app-dev",
-                "app-prod",
-                "metrics",
-                "database",
-                "websocket",
-                "analytics",
-                "ci-runner",
-                "swamp",
-                "agent"
-              ]
+              "$ref": "#/components/schemas/RoleName"
             },
-            "description": "The role name.",
-            "example": "agent"
+            "example": "database"
           }
         ],
-        "description": "Records node.role_remove and answers 202 with the Operation handle. The Node's executor removes the role; with `purge_data` it also deletes the role's data.",
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "force": {
-                    "type": "boolean",
-                    "description": "Confirm a removal that deletes dependent records. Omitted means false."
-                  },
-                  "purge_data": {
-                    "type": "boolean",
-                    "description": "Also delete the role's data where the role supports it. Omitted means false."
-                  },
-                  "offline": {
-                    "type": "boolean",
-                    "description": "Remove the role from a Node Orbit cannot reach, without contacting it. Omitted means false."
-                  }
-                },
-                "required": []
-              }
-            }
-          }
-        },
         "responses": {
-          "200": {
-            "description": "With `wait`, the Operation ended before the timeout. `data` is the ended Operation as `operation-show` returns it. `meta` contains the request id and warnings.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "data",
-                    "meta"
-                  ],
-                  "properties": {
-                    "data": {
-                      "type": "object",
-                      "description": "The ended Operation, as operation-show returns it.",
-                      "allOf": [
-                        {
-                          "$ref": "#/components/schemas/Operation"
-                        }
-                      ],
-                      "properties": {
-                        "status": {
-                          "type": "string",
-                          "enum": [
-                            "succeeded",
-                            "failed",
-                            "cancelled",
-                            "interrupted"
-                          ]
-                        }
-                      },
-                      "required": [
-                        "status"
-                      ]
-                    },
-                    "meta": {
-                      "$ref": "#/components/schemas/Meta"
-                    }
-                  }
-                },
-                "example": {
-                  "data": {
-                    "id": 8120,
-                    "kind": "node.role_remove",
-                    "target_type": "node",
-                    "target_id": 1,
-                    "input": {},
-                    "status": "succeeded",
-                    "sequence": 3,
-                    "current_step": null,
-                    "failed_step": null,
-                    "error_code": null,
-                    "result": {},
-                    "cancel_requested": false,
-                    "attempts": 1,
-                    "triggered_by": null,
-                    "caller_node_id": 1,
-                    "caller_node_name": "gateway",
-                    "created_at": "2026-12-06T08:00:00+00:00",
-                    "started_at": "2026-12-06T08:00:00+00:00",
-                    "finished_at": "2026-12-06T08:00:30+00:00",
-                    "poll_after_seconds": null,
-                    "assistance": null,
-                    "error": null,
-                    "current_step_started_at": null,
-                    "current_step_observed_at": null,
-                    "steps": [],
-                    "overdue_since": null,
-                    "hold_wait_reason": null,
-                    "ready_at": null
-                  },
-                  "meta": {
-                    "request_id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
-                    "warnings": []
-                  }
-                }
-              }
-            }
-          },
           "202": {
-            "description": "Accepted. The Operation that removes the role; follow it with `operation-show`. With `wait`, an Operation that ends in time answers 200 with the Operation as `operation-show` returns it.",
+            "description": "Accepted. Returns the running `node.role_remove` Operation.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NodeRoleRemoveReply"
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
           },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks access to the serving Node (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRoleRemoveError"
-                }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No Node has this id, or it has no such role.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRoleRemoveError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "A guard refused the start and the Gateway recorded nothing; `error.code` names the guard.",
+            "description": "The role is already changing (`role.busy`).",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NodeRoleRemoveError"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "The body is invalid or the target cannot run this.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NodeRoleRemoveError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1200,189 +422,118 @@
     "/api/v1/operations": {
       "get": {
         "operationId": "operation-list",
-        "summary": "List operations",
+        "summary": "List Operations",
         "tags": [
           "Operations"
         ],
+        "description": "Lists Operations newest first with optional filters and cursor pagination.",
         "parameters": [
           {
-            "name": "status",
+            "name": "node",
             "in": "query",
             "required": false,
+            "description": "Filter by node name.",
             "schema": {
-              "type": "string",
-              "enum": [
-                "queued",
-                "running",
-                "waiting",
-                "succeeded",
-                "failed",
-                "cancelled",
-                "interrupted"
-              ]
-            },
-            "description": "The status."
+              "type": "string"
+            }
           },
           {
             "name": "kind",
             "in": "query",
             "required": false,
+            "description": "Filter by Operation kind, such as `node.add` or `node.role_add`.",
             "schema": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$(?![\\s\\S])",
-              "maxLength": 64
-            },
-            "description": "Filter by Operation kind (`family.verb`), such as `node.add` or `node.role_add`."
+              "type": "string"
+            }
           },
           {
-            "name": "target_type",
+            "name": "status",
             "in": "query",
             "required": false,
+            "description": "Filter by Operation status.",
             "schema": {
-              "$ref": "#/components/schemas/TargetKind",
-              "example": "node"
-            },
-            "description": "The shared kind of the Operation\u2019s target."
+              "$ref": "#/components/schemas/OperationStatus"
+            }
           },
           {
-            "name": "target_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "description": "The target id."
+            "$ref": "#/components/parameters/Limit"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 100,
-              "minimum": 1
-            },
-            "description": "How many rows to return."
-          },
-          {
-            "name": "cursor",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "example": "eyJwb3NpdGlvbiI6IjJmIn0",
-              "maxLength": 2048
-            },
-            "description": "Opaque `meta.next_cursor` from the previous page. Omit it for the first page."
+            "$ref": "#/components/parameters/Cursor"
           }
         ],
-        "description": "Lists the newest operations on Nodes the caller can access, newest first: `limit` rows (1 to 100, default 20), without `input`, `result` or `steps`; `operation:show` returns those. `meta.next_cursor` is the `cursor` of the next page, or null on the last page. Filter by `status`, `kind`, `target_type`, and `target_id`; `status=running` finds active jobs; `status=waiting` finds operations waiting for existing work. `kind` is two names joined by `.`, such as `instance.deploy`, and `target_type` one name, such as `instance`. A name starts with a lower-case letter and holds only lower-case letters, digits, and `_`. A well-formed value that no operation has returns an empty list.",
         "responses": {
           "200": {
-            "description": "The request succeeded.",
+            "description": "A page of Operations.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
                   "properties": {
                     "data": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/OperationListItem"
-                      },
-                      "description": "The result."
+                        "$ref": "#/components/schemas/Operation"
+                      }
                     },
                     "meta": {
                       "$ref": "#/components/schemas/CursorMeta"
                     }
-                  },
-                  "required": [
-                    "data",
-                    "meta"
-                  ]
+                  }
                 }
               }
             }
           },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks Node access to the target (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OperationListError"
-                }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
     },
-    "/api/v1/operations/{operation}": {
+    "/api/v1/operations/{id}": {
       "get": {
         "operationId": "operation-show",
-        "summary": "Show an operation",
+        "summary": "Show an Operation",
         "tags": [
           "Operations"
         ],
+        "description": "Returns one Operation by UUID with its input, status, result, error, and `poll_after_seconds`.",
         "parameters": [
           {
-            "name": "operation",
+            "name": "id",
             "in": "path",
             "required": true,
+            "description": "Operation UUID.",
             "schema": {
-              "type": "integer",
-              "minimum": 1
+              "type": "string",
+              "format": "uuid"
             },
-            "description": "Numeric operation ID.",
-            "example": 1
+            "example": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"
           }
         ],
-        "description": "Returns one parent Operation with its admitted input, native status, safe result and error code, and poll_after_seconds for the next read. Starts no work and records no Gateway step receipts.",
         "responses": {
           "200": {
-            "description": "The request succeeded.",
+            "description": "The Operation record.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "$ref": "#/components/schemas/Operation",
-                      "description": "The result."
-                    },
-                    "meta": {
-                      "$ref": "#/components/schemas/Meta"
-                    }
-                  },
-                  "required": [
-                    "data",
-                    "meta"
-                  ]
+                  "$ref": "#/components/schemas/OperationEnvelope"
                 }
               }
             }
           },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks Node access to the target (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OperationShowError"
-                }
-              }
-            }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No record matches the path parameters.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OperationShowError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -1390,1947 +541,280 @@
   },
   "components": {
     "securitySchemes": {
-      "wireguardPeer": {
-        "type": "mutualTLS",
-        "description": "Active WireGuard peer identity verified by the Gateway."
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Bearer token passed in the `Authorization` header."
       }
     },
-    "schemas": {
-      "TargetKind": {
-        "title": "TargetKind",
-        "type": "string",
-        "enum": [
-          "cluster",
-          "conn_environment",
-          "conn_pairing",
-          "conn_pairing_node",
-          "database_connection",
-          "database_server",
-          "firewall_rule",
-          "gateway_release",
-          "instance",
-          "instance_schedules",
-          "node",
-          "node_schedules",
-          "operation",
-          "process",
-          "project",
-          "route",
-          "schedule",
-          "task",
-          "task_group",
-          "tool",
-          "vault",
-          "websocket_revision"
-        ]
-      },
-      "DesiredAgent": {
-        "type": "object",
-        "properties": {
-          "version": {
-            "type": "string",
-            "description": "The agent version."
-          },
-          "commit": {
-            "type": "string",
-            "description": "The agent commit."
-          },
-          "assets": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/FleetReleaseAsset"
-            },
-            "description": "The downloadable assets; empty when none."
-          }
+    "parameters": {
+      "NodeName": {
+        "name": "node",
+        "in": "path",
+        "required": true,
+        "description": "Node name.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[A-Za-z0-9_-]+$"
         },
-        "required": [
-          "version",
-          "commit",
-          "assets"
-        ]
+        "example": "app-dev"
       },
-      "DesiredCliRelease": {
-        "type": "object",
-        "properties": {
-          "status": {
-            "type": "string",
-            "enum": [
-              "available",
-              "pending",
-              "unavailable"
-            ],
-            "description": "Whether a orbit binary release is available."
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "gateway_commit_unknown",
-              "history_unavailable",
-              "release_missing",
-              "release_mismatch",
-              "release_incomplete",
-              "release_unverified",
-              "provenance_unconfigured",
-              "github_unavailable",
-              null
-            ],
-            "description": "Why not, or null."
-          },
-          "version": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The version, or null."
-          },
-          "tag": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The tag, or null."
-          },
-          "commit": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The commit, or null."
-          },
-          "checksums_url": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The checksums URL, or null."
-          },
-          "assets": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/FleetReleaseAsset"
-            },
-            "description": "The downloadable assets; empty when none."
-          }
-        },
-        "required": [
-          "status",
-          "reason",
-          "version",
-          "tag",
-          "commit",
-          "checksums_url",
-          "assets"
-        ]
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Maximum number of items to return (1 to 200, default 50).",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50
+        }
       },
-      "DesiredFleetState": {
-        "type": "object",
-        "properties": {
-          "commit": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Gateway commit the fleet follows, or null."
-          },
-          "cli": {
-            "$ref": "#/components/schemas/DesiredCliRelease",
-            "description": "The desired orbit binary release."
-          },
-          "agent": {
-            "$ref": "#/components/schemas/DesiredAgent",
-            "description": "The desired orbit-agent release."
-          }
-        },
-        "required": [
-          "commit",
-          "cli",
-          "agent"
-        ]
-      },
-      "FleetReleaseAsset": {
-        "type": "object",
-        "properties": {
-          "platform": {
-            "type": "string",
-            "description": "The platform."
-          },
-          "name": {
-            "type": "string",
-            "description": "The asset name."
-          },
-          "url": {
-            "type": "string",
-            "description": "The download URL."
-          },
-          "sha256": {
-            "type": "string",
-            "description": "The asset's SHA-256."
-          }
-        },
-        "required": [
-          "platform",
-          "name",
-          "url",
-          "sha256"
-        ]
-      },
-      "GatewayAutoReleaseStatus": {
-        "type": "object",
-        "properties": {
-          "enabled": {
-            "type": "boolean",
-            "description": "True when automatic releases are on."
-          },
-          "paused": {
-            "type": "boolean",
-            "description": "True when paused."
-          },
-          "last_checked_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When it last checked, or null."
-          },
-          "last_result": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The last result, or null."
-          }
-        },
-        "required": [
-          "enabled",
-          "paused",
-          "last_checked_at",
-          "last_result"
-        ]
-      },
-      "GatewayStatus": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "The Gateway's name."
-          },
-          "status": {
-            "type": "string",
-            "description": "The Gateway's health."
-          },
-          "version": {
-            "type": "string",
-            "description": "The Orbit version."
-          },
-          "php_version": {
-            "type": "string",
-            "description": "The PHP version."
-          },
-          "laravel_version": {
-            "type": "string",
-            "description": "The Laravel version."
-          },
-          "desired_fleet_state": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/DesiredFleetState"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "What the fleet should run."
-          },
-          "release": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The serving release, or null."
-          },
-          "release_sha": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The serving commit, or null."
-          },
-          "auto_release": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/GatewayAutoReleaseStatus"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The automatic release state."
-          },
-          "doctor": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "additionalProperties": true,
-            "description": "The last doctor summary, or null."
-          },
-          "reconcile": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "additionalProperties": true,
-            "description": "The last reconcile summary, or null."
-          }
-        },
-        "required": [
-          "name",
-          "status",
-          "version",
-          "php_version",
-          "laravel_version",
-          "desired_fleet_state",
-          "release",
-          "release_sha",
-          "auto_release",
-          "doctor",
-          "reconcile"
-        ]
-      },
-      "Meta": {
-        "type": "object",
-        "description": "Response metadata.",
-        "required": [
-          "request_id",
-          "warnings"
-        ],
-        "properties": {
-          "request_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "The id of this request, also in the X-Orbit-Request-Id header and its Activity row."
-          },
-          "warnings": {
-            "type": "array",
-            "example": [],
-            "description": "What the Gateway ignored in this request: one entry per unknown parameter. An empty list when nothing was ignored. The same over HTTP and MCP.",
-            "items": {
-              "type": "object",
-              "required": [
-                "code",
-                "field",
-                "hint"
-              ],
-              "properties": {
-                "code": {
-                  "type": "string",
-                  "enum": [
-                    "parameter.unknown"
-                  ],
-                  "description": "What was wrong: `parameter.unknown`, a parameter the endpoint does not take."
-                },
-                "field": {
-                  "type": "string",
-                  "description": "The name of the parameter that was ignored, as the caller sent it."
-                },
-                "hint": {
-                  "type": [
-                    "string",
-                    "null"
-                  ],
-                  "description": "What to use instead, for example `use cursor`. Null when nothing replaces it."
-                }
-              }
+      "Cursor": {
+        "name": "cursor",
+        "in": "query",
+        "required": false,
+        "description": "Opaque cursor returned in `meta.next_cursor` from the previous page.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Missing or invalid bearer token (`unauthorized`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
             }
           }
         }
       },
-      "NodeListError": {
+      "NotFound": {
+        "description": "The requested resource was not found (`not_found`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "ValidationFailed": {
+        "description": "Invalid request body or query parameter (`validation_failed`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "RoleName": {
+        "type": "string",
+        "enum": [
+          "gateway",
+          "app-dev",
+          "app-prod",
+          "database",
+          "websocket"
+        ],
+        "description": "Role assigned to a node."
+      },
+      "GatewayNodeCounts": {
         "type": "object",
-        "additionalProperties": false,
         "required": [
-          "error"
+          "total",
+          "online"
         ],
         "properties": {
-          "status": {
+          "total": {
             "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
+            "description": "Total registered nodes."
           },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
+          "online": {
+            "type": "integer",
+            "description": "Nodes whose last heartbeat arrived within the liveness window."
+          }
+        }
+      },
+      "GatewayStatus": {
+        "type": "object",
+        "required": [
+          "version",
+          "started_at",
+          "uptime_secs",
+          "nats_connected",
+          "database_ok",
+          "nodes"
+        ],
+        "properties": {
+          "version": {
+            "type": "string",
+            "description": "Gateway package version.",
+            "example": "0.1.0"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Gateway started."
+          },
+          "uptime_secs": {
+            "type": "integer",
+            "description": "Seconds since the Gateway started."
+          },
+          "nats_connected": {
+            "type": "boolean",
+            "description": "True when connected to NATS."
+          },
+          "database_ok": {
+            "type": "boolean",
+            "description": "True when SQLite responds to queries."
+          },
+          "nodes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GatewayNodeCounts"
               },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
+              {
+                "type": "null"
               }
-            }
+            ],
+            "description": "Total and online node counts, or null if the database check failed."
+          }
+        }
+      },
+      "NodeRole": {
+        "type": "object",
+        "required": [
+          "role",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/RoleName"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "active",
+              "removing",
+              "failed"
+            ],
+            "description": "Current role assignment status."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the role was recorded."
           }
         }
       },
       "Node": {
         "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "description": "The Node id."
-          },
-          "cluster_id": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "The Cluster the Node belongs to, or null."
-          },
-          "name": {
-            "type": "string",
-            "description": "The Node's unique name."
-          },
-          "status": {
-            "type": "string",
-            "description": "The Node's lifecycle status."
-          },
-          "platform": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "linux, macos or ipados, or null when unknown."
-          },
-          "architecture": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The machine architecture, or null when unknown."
-          },
-          "tld": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Node's app-dev TLD, or null."
-          },
-          "public_ssh_host": {
-            "type": "string",
-            "description": "The SSH host the Gateway bootstraps over."
-          },
-          "public_ssh_port": {
-            "type": "integer",
-            "description": "The SSH port."
-          },
-          "user": {
-            "type": "string",
-            "description": "The managed Linux user."
-          },
-          "wireguard_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Node's WireGuard address, or null before it joins."
-          },
-          "lan_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Node's LAN IPv4 address, or null."
-          },
-          "wireguard_public_key": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Node's WireGuard public key, or null."
-          },
-          "dns_server_override": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "A DNS server the Node uses instead of Orbit's, or null."
-          },
-          "ssh_host_fingerprint": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The pinned SSH host key fingerprint, or null."
-          },
-          "failed_step": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The step the last Node operation failed at, or null."
-          },
-          "error_code": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The last Node operation's error code, or null."
-          },
-          "settings": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NodeSettings"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The Node's settings."
-          },
-          "updating": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NodeUpdating"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The Gateway release the Node is taking, or null."
-          },
-          "swamp_worker_selected": {
-            "type": "boolean",
-            "description": "True when the Node may run Swamp workers."
-          },
-          "agent": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NodeAgent"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The Node agent's liveness, or null when the Node has no agent."
-          },
-          "cluster_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Cluster's name, or null."
-          },
-          "assignments": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/NodeRoleAssignment"
-            },
-            "description": "The Node's role assignments with their status; empty when none."
-          },
-          "reboot_hold": {
-            "type": "boolean",
-            "description": "True when fleet reboots skip this Node."
-          },
-          "primary_agent": {
-            "type": "boolean",
-            "description": "True when this agent-role Node is the primary agent."
-          }
-        },
         "required": [
-          "id",
-          "cluster_id",
           "name",
-          "status",
-          "platform",
-          "architecture",
-          "tld",
-          "public_ssh_host",
-          "public_ssh_port",
-          "user",
-          "wireguard_ip",
-          "lan_ip",
-          "wireguard_public_key",
-          "dns_server_override",
-          "ssh_host_fingerprint",
-          "failed_step",
-          "error_code",
-          "settings",
-          "updating",
-          "swamp_worker_selected",
-          "agent",
-          "cluster_name",
-          "assignments",
-          "reboot_hold",
-          "primary_agent"
-        ]
-      },
-      "NodeAgent": {
-        "type": "object",
-        "properties": {
-          "state": {
-            "type": "string",
-            "enum": [
-              "online",
-              "offline",
-              "not_seen",
-              "unknown"
-            ],
-            "description": "online, offline, not_seen or unknown."
-          },
-          "since": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Since when the state holds, or null."
-          }
-        },
-        "required": [
-          "state",
-          "since"
-        ]
-      },
-      "NodeCi": {
-        "type": "object",
-        "properties": {
-          "places": {
-            "type": "integer",
-            "description": "How many CI jobs the Node runs at once (0 to 64)."
-          },
-          "proof_only": {
-            "type": "boolean",
-            "description": "True when the Node runs only proof jobs."
-          }
-        },
-        "required": [
-          "places",
-          "proof_only"
-        ]
-      },
-      "NodeRoleAssignment": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "description": "The assignment id."
-          },
-          "role": {
-            "type": "string",
-            "description": "The role name."
-          },
-          "status": {
-            "type": "string",
-            "description": "The assignment's lifecycle status."
-          },
-          "failed_step": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The step the last role operation failed at, or null."
-          },
-          "error_code": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The last role operation's error code, or null."
-          }
-        },
-        "required": [
-          "id",
-          "role",
-          "status",
-          "failed_step",
-          "error_code"
-        ]
-      },
-      "NodeSettings": {
-        "type": "object",
-        "properties": {
-          "apps": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NodeStorageApps"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Where Instances store apps on the Node, or null for the default."
-          },
-          "nested_fleet": {
-            "type": "boolean",
-            "description": "True when the Node may host nested fleets."
-          },
-          "instance_host": {
-            "type": "boolean",
-            "description": "True when the Node hosts Instances."
-          },
-          "ci": {
-            "$ref": "#/components/schemas/NodeCi",
-            "description": "The Node's CI settings."
-          }
-        },
-        "required": [
-          "apps",
-          "nested_fleet",
-          "instance_host",
-          "ci"
-        ]
-      },
-      "NodeStorageApps": {
-        "type": "object",
-        "properties": {
-          "path": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The apps directory on the Node."
-          }
-        },
-        "required": [
-          "path"
-        ]
-      },
-      "NodeUpdating": {
-        "type": "object",
-        "properties": {
-          "kind": {
-            "type": "string",
-            "enum": [
-              "gateway_release"
-            ],
-            "description": "Always gateway_release."
-          },
-          "since": {
-            "type": "string",
-            "description": "When the update started."
-          },
-          "release": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "The Gateway release id, or null."
-          }
-        },
-        "required": [
-          "kind",
-          "since",
-          "release"
-        ]
-      },
-      "NodeAddReply": {
-        "type": "object",
-        "required": [
-          "data",
-          "meta"
+          "host",
+          "roles",
+          "online",
+          "last_seen",
+          "version",
+          "created_at"
         ],
         "properties": {
-          "data": {
-            "type": "object",
-            "description": "The node.add Operation.",
-            "required": [
-              "id",
-              "kind",
-              "status",
-              "poll_after_seconds"
-            ],
-            "properties": {
-              "id": {
-                "type": "integer",
-                "description": "The Operation id. Follow it with operation-show or on the private-operation.{id} channel.",
-                "example": 8120
-              },
-              "kind": {
-                "type": "string",
-                "description": "Always node.add.",
-                "enum": [
-                  "node.add"
-                ]
-              },
-              "status": {
-                "type": "string",
-                "description": "queued when the Gateway will bootstrap the Node over SSH; running when a wait ran out while it ran.",
-                "enum": [
-                  "queued",
-                  "running"
-                ]
-              },
-              "poll_after_seconds": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "description": "Seconds to wait before the first operation-show; null when the Operation has already ended.",
-                "example": 2
-              }
-            }
-          },
-          "meta": {
-            "$ref": "#/components/schemas/Meta",
-            "description": "Response metadata."
-          }
-        }
-      },
-      "NodeAddError": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "error"
-        ],
-        "properties": {
-          "status": {
-            "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
-          },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required",
-                  "cluster.not_found",
-                  "node.tld_taken",
-                  "node.has_instances",
-                  "node.user_change_unsupported",
-                  "cluster.membership_conflict",
-                  "cluster.lan_ip_conflict",
-                  "operation.target_busy",
-                  "operation.idempotency_conflict",
-                  "node.platform_unsupported",
-                  "node.architecture_unsupported",
-                  "node.invalid_linux_user",
-                  "node.ssh_host_fingerprint_required",
-                  "node.tld_required",
-                  "node.tld_invalid",
-                  "validation.failed"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
-              }
-            }
-          }
-        }
-      },
-      "NodeShowError": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "error"
-        ],
-        "properties": {
-          "status": {
-            "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
-          },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required",
-                  "http.404"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
-              }
-            }
-          }
-        }
-      },
-      "NodeAccess": {
-        "type": "object",
-        "properties": {
-          "can_access": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/NodeAccessNode"
-            },
-            "description": "The Nodes this Node may address; empty when none."
-          },
-          "accessible_by": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/NodeAccessNode"
-            },
-            "description": "The Nodes that may address this Node; empty when none."
-          }
-        },
-        "required": [
-          "can_access",
-          "accessible_by"
-        ]
-      },
-      "NodeAccessNode": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "description": "The Node id."
-          },
           "name": {
             "type": "string",
-            "description": "The Node name."
-          }
-        },
-        "required": [
-          "id",
-          "name"
-        ]
-      },
-      "NodeDetail": {
-        "type": "object",
-        "description": "The Node with its access grants.",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "description": "The Node id."
+            "description": "Unique node name."
           },
-          "cluster_id": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "The Cluster the Node belongs to, or null."
-          },
-          "name": {
+          "host": {
             "type": "string",
-            "description": "The Node's unique name."
+            "description": "Hostname or address of the node."
           },
-          "status": {
-            "type": "string",
-            "description": "The Node's lifecycle status."
-          },
-          "platform": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "linux, macos or ipados, or null when unknown."
-          },
-          "architecture": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The machine architecture, or null when unknown."
-          },
-          "tld": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Node's app-dev TLD, or null."
-          },
-          "public_ssh_host": {
-            "type": "string",
-            "description": "The SSH host the Gateway bootstraps over."
-          },
-          "public_ssh_port": {
-            "type": "integer",
-            "description": "The SSH port."
-          },
-          "user": {
-            "type": "string",
-            "description": "The managed Linux user."
-          },
-          "wireguard_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Node's WireGuard address, or null before it joins."
-          },
-          "lan_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Node's LAN IPv4 address, or null."
-          },
-          "wireguard_public_key": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Node's WireGuard public key, or null."
-          },
-          "dns_server_override": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "A DNS server the Node uses instead of Orbit's, or null."
-          },
-          "ssh_host_fingerprint": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The pinned SSH host key fingerprint, or null."
-          },
-          "failed_step": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The step the last Node operation failed at, or null."
-          },
-          "error_code": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The last Node operation's error code, or null."
-          },
-          "settings": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NodeSettings"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The Node's settings."
-          },
-          "updating": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NodeUpdating"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The Gateway release the Node is taking, or null."
-          },
-          "swamp_worker_selected": {
-            "type": "boolean",
-            "description": "True when the Node may run Swamp workers."
-          },
-          "agent": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NodeAgent"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The Node agent's liveness, or null when the Node has no agent."
-          },
-          "cluster_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The Cluster's name, or null."
-          },
-          "assignments": {
+          "roles": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/NodeRoleAssignment"
+              "$ref": "#/components/schemas/NodeRole"
             },
-            "description": "The Node's role assignments with their status; empty when none."
+            "description": "Roles assigned to the node."
           },
-          "reboot_hold": {
+          "online": {
             "type": "boolean",
-            "description": "True when fleet reboots skip this Node."
+            "description": "True when the node agent sent a recent heartbeat."
           },
-          "primary_agent": {
-            "type": "boolean",
-            "description": "True when this agent-role Node is the primary agent."
-          },
-          "access": {
-            "$ref": "#/components/schemas/NodeAccess",
-            "description": "Which Nodes may address this Node, and which it may address."
-          }
-        },
-        "required": [
-          "id",
-          "cluster_id",
-          "name",
-          "status",
-          "platform",
-          "architecture",
-          "tld",
-          "public_ssh_host",
-          "public_ssh_port",
-          "user",
-          "wireguard_ip",
-          "lan_ip",
-          "wireguard_public_key",
-          "dns_server_override",
-          "ssh_host_fingerprint",
-          "failed_step",
-          "error_code",
-          "settings",
-          "updating",
-          "swamp_worker_selected",
-          "agent",
-          "cluster_name",
-          "assignments",
-          "reboot_hold",
-          "primary_agent",
-          "access"
-        ]
-      },
-      "NodeRemoveReply": {
-        "type": "object",
-        "required": [
-          "data",
-          "meta"
-        ],
-        "properties": {
-          "data": {
-            "type": "object",
-            "description": "The node.remove Operation.",
-            "required": [
-              "id",
-              "kind",
-              "status",
-              "poll_after_seconds"
-            ],
-            "properties": {
-              "id": {
-                "type": "integer",
-                "description": "The Operation id. Follow it with operation-show or on the private-operation.{id} channel.",
-                "example": 8120
-              },
-              "kind": {
-                "type": "string",
-                "description": "Always node.remove.",
-                "enum": [
-                  "node.remove"
-                ]
-              },
-              "status": {
-                "type": "string",
-                "description": "queued when the executors will shed the Node's roles; running when a wait ran out while it ran.",
-                "enum": [
-                  "queued",
-                  "running"
-                ]
-              },
-              "poll_after_seconds": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "description": "Seconds to wait before the first operation-show; null when the Operation has already ended.",
-                "example": 2
-              }
-            }
-          },
-          "meta": {
-            "$ref": "#/components/schemas/Meta",
-            "description": "Response metadata."
-          }
-        }
-      },
-      "NodeRemoveError": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "error"
-        ],
-        "properties": {
-          "status": {
-            "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
-          },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required",
-                  "http.404",
-                  "node.has_instances",
-                  "operation.target_busy",
-                  "operation.idempotency_conflict",
-                  "validation.failed"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
-              }
-            }
-          }
-        }
-      },
-      "NodeRoleListError": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "error"
-        ],
-        "properties": {
-          "status": {
-            "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
-          },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required",
-                  "http.404"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
-              }
-            }
-          }
-        }
-      },
-      "NodeRoleAddReply": {
-        "type": "object",
-        "required": [
-          "data",
-          "meta"
-        ],
-        "properties": {
-          "data": {
-            "type": "object",
-            "description": "The node.role_add Operation.",
-            "required": [
-              "id",
-              "kind",
-              "status",
-              "poll_after_seconds"
-            ],
-            "properties": {
-              "id": {
-                "type": "integer",
-                "description": "The Operation id. Follow it with operation-show or on the private-operation.{id} channel.",
-                "example": 8120
-              },
-              "kind": {
-                "type": "string",
-                "description": "Always node.role_add.",
-                "enum": [
-                  "node.role_add"
-                ]
-              },
-              "status": {
-                "type": "string",
-                "description": "queued when the Node's executor will apply the role; running when a wait ran out while it ran.",
-                "enum": [
-                  "queued",
-                  "running"
-                ]
-              },
-              "poll_after_seconds": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "description": "Seconds to wait before the first operation-show; null when the Operation has already ended.",
-                "example": 2
-              }
-            }
-          },
-          "meta": {
-            "$ref": "#/components/schemas/Meta",
-            "description": "Response metadata."
-          }
-        }
-      },
-      "NodeRoleAddError": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "error"
-        ],
-        "properties": {
-          "status": {
-            "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
-          },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required",
-                  "http.404",
-                  "node.role_conflict",
-                  "operation.target_busy",
-                  "operation.idempotency_conflict",
-                  "validation.failed"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
-              }
-            }
-          }
-        }
-      },
-      "NodeRoleRemoveReply": {
-        "type": "object",
-        "required": [
-          "data",
-          "meta"
-        ],
-        "properties": {
-          "data": {
-            "type": "object",
-            "description": "The node.role_remove Operation.",
-            "required": [
-              "id",
-              "kind",
-              "status",
-              "poll_after_seconds"
-            ],
-            "properties": {
-              "id": {
-                "type": "integer",
-                "description": "The Operation id. Follow it with operation-show or on the private-operation.{id} channel.",
-                "example": 8120
-              },
-              "kind": {
-                "type": "string",
-                "description": "Always node.role_remove.",
-                "enum": [
-                  "node.role_remove"
-                ]
-              },
-              "status": {
-                "type": "string",
-                "description": "queued when the Node's executor will remove the role; running when a wait ran out while it ran.",
-                "enum": [
-                  "queued",
-                  "running"
-                ]
-              },
-              "poll_after_seconds": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "description": "Seconds to wait before the first operation-show; null when the Operation has already ended.",
-                "example": 2
-              }
-            }
-          },
-          "meta": {
-            "$ref": "#/components/schemas/Meta",
-            "description": "Response metadata."
-          }
-        }
-      },
-      "NodeRoleRemoveError": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "error"
-        ],
-        "properties": {
-          "status": {
-            "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
-          },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required",
-                  "http.404",
-                  "operation.target_busy",
-                  "operation.idempotency_conflict",
-                  "validation.failed"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
-              }
-            }
-          }
-        }
-      },
-      "OperationListError": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "error"
-        ],
-        "properties": {
-          "status": {
-            "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
-          },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
-              }
-            }
-          }
-        }
-      },
-      "CursorMeta": {
-        "type": "object",
-        "description": "Response metadata.",
-        "required": [
-          "request_id",
-          "warnings",
-          "next_cursor"
-        ],
-        "properties": {
-          "request_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "The id of this request, also in the X-Orbit-Request-Id header and its Activity row."
-          },
-          "warnings": {
-            "type": "array",
-            "example": [],
-            "description": "What the Gateway ignored in this request: one entry per unknown parameter. An empty list when nothing was ignored. The same over HTTP and MCP.",
-            "items": {
-              "type": "object",
-              "required": [
-                "code",
-                "field",
-                "hint"
-              ],
-              "properties": {
-                "code": {
-                  "type": "string",
-                  "enum": [
-                    "parameter.unknown"
-                  ],
-                  "description": "What was wrong: `parameter.unknown`, a parameter the endpoint does not take."
-                },
-                "field": {
-                  "type": "string",
-                  "description": "The name of the parameter that was ignored, as the caller sent it."
-                },
-                "hint": {
-                  "type": [
-                    "string",
-                    "null"
-                  ],
-                  "description": "What to use instead, for example `use cursor`. Null when nothing replaces it."
-                }
-              }
-            }
-          },
-          "next_cursor": {
+          "last_seen": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Opaque continuation token for the next page. Null on the last page."
-          }
-        }
-      },
-      "OperationListItem": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "description": "The Operation id."
+            "format": "date-time",
+            "description": "UTC timestamp of the last agent heartbeat, or null before the first heartbeat."
           },
-          "kind": {
-            "type": "string",
-            "description": "What runs, family.verb."
-          },
-          "target_type": {
-            "description": "The shared kind of record this Operation acts on.",
-            "$ref": "#/components/schemas/TargetKind"
-          },
-          "target_id": {
-            "type": "integer",
-            "description": "The record it acts on."
-          },
-          "status": {
-            "type": "string",
-            "description": "queued, running, waiting, succeeded, failed, cancelled or interrupted.",
-            "enum": [
-              "queued",
-              "running",
-              "waiting",
-              "succeeded",
-              "failed",
-              "cancelled",
-              "interrupted"
-            ]
-          },
-          "sequence": {
-            "type": "integer",
-            "description": "Increases on every visible change."
-          },
-          "current_step": {
+          "version": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The step that runs now, or null."
-          },
-          "failed_step": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The step it failed at, or null."
-          },
-          "error_code": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The error code, or null."
-          },
-          "cancel_requested": {
-            "type": "boolean",
-            "description": "True when a cancel was asked for."
-          },
-          "attempts": {
-            "type": "integer",
-            "description": "How many times the engine retried."
-          },
-          "triggered_by": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Who started it (operator, a schedule, a Node), or null."
-          },
-          "caller_node_id": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "The Node that started it, or null."
-          },
-          "caller_node_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The name of the Node that started it, or null."
+            "description": "Last reported agent version, or null before the first heartbeat."
           },
           "created_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When it was recorded."
-          },
-          "started_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When it started, or null."
-          },
-          "finished_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When it ended, or null."
-          },
-          "poll_after_seconds": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "Seconds before the next operation-show, or null once ended."
-          },
-          "assistance": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "additionalProperties": true,
-            "description": "What an operator must do to unblock it, or null."
-          },
-          "error": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "additionalProperties": true,
-            "description": "The safe error detail, or null."
-          },
-          "current_step_started_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When the current step started, or null."
-          },
-          "current_step_observed_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When the current step last reported, or null."
-          },
-          "overdue_since": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Since when it is overdue, or null."
-          },
-          "hold_wait_reason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Why it waits on a hold, or null."
-          },
-          "ready_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When a waiting Operation may run, or null."
-          }
-        },
-        "required": [
-          "id",
-          "kind",
-          "target_type",
-          "target_id",
-          "status",
-          "sequence",
-          "current_step",
-          "failed_step",
-          "error_code",
-          "cancel_requested",
-          "attempts",
-          "triggered_by",
-          "caller_node_id",
-          "caller_node_name",
-          "created_at",
-          "started_at",
-          "finished_at",
-          "poll_after_seconds",
-          "assistance",
-          "error",
-          "current_step_started_at",
-          "current_step_observed_at",
-          "overdue_since",
-          "hold_wait_reason",
-          "ready_at"
-        ]
-      },
-      "OperationShowError": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "error"
-        ],
-        "properties": {
-          "status": {
-            "type": "integer",
-            "description": "Optional HTTP status code included by `RequireEnabledExtension` (`extension.disabled`)."
-          },
-          "error": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "code",
-              "message"
-            ],
-            "properties": {
-              "code": {
-                "type": "string",
-                "enum": [
-                  "peer.identity_unknown",
-                  "node_access.required",
-                  "http.404"
-                ],
-                "description": "The refusal code: a closed set per endpoint, the codes of the error table of this page (`x-errors`). A client can switch on it."
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe message without credentials, environment values, or remote output."
-              },
-              "details": {
-                "oneOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "array",
-                    "maxItems": 0
-                  }
-                ],
-                "description": "Bounded, redacted details such as the conflicting record IDs or the failed validation rule. Encodes as `[]` when empty and as a JSON object when non-empty; omitted by `GuardBrowserOrigins` (`api.origin_refused`). The request ID travels in the `X-Orbit-Request-Id` response header."
-              }
-            }
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the node was added."
           }
         }
+      },
+      "OperationStatus": {
+        "type": "string",
+        "enum": [
+          "running",
+          "succeeded",
+          "failed"
+        ],
+        "description": "Operation lifecycle status."
       },
       "Operation": {
         "type": "object",
+        "required": [
+          "id",
+          "node",
+          "kind",
+          "input",
+          "status",
+          "result",
+          "error",
+          "created_at",
+          "finished_at",
+          "poll_after_seconds"
+        ],
         "properties": {
           "id": {
-            "type": "integer",
-            "description": "The Operation id."
+            "type": "string",
+            "format": "uuid",
+            "description": "Operation UUID."
+          },
+          "node": {
+            "type": "string",
+            "description": "Target node name."
           },
           "kind": {
             "type": "string",
-            "description": "What runs, family.verb."
-          },
-          "target_type": {
-            "description": "The shared kind of record this Operation acts on.",
-            "$ref": "#/components/schemas/TargetKind"
-          },
-          "target_id": {
-            "type": "integer",
-            "description": "The record it acts on."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.role_add`, or `node.role_remove`."
           },
           "input": {
-            "oneOf": [
-              {
-                "type": "object",
-                "additionalProperties": true
-              },
-              {
-                "type": "array",
-                "maxItems": 0
-              }
-            ],
-            "description": "The admitted input; long or nested values are left out of this summary."
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Recorded input parameters for the Operation."
           },
           "status": {
-            "type": "string",
-            "enum": [
-              "queued",
-              "running",
-              "waiting",
-              "succeeded",
-              "failed",
-              "cancelled",
-              "interrupted"
-            ],
-            "description": "queued, running, waiting, succeeded, failed, cancelled or interrupted."
-          },
-          "sequence": {
-            "type": "integer",
-            "description": "Increases on every visible change."
-          },
-          "current_step": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The step that runs now, or null."
-          },
-          "failed_step": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The step it failed at, or null."
-          },
-          "error_code": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The error code, or null."
+            "$ref": "#/components/schemas/OperationStatus"
           },
           "result": {
             "oneOf": [
@@ -3339,223 +823,90 @@
                 "additionalProperties": true
               },
               {
-                "type": "array",
-                "maxItems": 0
-              },
-              {
                 "type": "null"
               }
             ],
-            "description": "The result, or null until it ends."
+            "description": "Result payload once finished, or null."
           },
-          "cancel_requested": {
-            "type": "boolean",
-            "description": "True when a cancel was asked for."
-          },
-          "attempts": {
-            "type": "integer",
-            "description": "How many times the engine retried."
-          },
-          "triggered_by": {
+          "error": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Who started it (operator, a schedule, a Node), or null."
-          },
-          "caller_node_id": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "The Node that started it, or null."
-          },
-          "caller_node_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The name of the Node that started it, or null."
+            "description": "Error message if the Operation failed, or null."
           },
           "created_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When it was recorded."
-          },
-          "started_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When it started, or null."
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Operation was created."
           },
           "finished_at": {
             "type": [
               "string",
               "null"
             ],
-            "description": "When it ended, or null."
+            "format": "date-time",
+            "description": "UTC timestamp when the Operation finished, or null while running."
           },
           "poll_after_seconds": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "Seconds before the next operation-show, or null once ended."
-          },
-          "assistance": {
-            "oneOf": [
-              {
-                "type": "object",
-                "additionalProperties": true
-              },
-              {
-                "type": "array",
-                "maxItems": 0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "What an operator must do to unblock it, or null."
-          },
-          "error": {
-            "oneOf": [
-              {
-                "type": "object",
-                "additionalProperties": true
-              },
-              {
-                "type": "array",
-                "maxItems": 0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The safe error detail, or null."
-          },
-          "current_step_started_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When the current step started, or null."
-          },
-          "current_step_observed_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When the current step last reported, or null."
-          },
-          "steps": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/OperationStep"
-            },
-            "description": "The recorded steps; empty when none."
-          },
-          "overdue_since": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Since when it is overdue, or null."
-          },
-          "hold_wait_reason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Why it waits on a hold, or null."
-          },
-          "ready_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When a waiting Operation may run, or null."
+            "description": "Seconds to wait before polling again while running, or null once finished."
           }
-        },
-        "required": [
-          "id",
-          "kind",
-          "target_type",
-          "target_id",
-          "input",
-          "status",
-          "sequence",
-          "current_step",
-          "failed_step",
-          "error_code",
-          "result",
-          "cancel_requested",
-          "attempts",
-          "triggered_by",
-          "caller_node_id",
-          "caller_node_name",
-          "created_at",
-          "started_at",
-          "finished_at",
-          "poll_after_seconds",
-          "assistance",
-          "error",
-          "current_step_started_at",
-          "current_step_observed_at",
-          "steps",
-          "overdue_since",
-          "hold_wait_reason",
-          "ready_at"
-        ]
+        }
       },
-      "OperationStep": {
+      "OperationEnvelope": {
         "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "The step name."
-          },
-          "job": {
-            "type": "string",
-            "description": "The job that ran it."
-          },
-          "status": {
-            "type": "string",
-            "enum": [
-              "running",
-              "succeeded",
-              "failed",
-              "skipped",
-              "cancelled",
-              "interrupted"
-            ],
-            "description": "The step's status."
-          },
-          "started_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When it started, or null."
-          },
-          "finished_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "When it ended, or null."
-          }
-        },
         "required": [
-          "name",
-          "job",
-          "status",
-          "started_at",
-          "finished_at"
-        ]
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/Operation"
+          }
+        }
+      },
+      "CursorMeta": {
+        "type": "object",
+        "required": [
+          "next_cursor"
+        ],
+        "properties": {
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque cursor for the next page, or null on the last page."
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "Machine-readable error code."
+              },
+              "message": {
+                "type": "string",
+                "description": "Human-readable error description."
+              }
+            }
+          }
+        }
       }
     }
   }

@@ -1,6 +1,6 @@
-# Orbit Omega Docs
+# Orbit Docs
 
-Mintlify documentation site for Orbit Omega Slice 1, adapted from the legacy Orbit docs and trimmed to what Slice 1 defines.
+Mintlify documentation site for Orbit.
 
 ## Local preview
 

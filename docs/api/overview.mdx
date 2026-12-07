@@ -1,91 +1,119 @@
 ---
 title: "Using the API"
 sidebarTitle: "Overview"
-description: "Target HTTP API and MCP conventions for Orbit Omega Slice 1: authentication, envelopes, warnings, Operations, and error codes."
+description: "HTTP API conventions for Orbit: bearer authentication, response envelopes, pagination, Operations, and errors."
 ---
 
-<Warning>
-  **Target contract**: Every endpoint in this reference documents the target Slice 1 API shape. The Rust Gateway (`crates/gateway`) is being built alongside these docs.
-</Warning>
+<Note>
+  **Target contract**: The Orbit API is being built. Endpoints and fields may change.
+</Note>
 
-Orbit Omega exposes one versioned HTTP API under `/api/v1` and an MCP server backed by the same handlers. There is no CLI.
+Orbit exposes a versioned HTTP API under `/api/v1` and an MCP server backed by the same handlers. There is no CLI.
 
-## Transport and identity
+## Authentication
 
-- **Base URL**: `https://gateway.omega` on the private WireGuard network.
-- **Peer identity**: The Gateway identifies callers by their WireGuard peer address and requires that address to belong to an active Node. Unknown callers receive HTTP `403` with `peer.identity_unknown`.
-- **Node access**: Acting on a Node requires a directed access grant from the caller to the target Node (a Node always has access to itself). Missing grants receive HTTP `403` with `node_access.required`.
-- **Public status**: [`GET /api/v1/gateway/status`](/api/gateway/status) is readable without WireGuard identity; active peers receive additional fleet fields (`auto_release` and `desired_fleet_state`).
+Every `/api/v1` request requires a bearer token in the `Authorization` header:
 
-## Response envelope and warnings
-
-Every JSON success response uses one envelope:
-
-```json
-{
-  "data": { "id": 1, "name": "gateway", "status": "active" },
-  "meta": {
-    "request_id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
-    "warnings": []
-  }
-}
+```http
+Authorization: Bearer <token>
 ```
 
-- `meta.request_id` is the UUID of the request (also returned in the `X-Orbit-Request-Id` response header).
-- `meta.warnings` lists any unknown parameters that the Gateway ignored instead of rejecting, each shaped as `{ "code": "parameter.unknown", "field": "<name>", "hint": "<replacement or null>" }`. This behaves identically over HTTP and MCP.
-- Cursor-paged lists (such as [`operation:list`](/api/operation/list)) also include `meta.next_cursor`, which is an opaque string or `null` on the last page.
+Requests without a valid token receive HTTP `401` with error code `unauthorized`.
 
-## Starting and following Operations
+`GET /health` does not require authentication and returns `{"status": "ok"}`.
 
-Endpoints that start asynchronous work ([`node:add`](/api/node/add), [`node:remove`](/api/node/remove), [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove)) share one target contract:
+## Response envelopes
 
-- **Default reply (`202 Accepted`)**: Returns only the compact Operation handle:
+Single-resource endpoints return a `data` object:
 
 ```json
 {
   "data": {
-    "id": 8120,
-    "kind": "node.add",
-    "status": "queued",
-    "poll_after_seconds": 2
-  },
-  "meta": {
-    "request_id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
-    "warnings": []
+    "name": "app-dev",
+    "host": "10.0.0.2",
+    "roles": [],
+    "online": true,
+    "last_seen": "2026-12-07T09:00:00Z",
+    "version": "0.1.0",
+    "created_at": "2026-12-07T08:00:00Z"
   }
 }
 ```
 
-- **Server-side wait (`?wait=1..60`)**: Holds the reply for up to 60 seconds. If the Operation reaches a terminal status in time, the Gateway answers HTTP `200` with the full [`operation:show`](/api/operation/show) shape. If the wait expires first, it answers HTTP `202` with the handle.
-- **Retry safety**: Pass `Idempotency-Key` (1–128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`; passed as `idempotency_key` over MCP). Replaying the same key with the same input returns the existing Operation; reusing it with different input returns `409 operation.idempotency_conflict`.
+Paginated list endpoints ([`node:list`](/api/node/list) and [`operation:list`](/api/operation/list)) include `meta.next_cursor`:
 
-## Error envelope
+```json
+{
+  "data": [],
+  "meta": {
+    "next_cursor": null
+  }
+}
+```
 
-Every refusal uses one error envelope with a closed per-endpoint set of error codes:
+Pass `limit` (1 to 200, default 50) and `cursor` to read the next page. `meta.next_cursor` is an opaque string, or `null` on the last page.
+
+## Asynchronous Operations
+
+Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](/api/node/remove), [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove)) return HTTP `202 Accepted` with the new Operation:
+
+```json
+{
+  "data": {
+    "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+    "node": "app-dev",
+    "kind": "node.add",
+    "input": {
+      "name": "app-dev",
+      "host": "10.0.0.2",
+      "roles": ["app-dev"]
+    },
+    "status": "running",
+    "result": null,
+    "error": null,
+    "created_at": "2026-12-07T09:00:00Z",
+    "finished_at": null,
+    "poll_after_seconds": 2
+  }
+}
+```
+
+Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`. Once finished, `poll_after_seconds` is `null`.
+
+## Errors
+
+Every error response uses one envelope:
 
 ```json
 {
   "error": {
-    "code": "operation.target_busy",
-    "message": "Another Operation holds the same target.",
-    "details": {}
+    "code": "not_found",
+    "message": "node app-dev not found"
   }
 }
 ```
 
-The request ID is returned in the `X-Orbit-Request-Id` response header. Error messages and details never include credentials, environment values, or raw remote output.
+Common HTTP statuses and error codes:
 
-## Slice 1 target endpoints
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | Requested node, role, or Operation does not exist. |
+| `409` | `node.exists`, `node.busy`, `role.exists`, `role.busy` | Conflict with current node or role state. |
+| `422` | `validation_failed` | Request body or query parameter is invalid. |
+| `500` | `internal` | Internal Gateway error. |
+
+## Endpoints
 
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
-| [`gateway:status`](/api/gateway/status) | `GET /api/v1/gateway/status` | Show Gateway health, version, serving release, and cached fleet state. |
-| [`node:list`](/api/node/list) | `GET /api/v1/nodes` | List Nodes the caller can access with assignments, liveness, and settings. |
-| [`node:add`](/api/node/add) | `POST /api/v1/nodes` | Register and bootstrap a Node over SSH, then apply its roles over NATS. |
-| [`node:show`](/api/node/show) | `GET /api/v1/nodes/{node}` | Show one Node including its directed access grants. |
-| [`node:remove`](/api/node/remove) | `DELETE /api/v1/nodes/{node}` | Shed a Node's roles, revoke WireGuard access, and delete its record. |
-| [`node:role:list`](/api/node/role-list) | `GET /api/v1/nodes/{node}/roles` | List role assignments and statuses for one Node. |
-| [`node:role:add`](/api/node/role-add) | `POST /api/v1/nodes/{node}/roles` | Add a role to a Node or re-apply (`converge_existing`) an existing role. |
-| [`node:role:remove`](/api/node/role-remove) | `DELETE /api/v1/nodes/{node}/roles/{role}` | Remove a role from a Node (with optional `force`, `purge_data`, `offline`). |
-| [`operation:list`](/api/operation/list) | `GET /api/v1/operations` | List Operations newest first with filters and opaque cursor pagination. |
-| [`operation:show`](/api/operation/show) | `GET /api/v1/operations/{operation}` | Show one Operation with its admitted input, steps, result, and error. |
+| [`gateway:status`](/api/gateway/status) | `GET /api/v1/gateway/status` | Show Gateway health, uptime, NATS state, database health, and node counts. |
+| [`node:list`](/api/node/list) | `GET /api/v1/nodes` | List registered nodes with cursor pagination. |
+| [`node:add`](/api/node/add) | `POST /api/v1/nodes` | Register a node, wait for its agent heartbeat, and apply initial roles. |
+| [`node:show`](/api/node/show) | `GET /api/v1/nodes/{node}` | Show one node with its roles and online status. |
+| [`node:remove`](/api/node/remove) | `DELETE /api/v1/nodes/{node}` | Stop an online node's agent and delete the node record. |
+| [`node:role:list`](/api/node/role-list) | `GET /api/v1/nodes/{node}/roles` | List role assignments and statuses for one node. |
+| [`node:role:add`](/api/node/role-add) | `POST /api/v1/nodes/{node}/roles` | Add a role to a node. |
+| [`node:role:remove`](/api/node/role-remove) | `DELETE /api/v1/nodes/{node}/roles/{role}` | Remove a role from a node. |
+| [`operation:list`](/api/operation/list) | `GET /api/v1/operations` | List Operations newest first with filters and cursor pagination. |
+| [`operation:show`](/api/operation/show) | `GET /api/v1/operations/{id}` | Show one Operation by UUID. |
