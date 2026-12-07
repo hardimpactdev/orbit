@@ -30,9 +30,10 @@ description: "Assign a role to a node, or retry a failed role."
 <div className="flow-at" data-chart="node/role-add"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP` and removed local CLI validation and `--converge` / Analytics / Swamp / PHP pool / Metrics / DNS / certificate phases.
+- Replaced the CLI caller lane with `HTTP / MCP` and removed local CLI validation and `--converge` (handled by `node:converge`), Analytics, Swamp, PHP pool, Metrics, and CI-runner phases.
 - Replaced WireGuard peer identity and node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp workflow and Ansible phases with an online heartbeat check, a node lock (`409 node.busy`), and a sealed `role.add` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` installs the role's software directly on the node.
+- Kept Orbit's role certificate signing, fleet role-site publication, and private DNS publication steps in the chart as not built yet.
 - Noted retrying a `failed` role (including roles marked `failed` when `node:add` stops early) and clearing a failed role with `node:role:remove`.
 - Updated role guard codes to match the current endpoint (`404 not_found`, `409 role.exists`, `409 role.busy`, `409 node.busy`, `422 validation_failed`, `500 internal`).
 </Accordion>

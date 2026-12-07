@@ -1,14 +1,17 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/node/role-converge.mmd
   %% kind: node.role_converge
   autonumber
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: runs inside node.converge over NATS JetStream instead of a standalone node:role:add --converge Swamp/Ansible run (no CLI lane, no Swamp/Analytics/PHP-pools/Metrics/CI-seed-listener phases) — roles.md and node:converge design
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
   GW->>B: Publish node.converge order<br/>orbit.agent.{node}.orders
   B->>N: Pull node.converge order
+  %% deviation: compares agent-side role marks and live drift instead of Gateway-stored phase digests — drift triggers re-apply directly on the agent
   Note over N: Read the node<br/>role marks · drift
   %%> What it does:
   %%> - compares each role's current step digest with the digest in its role mark and checks its files, links, folders, users, packages and services
@@ -24,6 +27,12 @@ sequenceDiagram
     %%> - files and links: rewrites only content that differs; owner and mode are set when they differ
     %%> - services: start when stopped, reload or cycle only when a file they depend on changed
     %%> - scripts: each reports `changed` or `unchanged` and acts only when needed
+    %% not built yet: role certificate signing, fleet role-site publication, and private DNS publication during role converge
+    opt certificates, fleet sites, or DNS (being built)
+      Note over GW,N: Sign certs, publish sites & private DNS (being built)
+      %%> Status:
+      %%> - being built: signing role certificates, publishing fleet sites, and updating private DNS during role convergence
+    end
     alt every step passes
       %% path: converged
       Note over N: Record the step digest<br/>status: converged

@@ -1,14 +1,18 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/node/list.mmd
   %% command: node:list
   %% kind: node.list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI exit codes or text formatting) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Laravel API — plain Orbit naming
   participant GW as Gateway<br/>orbit-gateway
   C->>GW: node:list<br/>GET /api/v1/nodes
   %%> Request:
   %%> - `GET /api/v1/nodes` with optional `limit` (1 to 200, default 50) and `cursor`
+  %% deviation: bearer token check (401 unauthorized) and cursor/limit validation (422 validation_failed) replace WireGuard shared Node authority (node_access.required) — bearer auth and cursor pagination
   Note over GW: Check token and query<br/>bearer token · limit · cursor
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization`
@@ -37,6 +41,7 @@ sequenceDiagram
       %%> - the node list is empty
     else nodes recorded
       %% path: recorded
+      %% deviation: projects 15 s heartbeat liveness and health from orbit.agent.<node>.state instead of Cluster, reboot/image holds, and agent.state: unknown — matches SQLite schema and agent state observer
       Note over GW: Project recorded state<br/>roles · liveness · health
       %%> What it does:
       %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)

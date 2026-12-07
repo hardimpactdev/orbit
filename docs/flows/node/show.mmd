@@ -1,14 +1,17 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/node/show.mmd
   %% command: node:show
   %% kind: node.show
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   C->>GW: node:show<br/>GET /api/v1/nodes/{node}
   %%> Request:
   %%> - `GET /api/v1/nodes/{node}`
+  %% deviation: bearer token check (401 unauthorized) runs before node lookup, replacing WireGuard NodeAccessAuthorizer (node_access.required) — bearer auth only
   Note over GW: Check bearer token
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization`
@@ -31,6 +34,7 @@ sequenceDiagram
       %%> - no records change and no Operation starts
     else node found
       %% path: node-found
+      %% deviation: computes health and item-by-item drift from orbit.agent.<node>.state (75 s window) and 15 s heartbeat liveness instead of Grafana, reboot/image holds, and agent: null / unknown branches — matches agent state observer
       Note over GW: Compute health and drift<br/>state report · 75 s window
       %%> What it does:
       %%> - compares the node's latest state report (`orbit.agent.<node>.state`, kept in memory) with its desired roles and Tools

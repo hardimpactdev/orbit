@@ -87,13 +87,13 @@ A node that needs work but is offline fails with `node is offline`. A Tool that 
 <div className="flow-at" data-chart="node/converge"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced Swamp, Ansible phases and SSH with one order over NATS JetStream to `orbit-agent`, carrying only the roles that differ.
+- Replaced Swamp, Ansible phases and SSH with one order over NATS JetStream to `orbit-agent`, carrying only the roles that differ (and running `node.role_converge` inside `node.converge` instead of a standalone `node:role:add --converge` run).
 - Replaced phase digests stored by the Gateway with the state the agent reports: the digest of each role's last successful apply, recorded on the node, and a drift check of its steps. Drift makes a role run again instead of failing an end check.
 - A node whose roles and Tools all match gets no request at all.
 - Converges a list of nodes, or every node, in parallel in one `node.converge` Operation through `POST /api/v1/nodes/converge` instead of one node at a time. It replaces `fleet:converge`.
 - Tools converge with the roles. The agent is a Tool, so a new agent version rolls out through converge: one node first, then the rest. Orbit's `fleet:rollout` is gone.
-- Removed `base`: Swamp sets up the node's base layer when the node is added, and converge has no base phase.
-- Removed the network phase, the CI seed listener, the CLI plan and run-folder cleanup.
+- Removed `base`: `node:add` sets up the node's base layer (`node.setup`) when the node is added, and converge has no base phase.
+- Removed the CI seed listener, the CLI plan and run-folder cleanup; kept Orbit's WireGuard network phase and role certificate/fleet-site/DNS steps in the charts as not built yet.
 </Accordion>
 
 ### node.role_converge

@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/converge.mmd
   %% command: node:converge
   %% kind: node.converge
   autonumber
@@ -6,10 +7,13 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane and adds parallel multi-node POST /api/v1/nodes/converge (replacing fleet:converge and fleet:rollout) — Orbit has no CLI and converges fleets directly
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and NATS JetStream orders/receipts replace Swamp, Ansible phases, CI seed listener, CLI plan, base phase, and run-folder cleanup — whole-action JetStream orders (ADR 0271)
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target nodes<br/>orbit-agent on each
+  %% deviation: agent-reported state (orbit.agent.{node}.state) with role marks and drift replaces Gateway-stored phase digests — drift triggers re-apply instead of end-check failure
   N-->>B: Node state<br/>orbit.agent.{node}.state
   %%> What it carries:
   %%> - for each installed role: the keyed digest of the steps it would run now, the keyed digest of its last successful apply, and the steps that drifted
@@ -21,6 +25,7 @@ sequenceDiagram
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every node when absent) and `full`; the Operation's node is `*`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard NodeAccessAuthorizer (node_access.required) — bearer auth only
   Note over GW: Validate, hold the nodes<br/>token · scope · all or none
   %%> Requirements:
   %%> - requires a valid bearer token (`401 unauthorized`)
@@ -47,6 +52,7 @@ sequenceDiagram
     %%> - a role matches when its last apply used its current steps and nothing drifted; a Tool matches when its package is installed at its desired version
     %%> - the agent Tool counts only once its version is pinned
     %%> - with no state from the last 75 s, or with `full`, nothing matches
+    %% deviation: canary-first agent Tool rollout replaces fleet:rollout — agent is managed as a Tool
     opt the agent Tool differs on several nodes
       Note over GW: Converge one of them first<br/>wait for its new agent
       %%> What it does:
@@ -77,6 +83,12 @@ sequenceDiagram
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
         %%> What it does:
         %%> - records each Tool's result; for an agent swap, waits for the heartbeat that reports it
+      end
+      %% not built yet: WireGuard hub and peer network phase during node:converge
+      opt recorded network in scope
+        Note over GW,N: Converge VPN hub & peer network (being built)
+        %%> Status:
+        %%> - being built: converging WireGuard hub and peer configuration during `node:converge`
       end
     end
     alt every item passes

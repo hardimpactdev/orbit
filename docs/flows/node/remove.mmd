@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/remove.mmd
   %% command: node:remove
   %% kind: node.remove
   autonumber
@@ -6,17 +7,24 @@ sequenceDiagram
   %% lane GW icon=gateway pill=executes tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
+  %% lane P icon=server pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no --force or --offline CLI flags) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and whole-action JetStream order/receipt replace per-primitive planner steps — whole-action JetStream orders (ADR 0271)
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
+  participant P as Fleet nodes<br/>hub · DNS
   C->>GW: node:remove<br/>DELETE /api/v1/nodes/{node}
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access grant check — bearer auth only
+  %% not built yet: protected-node guard (gateway/vpn) and dependent-resource checks (Instances, Database servers, Schedules, Routes, Processes, firewall rules) on node:remove
   Note over GW: Validate and record Operation<br/>node.remove · status: running
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
   %%> - checks that the node exists (`404 not_found`) and has no `node.remove` Operation currently `running` (`409 node.busy`)
+  %%> - protecting Gateway/VPN nodes and refusing removal while Instances, Database servers, Schedules, Routes, Processes, or firewall rules remain are being built
   %%> - returns `500` (`internal`) on a database error
   %%> Result:
   %%> - starts a `node.remove` Operation with `input: {}` and spawns the background job
@@ -34,13 +42,19 @@ sequenceDiagram
       %%> - publishes a JetStream `Order` (`node.remove`, 30-second timeout) with deterministic order ID `<operation-id>.<step>` when `last_seen` is within 15 seconds
       %%> - an offline node skips contact and proceeds directly to record deletion
       B->>N: Pull node.remove order
-      N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
-      %%> Returns:
-      %%> - journals the result (`unit`, `systemd`, `stopping`), publishes the receipt, acknowledges the order, and flushes the NATS connection before stopping
-      B-->>GW: Deliver receipt
-      Note over N: Stop and disable agent<br/>systemctl disable --now
+      %% not built yet: revoking Orbit SSH management keys and removing role units/rules on node:remove
+      Note over N: Revoke management keys & stop agent<br/>systemctl disable --now
       %%> What it does:
-      %%> - when running under systemd, disables and stops its own agent unit after the receipt is stored and flushed
+      %%> - journals the result (`unit`, `systemd`, `stopping`), publishes the receipt, acknowledges the order, and flushes the NATS connection before disabling and stopping `orbit-agent`
+      %%> - revoking Orbit SSH management keys and withdrawing role units/firewall rules during `node.remove` are being built
+      N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
+      B-->>GW: Deliver receipt
+    end
+    %% not built yet: removing VPN hub peer, withdrawing fleet/DNS records, and withdrawing Conn held sessions on node:remove
+    opt fleet withdrawal (being built)
+      GW->>P: Remove hub peer & withdraw DNS (being built)<br/>hub · DNS · Conn held sessions
+      %%> Status:
+      %%> - being built: removing the departing node's WireGuard hub peer, withdrawing its private DNS records and fleet rules, and withdrawing held Conn sessions before deleting the node record
     end
     alt contact succeeded or node offline
       Note over GW: Delete the node record<br/>succeeded · contacted · agent

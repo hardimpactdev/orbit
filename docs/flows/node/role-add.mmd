@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/node/role-add.mmd
   %% command: node:role:add
   %% kind: node.role_add
   autonumber
@@ -6,14 +7,19 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
+  %% lane M icon=server pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no local CLI validation or --converge flag; convergence runs via node:converge) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and sealed JetStream role.add order/receipt replace Swamp, Ansible phases, Tool Managers phase, Analytics, Swamp role, PHP pools, Metrics, CI-runner, and run-folder cleanup — whole-action JetStream orders (ADR 0271) and roles.md decisions
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
+  participant M as Fleet nodes<br/>role participants
   %% path: main
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, or `vpn`)
+  %% deviation: bearer token check (401 unauthorized) and node lock (409 node.busy) replace WireGuard authority checks (node_access.required) and idempotency keys — bearer auth only
   Note over GW: Check recorded state<br/>token · role · node · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
@@ -68,6 +74,18 @@ sequenceDiagram
       %%> - runs idempotent steps under the node's role lock to install what the role needs (`app-dev` and `app-prod`: Incus container host, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `vpn`: `wireguard-tools`; `gateway`: no extra node software)
       %%> - sends JetStream progress acks while running and stops at the first failing step, leaving completed changes in place
       %%> - writes the step plan digest to the role mark after success and journals the result
+      %% not built yet: role certificate signing during node:role:add
+      opt role needs certificates (being built)
+        Note over GW: Sign role certificates (being built)
+        %%> Status:
+        %%> - being built: signing role certificates on the Gateway CA before site publication
+      end
+      %% not built yet: fleet role-site publication and private DNS publication during node:role:add
+      opt role publishes fleet sites or private DNS (being built)
+        GW->>M: Publish role sites & private DNS (being built)<br/>Caddy · DNS
+        %%> Status:
+        %%> - being built: publishing fleet Caddy sites and private DNS records across participating nodes after the role installs
+      end
       alt action succeeds
         %% path: succeeded
         N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts

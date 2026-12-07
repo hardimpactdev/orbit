@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/node/add.mmd
   %% command: node:add
   %% kind: node.add
   autonumber
@@ -6,7 +7,9 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI flags, existing-node convergence, Orbit CLI publication, or macOS SSH branch) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and NATS JetStream orders/receipts replace Laravel API, Swamp runs, Ansible phases, and vault run folders — whole-action JetStream orders (ADR 0271)
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
@@ -15,6 +18,7 @@ sequenceDiagram
   %%> - `POST /api/v1/nodes` with `name`, `host`, `ssh_host_fingerprint`, and optional `ssh_port`, `ssh_user`, `ssh_key`, `login_user`, `http_port`, `https_port`, `harden_ssh`, `instance_proxy`, and `roles`
   %%> What it does:
   %%> - registers the node, bootstraps `orbit-agent` over pinned SSH, runs `node.setup`, and applies its initial roles
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer/access checks; rejects duplicate names with 409 node.exists instead of re-converging an existing node — bearer auth and separate node:converge
   Note over GW: Validate, record the node<br/>SQLite · roles pending
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
@@ -51,6 +55,12 @@ sequenceDiagram
     %%> - installs `gnupg` and, when `harden_ssh` is `true`, verifies `login_user` key access and closes root SSH login with rollback checks
     N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
     B-->>GW: Deliver receipt
+    %% not built yet: WireGuard tunnel setup and VPN hub peering during node:add
+    opt Linux peer joins the VPN hub
+      Note over GW,N: Set up WireGuard tunnel & add hub peer (being built)
+      %%> Status:
+      %%> - being built: automatic WireGuard tunnel configuration and hub peering during `node:add` when a `vpn` hub exists
+    end
     opt roles requested
       loop each non-active role
         Note over GW: Check node online<br/>last_seen within 15 s
@@ -68,6 +78,12 @@ sequenceDiagram
         %%> Result:
         %%> - marks the role `active` on success, or `failed` on error and stops applying further roles
       end
+    end
+    %% not built yet: private DNS publication during node:add
+    opt DNS needs publication
+      Note over GW,N: Publish private DNS records (being built)
+      %%> Status:
+      %%> - being built: publishing private DNS records after initial roles finish during `node:add`
     end
     alt every step passes
       Note over GW: Finish node.add<br/>succeeded · version · roles_added

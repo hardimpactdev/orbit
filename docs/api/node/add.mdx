@@ -38,8 +38,9 @@ description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.s
 <div className="flow-at" data-chart="node/add"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP` and removed CLI flags, existing-node convergence through `node:add`, and macOS steps.
-- Replaced Swamp, Ansible phases, WireGuard hub peering, and private DNS publication with the Gateway's pinned SSH bootstrap session (requiring `ssh_host_fingerprint`, installing `orbit-agent` in `/opt/orbit-agent/current/bin/orbit-agent`, delivering the NATS nkey seed over SSH stdin without returning it in the HTTP reply), waiting for the first heartbeat on `orbit.agent.<node>.heartbeat`, a sealed `node.setup` order, and sealed `role.add` JetStream orders (`orbit.agent.<node>.orders`) and receipts (`orbit.agent.<node>.receipts`).
+- Replaced the CLI caller lane with `HTTP / MCP` and removed CLI flags, existing-node convergence through `node:add`, Orbit CLI publication, and macOS steps.
+- Replaced Swamp and Ansible phases with the Gateway's pinned SSH bootstrap session (requiring `ssh_host_fingerprint`, installing `orbit-agent` in `/opt/orbit-agent/current/bin/orbit-agent`, delivering the NATS nkey seed over SSH stdin without returning it in the HTTP reply), waiting for the first heartbeat on `orbit.agent.<node>.heartbeat`, a sealed `node.setup` order, and sealed `role.add` JetStream orders (`orbit.agent.<node>.orders`) and receipts (`orbit.agent.<node>.receipts`).
+- Kept Orbit's WireGuard hub peering and private DNS publication steps in the chart as not built yet.
 - Documented every `node:add` JSON field (`ssh_port`, `ssh_user`, `ssh_key`, `login_user`, `http_port`, `https_port`, `harden_ssh`, `instance_proxy`, `roles`) and failed-role handling: when `node.add` fails at any step, every role it did not apply is marked `failed` (never left `pending`), so callers can retry it with `node:role:add` or clear it with `node:role:remove`.
 - Updated validation and error codes to match the current endpoint (`401 unauthorized`, `409 node.exists`, `422 validation_failed`, `500 internal`).
 </Accordion>

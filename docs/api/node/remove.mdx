@@ -22,7 +22,8 @@ description: "Stop an online node's agent and delete the node record."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed `--force` / `--offline` CLI flags.
-- Replaced WireGuard node access grants, SSH management key revocation, hub peer removal, and fleet Metrics/DNS/Router withdrawal with bearer token authentication (`401 unauthorized`) and a `node.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) that stops and disables `orbit-agent` when the node is online.
+- Replaced WireGuard node access grants and per-primitive planner steps with bearer token authentication (`401 unauthorized`) and a whole-action `node.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) that stops and disables `orbit-agent` when the node is online.
+- Kept Orbit's protected-node and dependent-resource guards, SSH management key revocation, VPN hub peer removal, private DNS withdrawal, and Conn held-session withdrawal in the chart as not built yet.
 - Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 node.busy`, `500 internal`, clearing `node` on generic Projects referencing the removed node).
 </Accordion>
 

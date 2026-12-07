@@ -1,16 +1,20 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/node/update.mmd
   %% command: node:update
   %% kind: node.update
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; Swamp and Target Node lanes dropped because apps folder, lan_ip, reboot_hold, primary_agent, nested_fleet, instance_host, and ci were dropped with their features — record-only update
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   %% path: main
+  %% deviation: folds in wireguard_public_key (from node:wireguard-key) and node:settings; only unmanaged nodes (agent never connected) can be renamed — NATS agent identity is tied to node name
   C->>GW: node:update<br/>PATCH /api/v1/nodes/{node}
   %%> Input:
   %%> - the node, and at least one of `name`, `platform`, `wireguard_public_key`
   %%> - every change is a record; no node is contacted
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check — bearer auth only
   Note over GW: Validate, lock the node
   %%> Requirements:
   %%> - the bearer token (`401 unauthorized`) and the node (`404 not_found`)

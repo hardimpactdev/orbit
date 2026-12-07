@@ -1,14 +1,17 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:main:docs/cli/node/role-list.mmd
   %% command: node:role:list
   %% kind: node.role_list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   C->>GW: node:role:list<br/>GET /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `GET /api/v1/nodes/{node}/roles`
+  %% deviation: bearer token check (401 unauthorized) before node lookup replaces WireGuard shared Node authority (node_access.required) — bearer auth only
   Note over GW: Check bearer token and resolve node
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` and looks up `{node}` in SQLite
@@ -25,6 +28,7 @@ sequenceDiagram
     %%> - no assignments are returned
   else known node and authorized caller
     %% path: main
+    %% deviation: uses SQLite statuses (pending, active, removing, failed) without Grafana references — matches built role schema
     Note over GW: Read role assignments<br/>SQLite · ordered by role
     %%> What it does:
     %%> - reads all assigned roles and their recorded statuses (`pending`, `active`, `removing`, or `failed`), without pagination

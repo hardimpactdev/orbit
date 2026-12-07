@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/role-remove.mmd
   %% command: node:role:remove
   %% kind: node.role_remove
   autonumber
@@ -6,25 +7,32 @@ sequenceDiagram
   %% lane GW icon=gateway pill=executes tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
+  %% lane P icon=server pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no --offline CLI flag; force and purge_data are JSON body fields) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway and sealed whole-action JetStream role.remove order/receipt replace per-primitive planner steps, never-touched shortcut, and Swamp/Router/CI-runner/PHP-pools/Metrics phases — whole-action JetStream orders (ADR 0271)
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
+  participant P as Fleet nodes<br/>Caddy · DNS
   C->>GW: node:role:remove<br/>DELETE /api/v1/nodes/{node}/roles/{role}
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
   %%> - optional body `{"force": true, "purge_data": true}`: `purge_data` also deletes kept role data (the database volume and root password; the `vpn` WireGuard private key) and needs `force: true`
+  %% deviation: bearer token check (401 unauthorized) and node lock (409 node.busy) replace WireGuard node-access grants — bearer auth only
+  %% not built yet: dependent-resource refusal checks (Route targets, Instances, Database servers) before role removal
   Note over GW: Validate and hold node<br/>token · body · node · role · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
   %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation_failed`); `purge_data: true` without `force: true` is refused: `The force field must be true when purge data is requested.`
   %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 role.busy`), and claims the node lock (`409 node.busy`)
-  %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)
+  %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; refusing removal while Route targets, Instances, or Database servers depend on the role is being built; database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
     %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`role.busy` or `node.busy`), or `422` (`validation_failed`); no Operation starts
   else admitted
+    %% deviation: records previous status in input so Operation can resume and restore active or failed on error — resumable Operations
     Note over GW: Mark removing<br/>save previous status · node.role_remove
     %%> Result:
     %%> - holds the node lock, saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>, "previous": "<active|failed>"}`
@@ -37,6 +45,17 @@ sequenceDiagram
       %%> Result:
       %%> - publishes no order, restores the role's previous status, releases the node lock, and marks `node.role_remove` as `failed`
     else node is online
+      %% not built yet: restoring public recovery SSH when the last role leaves and withdrawing fleet Caddy sites and private DNS records
+      opt the last role leaves (being built)
+        Note over N: Keep public SSH access (being built)<br/>ufw recovery rule
+        %%> Status:
+        %%> - being built: restoring public recovery SSH before removing the node's last role
+      end
+      opt role has fleet publications (being built)
+        GW->>P: Withdraw role sites & private DNS (being built)<br/>Caddy · DNS
+        %%> Status:
+        %%> - being built: withdrawing the role's Caddy sites and private DNS records from participating fleet nodes
+      end
       GW->>B: Publish role.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a sealed JetStream `Order` (`role.remove` with `{"role", "purge"}`, `purge` being `purge_data`; deterministic order ID `<operation-id>.<step>`, 30-minute timeout)

@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: none (no prior chart in hardimpactdev/orbit or panel-old; debugging endpoint added for allow-listed agent actions)
   %% command: node:action
   %% kind: node.action
   autonumber
@@ -10,6 +11,7 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
+  %% deviation: debugging endpoint for allow-listed agent actions with bearer auth, redaction check, and JetStream orders/receipts — no Orbit predecessor
   C->>GW: node:action<br/>POST /api/v1/nodes/{node}/actions
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/actions` with `kind` (one of the 18 allow-listed debug actions) and optional `params`

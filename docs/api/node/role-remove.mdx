@@ -32,7 +32,8 @@ description: "Remove an active role or clear a failed role from a node."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed the `--offline` CLI flag; `force` and `purge_data` remain supported in the optional JSON request body.
-- Replaced WireGuard access grants, fleet withdrawal (Caddy/PHP pools/DNS/Metrics/Router), CI seed listener retirement, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), a node lock (`409 node.busy`), an online check, and a sealed `role.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` removes the role's software while keeping shared parts and kept data unless `purge_data` is set.
+- Replaced WireGuard access grants, per-primitive planner steps, Swamp/Router/CI-runner/PHP-pools/Metrics roles, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), a node lock (`409 node.busy`), an online check, and a sealed `role.remove` JetStream order (`orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` removes the role's software while keeping shared parts and kept data unless `purge_data` is set.
+- Kept Orbit's dependent-resource guard, public recovery SSH restore when the last role leaves, and fleet Caddy/DNS withdrawal in the chart as not built yet.
 - Recorded `previous` in `node.role_remove` `input` so the Operation resumes after Gateway downtime and restores `active` or `failed` on error; documented clearing `failed` roles left by `node:add` or `node:role:add`.
 - Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 role.busy`, `409 node.busy`, `422 validation_failed`, `500 internal`; restoring the previous role status on failure).
 </Accordion>

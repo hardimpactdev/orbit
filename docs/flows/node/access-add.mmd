@@ -1,17 +1,21 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/node/access-add.mmd
   %% command: node:access:add
   %% kind: node.access.add
+  %% not built yet: PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id} handler (endpoint is being built)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Grant node service access<br/>PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}
   %%> Request:
   %%> - `PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}`, parameters `serving_node_id`, `consumer_node_id`
   %%> - MCP: `tools/call node-access-add`
+  %% deviation: bearer token check (401 unauthorized) and ID validation (422 validation_failed) replace WireGuard peer and access check (403) — bearer auth only
   Note over G: Check token and parameters<br/>Authorization · node IDs
   %%> Validation:
   %%> - verifies the bearer token (`401 unauthorized`) and positive integer node IDs (`422 validation_failed`)
@@ -21,6 +25,7 @@ sequenceDiagram
     %%> - verifies both nodes exist (`404 not_found`), inserts the `node_access` grant if missing, and records an Activity row in one transaction
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
+    %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Grant<br/>data
     %%> Result:
     %%> - returns `consumer_node`, `serving_node`, and `already_exists`
