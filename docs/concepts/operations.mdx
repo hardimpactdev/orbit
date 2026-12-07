@@ -129,6 +129,7 @@ For every resumable kind whose recorded `input` holds the fields its job needs, 
    - Multi-node websocket Operations (`websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`) allocate order IDs in the recorded `nodes` order before dispatching in parallel.
    - Attachment Operations (`instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove`) recompute their `.env` and access changes from current records without repeating admission guards.
    - `route.update` resumes from the recorded `previous` domain and publication stored in `input`.
+5. **A rollback finishes as a rollback.** Operations that undo their own work when a step fails (`instance.create`, `instance.clone`, `instance.transfer`, `instance.sleep`, `route.update`, and holding a Conn session) record each forward step and each rollback step. If the Gateway stops during a rollback, the resumed Operation finishes the rollback and ends `failed`; it never runs the forward steps again.
 
 ### Secrets for in-flight Operations
 
