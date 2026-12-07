@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Context;
-use super::roles::{Settings, instances, runtime::Flavor};
+use super::roles::{Settings, access, instances, runtime::Flavor};
 use incus::{exec, exec_in, push_file};
 use orbit_incus::Session;
 
@@ -561,6 +561,12 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
             json!({"state": "absent", "force": true}),
         )?;
     }
+    // The servers the Instance attached go with its container: its own ACL is no longer in use.
+    orbit_incus::acl_ensure(
+        &json!({"project": "default", "name": access::instance_acl(s, p.instance_id),
+        "state": "absent", "timeout_ms": 60_000}),
+    )
+    .map_err(incus::incus_error)?;
     let mirror = mirror(s, p.instance_id);
     match std::fs::remove_dir_all(&mirror) {
         Ok(()) => {}

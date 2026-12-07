@@ -2,11 +2,14 @@
 //!
 //! Fields, rules and refusal codes follow Orbit's StoreWebSocketAppRequest, WebSocketAppIssuer
 //! and WebSocketRegistry. Each change advances the registry revision; the Operation sends the
-//! whole registry snapshot to every node with the websocket role (`websocket.registry_apply`),
-//! where the agent publishes it to Reverb's registry endpoint, tells Reverb to pull it, and
-//! checks over Pusher's HTTP API that Reverb serves or dropped the app. Orbit's Reverb pulls
-//! the snapshot from the Gateway and reports back; this Gateway has no HTTPS endpoint nodes can
-//! reach, so the node's Caddy serves the snapshot to Reverb instead.
+//! whole registry snapshot to every node with the websocket role at once
+//! (`websocket.registry_apply`), where the agent publishes it to Reverb's registry endpoint,
+//! tells Reverb to pull it, and checks over Pusher's HTTP API that Reverb serves or dropped the
+//! app. Each node that applied it is recorded with its revision and Reverb's listener for
+//! Instances (`reverb.<suffix>:8443`). A node that already holds a later revision refuses it,
+//! and the Operation fails `websocket.registry_superseded`. Orbit's Reverb pulls the snapshot
+//! from the Gateway and reports back; this Gateway has no HTTPS endpoint nodes can reach, so the
+//! node's Caddy serves the snapshot to Reverb instead.
 
 use axum::{
     Json,
@@ -20,7 +23,10 @@ use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
+use super::{
+    ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit,
+    private_address,
+};
 use crate::{
     AppState,
     db::{
@@ -48,6 +54,18 @@ pub fn routes(route: &mut Router) {
     route.post("/websocket-apps", create);
     route.get("/websocket-apps/{app}", show);
     route.delete("/websocket-apps/{app}", destroy);
+    route.get("/websocket-registry", registry);
+}
+
+/// The registry's epoch and revision, and the revision each websocket node applied.
+async fn registry() -> ApiResult {
+    let version = wdb::version().await?;
+    let nodes = wdb::node_records().await?;
+    Ok(data(json!({
+        "epoch": version.epoch,
+        "revision": version.revision,
+        "nodes": nodes,
+    })))
 }
 
 async fn view(a: App) -> crate::db::Result<Value> {
@@ -72,26 +90,37 @@ pub fn valid_name(name: &str) -> bool {
         })
 }
 
+/// One Reverb runtime: the node and the private address its listener for Instances binds.
+#[derive(Debug, Clone)]
+struct Runtime {
+    node: String,
+    address: std::net::Ipv4Addr,
+}
+
 /// The online nodes with an active websocket role: the Reverb runtimes.
-async fn runtimes() -> ApiResult<Vec<String>> {
+async fn runtimes() -> ApiResult<Vec<Runtime>> {
     let mut nodes = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let batch = db::list_nodes(after.as_deref(), 200).await?;
         let Some(last) = batch.last() else { break };
         after = Some(last.name.clone());
-        nodes.extend(
-            batch
-                .into_iter()
-                .filter(|n| {
-                    is_online(n.last_seen, Utc::now())
-                        && n.roles
-                            .iter()
-                            .any(|r| r.role == "websocket" && r.status == "active")
-                })
-                .map(|n| n.name),
-        );
+        nodes.extend(batch.into_iter().filter(|n| {
+            is_online(n.last_seen, Utc::now())
+                && n.roles
+                    .iter()
+                    .any(|r| r.role == "websocket" && r.status == "active")
+        }));
     }
+    let nodes = nodes
+        .iter()
+        .map(|n| {
+            Ok(Runtime {
+                node: n.name.clone(),
+                address: private_address(n)?,
+            })
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
     if nodes.is_empty() {
         return Err(ApiError::conflict(
             "websocket.runtime_unavailable",
@@ -149,9 +178,10 @@ async fn create(
         })?;
     let input = json!({"name": body.name, "app_id": app_id, "revision": version.revision});
     let check = json!({"app_id": app_id, "key": key, "secret": secret, "present": true});
-    let first = nodes[0].clone();
+    let first = nodes[0].node.clone();
+    let hostname = reverb_hostname(&state.domain_suffix);
     let op = operations::start(&state, &first, kind::APP_CREATE, input, move |s| {
-        apply(s, nodes, check)
+        apply(s, nodes, check, hostname)
     })
     .await?;
     Ok(accepted(op))
@@ -177,30 +207,96 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
         .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))?;
     let input = json!({"name": name, "app_id": app.app_id, "revision": version.revision});
     let check = json!({"app_id": app.app_id, "key": app.key, "secret": app.secret.as_str(), "present": false});
-    let first = nodes[0].clone();
+    let first = nodes[0].node.clone();
+    let hostname = reverb_hostname(&state.domain_suffix);
     let op = operations::start(&state, &first, kind::APP_DESTROY, input, move |s| {
-        apply(s, nodes, check)
+        apply(s, nodes, check, hostname)
     })
     .await?;
     Ok(accepted(op))
 }
 
-/// Sends the current registry to every runtime; each checks that Reverb serves the change.
-async fn apply(state: AppState, nodes: Vec<String>, check: Value) -> JobResult {
+/// The host name of Reverb's listener for Instances (Orbit's `reverb.orbit`).
+pub fn reverb_hostname(suffix: &str) -> String {
+    format!("reverb.{suffix}")
+}
+
+/// What one node answered to the registry: its record, or why it did not apply.
+fn node_outcome(runtime: &Runtime, out: Result<Value, String>) -> Result<wdb::NodeRecord, String> {
+    let out = out?;
+    let listener = &out["listener"];
+    let text = |v: &Value, what: &str| {
+        v.as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("the node answered no {what}"))
+    };
+    Ok(wdb::NodeRecord {
+        node: runtime.node.clone(),
+        epoch: text(&out["epoch"], "epoch")?,
+        revision: out["revision"]
+            .as_i64()
+            .ok_or("the node answered no revision")?,
+        address: runtime.address.to_string(),
+        bridge_address: listener["bridge_address"].as_str().map(str::to_owned),
+        certificate: text(&listener["certificate"], "listener certificate")?,
+        applied_at: Utc::now(),
+    })
+}
+
+/// Sends the current registry to every runtime at once; each checks that Reverb serves the change. Records each node
+/// that applied it. Fails when any node did not, with `websocket.registry_superseded` when a node holds a later one.
+async fn apply(state: AppState, nodes: Vec<Runtime>, check: Value, hostname: String) -> JobResult {
     let snapshot = wdb::snapshot().await.map_err(|err| {
         tracing::error!(%err, "read websocket registry");
         "database error".to_string()
     })?;
     let revision = snapshot["revision"].clone();
+    let sends = nodes.iter().map(|runtime| {
+        let params = json!({"snapshot": snapshot, "check": check,
+            "listener": {"hostname": hostname, "address": runtime.address.to_string()}});
+        let state = state.clone();
+        async move {
+            let out = operations::send_action(
+                &state,
+                &runtime.node,
+                action::WEBSOCKET_REGISTRY_APPLY,
+                params,
+            )
+            .await;
+            (runtime, node_outcome(runtime, out))
+        }
+    });
     let mut applied = Vec::new();
-    for node in nodes {
-        let params = json!({"snapshot": snapshot, "check": check});
-        let out = operations::send_action(&state, &node, action::WEBSOCKET_REGISTRY_APPLY, params)
-            .await
-            .map_err(|e| format!("node {node}: {e}"))?;
-        applied.push(json!({"node": node, "result": out}));
+    let mut failed = Vec::new();
+    for (runtime, outcome) in futures::future::join_all(sends).await {
+        match outcome {
+            Ok(record) => {
+                wdb::record_node(&record).await.map_err(|err| {
+                    tracing::error!(%err, "record websocket node");
+                    "database error".to_string()
+                })?;
+                applied.push(json!({"node": record.node, "revision": record.revision,
+                    "addresses": [record.address, record.bridge_address]}));
+            }
+            Err(e) => failed.push((runtime.node.clone(), e)),
+        }
     }
-    Ok(json!({"revision": revision, "nodes": applied}))
+    if failed.is_empty() {
+        return Ok(json!({"revision": revision, "nodes": applied}));
+    }
+    let detail = failed
+        .iter()
+        .map(|(node, e)| format!("node {node}: {e}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if failed
+        .iter()
+        .any(|(_, e)| e.starts_with("websocket.registry_superseded"))
+    {
+        Err(format!("websocket.registry_superseded: {detail}"))
+    } else {
+        Err(detail)
+    }
 }
 
 #[derive(Deserialize)]
@@ -242,7 +338,7 @@ mod tests {
     use crate::api::tests::{call, state};
 
     async fn runtime() {
-        db::insert_node("ws", "h", &["websocket".into()], Utc::now())
+        db::insert_node("ws", "10.0.0.7", &["websocket".into()], Utc::now())
             .await
             .unwrap();
         db::set_role("ws", "websocket", "active", Utc::now())
@@ -316,6 +412,52 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn the_registry_shows_each_nodes_revision_without_its_certificate(app: Application) {
+        let s = state(&app).await;
+        runtime().await;
+        wdb::record_node(&wdb::NodeRecord {
+            node: "ws".into(),
+            epoch: wdb::version().await.unwrap().epoch,
+            revision: 1,
+            address: "10.0.0.7".into(),
+            bridge_address: None,
+            certificate: "-----BEGIN CERTIFICATE-----".into(),
+            applied_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        let (status, res) = call(&s, Method::GET, "/api/v1/websocket-registry", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["data"]["revision"], 1);
+        assert_eq!(res["data"]["nodes"][0]["node"], "ws");
+        assert_eq!(res["data"]["nodes"][0]["revision"], 1);
+        assert!(!res.to_string().contains("BEGIN CERTIFICATE"));
+    }
+
+    #[test]
+    fn every_node_answers_and_a_superseded_one_names_the_refusal() {
+        let runtime = Runtime {
+            node: "ws".into(),
+            address: "10.0.0.7".parse().unwrap(),
+        };
+        let ok = node_outcome(
+            &runtime,
+            Ok(
+                json!({"epoch": "e", "revision": 4, "listener": {"bridge_address": "10.253.0.1",
+                "certificate": "PEM"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!((ok.revision, ok.address.as_str()), (4, "10.0.0.7"));
+        assert_eq!(ok.bridge_address.as_deref(), Some("10.253.0.1"));
+        assert!(node_outcome(&runtime, Ok(json!({"revision": 4}))).is_err());
+        assert_eq!(
+            node_outcome(&runtime, Err("websocket.registry_superseded: x".into())).unwrap_err(),
+            "websocket.registry_superseded: x"
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

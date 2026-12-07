@@ -217,13 +217,23 @@ pub fn registry_url(s: &Settings) -> String {
     format!("https://127.0.0.1:{}/websocket-registry", registry_port(s))
 }
 
+/// Reverb's listener for Instances in Caddy's `sites/`, which `websocket.registry_apply` writes.
+pub const LISTENER_FILE: &str = "websocket-instances.caddy";
+
+fn listener_site(s: &Settings) -> String {
+    format!("{}/caddy/sites/{LISTENER_FILE}", s.etc())
+}
+
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
-        // The registry site goes first, so a Caddy that stays for another role never loads it
-        // without its certificate.
+        // The registry and listener sites go first, so a Caddy that stays for another role never loads them
+        // without their certificate or upstream.
         Step::Remove {
             path: registry_site(s),
+        },
+        Step::Remove {
+            path: listener_site(s),
         },
         script("caddy-reload", CADDY_RELOAD, vec![caddy::unit(s)]),
         Step::Remove {
@@ -340,6 +350,13 @@ mod tests {
             steps[1],
             Step::Remove {
                 path: "/etc/orbit/caddy/sites/websocket-registry.caddy".into()
+            }
+        );
+        // Reverb's listener for Instances goes before Caddy reloads.
+        assert_eq!(
+            steps[2],
+            Step::Remove {
+                path: "/etc/orbit/caddy/sites/websocket-instances.caddy".into()
             }
         );
     }

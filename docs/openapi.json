@@ -3992,6 +3992,91 @@
         }
       }
     },
+    "/api/v1/websocket-registry": {
+      "get": {
+        "operationId": "websocket-registry-show",
+        "summary": "Show the WebSocket registry",
+        "tags": [
+          "Websockets"
+        ],
+        "description": "Returns the registry's epoch and revision, and the epoch and revision each websocket node last applied with the addresses of Reverb's listener for Instances. Certificates and secrets are never returned.",
+        "responses": {
+          "200": {
+            "description": "The registry and each websocket node's applied revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "epoch",
+                        "revision",
+                        "nodes"
+                      ],
+                      "properties": {
+                        "epoch": {
+                          "type": "string"
+                        },
+                        "revision": {
+                          "type": "integer"
+                        },
+                        "nodes": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "node",
+                              "epoch",
+                              "revision",
+                              "address",
+                              "applied_at"
+                            ],
+                            "properties": {
+                              "node": {
+                                "type": "string"
+                              },
+                              "epoch": {
+                                "type": "string"
+                              },
+                              "revision": {
+                                "type": "integer"
+                              },
+                              "address": {
+                                "type": "string",
+                                "description": "The node's private address Reverb's listener for Instances binds."
+                              },
+                              "bridge_address": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "The Instance bridge's address the listener also binds, when the node has the bridge."
+                              },
+                              "applied_at": {
+                                "type": "string",
+                                "format": "date-time"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
     "/api/v1/operations": {
       "get": {
         "operationId": "operation-list",

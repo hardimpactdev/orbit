@@ -18,6 +18,13 @@ struct Column {
     update: &'static str,
 }
 
+/// Database server admin passwords, added after the baseline, so the encrypt-secrets migration never saw them.
+const ADMIN: Column = Column {
+    name: "database_servers.root_password",
+    select: "SELECT rowid, root_password FROM database_servers WHERE root_password IS NOT NULL",
+    update: "UPDATE database_servers SET root_password = ?2 WHERE rowid = ?1",
+};
+
 /// The text columns: database passwords, WebSocket app secrets and Instance `.env` values.
 const TEXT: [Column; 4] = [
     Column {
@@ -60,7 +67,7 @@ const JSON: [Column; 2] = [
 /// Answers how many values it wrote. A value no key decrypts fails the whole run.
 pub async fn reencrypt() -> Result<usize> {
     laravel::db::transaction(async |_| {
-        let mut written = 0;
+        let mut written = ADMIN.reencrypt::<String>().await?;
         for column in &TEXT {
             written += column.reencrypt::<String>().await?;
         }
@@ -333,6 +340,12 @@ mod tests {
             crate::app::migrate().await.unwrap();
             write_secrets().await;
             assert_no_plaintext(&stored().await);
+            let admin = ddb::root_password(1, "admin-plain").await.unwrap();
+            assert_eq!(admin.as_str(), "admin-plain");
+            let raw: String = sql(ADMIN.select).unwrap().select().await.unwrap()[0]
+                .try_get(1)
+                .unwrap();
+            assert!(!raw.contains("admin-plain"));
         }));
 
         // The new key alone cannot read what the old key wrote.
@@ -345,7 +358,8 @@ mod tests {
         let rotated = gateway(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
             assert_eq!(read_back().await, PLAIN);
-            assert_eq!(reencrypt().await.unwrap(), PLAIN.len());
+            // Every column, and the server's admin password.
+            assert_eq!(reencrypt().await.unwrap(), PLAIN.len() + 1);
             assert_eq!(reencrypt().await.unwrap(), 0);
         }));
 
@@ -353,6 +367,11 @@ mod tests {
         let after = gateway(&path, &new, None);
         laravel::testing::__run(after.scope(async || {
             assert_eq!(read_back().await, PLAIN);
+            // A retry keeps the stored password.
+            assert_eq!(
+                ddb::root_password(1, "other").await.unwrap().as_str(),
+                "admin-plain"
+            );
             assert_no_plaintext(&stored().await);
         }));
         std::fs::remove_dir_all(&dir).unwrap();

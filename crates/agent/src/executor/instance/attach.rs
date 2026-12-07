@@ -1,12 +1,18 @@
 //! `instance.connection_environment`: what an Instance's attached databases and websocket app need in its container, as
-//! Orbit's `instance.connection_environment` run does after `instance:database:add` and `instance:websocket:add`:
+//! Orbit's `instance:database:add` and `instance:websocket:add` open the path (`incus.acl.ensure`, the hosts line) and
+//! write `.env`:
 //!
-//! 1. The container's paths to the servers it uses. Orbit adds an ACL egress rule to the server's address; Omega's
-//!    PostgreSQL listens on its node's loopback only, so the path is an Incus proxy device that listens on the
-//!    container's `127.0.0.1:<port>` and connects to the node's `127.0.0.1:<port>`.
+//! 1. The container's access ([`Access`], the whole desired set each time):
+//!    - its own network ACL with one rule per attached server ([`access::instance_acl`]), on its NIC beside the guard
+//!      ACL; with no server left, the NIC goes back to the profile's and the ACL goes.
+//!    - Orbit's managed lines in `/etc/hosts` (`<address> <name> # <prefix>`), such as `reverb.orbit`.
+//!    - the certificate authorities it trusts for those names, as `/usr/local/share/ca-certificates/<prefix>-<name>.crt`.
 //! 2. The keys in `.env`, changed in place by Orbit's `.env` editor ([`orbit_host::dotenv_edit`]); the lines Orbit wrote for keys
 //!    that left go. The file keeps its owner and mode; a link or any other entry that is not a regular file is refused.
 //! 3. When `.env` changed: Laravel's cached configuration goes and the Instance's running units restart.
+
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,6 +20,7 @@ use serde_json::{Value, json};
 use super::incus;
 use super::incus::{exec, push_file};
 use super::{Context, container_name, in_workspace, parse, project};
+use crate::executor::roles::{Settings, access, instances};
 use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dotenv_edit};
 
 #[derive(Debug, Deserialize)]
@@ -23,9 +30,7 @@ struct Params {
     /// The application folder, which holds `.env`.
     application: String,
     environment: Environment,
-    /// Every path the Instance's attachments need, present or not.
-    #[serde(default)]
-    paths: Vec<Path>,
+    access: Access,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,32 +44,79 @@ struct Environment {
     remove: Vec<Written>,
 }
 
-/// One proxy device: the container's `127.0.0.1:<port>` to the node's `127.0.0.1:<port>`.
+/// Everything the Instance's attachments need it to reach, after the change.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Access {
+    #[serde(default)]
+    endpoints: BTreeSet<access::Endpoint>,
+    #[serde(default)]
+    hosts: BTreeSet<Host>,
+    #[serde(default)]
+    trust: Vec<Trust>,
+}
+
+/// One managed `/etc/hosts` line.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Host {
+    address: Ipv4Addr,
+    name: String,
+}
+
+/// One certificate authority the container trusts, in PEM.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Path {
+struct Trust {
     name: String,
-    port: u16,
-    present: bool,
+    certificate: String,
 }
 
-/// A device name the Gateway may use: lowercase letters, digits and inner hyphens, at most 40.
-fn valid_device(name: &str) -> bool {
-    let b = name.as_bytes();
-    (1..=40).contains(&b.len())
-        && b[0].is_ascii_lowercase()
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+const HOSTS: &str = "/etc/hosts";
+const CA_DIR: &str = "/usr/local/share/ca-certificates";
+
+/// A trust name: lowercase letters, digits and inner hyphens, at most 40.
+fn valid_trust_name(name: &str) -> bool {
+    (1..=40).contains(&name.len())
+        && !name.starts_with('-')
         && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The proxy device's configuration.
-fn proxy(port: u16) -> Value {
-    let end = format!("tcp:127.0.0.1:{port}");
-    json!({"type": "proxy", "listen": end, "connect": end, "bind": "instance"})
+/// One or more PEM certificates and nothing else, at most 16 KiB.
+fn valid_certificate(pem: &str) -> bool {
+    pem.len() <= 16 * 1024
+        && pem.starts_with("-----BEGIN CERTIFICATE-----\n")
+        && pem.trim_end().ends_with("-----END CERTIFICATE-----")
+        && pem.bytes().all(|b| b == b'\n' || (0x20..0x7f).contains(&b))
 }
 
-/// Params [`Params`]. Answers `{environment: {status, written, added, kept, unchanged, removed}, paths, restarted}`:
+fn check(wanted: &Access) -> Result<(), String> {
+    if let Some(e) = wanted.endpoints.iter().find(|e| e.port == 0) {
+        return Err(format!("access endpoint {} has port 0", e.address));
+    }
+    if let Some(h) = wanted
+        .hosts
+        .iter()
+        .find(|h| !access::valid_hostname(&h.name))
+    {
+        return Err(format!("access host {:?} is not a host name", h.name));
+    }
+    let mut names = BTreeSet::new();
+    for t in &wanted.trust {
+        if !valid_trust_name(&t.name) || !names.insert(&t.name) {
+            return Err(format!("access trust {:?} is invalid or repeated", t.name));
+        }
+        if !valid_certificate(&t.certificate) {
+            return Err(format!("access trust {} is not a PEM certificate", t.name));
+        }
+    }
+    Ok(())
+}
+
+/// Params [`Params`]. Answers `{environment: {status, written, added, kept, unchanged, removed}, access, restarted}`:
 /// key names, never a value.
 pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: Params = parse(params)?;
@@ -72,13 +124,7 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
         return Err("params.application must be inside the workspace".into());
     }
     dotenv_check(&p.environment.set, &p.environment.remove)?;
-    if let Some(bad) = p
-        .paths
-        .iter()
-        .find(|d| !valid_device(&d.name) || d.port == 0)
-    {
-        return Err(format!("path {:?} has an invalid name or port", bad.name));
-    }
+    check(&p.access)?;
     let s = &ctx.roles;
     let project = project(s);
     let name = container_name(p.instance_id);
@@ -90,8 +136,9 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
         ));
     }
 
-    let devices = incus::devices(&project, &name)?.unwrap_or_default();
-    let paths = converge_paths(&project, &name, &devices, &p.paths)?;
+    let acl = converge_acl(s, p.instance_id, &project, &name, &p.access.endpoints)?;
+    let hosts = converge_hosts(&s.prefix, &project, &name, &p.access.hosts)?;
+    let trust = converge_trust(&s.prefix, &project, &name, &p.access.trust)?;
 
     let file = format!("{}/.env", p.application);
     let (bytes, owner) = incus::pull_file(&project, &name, &file)
@@ -118,35 +165,140 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     } else {
         "unchanged"
     });
-    Ok(json!({"environment": environment, "paths": paths, "restarted": restarted}))
+    Ok(json!({
+        "environment": environment,
+        "access": {"changed": acl || hosts || trust, "acl": acl, "hosts": hosts, "trust": trust,
+            "endpoints": p.access.endpoints.len()},
+        "restarted": restarted,
+    }))
 }
 
-/// Adds, replaces or removes each named proxy device. Answers the names whose device changed.
-fn converge_paths(
+/// The Instance's own ACL and its NIC. Answers whether anything changed.
+fn converge_acl(
+    s: &Settings,
+    instance_id: u64,
     project: &str,
     name: &str,
-    devices: &Value,
-    paths: &[Path],
-) -> Result<Vec<String>, String> {
-    let mut changed = Vec::new();
-    for path in paths {
-        if devices
-            .get(&path.name)
-            .is_some_and(|c| c["type"] != "proxy")
-        {
-            return Err(format!(
-                "device {} of {name} is not Orbit's proxy",
-                path.name
-            ));
+    endpoints: &BTreeSet<access::Endpoint>,
+) -> Result<bool, String> {
+    let incus_err = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
+    let gateway = access::bridge_gateway(s)?
+        .ok_or("instance.host_unavailable: the node has no Instance bridge")?;
+    let guard = access::guard_acl(s);
+    // The node's addresses may have changed since the role ran; the guard follows them.
+    let mut changes = access::guard_ensure(&guard, &access::guarded_ports(s), gateway)?;
+    let own = access::instance_acl(s, instance_id);
+    let device = |state: &str, config: Option<Value>| {
+        let mut order = json!({"project": project, "instance": name, "device": "eth0", "state": state,
+            "timeout_ms": 60_000});
+        if let Some(config) = config {
+            order["config"] = config;
         }
-        let mut order = json!({"project": project, "instance": name, "device": path.name,
-            "state": if path.present { "present" } else { "absent" }, "timeout_ms": 60_000});
-        if path.present {
-            order["config"] = proxy(path.port);
+        orbit_incus::device_ensure(&order).map_err(incus_err)
+    };
+    let acl = |state: &str, egress: Vec<Value>| {
+        let mut order =
+            json!({"project": "default", "name": own, "state": state, "timeout_ms": 60_000});
+        if state == "present" {
+            order["description"] = json!(format!("Orbit: the servers {name} attached"));
+            order["egress"] = json!(egress);
         }
-        if orbit_incus::device_ensure(&order).map_err(incus::incus_error)? > 0 {
-            changed.push(path.name.clone());
+        orbit_incus::acl_ensure(&order).map_err(incus_err)
+    };
+    if endpoints.is_empty() {
+        // The NIC goes back to the profile's first, so the ACL is no longer in use.
+        changes += device("absent", None)?;
+        changes += acl("absent", Vec::new())?;
+    } else {
+        changes += acl("present", access::instance_rules(endpoints))?;
+        let nic = access::nic(&instances::bridge(s), &format!("{guard},{own}"));
+        changes += device("present", Some(json!(nic)))?;
+    }
+    Ok(changes > 0)
+}
+
+/// The hosts file with Orbit's managed lines replaced by `hosts`.
+fn hosts_file(current: &str, prefix: &str, hosts: &BTreeSet<Host>) -> String {
+    let marker = format!(" # {prefix}");
+    let mut out: String = current
+        .lines()
+        .filter(|l| !l.ends_with(&marker))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    for h in hosts {
+        out.push_str(&format!("{} {}{marker}\n", h.address, h.name));
+    }
+    out
+}
+
+fn converge_hosts(
+    prefix: &str,
+    project: &str,
+    name: &str,
+    hosts: &BTreeSet<Host>,
+) -> Result<bool, String> {
+    let (bytes, owner) = incus::pull_file(project, name, HOSTS)?
+        .ok_or_else(|| format!("{HOSTS} is missing in {name}"))?;
+    let current = String::from_utf8(bytes).map_err(|_| format!("{HOSTS} is not UTF-8"))?;
+    let wanted = hosts_file(&current, prefix, hosts);
+    if wanted == current {
+        return Ok(false);
+    }
+    push_file(
+        project,
+        name,
+        HOSTS,
+        owner.uid,
+        owner.gid,
+        &owner.mode,
+        wanted.as_bytes(),
+    )?;
+    Ok(true)
+}
+
+fn converge_trust(
+    prefix: &str,
+    project: &str,
+    name: &str,
+    trust: &[Trust],
+) -> Result<bool, String> {
+    let path = |n: &str| format!("{CA_DIR}/{prefix}-{n}.crt");
+    let pattern = format!("{prefix}-*.crt");
+    let listed = exec(
+        project,
+        name,
+        30,
+        &[
+            "find",
+            CA_DIR,
+            "-maxdepth",
+            "1",
+            "-name",
+            &pattern,
+            "-printf",
+            "%f\n",
+        ],
+    )?;
+    let wanted: BTreeSet<String> = trust
+        .iter()
+        .map(|t| format!("{prefix}-{}.crt", t.name))
+        .collect();
+    let mut changed = false;
+    for file in listed.lines().filter(|f| !wanted.contains(*f)) {
+        incus::remove_file(project, name, &format!("{CA_DIR}/{file}"))?;
+        changed = true;
+    }
+    for t in trust {
+        let at = path(&t.name);
+        let same = incus::pull_file(project, name, &at)?
+            .is_some_and(|(bytes, _)| bytes == t.certificate.as_bytes());
+        if !same {
+            push_file(project, name, &at, 0, 0, "0644", t.certificate.as_bytes())?;
+            changed = true;
         }
+    }
+    if changed {
+        exec(project, name, 120, &["update-ca-certificates", "--fresh"])?;
     }
     Ok(changed)
 }
@@ -193,36 +345,79 @@ fn refresh(
 mod tests {
     use super::*;
 
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+
     #[test]
-    fn device_names_and_proxy_config() {
-        assert!(valid_device("database-5432"));
-        for bad in ["", "-a", "a-", "A", "a_b", &"a".repeat(41)] {
-            assert!(!valid_device(bad), "{bad:?}");
+    fn access_is_checked_before_the_container() {
+        let ok: Access = serde_json::from_value(json!({
+            "endpoints": [{"address": "10.253.0.1", "port": 5432}],
+            "hosts": [{"address": "10.253.0.1", "name": "reverb.orbit"}],
+            "trust": [{"name": "reverb", "certificate": PEM}],
+        }))
+        .unwrap();
+        assert!(check(&ok).is_ok());
+        for bad in [
+            json!({"endpoints": [{"address": "10.253.0.1", "port": 0}]}),
+            json!({"hosts": [{"address": "10.253.0.1", "name": "Reverb.orbit"}]}),
+            json!({"hosts": [{"address": "10.253.0.1", "name": "a b"}]}),
+            json!({"trust": [{"name": "../x", "certificate": PEM}]}),
+            json!({"trust": [{"name": "reverb", "certificate": "x"}]}),
+            json!({"trust": [{"name": "r", "certificate": PEM}, {"name": "r", "certificate": PEM}]}),
+        ] {
+            let wanted: Access = serde_json::from_value(bad.clone()).unwrap();
+            assert!(check(&wanted).is_err(), "{bad}");
         }
+        assert!(
+            serde_json::from_value::<Access>(json!({"endpoints": [{"address": "::1", "port": 1}]}))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<Access>(json!({"paths": []})).is_err());
+    }
+
+    #[test]
+    fn hosts_keep_foreign_lines_and_replace_orbits() {
+        let current = "127.0.0.1 localhost\n10.0.0.9 reverb.orbit # orbit\n10.1.1.1 db.example\n";
+        let hosts = BTreeSet::from([Host {
+            address: "10.253.0.1".parse().unwrap(),
+            name: "reverb.orbit".into(),
+        }]);
         assert_eq!(
-            proxy(5432),
-            json!({"type": "proxy", "listen": "tcp:127.0.0.1:5432", "connect": "tcp:127.0.0.1:5432", "bind": "instance"})
+            hosts_file(current, "orbit", &hosts),
+            "127.0.0.1 localhost\n10.1.1.1 db.example\n10.253.0.1 reverb.orbit # orbit\n"
+        );
+        assert_eq!(
+            hosts_file(current, "orbit", &BTreeSet::new()),
+            "127.0.0.1 localhost\n10.1.1.1 db.example\n"
+        );
+        // Another install's lines stay.
+        assert_eq!(
+            hosts_file(
+                "10.0.0.9 reverb.orbit # orbit\n",
+                "orbit-omega",
+                &BTreeSet::new()
+            ),
+            "10.0.0.9 reverb.orbit # orbit\n"
         );
     }
 
     #[test]
     fn params_refuse_unknown_members_and_values_stay_out_of_errors() {
         let err = parse::<Params>(&json!({"instance_id": 1, "application": "/srv/workspace",
-            "environment": {"set": []}, "x": 1}))
+            "environment": {"set": []}, "access": {}, "x": 1}))
         .unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
         let ctx = crate::executor::tests::ctx();
         let err = connection_environment(
             &ctx,
             &json!({"instance_id": 1, "application": "/srv/workspace",
-                "environment": {"set": [{"key": "DB_PASSWORD", "value": "s3cret\n"}]}}),
+                "environment": {"set": [{"key": "DB_PASSWORD", "value": "s3cret\n"}]}, "access": {}}),
         )
         .unwrap_err();
         assert!(!err.contains("s3cret"), "{err}");
         let err = connection_environment(
             &ctx,
             &json!({"instance_id": 1, "application": "/etc",
-                "environment": {"set": []}}),
+                "environment": {"set": []}, "access": {}}),
         )
         .unwrap_err();
         assert!(err.contains("inside the workspace"), "{err}");

@@ -85,7 +85,7 @@ Manage roles on an existing node with:
 
 Role installation and removal run as idempotent steps on the node and wait up to 30 minutes. If a step fails, the run stops at that error with no automatic rollback, and you can safely repeat the Operation to skip completed steps.
 
-Removing a role keeps shared software (such as the web proxy or a shared runtime) while another installed role still uses it, and **keeps role data by default** (such as database volumes and credentials). To also delete role data during removal, send `{"purge_data": true, "force": true}`—`purge_data` requires `force: true` as explicit consent.
+Removing a role keeps shared software (such as the web proxy or a shared runtime) while another installed role still uses it, and **keeps role data by default** (such as database volumes). To also delete role data during removal, send `{"purge_data": true, "force": true}`—`purge_data` requires `force: true` as explicit consent.
 
 ### Role status
 

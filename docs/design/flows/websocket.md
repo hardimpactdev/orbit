@@ -119,15 +119,21 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
 
 ## Built code compared
 
-Omega (`roles/websocket.rs` committed base, registry parts uncommitted; `executor/websocket.rs`, `api/websockets.rs`
-uncommitted):
+Omega (`roles/websocket.rs`, `executor/websocket.rs`, `roles/access.rs`; Gateway `api/websockets.rs`,
+`db/websockets.rs`, `api/instances/attachments.rs`):
 
 - **Matches:** the role installs `orbit-reverb` at a pinned commit and runs `orbit:reverb:start` against a registry URL, so
   Reverb still pulls a snapshot as in Orbit, from a local bearer-checked HTTPS endpoint that serves the file the agent writes.
-  `websocket.registry_apply` writes atomically, notifies Reverb and checks with a signed request within 25 s. Create
+  The Gateway sends `websocket.registry_apply` to every websocket node at once and records each node's applied epoch and
+  revision (`websocket_nodes`, shown by `GET /websocket-registry`). A node refuses a snapshot of the same epoch with a
+  lower revision than it holds, and the Operation fails `websocket.registry_superseded`; a node that did not apply fails
+  it with that node's error. `registry_apply` writes atomically, notifies Reverb and checks with a signed request within
+  25 s. It also keeps Reverb's listener for Instances: `reverb.<suffix>:8443` on the node's private address and the
+  Instance bridge, `tls internal`, guarded by the container ACL. `instance:websocket:add` writes `REVERB_*`, an ACL rule to
+  the listener, the hosts line `reverb.<suffix>` and the listener's authority into the container's trust store. Create
   generates ID, key and secret and bumps the revision; `gateway` is reserved; an attached app cannot be destroyed.
 - **Differs:**
-  - Nodes are applied one after another; the first failure stops the rest.
-  - No refusal of a lower revision on the node.
-  - No `websocket.registry_superseded`.
-  - `instance:websocket:add` does not exist; no `REVERB_*` in any `.env`, no container path to Reverb.
+  - No runtime reports yet: the node's check over Pusher's HTTP API stands in for them (open question 1).
+  - The listener's certificate comes from each node's Caddy local authority, not Orbit's CA; each Instance trusts the
+    authority of the websocket node it uses (its own node when that serves Reverb, else the first by name).
+  - The listener binds the bridge only when the node has it when the registry is applied.

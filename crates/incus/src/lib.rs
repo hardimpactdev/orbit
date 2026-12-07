@@ -6,6 +6,7 @@
 //! - [`instance_read`]: the state, configuration and snapshots of one Incus instance, and with `expanded` its type,
 //!   `ephemeral` and expanded disk devices, read only.
 //! - [`network_ensure`]: one managed bridge in one project, or its absence.
+//! - [`acl_ensure`]: one network ACL in one project, with exactly the given rules, or its absence.
 //! - [`instance_create`]: one container made from a local image alias, stopped.
 //! - [`device_ensure`]: one device key of one instance with exactly the given configuration, or absent.
 //! - [`pool_read`]: the driver and configuration of one storage pool, read only; [`pool_ensure`]: one pool that copies by
@@ -20,6 +21,7 @@
 //! names another one. `instance_ensure` and `instance_read` also take `socket_root`: the socket is then resolved inside
 //! that folder, so no link under it reaches a socket outside it.
 
+mod acl;
 mod api;
 mod create;
 mod device;
@@ -53,6 +55,7 @@ use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+pub use acl::acl_ensure;
 pub use api::NodeSystem;
 pub use create::instance_create;
 pub use device::device_ensure;

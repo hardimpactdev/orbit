@@ -456,3 +456,114 @@ fn a_failed_operation_fails_and_a_running_one_times_out() {
 fn data() -> Value {
     json!({"type": "disk", "pool": "pool1", "source": "v1", "path": "/data"})
 }
+
+// ---- incus.acl.ensure (ported from the old agent's crates/incus/src/resource_tests.rs) ----
+
+fn rule() -> Value {
+    json!({"action": "allow", "state": "enabled", "destination": "10.0.0.1", "protocol": "tcp", "destination_port": "443"})
+}
+
+/// The rule as Incus answers it: every field, empty when unset.
+fn stored_rule() -> Value {
+    json!({"action": "allow", "state": "enabled", "description": "", "source": "", "destination": "10.0.0.1", "protocol": "tcp",
+        "source_port": "", "destination_port": "443", "icmp_type": "", "icmp_code": ""})
+}
+
+fn acl(fake: &Fake, state: &str) -> Value {
+    let mut input = json!({"socket": fake.socket(), "project": "p1", "name": "a1", "state": state, "timeout_ms": 2000});
+    if state == "present" {
+        input["egress"] = json!([rule()]);
+    }
+    input
+}
+
+fn stored_acl(used_by: Value) -> Value {
+    let mut acl = json!({"name": "a1", "description": "", "config": {}, "ingress": [], "egress": [stored_rule()]});
+    acl["used_by"] = used_by;
+    acl
+}
+
+#[test]
+fn acl_present_creates_and_reads_back() {
+    let fake = Fake::new(vec![missing(), ok(json!({})), ok(stored_acl(json!([])))]);
+    assert_eq!(acl_ensure(&acl(&fake, "present")), Ok(1));
+    let seen = fake.seen();
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].path.as_str()),
+        ("GET", "/1.0/network-acls/a1?project=p1")
+    );
+    assert_eq!(
+        (seen[1].method.as_str(), seen[1].path.as_str()),
+        ("POST", "/1.0/network-acls?project=p1")
+    );
+    assert_eq!(seen[1].body["name"], "a1");
+    assert_eq!(seen[1].body["egress"][0]["destination_port"], "443");
+    assert_eq!(seen[2].method, "GET");
+}
+
+#[test]
+fn acl_repeat_answers_zero() {
+    let fake = Fake::new(vec![Reply::Json(
+        200,
+        json!({"type": "sync", "metadata": stored_acl(json!([]))}),
+    )]);
+    assert_eq!(acl_ensure(&acl(&fake, "present")), Ok(0));
+    assert_eq!(fake.seen().len(), 1);
+}
+
+#[test]
+fn acl_that_differs_is_replaced_under_its_etag() {
+    let mut old = stored_acl(json!([]));
+    old["egress"] = json!([]);
+    let fake = Fake::new(vec![ok(old), ok(json!({})), ok(stored_acl(json!([])))]);
+    assert_eq!(acl_ensure(&acl(&fake, "present")), Ok(1));
+    let seen = fake.seen();
+    assert_eq!(
+        (seen[1].method.as_str(), seen[1].if_match.as_deref()),
+        ("PUT", Some("\"e1\""))
+    );
+}
+
+#[test]
+fn acl_absent_deletes_only_an_unused_acl() {
+    let fake = Fake::new(vec![ok(stored_acl(json!([]))), ok(json!({})), missing()]);
+    assert_eq!(acl_ensure(&acl(&fake, "absent")), Ok(1));
+    assert_eq!(
+        (fake.seen()[1].method.as_str(), fake.seen()[1].path.as_str()),
+        ("DELETE", "/1.0/network-acls/a1?project=p1")
+    );
+    // A DELETE carries no body: Incus answers without reading one, and an unread body resets the connection.
+    assert_eq!(fake.seen()[1].body, Value::Null);
+
+    let fake = Fake::new(vec![missing()]);
+    assert_eq!(acl_ensure(&acl(&fake, "absent")), Ok(0));
+
+    let fake = Fake::new(vec![ok(stored_acl(json!(["/1.0/instances/c1"])))]);
+    assert_eq!(
+        acl_ensure(&acl(&fake, "absent")).map_err(|failure| failure.code),
+        Err("incus.acl_in_use")
+    );
+    assert_eq!(fake.seen().len(), 1);
+}
+
+#[test]
+fn acl_refuses_unknown_fields_bad_names_and_rules_before_any_request() {
+    let fake = Fake::new(vec![]);
+    for input in [
+        json!({"socket": fake.socket(), "project": "p1", "name": "a1", "state": "present", "timeout_ms": 2000, "command": "rm"}),
+        json!({"socket": fake.socket(), "project": "p1", "name": "../a1", "state": "present", "timeout_ms": 2000}),
+        json!({"socket": fake.socket(), "project": "p1", "name": "a1", "state": "present", "timeout_ms": 0}),
+        json!({"socket": "relative.socket", "project": "p1", "name": "a1", "state": "present", "timeout_ms": 2000}),
+        json!({"socket": fake.socket(), "project": "p1", "name": "a1", "state": "present", "timeout_ms": 2000, "egress": [{"action": "run", "state": "enabled"}]}),
+        json!({"socket": fake.socket(), "project": "p1", "name": "a1", "state": "present", "timeout_ms": 2000, "egress": [{"action": "allow", "state": "enabled", "argv": "x"}]}),
+        json!({"socket": fake.socket(), "project": "p1", "name": "a1", "state": "absent", "timeout_ms": 2000, "egress": [rule()]}),
+        json!({"socket": fake.socket(), "project": "p1", "name": "a1", "state": "absent", "timeout_ms": 2000, "etag": "\"t1\""}),
+    ] {
+        assert_eq!(
+            acl_ensure(&input).map_err(|failure| failure.code),
+            Err("incus.input_invalid"),
+            "{input}"
+        );
+    }
+    assert!(fake.seen().is_empty());
+}

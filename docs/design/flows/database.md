@@ -203,18 +203,27 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
 
 ## Built code compared
 
-Omega working tree (`executor/database.rs`, `roles/database.rs`, `api/databases.rs`; role committed, the rest uncommitted):
+Omega (`executor/database.rs`, `roles/database.rs`, `roles/access.rs`, `executor/instance/attach.rs`; Gateway
+`api/databases.rs`, `api/instances/attachments.rs`, `operations/attach.rs`):
 
-- **Matches:** `database.create` creates the owner (upsert), the database (guarded), revokes `PUBLIC`, then checks the owner
-  login, in one repeatable action; `database_user.create` needs `wal_level=logical` for replication, sets exact grants and
-  default privileges, then checks login and grants. The first start uses `--auth-local=peer --auth-host=scram-sha-256` and
-  then recreates the container without the password, as Orbit's scrub does.
+- **Matches:** the `database` role installs Docker only; `database:server:create` runs the server. The Gateway generates the
+  admin password and keeps it encrypted (`database_servers.root_password`); the node gets it for the first start in a 0600
+  file on its tmpfs that the agent removes once the container exists, then checks an admin login over TCP, makes the
+  container again without the password and checks again. The server publishes on the node's private address (its `host`,
+  which must be a private IPv4 address) and on the Instance bridge's address, never on `127.0.0.1`.
+  `instance:database:add` writes the Instance's own network ACL with an `allow` rule to the server's address and port and
+  puts it on the container's NIC; `instance:database:remove` drops the rule, and the ACL with the last one. Every
+  container NIC also carries the guard ACL, which keeps the node's server ports closed to it otherwise. `database.create`
+  creates the owner (upsert), the database (guarded), revokes `PUBLIC`, then checks the owner login, in one repeatable
+  action; `database_user.create` needs `wal_level=logical` for replication, sets exact grants and default privileges, then
+  checks login and grants. The first start uses `--auth-local=peer --auth-host=scram-sha-256`.
 - **Differs:**
-  - The server is made by `role.add database`, not by `database:server:create`; the admin password sits in
-    `/etc/<p>/postgres/root.env` on disk.
-  - The port is published on `127.0.0.1` (open question 2).
+  - The admin password and database passwords still travel in plain text in orders until Orbit's per-node sealing is
+    ported (open question 4).
+  - `DB_HOST` is the Instance bridge's address when the server runs on the Instance's node, else the server node's private
+    address. Orbit always uses the server's WireGuard address.
+  - The guard ACL allows all other egress (there is no egress proxy yet); Orbit's NICs reject all egress but the proxy.
   - No name check before the owner create (`database.owner.read`); the batch upserts, so a foreign role of the same name is
     adopted, which Orbit's review forbids.
   - No test databases for an Instance owner.
   - No restore of the old password on a failed rotation.
-  - `instance:database:add` does not exist; `instance_attachments` is a stub returning 0.

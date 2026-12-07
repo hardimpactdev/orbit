@@ -6,14 +6,14 @@ description: "How Orbit runs managed database servers on database nodes, creates
 Orbit manages your application databases on your own hardware without putting admin credentials into scripts, chat logs, or repositories. It splits database management into four parts: **database servers**, **databases**, **database users**, and **Instance attachments**.
 
 <Note>
-  **What is built vs. being built:** `database:server:create/list/show`, `database:create/list/show/destroy`, `database:user:create`, and `instance:database:add/remove` are built for PostgreSQL. Gateway endpoints for server destroy, dump import, SQL read/write, cross-node private networking with container ACLs, and per-node sealed credentials in orders are being built.
+  **What is built vs. being built:** `database:server:create/list/show`, `database:create/list/show/destroy`, `database:user:create`, and `instance:database:add/remove` are built for PostgreSQL. Gateway endpoints for server destroy, dump import, SQL read/write, and per-node sealed credentials in orders are being built.
 </Note>
 
 ## Database servers
 
 A **database server** is a managed PostgreSQL server running in an isolated container on a node with the `database` [role](/concepts/nodes-and-roles#roles).
 
-- **Private by default.** Managed database servers never bind to public internet addresses. Today a node's PostgreSQL server listens on its loopback address (so an Instance attaches databases on the same node); private-network binding with per-container ACL rules is being built.
+- **Private by default.** Managed database servers never bind to public internet addresses. A server publishes on its node's private address and, when the node hosts Instances, on the Instance bridge's address. Every Instance container's network ACL rejects the node's server ports until the Instance attaches a database on that server; the attachment adds one `allow` rule for it.
 - **Gateway-held credentials.** Passwords are generated and stored encrypted in the Gateway and never appear in API responses, error messages, or Operation logs.
 - **One server, many databases.** A single database server on a `database` node hosts separate logical databases for multiple Projects and Instances.
 

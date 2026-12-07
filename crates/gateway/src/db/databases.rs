@@ -19,6 +19,10 @@ pub struct Server {
     pub port: i64,
     /// `pending`, `active` or `failed`.
     pub status: String,
+    /// The node's private address the server publishes on, once it runs.
+    pub address: Option<String>,
+    /// The Instance bridge's address the server also publishes on, when its node has the bridge.
+    pub bridge_address: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -32,8 +36,10 @@ fn server_row(r: &AnyRow) -> Result<Server> {
         tag: r.try_get(4)?,
         port: r.try_get(5)?,
         status: r.try_get(6)?,
-        created_at: time(r, 7)?,
-        updated_at: time(r, 8)?,
+        address: r.try_get(7)?,
+        bridge_address: r.try_get(8)?,
+        created_at: time(r, 9)?,
+        updated_at: time(r, 10)?,
     })
 }
 
@@ -73,16 +79,49 @@ pub async fn upsert_server(
 }
 
 pub async fn get_server(slug: &str) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, created_at, updated_at FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 pub async fn get_server_by_id(id: i64) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, created_at, updated_at FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 /// Servers by slug, after `after`.
 pub async fn list_servers(after: Option<&str>, limit: usize) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
+}
+
+/// The server's admin password: `password` the first time, the stored one on a retry, so a rerun logs in to the data
+/// the first start made.
+pub async fn root_password(id: i64, password: &str) -> Result<Encrypted<String>> {
+    sql("UPDATE database_servers SET root_password = ?2 WHERE id = ?1 AND root_password IS NULL")?
+        .bind(id)
+        .bind(&encrypt(password.to_owned()).await?)
+        .update()
+        .await?;
+    sql("SELECT root_password FROM database_servers WHERE id = ?1")?
+        .bind(id)
+        .select_one()
+        .await?
+        .ok_or_else(|| laravel::Error::msg(format!("database server {id} is gone")))?
+        .try_get::<Encrypted<String>>(0)
+}
+
+/// Records a running server and the addresses it publishes on.
+pub async fn set_server_active(
+    id: i64,
+    address: &str,
+    bridge_address: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE database_servers SET status = 'active', address = ?2, bridge_address = ?3, updated_at = ?4 WHERE id = ?1")?
+        .bind(id)
+        .bind(address)
+        .bind(bridge_address)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(())
 }
 
 pub async fn set_server_status(

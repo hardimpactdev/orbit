@@ -3,7 +3,8 @@
 //! as `postgres` over the container's socket, with SQL on stdin and passwords only as SCRAM
 //! verifiers. Each login check runs as the new login over TCP, with its password on stdin.
 //!
-//! - `database_server.create`: the server container (read with `orbit-docker`) runs the pinned image and answers.
+//! - `database_server.create`: the server container runs the pinned image on the node's private address and the
+//!   Instance bridge, initialized with the Gateway's admin password, which then leaves the container.
 //! - `database.create`: the owner login and its database, owned by it, closed to PUBLIC.
 //! - `database.destroy`: refused while sessions use the database; else the database and its
 //!   logins go.
@@ -26,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Context, process,
-    roles::{database, pins},
+    roles::{access, database, pins},
 };
 
 /// Orbit's `DatabaseStatements::NAME`: database and login names the statements may hold.
@@ -141,52 +142,77 @@ fn lines(out: &str) -> Vec<&str> {
 
 // ---- database_server.create ----
 
+/// Params `{driver: "pgsql", tag, port, address, password}`: `address` is the node's private IPv4 address, `password`
+/// the admin password the Gateway keeps encrypted. Runs the server as Orbit's `database_server.create` does
+/// ([`database::run_server`]): published on `address` and, when the node has it, the Instance bridge's address; started
+/// once with the password, checked by an admin login over TCP, then made again without it and checked again. The
+/// password reaches the node's tmpfs only while the first container is created. Answers the addresses, never the
+/// password.
 pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
     if params["driver"].as_str() != Some("pgsql") {
         return Err("params.driver must be pgsql".into());
     }
     let tag = str_param(params, "tag")?;
-    if let Some(port) = params["port"].as_u64()
-        && port != u64::from(s.postgres_port)
-    {
-        return Err(format!(
-            "the database role publishes PostgreSQL on port {}, not {port}",
-            s.postgres_port
-        ));
-    }
-    let container = database::container(s);
-    let found = orbit_docker::container_read(&json!({"name": container, "timeout_seconds": 30}))
-        .map_err(|f| {
-            format!(
-                "{container} is not there; is the database role installed? {}: {}",
-                f.code, f.detail
-            )
-        })?;
-    if found.status != "running" {
-        return Err(format!("{container} is not running"));
-    }
     if tag != pins::POSTGRES_MAJOR {
         return Err(format!(
-            "the database role runs PostgreSQL {}, not {tag}",
+            "the node runs PostgreSQL {}, not {tag}",
             pins::POSTGRES_MAJOR
         ));
     }
-    if found.image != pins::POSTGRES_IMAGE {
+    let port = params["port"].as_u64().ok_or("params.port is required")?;
+    if port != u64::from(s.postgres_port) {
         return Err(format!(
-            "{container} runs {}, not {}",
-            found.image,
-            pins::POSTGRES_IMAGE
+            "the node publishes PostgreSQL on port {}, not {port}",
+            s.postgres_port
         ));
     }
+    let address: std::net::Ipv4Addr = str_param(params, "address")?
+        .parse()
+        .ok()
+        .filter(std::net::Ipv4Addr::is_private)
+        .ok_or("database.network_unavailable: params.address must be a private IPv4 address")?;
+    let password = str_param(params, "password")?;
+    if password.is_empty() || password.contains(['\n', '\r', '\0']) {
+        return Err("params.password must be one line".into());
+    }
+    let bridge = access::bridge_gateway(s)?;
+    let mut binds = vec![address];
+    binds.extend(bridge.filter(|b| *b != address));
+    let server = database::server(s);
+    let check = || {
+        let who = as_login(ctx, "postgres", password, "postgres", "SELECT 1;\n")
+            .map_err(|e| format!("database.server_login_failed: {e}"))?;
+        if lines(&who) == ["1"] {
+            Ok(())
+        } else {
+            Err("database.server_login_failed: the admin login answered otherwise".into())
+        }
+    };
+    let changed = database::run_server(
+        &server,
+        &binds,
+        || {
+            database::FirstStart::write(
+                &database::first_start_dir(s),
+                &database::first_start_env(password),
+            )
+        },
+        check,
+    )?;
     let version = admin(ctx, "SHOW server_version;\n")?;
     let version = version.trim();
     if !version.starts_with(&format!("{tag}.")) && version != tag {
         return Err(format!(
-            "{container} answers PostgreSQL {version}, not {tag}"
+            "{} answers PostgreSQL {version}, not {tag}",
+            server.container
         ));
     }
-    Ok(json!({"container": container, "port": s.postgres_port, "version": version}))
+    Ok(json!({
+        "container": server.container, "port": s.postgres_port, "version": version, "changed": changed,
+        "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "bridge_address": bridge.map(|b| b.to_string()),
+    }))
 }
 
 // ---- database_server.destroy ----

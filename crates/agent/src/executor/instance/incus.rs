@@ -99,16 +99,6 @@ pub fn command(secs: u64, argv: &[&str]) -> Result<String, String> {
     ))
 }
 
-/// The container's devices as Incus applies them, its profiles' included.
-pub fn devices(project: &str, name: &str) -> Result<Option<Value>, String> {
-    let read = orbit_incus::instance_read(&json!({
-        "project": project, "name": name, "timeout_seconds": 30, "devices": true,
-    }))
-    .map_err(incus_error)?;
-    let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
-    Ok((read["state"] == "present").then(|| read["expanded_devices"].clone()))
-}
-
 /// Runs `argv` in the container as root within `secs` and answers its standard output. A command that exits other than 0
 /// fails with the tail of its standard error; its arguments, which may carry a step's command, stay out of the error.
 pub fn exec(project: &str, name: &str, secs: u64, argv: &[&str]) -> Result<String, String> {

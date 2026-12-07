@@ -43,7 +43,6 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Script { name, .. } => format!("script {name}"),
         Step::Service { unit, .. } => format!("service {unit}"),
         Step::InstanceHost(h) => format!("instance host {}", h.project),
-        Step::Postgres(p) => format!("postgres server {}", p.container),
         Step::PostgresRemove { server, .. } => {
             format!("remove postgres server {}", server.container)
         }
@@ -129,7 +128,6 @@ impl Run {
                 reload,
             } => self.service(unit, restart_when, *reload),
             Step::InstanceHost(host) => super::instances::converge(host),
-            Step::Postgres(server) => super::database::converge(server),
             Step::PostgresRemove { server, purge } => super::database::remove(server, *purge),
             Step::WaitHttp { url, secs } => wait_http(url, *secs).map(|()| false),
             Step::RemoveUnit { unit } => self.remove_unit(unit),

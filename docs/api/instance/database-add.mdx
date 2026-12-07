@@ -11,11 +11,11 @@ description: "Attach a database connection to an Instance and write its environm
 - **Request body** (optional):
   - `prefix`: uppercase environment key prefix matching `^[A-Z][A-Z0-9_]{0,31}$`. Defaults to `DB`.
   - `replace`: when `true`, allows the add to change keys the Instance already stores. Defaults to `false`.
-- **Requirements**: The Instance is `active` and its node is online, no other create, destroy or attach change of the Instance is running, the database is `active`, and its database server runs on the Instance's node. The node's PostgreSQL listens on the node's loopback address only, so an Instance on another node cannot reach it.
+- **Requirements**: The Instance is `active` and its node is online, no other create, destroy or attach change of the Instance is running, the database is `active`, and its database server records the addresses it publishes on.
 - **Execution**:
-  1. Builds the six keys `<PREFIX>_CONNECTION` (`pgsql`), `_HOST` (`127.0.0.1`), `_PORT` (the server's port), `_DATABASE`, `_USERNAME` and `_PASSWORD`.
+  1. Builds the six keys `<PREFIX>_CONNECTION` (`pgsql`), `_HOST`, `_PORT` (the server's port), `_DATABASE`, `_USERNAME` and `_PASSWORD`. `_HOST` is the Instance bridge's address when the server runs on the Instance's node, else the server node's private address.
   2. When the Instance already attaches this database under the prefix and stores the same values, answers HTTP `200 OK` with `changed: false` and `code: database.attachment_unchanged`. Nothing runs.
-  3. Otherwise starts an `instance.database_add` Operation and answers HTTP `202 Accepted`. The node gives the container a path to the server (a proxy from the container's `127.0.0.1:<port>` to the node's), writes the keys into `.env` in place, removes Laravel's cached configuration and restarts the Instance's running units.
+  3. Otherwise starts an `instance.database_add` Operation and answers HTTP `202 Accepted`. The node gives the container's own network ACL an `allow` rule to the server's address and port (every container NIC otherwise rejects the node's server ports), writes the keys into `.env` in place, removes Laravel's cached configuration and restarts the Instance's running units.
   4. Only after the node wrote `.env` does the Gateway record the attachment and store the keys. A failed run records nothing, so the same call can run again.
 - **Result**: `instance_id`, `slug`, `prefix`, `keys`, `host`, `port`, `operation` (`attach`), `changed`, `key_count`, and the node's report of key names (`written`, `added`, `kept`, `unchanged`). Values never appear in the answer or the Operation.
 
@@ -36,5 +36,6 @@ The `.env` edit follows Orbit's editor: a key the file already has gets the new 
 | `409` | `operation.target_busy` | The database is not `active`. |
 | `409` | `database.environment_conflict` | The add would change keys the Instance stores and `replace` is not `true`. |
 | `422` | `validation_failed` | `prefix` is invalid, or the body holds an unknown field. |
-| `422` | `database.network_unavailable` | The database server runs on another node than the Instance. |
+| `409` | `websocket.runtime_unavailable` | The Instance holds a websocket app and no websocket node has applied the registry. |
+| `422` | `database.network_unavailable` | The database server records no address the Instance can reach; run `database:server:create` again. |
 | `500` | `internal` | Internal database error. |

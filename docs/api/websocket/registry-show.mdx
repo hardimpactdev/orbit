@@ -1,0 +1,20 @@
+---
+title: "websocket:registry:show"
+sidebarTitle: "websocket:registry:show"
+openapi: "/openapi.json GET /api/v1/websocket-registry"
+description: "Show the WebSocket registry's revision and the revision each websocket node applied."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads the registry's `epoch` and `revision`, and for each websocket node the `epoch` and `revision` it last applied, the addresses of Reverb's listener for Instances (`address`, `bridge_address`) and `applied_at`. Makes no node contact and starts no Operation.
+- **Records**: Every [`websocket:app:create`](/api/websocket/app-create) and [`websocket:app:destroy`](/api/websocket/app-destroy) sends the registry to all websocket nodes at once and records each node that applied it. A record never moves back to a lower revision of the same epoch.
+- **Redaction**: App secrets and the listener's certificate are never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `500` | `internal` | Internal database error. |

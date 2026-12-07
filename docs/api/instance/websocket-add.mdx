@@ -9,15 +9,15 @@ description: "Attach a WebSocket app to an Instance and write its Reverb keys in
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**: none.
-- **Requirements**: The app is not the reserved `gateway` app, the Instance is `active`, its node is online, and no other change of the Instance is running.
+- **Requirements**: The app is not the reserved `gateway` app, the Instance is `active`, its node is online, no other change of the Instance is running, and a websocket node has applied the registry.
 - **Execution**:
   1. Builds the seven keys `BROADCAST_CONNECTION=reverb`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST=reverb.<suffix>` (the Gateway's domain suffix, such as `reverb.orbit`), `REVERB_PORT=8443` and `REVERB_SCHEME=https`.
   2. When the Instance already holds this app with the same stored values, answers HTTP `200 OK` with `changed: false` and `code: websocket.attachment_unchanged`.
-  3. Otherwise starts an `instance.websocket_add` Operation and answers HTTP `202 Accepted`. The node writes the keys into `.env` in place, removes Laravel's cached configuration and restarts the Instance's running units. An Instance holds one app, so adding another app replaces the first one's values.
+  3. Otherwise starts an `instance.websocket_add` Operation and answers HTTP `202 Accepted`. The Instance uses Reverb's listener on its own node when that node serves Reverb, else on the first websocket node by name. The node adds an `allow` rule to that listener (`8443`) to the container's own network ACL, the hosts line `reverb.<suffix>` with the listener's address (the Instance bridge's address on its own node, else that node's private address), and the listener's certificate authority to the container's trust store. It writes the keys into `.env` in place, removes Laravel's cached configuration and restarts the Instance's running units. An Instance holds one app, so adding another app replaces the first one's values.
   4. After the node wrote `.env`, the Gateway records the attachment and stores the keys.
 - **Result**: `instance_id`, `name`, `keys`, `operation` (`attach`), `changed`, `key_count` and the node's report of key names. Values never appear.
 
-Omega's websocket role has no private Reverb listener on port 8443 yet, so the keys point where Orbit's would, but an Instance cannot reach Reverb through them yet. Publishing an app on a public Route (Orbit's `public`) is not supported.
+Publishing an app on a public Route (Orbit's `public`) is not supported.
 
 ## Flow
 
@@ -32,4 +32,5 @@ Omega's websocket role has no private Reverb listener on port 8443 yet, so the k
 | `409` | `websocket.app_reserved` | The reserved `gateway` WebSocket app cannot be attached to an Instance. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
 | `409` | `instance.lifecycle_busy` | Another create, destroy or attach change of the Instance is running. |
+| `409` | `websocket.runtime_unavailable` | No websocket node has applied the registry, so there is no listener to reach. |
 | `500` | `internal` | Internal database error. |

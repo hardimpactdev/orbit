@@ -6,7 +6,7 @@ description: "How Orbit runs one Reverb server per websocket node, isolates one 
 Orbit provides managed realtime messaging by running **one Reverb server per `websocket` node**, serving isolated **websocket apps**—with **one websocket app per Project**.
 
 <Note>
-  **What is built vs. being built:** `websocket:app:create/list/show/destroy` and `instance:websocket:add/remove` are built. Runtime reports, secret rotation endpoints, the private port `8443` listener for containers, and public websocket routing are being built.
+  **What is built vs. being built:** `websocket:app:create/list/show/destroy` and `instance:websocket:add/remove` are built. Runtime reports, secret rotation endpoints, and public websocket routing are being built.
 </Note>
 
 ## Websocket nodes and apps
@@ -39,7 +39,7 @@ All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](
 
 Websocket apps connect to [Instances](/concepts/projects-and-instances#instances) through the same explicit attachment pattern used for [databases](/concepts/databases#attaching-a-database-to-an-instance):
 
-- **Attach:** Call [`instance:websocket:add`](/api/instance/websocket-add) (`PUT /api/v1/instances/{instance}/websocket-apps/{app}`) with no request body. When the attachment changes the Instance, the Gateway starts an `instance.websocket_add` Operation (`202 Accepted`), writes the managed realtime keys into `.env` in place, clears cached Laravel config, cycles running units, and records the attachment and encrypted keys only after `.env` is written. Repeating an unchanged attach returns `200 OK` with `changed: false`.
+- **Attach:** Call [`instance:websocket:add`](/api/instance/websocket-add) (`PUT /api/v1/instances/{instance}/websocket-apps/{app}`) with no request body. When the attachment changes the Instance, the Gateway starts an `instance.websocket_add` Operation (`202 Accepted`), lets the container reach Reverb's private listener `reverb.<suffix>:8443` (an `allow` rule in its network ACL, a hosts line, and the listener's certificate authority in its trust store), writes the managed realtime keys into `.env` in place, clears cached Laravel config, cycles running units, and records the attachment and encrypted keys only after `.env` is written. Repeating an unchanged attach returns `200 OK` with `changed: false`.
 
 | Key | Value |
 | --- | --- |

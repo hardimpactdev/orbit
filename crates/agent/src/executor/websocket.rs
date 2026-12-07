@@ -6,7 +6,14 @@
 //! The agent writes the snapshot where the node's Caddy serves it as Reverb's registry
 //! endpoint, sends Reverb Orbit's revision hint (`/internal/orbit/registry-changed`) so it pulls
 //! at once, and checks the change over Pusher's HTTP API: a signed request for the app answers
-//! 200 once Reverb serves it, and stops answering 200 once Reverb dropped it.
+//! 200 once Reverb serves it, and stops answering 200 once Reverb dropped it. A snapshot of the
+//! same epoch with a lower revision than the node holds is refused (`websocket.registry_superseded`),
+//! so a late resend never rolls the registry back.
+//!
+//! `websocket.registry_apply` also keeps Reverb's listener for Instances (Orbit's `reverb.orbit:8443`): a Caddy site for
+//! the Gateway's host name on [`access::INSTANCE_REVERB_PORT`], bound to the node's private address and, when the node
+//! has it, the Instance bridge's address, with a certificate from Caddy's local authority. The container ACL guards it
+//! ([`access`]). The answer carries the addresses and that authority's root certificate, which attached Instances trust.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -18,7 +25,10 @@ use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use super::{Context, roles::caddy, roles::websocket};
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+
+use super::{Context, roles::access, roles::caddy, roles::websocket, route};
 
 /// How long the agent waits for Reverb to serve the change; below the Gateway's action timeout.
 const APPLY_WAIT: Duration = Duration::from_secs(25);
@@ -148,6 +158,28 @@ fn signed_status(port: u16, check: &Check, secret: &str) -> std::io::Result<u16>
     http(port, "GET", &format!("{path}?{query}"), &[], "")
 }
 
+/// Why `incoming` must not replace `current`: the same epoch at a lower revision.
+fn superseded(current: &Value, incoming: &Value) -> Option<String> {
+    let (held, sent) = (
+        current["revision"].as_i64()?,
+        incoming["revision"].as_i64()?,
+    );
+    (current["epoch"] == incoming["epoch"] && held > sent).then(|| {
+        format!("websocket.registry_superseded: the node holds revision {held}, newer than {sent}")
+    })
+}
+
+/// Refuses `snapshot` when the snapshot the node holds at `path` supersedes it.
+fn refuse_superseded(path: &str, snapshot: &Value) -> Result<(), String> {
+    let held = fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    match held.and_then(|current| superseded(&current, snapshot)) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 /// Writes the snapshot, hints Reverb, and waits until `done` holds for Reverb's answers; `done` gets the status of a
 /// request signed with the check's secret and answers what is still missing, or `None`.
 fn apply(
@@ -157,12 +189,10 @@ fn apply(
 ) -> Result<u16, String> {
     let s = &ctx.roles;
     check_snapshot(snapshot)?;
+    let path = websocket::snapshot_path(s);
+    refuse_superseded(&path, snapshot)?;
     let body = serde_json::to_vec(snapshot).map_err(|e| e.to_string())?;
-    publish(
-        &websocket::snapshot_path(s),
-        &body,
-        group_id(&caddy::user(s))?,
-    )?;
+    publish(&path, &body, group_id(&caddy::user(s))?)?;
 
     let token = notification_token(&websocket::notification_env(s))?;
     let bearer = format!("Bearer {token}");
@@ -196,6 +226,76 @@ fn answer(result: std::io::Result<u16>) -> Result<u16, String> {
     result.map_err(|e| format!("Reverb is unreachable: {e}"))
 }
 
+/// Reverb's listener for Instances: its host name and the node's private address.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listener {
+    hostname: String,
+    address: Ipv4Addr,
+}
+
+/// The listener's Caddy site: `hostname` on the Instance port at `binds`, to Reverb on `upstream`.
+pub fn listener_site(hostname: &str, binds: &[Ipv4Addr], upstream: u16) -> String {
+    let binds = binds
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "# Managed by Orbit. websocket.registry_apply rewrites this file. Reverb's listener for Instances.\n\
+         https://{hostname}:{port} {{\n\tbind {binds}\n\ttls internal\n\treverse_proxy 127.0.0.1:{upstream}\n}}\n",
+        port = access::INSTANCE_REVERB_PORT,
+    )
+}
+
+/// Caddy's local authority root, which signs the listener's certificate.
+fn authority_root(s: &super::roles::Settings) -> String {
+    format!("{}/caddy/pki/authorities/local/root.crt", s.lib())
+}
+
+/// Publishes the listener site and answers its addresses and the root certificate attached Instances trust.
+fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String> {
+    let s = &ctx.roles;
+    if !access::valid_hostname(&listener.hostname) {
+        return Err("params.listener.hostname is not a host name".into());
+    }
+    if !listener.address.is_private() {
+        return Err("params.listener.address must be a private IPv4 address".into());
+    }
+    let bridge = access::bridge_gateway(s)?;
+    let mut binds = vec![listener.address];
+    binds.extend(bridge.filter(|b| *b != listener.address));
+    let desired = BTreeMap::from([(
+        websocket::LISTENER_FILE.to_owned(),
+        listener_site(&listener.hostname, &binds, s.websocket_port),
+    )]);
+    let published = {
+        let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gid = route::group_id(&caddy::user(s))?;
+        route::publish(s, websocket::LISTENER_FILE, &desired, gid)?
+    };
+    // Caddy makes its local authority when it first serves a `tls internal` site.
+    let root = authority_root(s);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let certificate = loop {
+        match fs::read_to_string(&root) {
+            Ok(pem) if pem.starts_with("-----BEGIN CERTIFICATE-----") => break pem,
+            _ if Instant::now() >= deadline => {
+                return Err(format!(
+                    "Caddy made no local authority at {root} within 15s"
+                ));
+            }
+            _ => std::thread::sleep(Duration::from_millis(250)),
+        }
+    };
+    Ok(json!({
+        "hostname": listener.hostname, "port": access::INSTANCE_REVERB_PORT,
+        "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "bridge_address": bridge.map(|b| b.to_string()),
+        "certificate": certificate, "changed": published["reloaded"],
+    }))
+}
+
 pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
     let snapshot = &params["snapshot"];
     let check_value = &params["check"];
@@ -203,6 +303,8 @@ pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
     let present = check_value["present"]
         .as_bool()
         .ok_or("params.check.present must be a boolean")?;
+    let listener: Listener = serde_json::from_value(params["listener"].clone())
+        .map_err(|e| format!("params.listener: {e}"))?;
     let port = ctx.roles.websocket_port;
     let mut status = 0;
     apply(ctx, snapshot, |_| {
@@ -219,11 +321,14 @@ pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
             Err(e) => Some(format!("Reverb did not {want} app {} ({e})", check.app_id)),
         }
     })?;
+    let listener = converge_listener(ctx, &listener)?;
     Ok(json!({
+        "epoch": snapshot["epoch"],
         "revision": snapshot["revision"],
         "app_id": check.app_id,
         "served": present,
         "status": status,
+        "listener": listener,
     }))
 }
 
@@ -360,6 +465,51 @@ mod tests {
         let runtime = runtime_read(&ctx, &Value::Null).unwrap();
         assert_eq!(runtime["boot_id"], Value::Null);
         assert!(runtime.get("boots").is_none());
+    }
+
+    #[test]
+    fn a_lower_revision_of_the_same_epoch_is_superseded() {
+        let held = json!({"epoch": "e1", "revision": 5});
+        assert_eq!(
+            superseded(&held, &json!({"epoch": "e1", "revision": 4})).as_deref(),
+            Some("websocket.registry_superseded: the node holds revision 5, newer than 4")
+        );
+        // A resend of the same revision and a newer one apply; a new epoch starts over.
+        assert!(superseded(&held, &json!({"epoch": "e1", "revision": 5})).is_none());
+        assert!(superseded(&held, &json!({"epoch": "e1", "revision": 6})).is_none());
+        assert!(superseded(&held, &json!({"epoch": "e2", "revision": 1})).is_none());
+    }
+
+    #[test]
+    fn the_node_refuses_a_lower_revision_than_it_holds() {
+        let path = std::env::temp_dir().join(format!("orbit-snapshot-{}", uuid::Uuid::new_v4()));
+        let path = path.to_str().unwrap();
+        let sent = json!({"schema_version": 1, "epoch": "e1", "revision": 6, "apps": []});
+        // Nothing held yet: the first snapshot applies.
+        assert!(refuse_superseded(path, &sent).is_ok());
+        fs::write(
+            path,
+            r#"{"schema_version":1,"epoch":"e1","revision":7,"apps":[]}"#,
+        )
+        .unwrap();
+        let err = refuse_superseded(path, &sent).unwrap_err();
+        assert!(err.starts_with("websocket.registry_superseded:"), "{err}");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_listener_binds_the_private_address_and_the_bridge() {
+        let site = listener_site(
+            "reverb.omega",
+            &["10.0.0.7".parse().unwrap(), "10.253.0.1".parse().unwrap()],
+            8790,
+        );
+        assert!(
+            site.contains(
+                "https://reverb.omega:8443 {\n\tbind 10.0.0.7 10.253.0.1\n\ttls internal\n"
+            )
+        );
+        assert!(site.contains("reverse_proxy 127.0.0.1:8790\n"));
     }
 
     #[test]

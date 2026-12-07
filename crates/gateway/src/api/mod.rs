@@ -74,6 +74,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The node's private IPv4 address (its `host`), which the servers it runs for Instances publish on (Orbit's
+/// `Node::addresses`: "Database publication requires private IPv4 addresses").
+pub fn private_address(n: &crate::db::Node) -> ApiResult<std::net::Ipv4Addr> {
+    n.host
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(std::net::Ipv4Addr::is_private)
+        .ok_or_else(|| {
+            ApiError::validation(format!(
+                "node {} must have a private IPv4 address as its host to serve Instances, not {}",
+                n.name, n.host
+            ))
+        })
+}
+
 /// Whether `suffix` (`ORBIT_DOMAIN_SUFFIX`) is a domain a private Route can end in.
 pub fn valid_domain_suffix(suffix: &str) -> bool {
     !suffix.starts_with("*.") && routes::normalize_domain(suffix).as_deref() == Some(suffix)

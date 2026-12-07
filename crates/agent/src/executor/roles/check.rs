@@ -133,11 +133,10 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::RemoveUnit { unit } => !Path::new(&format!("/etc/systemd/system/{unit}")).exists(),
         Step::Remove { path } => fs::symlink_metadata(path).is_err(),
         Step::RemoveUser { name } => runner::uid(name).is_err(),
-        // Container hosts, PostgreSQL servers, scripts and waits are not read: the plan digest
-        // of the last apply covers them.
+        // Container hosts, the PostgreSQL server's removal, scripts and waits are not read: the
+        // plan digest of the last apply covers them.
         Step::Script { .. }
         | Step::InstanceHost(_)
-        | Step::Postgres(_)
         | Step::PostgresRemove { .. }
         | Step::WaitHttp { .. } => true,
     }

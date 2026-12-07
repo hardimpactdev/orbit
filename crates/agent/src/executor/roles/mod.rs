@@ -5,6 +5,7 @@
 //! host. Files the steps write and the scripts they run live in `node/` and are embedded in
 //! the binary. Every name a step creates on the node starts with the configured prefix.
 
+pub mod access;
 mod app_dev;
 mod app_prod;
 pub mod caddy;
@@ -133,8 +134,6 @@ pub enum Step {
     },
     /// The Incus side of a container host: pool, bridge, project and default profile ([`instances::converge`]).
     InstanceHost(instances::Host),
-    /// The PostgreSQL server container, its image and its data volume ([`database::converge`]).
-    Postgres(database::Server),
     /// Removes the PostgreSQL server container, and its data volume with `purge` ([`database::remove`]).
     PostgresRemove {
         server: database::Server,
@@ -328,8 +327,8 @@ pub(crate) mod tests {
             Step::InstanceHost(h) => {
                 vec![h.project.clone(), h.pool.clone(), h.nested_source.clone()]
             }
-            Step::Postgres(p) | Step::PostgresRemove { server: p, .. } => {
-                vec![p.container.clone(), p.volume.clone(), p.env_file.clone()]
+            Step::PostgresRemove { server: p, .. } => {
+                vec![p.container.clone(), p.volume.clone()]
             }
             Step::RemoveUnit { unit } => vec![unit.clone()],
             Step::RemoveUser { name } => vec![name.clone()],

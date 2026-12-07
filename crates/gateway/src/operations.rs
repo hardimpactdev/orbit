@@ -42,6 +42,14 @@ pub const PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// How long the Gateway waits for `instance.connection_environment`: a device change, a `.env` edit and unit restarts.
 pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// How long the Gateway waits for `database_server.create`: an image pull, the first start, a login and the restart
+/// without the password.
+pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long the Gateway waits for `websocket.registry_apply`: Reverb's 25 s check, and Caddy's reload of the listener
+/// for Instances with its local authority.
+pub const REGISTRY_ACTION_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
     match kind {
@@ -63,6 +71,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::PROCESS_DESTROY => PROCESS_ACTION_TIMEOUT,
         // Restarting the Instance's units may take up to 2 minutes.
         action::INSTANCE_CONNECTION_ENVIRONMENT => ATTACH_ACTION_TIMEOUT,
+        action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
+        action::WEBSOCKET_REGISTRY_APPLY => REGISTRY_ACTION_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }
@@ -424,6 +434,14 @@ mod tests {
         assert_eq!(
             action_timeout(action::INSTANCE_TRANSFER_RESTORE),
             INSTANCE_ACTION_TIMEOUT
+        );
+        assert_eq!(
+            action_timeout(action::DATABASE_SERVER_CREATE),
+            DATABASE_SERVER_ACTION_TIMEOUT
+        );
+        assert_eq!(
+            action_timeout(action::WEBSOCKET_REGISTRY_APPLY),
+            REGISTRY_ACTION_TIMEOUT
         );
     }
 }

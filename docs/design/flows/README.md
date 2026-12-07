@@ -70,7 +70,6 @@ picks the slice; only real design choices go to him.
   NIC ACL and hostname files before the first start, the Phpactor index (slice 4) and the automatic deploy policy
   (slice 4).
 - Nothing of the production release flow beyond host preparation.
-- The database server is made by the role and listens on `127.0.0.1`, out of reach of Instance containers.
-- No `instance:database:add` or `instance:websocket:add`.
+- Database and websocket credentials travel in orders in plain text until per-node sealing is ported.
 - No `node.role_converge`; one action per role.
 - Built: JetStream orders, receipts and the agent's results journal; phase progress on `<prefix>.agent.<node>.progress`.

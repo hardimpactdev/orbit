@@ -3,9 +3,12 @@
 //!
 //! Fields, rules and refusal codes follow Orbit's StoreDatabaseServerRequest,
 //! StoreDatabaseConnectionRequest, StoreDatabaseUserRequest, CreateServerDatabaseAction,
-//! MysqlNames and DatabaseUserPrivileges, for PostgreSQL: the database role runs one PostgreSQL
-//! 18 server per node, as Docker container `<prefix>-postgres`. The node keeps the server's
-//! admin password; the agent reaches the server as `postgres` over the container's socket.
+//! MysqlNames and DatabaseUserPrivileges, for PostgreSQL: a node with the database role runs one
+//! PostgreSQL 18 server, as Docker container `<prefix>-postgres`, made by `database:server:create`.
+//! As in Orbit, the Gateway generates the server's admin password and keeps it encrypted; the
+//! node gets it for the first start only. The server publishes on the node's private address
+//! (its `host`) and on the Instance bridge; the agent reaches it as `postgres` over the
+//! container's socket.
 //! MySQL and Valkey servers, external registration, test databases, import and query are
 //! not part of this Gateway yet.
 
@@ -21,7 +24,10 @@ use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
+use super::{
+    ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit,
+    private_address,
+};
 use crate::{
     AppState,
     db::{
@@ -146,7 +152,7 @@ async fn find_server(slug: &str) -> ApiResult<Server> {
 }
 
 /// The node exists, holds an active database role and is online.
-async fn database_node(node: &str) -> ApiResult<()> {
+async fn database_node(node: &str) -> ApiResult<db::Node> {
     let n = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
@@ -166,7 +172,7 @@ async fn database_node(node: &str) -> ApiResult<()> {
             format!("node {node} is offline"),
         ));
     }
-    Ok(())
+    Ok(n)
 }
 
 #[derive(Deserialize)]
@@ -207,7 +213,7 @@ async fn server_create(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     validate_server(&body)?;
-    database_node(&body.node).await?;
+    let address = private_address(&database_node(&body.node).await?)?;
     let port = i64::from(body.port.unwrap_or(5432));
     let id = ddb::upsert_server(
         &body.slug,
@@ -228,8 +234,12 @@ async fn server_create(
             format!("node {} already has a database server", body.node),
         ),
     })?;
-    let input = json!({"slug": body.slug, "node": body.node, "driver": "pgsql", "tag": POSTGRES_TAG, "port": body.port});
-    let params = json!({"driver": "pgsql", "tag": POSTGRES_TAG, "port": body.port});
+    // A retry keeps the password the first start made the data with.
+    let password = ddb::root_password(id, &generated_password()?).await?;
+    let input = json!({"slug": body.slug, "node": body.node, "driver": "pgsql", "tag": POSTGRES_TAG,
+        "port": port, "address": address.to_string()});
+    let params = json!({"driver": "pgsql", "tag": POSTGRES_TAG, "port": port,
+        "address": address.to_string(), "password": password.as_str()});
     let op = operations::start(&state, &body.node, kind::SERVER_CREATE, input, {
         let node = body.node.clone();
         move |s| server_create_job(s, node, id, params)
@@ -238,11 +248,25 @@ async fn server_create(
     Ok(accepted(op))
 }
 
+fn generated_password() -> ApiResult<String> {
+    secret::random(PASSWORD_LENGTH).map_err(|err| {
+        tracing::error!(%err, "generate database password");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "could not generate a password",
+        )
+    })
+}
+
 async fn server_create_job(state: AppState, node: String, id: i64, params: Value) -> JobResult {
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_CREATE, params).await;
     let now = Utc::now();
     match &res {
-        Ok(out) => ddb::set_server_status(id, "active", out["port"].as_i64(), now).await,
+        Ok(out) => {
+            let address = out["addresses"][0].as_str().unwrap_or_default();
+            ddb::set_server_active(id, address, out["bridge_address"].as_str(), now).await
+        }
         Err(_) => ddb::set_server_status(id, "failed", None, now).await,
     }
     .map_err(db_err)?;
@@ -363,14 +387,7 @@ async fn create(
     if reserved(&username) {
         return Err(reserved_error(&username));
     }
-    let password = secret::random(PASSWORD_LENGTH).map_err(|err| {
-        tracing::error!(%err, "generate database password");
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "could not generate a password",
-        )
-    })?;
+    let password = generated_password()?;
     let id = ddb::insert_database(
         &NewDatabase {
             slug: &body.slug,
@@ -635,7 +652,7 @@ mod tests {
     }
 
     async fn database_node_record(online: bool) {
-        db::insert_node("db", "h", &["database".into()], Utc::now())
+        db::insert_node("db", "10.0.0.7", &["database".into()], Utc::now())
             .await
             .unwrap();
         db::set_role("db", "database", "active", Utc::now())
@@ -697,6 +714,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "database_server.create");
+        assert_eq!(res["data"]["input"]["address"], "10.0.0.7");
+        // The Gateway keeps the admin password encrypted; no Operation holds it.
+        let id = ddb::get_server("pg").await.unwrap().unwrap().id;
+        let password = ddb::root_password(id, "unused").await.unwrap();
+        assert_eq!(password.len(), PASSWORD_LENGTH);
+        crate::api::tests::assert_operations_hold_none_of(&[password.as_str()]).await;
         let (status, res) = call(&s, Method::POST, "/api/v1/database-servers", Some(body)).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(res["error"]["code"], "database.server_slug_conflict");
@@ -704,6 +727,31 @@ mod tests {
         assert_eq!(res["data"]["status"], "pending");
         assert_eq!(res["data"]["databases"], json!([]));
         assert_eq!(res["data"]["databases_count"], 0);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_server_publishes_only_on_a_private_address(app: Application) {
+        let s = state(&app).await;
+        for (node, host) in [("public", "203.0.113.5"), ("named", "db.example")] {
+            db::insert_node(node, host, &["database".into()], Utc::now())
+                .await
+                .unwrap();
+            db::set_role(node, "database", "active", Utc::now())
+                .await
+                .unwrap();
+            db::record_heartbeat(node, "0.1.0", Utc::now())
+                .await
+                .unwrap();
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/database-servers",
+                Some(json!({"slug": node, "node": node})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+            assert!(ddb::get_server(node).await.unwrap().is_none());
+        }
     }
 
     /// An active server `pg` on online node `db`.

@@ -18,7 +18,7 @@ description: "Assign a role to a node."
 - **What each role installs**:
   - `app-dev` — Incus development container host, Caddy (the web proxy), and the shared development runtime (PHP with FrankenPHP and Composer).
   - `app-prod` — Incus production container host, Caddy (the web proxy), and the shared production runtime (PHP with FrankenPHP and Composer).
-  - `database` — PostgreSQL in Docker with a node-generated root password.
+  - `database` — Docker. [`database:server:create`](/api/database/server-create) then runs the PostgreSQL server.
   - `websocket` — Caddy (the web proxy), the shared development runtime, and Reverb (the realtime websocket server).
   - `vpn` — `wireguard-tools` (the WireGuard hub and private DNS zone are configured when `vpn.converge` runs).
   - `gateway` — no extra node software; the Gateway runs from its own bootstrap.

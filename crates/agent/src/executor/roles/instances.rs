@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 
-use super::{Settings, Step, fetch, pins, render, runtime, script};
+use super::{Settings, Step, access, fetch, pins, render, runtime, script};
 use runtime::Flavor;
 
 const INSTALL: &str = include_str!("../../../../../node/scripts/incus-install.sh");
@@ -127,6 +127,8 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
             runtime: runtime::root(s, flavor),
             path: path(s, flavor),
             proxy: s.instance_proxy.clone(),
+            guard_acl: access::guard_acl(s),
+            guarded_ports: access::guarded_ports(s),
         }),
         script(
             "instance-image",
@@ -164,6 +166,10 @@ pub struct Host {
     pub path: String,
     /// The HTTP proxy containers reach the internet through.
     pub proxy: Option<String>,
+    /// The guard ACL every container NIC carries ([`access`]).
+    pub guard_acl: String,
+    /// The ports the guard closes on the node's addresses.
+    pub guarded_ports: std::collections::BTreeSet<u16>,
 }
 
 /// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs. Backups
@@ -188,7 +194,8 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
     .collect()
 }
 
-/// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the other ports, and the
+/// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the other ports behind the
+/// guard ACL ([`access`]), and the
 /// runtime folder read-only at its own path, idmapped unless the node is nested (an idmapped mount fails below the host).
 /// Every session gets the runtime folder's `PATH` and, with a proxy, the proxy variables.
 pub fn profile(host: &Host, nested: bool) -> serde_json::Value {
@@ -209,7 +216,7 @@ pub fn profile(host: &Host, nested: bool) -> serde_json::Value {
         "config": config,
         "devices": {
             "root": {"type": "disk", "path": "/", "pool": host.pool},
-            "eth0": {"type": "nic", "name": "eth0", "network": host.bridge, "security.port_isolation": "true"},
+            "eth0": access::nic(&host.bridge, &host.guard_acl),
             "runtime": {"type": "disk", "source": host.runtime, "path": host.runtime, "readonly": "true",
                 "shift": if nested { "false" } else { "true" }},
         },
@@ -304,6 +311,11 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     if admit_bridge(&host.bridge, gateway, "ufw")? {
         changes += 1;
     }
+    let gateway_ip = gateway
+        .parse()
+        .map_err(|_| format!("the bridge address {address} is not IPv4"))?;
+    // The profile's NICs name the guard ACL, so it exists first.
+    changes += access::guard_ensure(&host.guard_acl, &host.guarded_ports, gateway_ip)?;
 
     changes += orbit_incus::project_ensure(&json!({
         "name": host.project, "state": "present", "timeout_ms": 60_000, "config": project_config(host),
@@ -590,8 +602,16 @@ esac
             runtime: "/opt/orbit-runtime".into(),
             path: path(&s, Flavor::Development),
             proxy: Some("http://10.253.0.1:3128".into()),
+            guard_acl: "orbit-instances".into(),
+            guarded_ports: [5432, 8443].into(),
         };
         let real = profile(&host, false);
+        // Every container sits behind the guard ACL and rejects what no rule allows.
+        assert_eq!(real["devices"]["eth0"]["security.acls"], "orbit-instances");
+        assert_eq!(
+            real["devices"]["eth0"]["security.acls.default.egress.action"],
+            "reject"
+        );
         assert_eq!(real["devices"]["runtime"]["shift"], "true");
         assert_eq!(real["devices"]["runtime"]["readonly"], "true");
         assert_eq!(real["devices"]["eth0"]["security.port_isolation"], "true");

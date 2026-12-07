@@ -16,7 +16,7 @@ description: "Remove an unused WebSocket app from the Gateway and websocket node
   1. Checks that the app exists, is not reserved, has no Instance attachments, and has an online `websocket` node.
   2. Deletes the app and increments `websocket_registry.revision` in one SQLite transaction.
   3. Starts a `websocket.app_destroy` Operation with `name`, `app_id`, and `revision` in `input` and returns HTTP `202 Accepted`.
-  4. For each online `websocket` node, publishes a `websocket.registry_apply` order with the updated registry snapshot to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). Each node's `orbit-agent` atomically publishes the snapshot, hints Reverb at `/internal/orbit/registry-changed` so only the removed app's connections close while other apps keep running, and verifies over Pusher's HTTP API (up to 25 seconds) that Reverb no longer serves the app.
+  4. Publishes a `websocket.registry_apply` order with the updated registry snapshot to every online `websocket` node at once over NATS JetStream (`orbit.agent.<node>.orders`, 90-second timeout), and records each node that applied it. A node that holds a later revision refuses it (`websocket.registry_superseded`). Each node's `orbit-agent` atomically publishes the snapshot, hints Reverb at `/internal/orbit/registry-changed` so only the removed app's connections close while other apps keep running, and verifies over Pusher's HTTP API (up to 25 seconds) that Reverb no longer serves the app.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -26,7 +26,7 @@ description: "Remove an unused WebSocket app from the Gateway and websocket node
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, replaced PHP/WireGuard references with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming, and added an admission refusal branch (`401`, `404`, `409`).
 - Replaced Reverb's 30-second self-pull and runtime report loop with `orbit-gateway` publishing a `websocket.registry_apply` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`) on each online `websocket` node, where `orbit-agent` publishes the snapshot, hints Reverb (`/internal/orbit/registry-changed`), and verifies over Pusher's HTTP API (`GET /apps/{app_id}/channels`) that Reverb dropped the app.
-- Replaced `websocket.registry_superseded` and 5-minute `websocket.registry_pending` timeout branches with the built per-node 30-second JetStream order and 25-second Reverb verification loop.
+- Replaced the 5-minute `websocket.registry_pending` timeout with each node's 25-second Reverb verification. A node that holds a later revision refuses the snapshot, and the Operation fails `websocket.registry_superseded`, as in Orbit.
 </Accordion>
 
 ## Error codes

@@ -198,9 +198,97 @@ pub async fn snapshot() -> Result<Value> {
     .await
 }
 
+/// What one websocket node last applied: its registry revision and Reverb's listener for Instances.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NodeRecord {
+    pub node: String,
+    pub epoch: String,
+    pub revision: i64,
+    /// The node's private address the listener binds.
+    pub address: String,
+    /// The Instance bridge's address the listener also binds, when the node has the bridge.
+    pub bridge_address: Option<String>,
+    /// The root certificate of the authority that signed the listener's certificate (public).
+    #[serde(skip)]
+    pub certificate: String,
+    pub applied_at: DateTime<Utc>,
+}
+
+fn node_row(r: &AnyRow) -> Result<NodeRecord> {
+    Ok(NodeRecord {
+        node: r.try_get(0)?,
+        epoch: r.try_get(1)?,
+        revision: r.try_get(2)?,
+        address: r.try_get(3)?,
+        bridge_address: r.try_get(4)?,
+        certificate: r.try_get(5)?,
+        applied_at: time(r, 6)?,
+    })
+}
+
+/// Records what a node applied. A lower revision of the same epoch than the one recorded changes nothing, so a slow
+/// answer never moves the record back.
+pub async fn record_node(r: &NodeRecord) -> Result<()> {
+    sql("INSERT INTO websocket_nodes (node, epoch, revision, address, bridge_address, certificate, applied_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (node) DO UPDATE SET epoch = excluded.epoch, revision = excluded.revision,
+           address = excluded.address, bridge_address = excluded.bridge_address,
+           certificate = excluded.certificate, applied_at = excluded.applied_at
+         WHERE excluded.epoch <> websocket_nodes.epoch OR excluded.revision >= websocket_nodes.revision")?
+        .bind(&r.node)
+        .bind(&r.epoch)
+        .bind(r.revision)
+        .bind(&r.address)
+        .bind(r.bridge_address.as_deref())
+        .bind(&r.certificate)
+        .bind(ts(r.applied_at))
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Every websocket node's record, by node name.
+pub async fn node_records() -> Result<Vec<NodeRecord>> {
+    sql("SELECT node, epoch, revision, address, bridge_address, certificate, applied_at FROM websocket_nodes ORDER BY node")?
+        .select()
+        .await?
+        .iter()
+        .map(node_row)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_node_record_never_moves_back_within_an_epoch() {
+        crate::db::insert_node("ws", "10.0.0.7", &[], Utc::now())
+            .await
+            .unwrap();
+        let mut r = NodeRecord {
+            node: "ws".into(),
+            epoch: "e1".into(),
+            revision: 5,
+            address: "10.0.0.7".into(),
+            bridge_address: Some("10.253.0.1".into()),
+            certificate: "PEM".into(),
+            applied_at: Utc::now(),
+        };
+        record_node(&r).await.unwrap();
+        r.revision = 4;
+        record_node(&r).await.unwrap();
+        assert_eq!(node_records().await.unwrap()[0].revision, 5);
+        r.revision = 6;
+        record_node(&r).await.unwrap();
+        assert_eq!(node_records().await.unwrap()[0].revision, 6);
+        // A new epoch starts over.
+        r.epoch = "e2".into();
+        r.revision = 1;
+        record_node(&r).await.unwrap();
+        let got = node_records().await.unwrap();
+        assert_eq!((got[0].epoch.as_str(), got[0].revision), ("e2", 1));
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn changes_advance_the_revision_and_the_snapshot_holds_secrets() {

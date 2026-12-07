@@ -4,8 +4,8 @@
 //! As in Orbit, an add that would change stored keys needs `replace` (databases), an add that changes nothing is skipped
 //! (`changed: false`, no Operation), and a remove of something not attached is `*.attachment_missing`. Unlike Orbit, a
 //! change writes `.env` at once (slice 2): it answers 202 with a short Operation, and records the attachment only after
-//! the node wrote the file. Left out: `network` (no LAN addresses), `shared` (copies take no attachment along) and
-//! `public` (no public Reverb paths).
+//! the node wrote the file, with the container's access to its servers ([`attach::access`]). Left out: `network` (no LAN
+//! addresses), `shared` (copies take no attachment along) and `public` (no public Reverb paths).
 
 use axum::{
     Json,
@@ -16,7 +16,7 @@ use axum::{
 use chrono::Utc;
 use laravel::{container::Inject, routing::Router};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::find;
 use crate::{
@@ -82,6 +82,53 @@ async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> {
     Ok((i, app))
 }
 
+/// The stored keys after a change: `forget` gone, `set` written.
+fn env_after(
+    stored: &Map<String, Value>,
+    set: &Map<String, Value>,
+    forget: &[String],
+) -> Map<String, Value> {
+    let mut env = stored.clone();
+    for key in forget {
+        env.remove(key);
+    }
+    env.extend(set.clone());
+    env
+}
+
+/// The container's whole access after a change ([`attach::access`]): `prefixes` are the database attachments and
+/// `websocket` whether an app is attached, after the change.
+async fn access_after(
+    i: &Instance,
+    prefixes: &[String],
+    env: &Map<String, Value>,
+    websocket: bool,
+    suffix: &str,
+) -> ApiResult<Value> {
+    let records = if websocket {
+        wdb::node_records().await?
+    } else {
+        Vec::new()
+    };
+    let listener = attach::listener_for(&i.node, &records);
+    if websocket && listener.is_none() {
+        return Err(ApiError::conflict(
+            "websocket.runtime_unavailable",
+            "no websocket node has applied the registry yet",
+        ));
+    }
+    Ok(attach::access(&i.node, prefixes, env, listener, suffix))
+}
+
+/// The prefixes of the Instance's database attachments.
+async fn prefixes(i: &Instance) -> ApiResult<Vec<String>> {
+    Ok(ddb::targets(i.id)
+        .await?
+        .into_iter()
+        .map(|t| t.prefix)
+        .collect())
+}
+
 /// A skipped add: nothing to change.
 fn unchanged(mut summary: Value, i: &Instance) -> Response {
     summary["changed"] = json!(false);
@@ -115,9 +162,9 @@ fn prefix(p: Option<&str>) -> ApiResult<String> {
     Ok(p.to_owned())
 }
 
-/// The database and its server. The database must be active, and its server on the Instance's node: Omega's PostgreSQL
-/// listens on its node's loopback only (deviation from Orbit, which reaches the server over WireGuard).
-async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server)> {
+/// The database, its server and the address the Instance's container reaches the server at
+/// ([`attach::server_address`]). The database must be active.
+async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server, std::net::Ipv4Addr)> {
     let d = ddb::get_database(slug)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
@@ -130,17 +177,23 @@ async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server)> {
     let server = ddb::get_server_by_id(d.server_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {slug} has no server")))?;
-    if server.node != i.node {
-        return Err(ApiError::new(
+    let host = attach::server_address(
+        &i.node,
+        &server.node,
+        server.address.as_deref(),
+        server.bridge_address.as_deref(),
+    )
+    .ok_or_else(|| {
+        ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "database.network_unavailable",
             format!(
-                "database server {} listens on node {}'s loopback only; instance {} runs on node {}",
-                server.slug, server.node, i.id, i.node
+                "database server {} records no address instance {} can reach; run database:server:create again",
+                server.slug, i.id
             ),
-        ));
-    }
-    Ok((d, server))
+        )
+    })?;
+    Ok((d, server, host))
 }
 
 async fn database_add(
@@ -151,15 +204,15 @@ async fn database_add(
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let prefix = prefix(body.prefix.as_deref())?;
     let (i, application) = settled_instance(&id).await?;
-    let (d, server) = attachable(&i, &slug).await?;
-    let values = attach::database_values(&prefix, &d, &server);
+    let (d, server, host) = attachable(&i, &slug).await?;
+    let values = attach::database_values(&prefix, &d, &server, host);
     let recorded = ddb::targets(i.id)
         .await?
         .into_iter()
         .find(|t| t.prefix == prefix);
     let summary = json!({
         "instance_id": i.id, "slug": d.slug, "prefix": prefix, "keys": attach::database_keys(&prefix),
-        "host": "127.0.0.1", "port": server.port, "operation": "attach",
+        "host": host.to_string(), "port": server.port, "operation": "attach",
     });
     if recorded.as_ref().is_some_and(|t| t.database.id == d.id)
         && attach::stored(&i.environment, &values)
@@ -178,13 +231,26 @@ async fn database_add(
             ),
         ));
     }
+    let mut after = prefixes(&i).await?;
+    if !after.contains(&prefix) {
+        after.push(prefix.clone());
+    }
+    let websocket = wdb::target(i.id).await?.is_some();
+    let access = access_after(
+        &i,
+        &after,
+        &env_after(&i.environment, &values, &[]),
+        websocket,
+        &state.domain_suffix,
+    )
+    .await?;
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
         application,
         set: values,
         forget: Vec::new(),
-        paths: vec![attach::database_path(&server, true)],
+        access,
     };
     let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
     let (instance_id, connection_id) = (i.id, d.id);
@@ -205,17 +271,14 @@ async fn database_remove(
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let prefix = prefix(body.prefix.as_deref())?;
     let (i, application) = settled_instance(&id).await?;
-    let (d, attached, ports) = {
-        let d = ddb::get_database(&slug)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
-        let attached = ddb::targets(i.id)
-            .await?
-            .iter()
-            .any(|t| t.prefix == prefix && t.database.id == d.id);
-        (d, attached, attach::ports_in_use(i.id).await?)
-    };
-    let Some(port) = ports.get(&prefix).copied().filter(|_| attached) else {
+    let d = ddb::get_database(&slug)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
+    let attached = ddb::targets(i.id)
+        .await?
+        .iter()
+        .any(|t| t.prefix == prefix && t.database.id == d.id);
+    if !attached {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "database.attachment_missing",
@@ -224,19 +287,30 @@ async fn database_remove(
                 i.id
             ),
         ));
-    };
-    // The path stays while another attachment of the Instance uses the same server port.
-    let shared = ports
-        .iter()
-        .any(|(p, other)| *p != prefix && *other == port);
+    }
     let keys = attach::database_keys(&prefix);
+    // The rule to the server stays while another attachment of the Instance uses the same server.
+    let after: Vec<String> = prefixes(&i)
+        .await?
+        .into_iter()
+        .filter(|p| *p != prefix)
+        .collect();
+    let websocket = wdb::target(i.id).await?.is_some();
+    let access = access_after(
+        &i,
+        &after,
+        &env_after(&i.environment, &Map::new(), &keys),
+        websocket,
+        &state.domain_suffix,
+    )
+    .await?;
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
         application,
         set: Default::default(),
         forget: keys.clone(),
-        paths: vec![json!({"name": format!("database-{port}"), "port": port, "present": shared})],
+        access,
     };
     let summary = json!({
         "instance_id": i.id, "slug": d.slug, "prefix": prefix, "keys": keys,
@@ -285,13 +359,21 @@ async fn websocket_add(
         s["code"] = json!("websocket.attachment_unchanged");
         return Ok(unchanged(s, &i));
     }
+    let access = access_after(
+        &i,
+        &prefixes(&i).await?,
+        &env_after(&i.environment, &values, &[]),
+        true,
+        &state.domain_suffix,
+    )
+    .await?;
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
         application,
         set: values,
         forget: Vec::new(),
-        paths: Vec::new(),
+        access,
     };
     let input = json!({"instance_id": i.id, "name": a.name});
     let (instance_id, app_id) = (i.id, a.id);
@@ -318,13 +400,22 @@ async fn websocket_remove(
             format!("websocket app {name} is not on instance {}", i.id),
         ));
     }
+    let forget = attach::REVERB_KEYS.map(str::to_owned).to_vec();
+    let access = access_after(
+        &i,
+        &prefixes(&i).await?,
+        &env_after(&i.environment, &Map::new(), &forget),
+        false,
+        &state.domain_suffix,
+    )
+    .await?;
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
         application,
         set: Default::default(),
-        forget: attach::REVERB_KEYS.map(str::to_owned).to_vec(),
-        paths: Vec::new(),
+        forget,
+        access,
     };
     let summary = json!({
         "instance_id": i.id, "name": a.name, "keys": attach::REVERB_KEYS, "operation": "detach",
@@ -350,8 +441,9 @@ mod tests {
     use crate::db::{self, databases::NewDatabase};
     use laravel::Application;
 
-    /// Node `dev` (app-dev, database, online) with an active server `pg` on port 5433 and an active database
-    /// `shop-dev`; node `far` with server `far-pg` and database `far-db`; an active Instance on `dev`.
+    /// Node `dev` (app-dev, database, online) with an active server `pg` on port 5433 at `10.0.0.1` and the bridge
+    /// `10.253.0.1`, and an active database `shop-dev`; node `far` with server `far-pg`, which records no address, and
+    /// database `far-db`; an active Instance on `dev`.
     async fn fleet() -> i64 {
         {
             for node in ["dev", "far"] {
@@ -373,9 +465,15 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                ddb::set_server_status(sid, "active", None, Utc::now())
-                    .await
-                    .unwrap();
+                if node == "dev" {
+                    ddb::set_server_active(sid, "10.0.0.1", Some("10.253.0.1"), Utc::now())
+                        .await
+                        .unwrap();
+                } else {
+                    ddb::set_server_status(sid, "active", None, Utc::now())
+                        .await
+                        .unwrap();
+                }
                 let name = slug.replace('-', "_");
                 let id = ddb::insert_database(
                     &NewDatabase {
@@ -516,7 +614,12 @@ mod tests {
         let server = ddb::get_server_by_id(d.server_id).await.unwrap().unwrap();
         ddb::set_target(id, "DB", d.id, Utc::now()).await.unwrap();
         let mut env = idb::get(id).await.unwrap().unwrap().environment;
-        env.extend(attach::database_values("DB", &d, &server));
+        env.extend(attach::database_values(
+            "DB",
+            &d,
+            &server,
+            "10.253.0.1".parse().unwrap(),
+        ));
         idb::set_environment(id, &env, Utc::now()).await.unwrap();
     }
 
@@ -670,6 +773,21 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(code(&res), "websocket.attachment_missing");
 
+        // No websocket node has applied the registry: there is no listener to reach.
+        let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/shop"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(code(&res), "websocket.runtime_unavailable");
+        wdb::record_node(&wdb::NodeRecord {
+            node: "dev".into(),
+            epoch: "e".into(),
+            revision: 3,
+            address: "10.0.0.1".into(),
+            bridge_address: Some("10.253.0.1".into()),
+            certificate: "PEM".into(),
+            applied_at: Utc::now(),
+        })
+        .await
+        .unwrap();
         let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/shop"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "instance.websocket_add");

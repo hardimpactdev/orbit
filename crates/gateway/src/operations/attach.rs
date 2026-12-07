@@ -4,11 +4,16 @@
 //! The keys follow Orbit's `DatabaseConnectionEnvProjection` and `WebSocketAppEnvProjection`; the stored values are the
 //! Instance's `environment`, as Orbit's `InstanceEnvironmentStore`. Orbit stores and leaves the file to `env:sync`; slice
 //! 2 writes `.env` at once, so each change is a short Operation: the node runs `instance.connection_environment` (the
-//! container's path to the server, the keys in `.env`, the units restarted), then the Gateway records the attachment and
-//! the stored keys. A failed run records nothing, so the same call can run again.
+//! container's access to its servers, the keys in `.env`, the units restarted), then the Gateway records the attachment
+//! and the stored keys. A failed run records nothing, so the same call can run again.
+//!
+//! The container's access is the whole set after the change ([`access`]): one ACL rule per attached server (its address
+//! and port), and for the websocket app the hosts line `reverb.<suffix>` and the authority that signed Reverb's listener.
+//! A server on the Instance's own node is reached at the Instance bridge's address, one on another node at that node's
+//! private address (Orbit reaches its servers over WireGuard).
 
-use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::Ipv4Addr;
 
 use chrono::Utc;
 use orbit_proto::action;
@@ -21,7 +26,7 @@ use crate::{
     db::{
         databases::{Database, Server},
         instances as idb,
-        websockets::App,
+        websockets::{self as wdb, App},
     },
 };
 
@@ -83,12 +88,32 @@ pub fn database_keys(prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// A PostgreSQL database's keys under `prefix` (Orbit's projection for pgsql). The container reaches the server at
-/// `127.0.0.1:<port>` through its proxy device ([`database_path`]). The password is a secret.
-pub fn database_values(prefix: &str, d: &Database, server: &Server) -> Map<String, Value> {
+/// Where a container on `instance_node` reaches a server on `server_node`: the Instance bridge's address on the same
+/// node, else the server node's private address. `None` when the server records neither.
+pub fn server_address(
+    instance_node: &str,
+    server_node: &str,
+    address: Option<&str>,
+    bridge_address: Option<&str>,
+) -> Option<Ipv4Addr> {
+    let pick = match bridge_address {
+        Some(bridge) if instance_node == server_node => bridge,
+        _ => address?,
+    };
+    pick.parse().ok()
+}
+
+/// A PostgreSQL database's keys under `prefix` (Orbit's projection for pgsql), with the server at `host`. The password
+/// is a secret.
+pub fn database_values(
+    prefix: &str,
+    d: &Database,
+    server: &Server,
+    host: Ipv4Addr,
+) -> Map<String, Value> {
     let values = [
         ("CONNECTION", d.driver.clone()),
-        ("HOST", "127.0.0.1".to_owned()),
+        ("HOST", host.to_string()),
         ("PORT", server.port.to_string()),
         ("DATABASE", d.database.clone()),
         ("USERNAME", d.username.clone()),
@@ -100,9 +125,61 @@ pub fn database_values(prefix: &str, d: &Database, server: &Server) -> Map<Strin
         .collect()
 }
 
-/// The container's path to a server: a proxy device per server port.
-pub fn database_path(server: &Server, present: bool) -> Value {
-    json!({"name": format!("database-{}", server.port), "port": server.port, "present": present})
+/// The websocket node an Instance on `instance_node` uses: its own node when that applies the registry, else the first
+/// one by name.
+pub fn listener_for<'a>(
+    instance_node: &str,
+    records: &'a [wdb::NodeRecord],
+) -> Option<&'a wdb::NodeRecord> {
+    records
+        .iter()
+        .find(|r| r.node == instance_node)
+        .or_else(|| records.first())
+}
+
+/// The container's access after a change: an ACL rule for each database attachment (its stored `<PREFIX>_HOST` and
+/// `<PREFIX>_PORT` in `env`) and, with a websocket app, for Reverb's listener, with the hosts line and the authority
+/// that signed the listener.
+pub fn access(
+    instance_node: &str,
+    prefixes: &[String],
+    env: &Map<String, Value>,
+    listener: Option<&wdb::NodeRecord>,
+    suffix: &str,
+) -> Value {
+    let mut endpoints: Vec<Value> = prefixes
+        .iter()
+        .filter_map(|p| {
+            let host = env
+                .get(&format!("{p}_HOST"))?
+                .as_str()?
+                .parse::<Ipv4Addr>()
+                .ok()?;
+            let port = env
+                .get(&format!("{p}_PORT"))?
+                .as_str()?
+                .parse::<u16>()
+                .ok()?;
+            Some(json!({"address": host.to_string(), "port": port}))
+        })
+        .collect();
+    let mut hosts = Vec::new();
+    let mut trust = Vec::new();
+    if let Some(l) = listener
+        && let Some(address) = server_address(
+            instance_node,
+            &l.node,
+            Some(&l.address),
+            l.bridge_address.as_deref(),
+        )
+    {
+        endpoints.push(json!({"address": address.to_string(), "port": REVERB_PORT}));
+        hosts.push(json!({"address": address.to_string(), "name": format!("reverb.{suffix}")}));
+        trust.push(json!({"name": "reverb", "certificate": l.certificate}));
+    }
+    endpoints.sort_by_key(Value::to_string);
+    endpoints.dedup();
+    json!({"endpoints": endpoints, "hosts": hosts, "trust": trust})
 }
 
 /// The websocket app's keys (Orbit's projection without `--public`): Reverb's private listener `reverb.<suffix>:8443`
@@ -156,8 +233,8 @@ pub struct Change {
     pub set: Map<String, Value>,
     /// Keys to remove from the store and, where Orbit wrote them, from `.env`.
     pub forget: Vec<String>,
-    /// Every container path the change touches.
-    pub paths: Vec<Value>,
+    /// The container's whole access after the change ([`access`]).
+    pub access: Value,
 }
 
 impl Change {
@@ -178,7 +255,7 @@ impl Change {
             "instance_id": self.instance_id,
             "application": self.application,
             "environment": {"set": set, "remove": remove},
-            "paths": self.paths,
+            "access": self.access,
         })
     }
 }
@@ -225,23 +302,10 @@ where
     .map_err(db_err)?;
     let mut result = summary;
     result["key_count"] = json!(env.len());
-    result["changed"] = json!(
-        out["environment"]["status"] == "changed"
-            || !out["paths"].as_array().is_none_or(Vec::is_empty)
-    );
+    result["changed"] =
+        json!(out["environment"]["status"] == "changed" || out["access"]["changed"] == true);
     result["node"] = out;
     Ok(result)
-}
-
-/// The prefixes of an Instance's database attachments, by server port: the container paths they need.
-pub async fn ports_in_use(instance_id: i64) -> crate::db::Result<BTreeMap<String, i64>> {
-    let mut out = BTreeMap::new();
-    for t in crate::db::databases::targets(instance_id).await? {
-        if let Some(server) = crate::db::databases::get_server_by_id(t.database.server_id).await? {
-            out.insert(t.prefix, server.port);
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -273,6 +337,8 @@ mod tests {
                 tag: "18".into(),
                 port: 5433,
                 status: "active".into(),
+                address: Some("10.0.0.7".into()),
+                bridge_address: Some("10.253.0.1".into()),
                 created_at: now,
                 updated_at: now,
             },
@@ -302,22 +368,93 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn database_keys_reach_the_server_through_the_container_proxy() {
+    async fn database_keys_name_the_server_address_the_container_reaches() {
         let (d, s) = database().await;
-        let v = database_values("REPORTING", &d, &s);
+        let host = server_address(
+            "dev",
+            &s.node,
+            s.address.as_deref(),
+            s.bridge_address.as_deref(),
+        )
+        .unwrap();
+        // On the server's own node the container goes over the bridge, never to its own loopback.
+        assert_eq!(host.to_string(), "10.253.0.1");
+        let v = database_values("REPORTING", &d, &s, host);
         assert_eq!(
             Value::Object(v.clone()),
-            json!({"REPORTING_CONNECTION": "pgsql", "REPORTING_HOST": "127.0.0.1", "REPORTING_PORT": "5433",
+            json!({"REPORTING_CONNECTION": "pgsql", "REPORTING_HOST": "10.253.0.1", "REPORTING_PORT": "5433",
                    "REPORTING_DATABASE": "shop_dev", "REPORTING_USERNAME": "shop_dev", "REPORTING_PASSWORD": "pw"})
         );
         assert_eq!(
             v.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
             database_keys("REPORTING").into_iter().collect()
         );
-        assert_eq!(
-            database_path(&s, true),
-            json!({"name": "database-5433", "port": 5433, "present": true})
+        // From another node, the server node's private address.
+        let far = server_address(
+            "far",
+            &s.node,
+            s.address.as_deref(),
+            s.bridge_address.as_deref(),
         );
+        assert_eq!(far.unwrap().to_string(), "10.0.0.7");
+        assert!(server_address("far", &s.node, None, Some("10.253.0.1")).is_none());
+    }
+
+    #[test]
+    fn access_holds_every_attached_server_and_the_reverb_listener() {
+        let env: Map<String, Value> = serde_json::from_value(json!({
+            "DB_HOST": "10.253.0.1", "DB_PORT": "5432",
+            "REPORTING_HOST": "10.0.0.9", "REPORTING_PORT": "5433",
+            "LEFT_HOST": "10.0.0.5", "LEFT_PORT": "5432",
+        }))
+        .unwrap();
+        let records = vec![
+            wdb::NodeRecord {
+                node: "a-ws".into(),
+                epoch: "e".into(),
+                revision: 3,
+                address: "10.0.0.8".into(),
+                bridge_address: None,
+                certificate: "PEM-A".into(),
+                applied_at: Utc::now(),
+            },
+            wdb::NodeRecord {
+                node: "dev".into(),
+                epoch: "e".into(),
+                revision: 3,
+                address: "10.0.0.7".into(),
+                bridge_address: Some("10.253.0.1".into()),
+                certificate: "PEM-DEV".into(),
+                applied_at: Utc::now(),
+            },
+        ];
+        // The Instance's own node serves Reverb, so it is the listener.
+        let listener = listener_for("dev", &records);
+        assert_eq!(listener.unwrap().node, "dev");
+        let a = access(
+            "dev",
+            &["DB".into(), "REPORTING".into()],
+            &env,
+            listener,
+            "omega",
+        );
+        assert_eq!(
+            a["endpoints"],
+            json!([{"address": "10.0.0.9", "port": 5433}, {"address": "10.253.0.1", "port": 5432},
+                   {"address": "10.253.0.1", "port": 8443}])
+        );
+        assert_eq!(
+            a["hosts"],
+            json!([{"address": "10.253.0.1", "name": "reverb.omega"}])
+        );
+        assert_eq!(
+            a["trust"],
+            json!([{"name": "reverb", "certificate": "PEM-DEV"}])
+        );
+        // Elsewhere the first websocket node by name, at its private address; with nothing attached, nothing.
+        assert_eq!(listener_for("far", &records).unwrap().node, "a-ws");
+        let none = access("far", &[], &env, None, "omega");
+        assert_eq!(none, json!({"endpoints": [], "hosts": [], "trust": []}));
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -364,9 +501,10 @@ mod tests {
             application: "/srv/workspace".into(),
             set: serde_json::from_value(json!({"REVERB_HOST": "reverb.orbit"})).unwrap(),
             forget: vec!["DB_PASSWORD".into(), "DB_HOST".into(), "DB_PORT".into()],
-            paths: vec![],
+            access: json!({"endpoints": []}),
         };
         let p = change.params(&stored);
+        assert_eq!(p["access"], json!({"endpoints": []}));
         assert_eq!(
             p["environment"]["set"],
             json!([{"key": "REVERB_HOST", "value": "reverb.orbit"}])
