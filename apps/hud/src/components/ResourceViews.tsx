@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { GitBranch, Lock, Unlock } from "lucide-react";
 import { Badge, EmptyState, StatusBadge, StatusDot, toneForStatus } from "@/components/Badges";
 import { cn, formatDurationMs, formatRelativeTime, formatSeconds, secondsSince } from "@/lib/format";
+import { isMismatched } from "@/lib/process";
 import { useHudStore } from "@/store/hudStore";
 import type { InspectorTarget, OrbitOperation } from "@/types";
 
@@ -230,7 +231,7 @@ export function ProcessesView() {
   return (
     <List empty={rows.length === 0}>
       {rows.map((p) => {
-        const mismatch = p.desired_state === "running" && p.runtime_status !== null && p.runtime_status !== "running";
+        const mismatch = isMismatched(p);
         return (
           <Row key={p.id} target={{ kind: "process", id: p.id }}>
             <div className="min-w-0 flex-1">

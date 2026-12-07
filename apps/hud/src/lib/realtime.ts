@@ -219,17 +219,15 @@ export function createRealtimeClient(options: RealtimeOptions): RealtimeControll
       return;
     }
     if (gen !== generation || stopped) return;
-    if (!config.url) {
-      schedule("polling", "Realtime is not set up on the Gateway", NOT_CONFIGURED_RETRY_MS);
-      return;
-    }
 
     let c: HudNatsConnection;
     try {
       c = await connect(server());
     } catch (err) {
       if (gen !== generation) return;
-      schedule("polling", err instanceof Error ? err.message : String(err));
+      // The HUD server's relay refuses when it has no NATS to reach (no ORBIT_REALTIME_URL, no ORBIT_HUD_NATS_URL).
+      const detail = config.url ? (err instanceof Error ? err.message : String(err)) : "Realtime is not set up";
+      schedule("polling", detail, config.url ? undefined : NOT_CONFIGURED_RETRY_MS);
       return;
     }
     if (gen !== generation || stopped) {

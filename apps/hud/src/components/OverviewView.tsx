@@ -2,6 +2,7 @@ import { Activity, Box, CheckCircle2, Cpu, Globe, Server, Zap } from "lucide-rea
 import { Badge, SectionCard, StatusBadge, StatusDot } from "@/components/Badges";
 import { OperationProgress } from "@/components/ResourceViews";
 import { cn, formatRelativeTime, formatSeconds } from "@/lib/format";
+import { isMismatched, isUp } from "@/lib/process";
 import { useHudStore } from "@/store/hudStore";
 import type { HudTab } from "@/types";
 
@@ -17,10 +18,8 @@ export function OverviewView() {
   const openInspector = useHudStore((s) => s.openInspector);
 
   const onlineNodes = nodes.filter((n) => n.online).length;
-  const runningProcesses = processes.filter((p) => p.runtime_status === "running").length;
-  const mismatched = processes.filter(
-    (p) => p.desired_state === "running" && p.runtime_status !== null && p.runtime_status !== "running",
-  ).length;
+  const runningProcesses = processes.filter(isUp).length;
+  const mismatched = processes.filter(isMismatched).length;
   const activeInstances = instances.filter((i) => i.status === "active").length;
   const activeRoutes = routes.filter((r) => r.status === "active").length;
   const runningOps = operations.filter((o) => o.status === "running");

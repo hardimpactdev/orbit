@@ -6,7 +6,7 @@ It only reads; it starts nothing.
 
 ```
 browser / Conn panel ── GET /api/v1/* ──> server.ts ── + bearer ──> Gateway API
-                    └── ws /realtime ───> server.ts ── CONNECT + token ──> Gateway NATS WebSocket
+                    └── ws /realtime ───> server.ts ── CONNECT + token ──> Gateway NATS (WebSocket or plain port)
 ```
 
 The HUD reads the lists of `dev/hud-api.md`, then subscribes once to `<prefix>.events.>` and replaces each record
@@ -30,11 +30,11 @@ ORBIT_GATEWAY_URL=https://<gateway>:8080 ORBIT_TOKEN=... bun run serve     # htt
 | --- | --- | --- |
 | `ORBIT_GATEWAY_URL` | required | The Gateway's API origin. |
 | `ORBIT_TOKEN` | required | The Gateway's API bearer token. Put it in the environment, never in an argument. |
-| `ORBIT_HUD_NATS_URL` | the Gateway's `realtime:show` `url` | The NATS WebSocket listener the relay connects to, when the HUD server reaches it by another address. |
+| `ORBIT_HUD_NATS_URL` | the Gateway's `realtime:show` `url` | Where the relay connects: a `ws://` or `wss://` NATS WebSocket listener, or `nats://host:port`, the plain NATS port, as a native client does. |
 | `HOST`, `PORT` | `127.0.0.1`, `5207` | Where the server listens. |
 
-The Gateway needs a NATS WebSocket listener and `ORBIT_REALTIME_URL` (see `dev/hud-api.md`). Without them the HUD
-loads the lists every 30 s and shows "Polling".
+The relay needs a NATS to reach: the Gateway's `ORBIT_REALTIME_URL` with a NATS WebSocket listener (see
+`dev/hud-api.md`), or `ORBIT_HUD_NATS_URL`. Without either the HUD loads the lists every 30 s and shows "Polling".
 
 For development, keep `bun run serve` running and start `bun run dev` (Vite on port 5208). Vite forwards `/api` and
 `/realtime` to the server on 5207 (`ORBIT_HUD_SERVER` to change it).

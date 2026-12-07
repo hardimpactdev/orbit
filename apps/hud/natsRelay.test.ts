@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ConnectInjector, natsWebSocketUrl } from "./natsRelay";
+import { ConnectInjector, relayUpstream } from "./natsRelay";
 
 describe("ConnectInjector", () => {
   test("adds the token to CONNECT and passes the rest through", () => {
@@ -33,7 +33,9 @@ describe("ConnectInjector", () => {
   });
 });
 
-test("natsWebSocketUrl accepts only WebSocket listeners", () => {
-  expect(natsWebSocketUrl("wss://gateway:4223")).toBe("wss://gateway:4223/");
-  expect(() => natsWebSocketUrl("nats://gateway:4222")).toThrow("ORBIT_HUD_NATS_URL");
+test("relayUpstream takes a WebSocket listener or the plain NATS port", () => {
+  expect(relayUpstream("wss://gateway:4223")).toEqual({ kind: "ws", url: "wss://gateway:4223/" });
+  expect(relayUpstream("nats://10.0.0.11:4222")).toEqual({ kind: "tcp", host: "10.0.0.11", port: 4222 });
+  expect(relayUpstream("nats://gateway")).toEqual({ kind: "tcp", host: "gateway", port: 4222 });
+  expect(() => relayUpstream("tls://gateway:4222")).toThrow("unsupported");
 });

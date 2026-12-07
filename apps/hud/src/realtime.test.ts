@@ -163,7 +163,7 @@ describe("createRealtimeClient", () => {
     client.stop();
   });
 
-  test("polls when the Gateway has no realtime URL, and retries later", async () => {
+  test("polls when the relay refuses, and retries every 30 s when the Gateway names no realtime URL", async () => {
     const timers: number[] = [];
     const statuses: Array<[RealtimeLiveness, string | null | undefined]> = [];
     let connects = 0;
@@ -171,7 +171,7 @@ describe("createRealtimeClient", () => {
       fetchConfig: async () => ({ url: null, subject: "orbit.events.>", events: [] }),
       connect: async () => {
         connects++;
-        return fakeConnection().conn;
+        throw new Error("CONNECTION_REFUSED");
       },
       server: () => "ws://hud/realtime",
       onStatus: (s, d) => statuses.push([s, d]),
@@ -182,8 +182,8 @@ describe("createRealtimeClient", () => {
     });
     client.start();
     await tick();
-    expect(connects).toBe(0);
-    expect(statuses.at(-1)?.[0]).toBe("polling");
+    expect(connects).toBe(1);
+    expect(statuses.at(-1)).toEqual(["polling", "Realtime is not set up"]);
     expect(timers).toEqual([30_000]);
     client.stop();
   });

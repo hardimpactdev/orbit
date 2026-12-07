@@ -1,4 +1,5 @@
 import { SECTIONS } from "@/lib/panelRoute";
+import { isUp } from "@/lib/process";
 import { useHudStore } from "@/store/hudStore";
 import type { ConnPanelContext, ConnPanelTheme, HudTab, InspectorTarget } from "@/types";
 
@@ -43,7 +44,7 @@ export async function handleToolCall(tool: string, rawArgs: unknown): Promise<un
       nodes: { total: s.nodes.length, online: s.nodes.filter((n) => n.online).length },
       instances: s.instances.length,
       routes: s.routes.length,
-      processes: { total: s.processes.length, running: s.processes.filter((p) => p.runtime_status === "running").length },
+      processes: { total: s.processes.length, running: s.processes.filter(isUp).length },
       runningOperations: s.operations.filter((o) => o.status === "running").length,
       errors: s.errors,
     };

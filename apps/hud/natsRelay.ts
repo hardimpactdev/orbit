@@ -42,12 +42,12 @@ export class ConnectInjector {
   }
 }
 
-/** The relay's upstream: the Gateway's NATS WebSocket listener. */
-export function natsWebSocketUrl(realtimeUrl: string): string {
-  const url = new URL(realtimeUrl);
-  if (url.protocol === "nats:" || url.protocol === "tls:") {
-    throw new Error(`${realtimeUrl} is not a WebSocket URL; set ORBIT_HUD_NATS_URL to the ws(s):// listener`);
-  }
-  if (url.protocol !== "ws:" && url.protocol !== "wss:") throw new Error(`unsupported realtime URL ${realtimeUrl}`);
-  return url.toString();
+/** Where the relay connects: the Gateway's NATS WebSocket listener, or its plain NATS port over TCP. */
+export type Upstream = { kind: "ws"; url: string } | { kind: "tcp"; host: string; port: number };
+
+export function relayUpstream(target: string): Upstream {
+  const url = new URL(target);
+  if (url.protocol === "ws:" || url.protocol === "wss:") return { kind: "ws", url: url.toString() };
+  if (url.protocol === "nats:") return { kind: "tcp", host: url.hostname, port: Number(url.port || "4222") };
+  throw new Error(`unsupported NATS URL ${target}: use ws://, wss:// or nats://`);
 }

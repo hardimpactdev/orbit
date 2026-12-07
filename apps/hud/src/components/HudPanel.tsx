@@ -404,7 +404,7 @@ export function HudPanel() {
           ) : (
             <span className="inline-flex items-center gap-1 truncate" title={`Shell cache: ${swStatus} (build ${swBuildId})`}>
               <HardDrive className="h-2.5 w-2.5 shrink-0 opacity-75" />
-              {swServedFromCache ? `Cached · ${shortSha(swBuildId)}` : swStatus === "cached" ? `Shell ${shortSha(swBuildId)}` : swStatus === "dev" ? "Dev" : "Syncing"}
+              {swServedFromCache ? `Cached · ${shortSha(swBuildId)}` : swStatus === "cached" ? `Shell ${shortSha(swBuildId)}` : swStatus === "dev" ? "Dev" : swStatus === "unsupported" ? "No shell cache" : "Syncing"}
             </span>
           )}
           <span className="inline-flex items-center gap-1 truncate">

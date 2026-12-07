@@ -6,13 +6,14 @@
  * Environment:
  *   ORBIT_GATEWAY_URL   the Gateway, e.g. https://gateway.example:8080 (required)
  *   ORBIT_TOKEN         the Gateway's API bearer token (required; never logged)
- *   ORBIT_HUD_NATS_URL  the NATS WebSocket the relay connects to; default the Gateway's `realtime:show` url
+ *   ORBIT_HUD_NATS_URL  where the relay connects: a ws(s):// NATS WebSocket listener or nats://host:port (plain
+ *                       NATS, as a native client); default the Gateway's `realtime:show` url
  *   HOST, PORT          where to listen; default 127.0.0.1:5207
  */
 import { existsSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { ConnectInjector, natsWebSocketUrl } from "./natsRelay";
+import { ConnectInjector, relayUpstream, type Upstream } from "./natsRelay";
 
 const PORT = Number(process.env.PORT ?? "5207");
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -55,18 +56,24 @@ async function proxyApi(req: Request, url: URL): Promise<Response> {
   return new Response(upstream.body, { status: upstream.status, headers });
 }
 
-async function relayTarget(): Promise<string> {
-  if (NATS_OVERRIDE) return natsWebSocketUrl(NATS_OVERRIDE);
+async function relayTarget(): Promise<Upstream> {
+  if (NATS_OVERRIDE) return relayUpstream(NATS_OVERRIDE);
   const res = await fetch(`${GATEWAY_URL}/api/v1/realtime`, {
     headers: { accept: "application/json", authorization: `Bearer ${TOKEN}` },
   });
   const body = (await res.json()) as { data?: { url?: string | null } };
   if (!body.data?.url) throw new Error("the Gateway has no ORBIT_REALTIME_URL");
-  return natsWebSocketUrl(body.data.url);
+  return relayUpstream(body.data.url);
+}
+
+/** The open upstream connection, WebSocket or TCP. */
+interface Pipe {
+  send(bytes: Uint8Array): void;
+  close(): void;
 }
 
 interface RelayData {
-  upstream: WebSocket | null;
+  upstream: Pipe | null;
   backlog: Uint8Array[];
   injector: ConnectInjector;
 }
@@ -82,8 +89,7 @@ function forward(ws: ServerWebSocket<RelayData>, message: string | Uint8Array): 
     if (!text) return;
     out = encoder.encode(text);
   }
-  const up = ws.data.upstream;
-  if (up && up.readyState === WebSocket.OPEN) up.send(out);
+  if (ws.data.upstream) ws.data.upstream.send(out);
   else ws.data.backlog.push(out);
 }
 
@@ -126,7 +132,7 @@ const server = Bun.serve<RelayData>({
   },
   websocket: {
     async open(ws) {
-      let target: string;
+      let target: Upstream;
       try {
         target = await relayTarget();
       } catch (err) {
@@ -134,17 +140,35 @@ const server = Bun.serve<RelayData>({
         return;
       }
       if (ws.readyState !== WebSocket.OPEN) return;
-      const up = new WebSocket(target);
-      up.binaryType = "arraybuffer";
-      ws.data.upstream = up;
-      up.onopen = () => {
-        for (const chunk of ws.data.backlog.splice(0)) up.send(chunk);
+      const opened = (pipe: Pipe) => {
+        ws.data.upstream = pipe;
+        for (const chunk of ws.data.backlog.splice(0)) pipe.send(chunk);
       };
-      up.onmessage = (ev) => {
-        ws.send(typeof ev.data === "string" ? ev.data : new Uint8Array(ev.data as ArrayBuffer));
-      };
-      up.onclose = (ev) => ws.close(ev.code === 1005 ? 1000 : ev.code, ev.reason);
-      up.onerror = () => ws.close(1011, "upstream error");
+      if (target.kind === "ws") {
+        const up = new WebSocket(target.url);
+        up.binaryType = "arraybuffer";
+        up.onopen = () => opened({ send: (b) => up.send(b), close: () => up.close() });
+        up.onmessage = (ev) => {
+          ws.send(typeof ev.data === "string" ? ev.data : new Uint8Array(ev.data as ArrayBuffer));
+        };
+        up.onclose = (ev) => ws.close(ev.code === 1005 ? 1000 : ev.code, ev.reason);
+        up.onerror = () => ws.close(1011, "upstream error");
+        return;
+      }
+      try {
+        await Bun.connect({
+          hostname: target.host,
+          port: target.port,
+          socket: {
+            open: (sock) => opened({ send: (b) => void sock.write(b), close: () => sock.end() }),
+            data: (_sock, bytes) => void ws.send(bytes),
+            close: () => ws.close(1000, "upstream closed"),
+            error: () => ws.close(1011, "upstream error"),
+          },
+        });
+      } catch {
+        ws.close(1011, "upstream unreachable");
+      }
     },
     message(ws, message) {
       try {
