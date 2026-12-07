@@ -3427,7 +3427,7 @@
             }
           },
           "409": {
-            "description": "`follow=true` on an Instance's Process (`process.target_unsupported`).",
+            "description": "`follow=true` on an Instance's Process (`process.target_unsupported`), or a production Instance's Process before its first release (`process.target_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {

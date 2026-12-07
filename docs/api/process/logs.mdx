@@ -35,6 +35,7 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `process.target_unsupported` | `follow=true` on an Instance's Process. |
+| `409` | `process.target_unavailable` | The Process belongs to a production Instance that has no release yet; its logs exist once the first release installs it. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or the path is invalid (per-field messages in `error.details`). |
 | `502` | `process.logs_failed` | The agent could not read the logs (such as `process.not_found` or `process.target_unavailable`) or timed out. |
 | `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the Process node's liveness cannot be judged. |
