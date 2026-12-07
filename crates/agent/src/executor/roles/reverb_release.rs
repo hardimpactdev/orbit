@@ -78,6 +78,11 @@ fn random_name(prefix: &str) -> String {
     )
 }
 
+/// The install lock beside the link `install`.
+pub fn lock_path(install: &str) -> String {
+    format!("{install}.install.lock")
+}
+
 fn releases(r: &Release) -> PathBuf {
     PathBuf::from(format!("{}.releases", r.install))
 }
@@ -222,7 +227,7 @@ pub fn converge(host: &mut impl Host, r: &Release, proxy: Option<&str>) -> Resul
     let releases = releases(r);
     let _lock = orbit_host::lock_exclusive(
         &orbit_host::NodeSystem::new(),
-        &format!("{}.install.lock", r.install),
+        &lock_path(&r.install),
         orbit_host::LOCK_WAIT,
     )
     .map_err(|f| format!("{}: {}", f.code, f.detail))?;

@@ -260,6 +260,9 @@ fn uninstall_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
         },
         Step::Remove { path: path(s) },
         Step::Remove { path: releases(s) },
+        Step::Remove {
+            path: reverb_release::lock_path(&path(s)),
+        },
         Step::Remove { path: conf(s) },
         Step::Remove { path: tls_dir(s) },
     ]
@@ -491,6 +494,17 @@ mod tests {
             .expect("the adopted Caddy reloads");
         assert!(dropin < reload);
         assert!(!format!("{steps:?}").contains("orbit-omega-caddy"));
+        // The release folders and their install lock go with the role.
+        for path in [
+            "/opt/orbit-omega/websocket",
+            "/opt/orbit-omega/websocket.releases",
+            "/opt/orbit-omega/websocket.install.lock",
+        ] {
+            assert!(
+                steps.contains(&Step::Remove { path: path.into() }),
+                "{path}"
+            );
+        }
     }
 
     #[test]
