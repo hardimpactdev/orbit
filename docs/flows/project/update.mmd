@@ -45,7 +45,8 @@ sequenceDiagram
     %%> What it does:
     %%> - checks uniqueness of changed `slug` (`409 project.slug_conflict`), `code` (`409 project.code_conflict`), and normalized `repository_identity` (`409 project.repository_identity_conflict`)
     %%> - saves the updated Project row in one transaction
-    %%> - reconciling development sources, checkouts, Routes, web roots, and runtimes on a source change is being built
+    %%> Not included:
+    %%> - no Git remote read, no node contact, no Operation; reconciling Instances on a source change is not built, so a change running Instances would have to follow is refused while they exist (`409 route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`)
     D-->>G: Updated Project
     G-->>C: 200 OK<br/>data
     %%> Result:

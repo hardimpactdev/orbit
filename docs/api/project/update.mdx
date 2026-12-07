@@ -17,7 +17,16 @@ description: "Update one or more fields on a Project."
   - On repository Projects, `code` cannot be updated in the same request as source fields (`type`, `slug`, `repository_url`, `source_access`, `default_branch`, or `root`); doing so returns `422` (`project.code_update_separate`). Updating `code` alongside `name` or `instructions` is allowed.
   - Changing `type` away from a package type (`laravel-package` or `node-package`) while the stored `root` is `.` requires sending a valid web `root` in the same request.
   - Setting `source_access` to `gh_cli` requires the resulting `repository_url` to be a `github.com` URL.
+  - `repository_url` follows the rules of [`project:create`](/api/project/create): a `github.com` SSH origin is stored as its https form.
   - Changing `slug` moves the Project to the new slug immediately.
+- **Projects with Instances**: a change is refused with `409` and nothing is recorded when running Instances cannot follow it. The checks run in this order:
+  - A `root` or `type` change must leave a web root (not `.`) for every Instance that inherits the Project's root and has a Route (`route.target_web_root_unsupported`).
+  - A change to a type that serves web pages needs a Route on every active Instance (`project.type_requires_route`, with `details.instance_ids`).
+  - A `type` change that changes what Instances run (web or package, Laravel app or not) is refused (`project.type_in_use`). A change between `monorepo` and `symfony-app`, or between the two package types, is allowed.
+  - A `default_branch` change is refused while the default development Instance follows the default branch (`project.source_switch_failed`).
+  - A `repository_url` for another repository is refused: `project.production_repository_mismatch` (with `details.instance_id`) when a production Instance serves the Project, else `project.repository_preflight_failed`. Another URL for the same repository is allowed.
+  - A `slug` change is refused (`project.slug_projection_failed`).
+  - A `root` change is refused while an Instance inherits the Project's root (`project.root_in_use`). Instances with their own root do not block it.
 
 ## Flow
 
@@ -25,7 +34,7 @@ description: "Update one or more fields on a Project."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
-- Dropped the `engine_composed` rollout switch (all Operations run natively without Swamp); kept Orbit's remote default-branch read and Instance source reconciliation on source changes in the chart as not built yet (task settings are also not built yet).
+- Dropped the `engine_composed` rollout switch (all Operations run natively without Swamp). The remote default-branch read and Instance source reconciliation are not built yet: a change that running Instances would have to follow is refused while they exist (task settings are also not built yet).
 - Added `instructions` as a nullable Project field (`null` clears it), replacing Project Documents `agent/AGENTS.md`.
 - Added the built refusal branch (`401`, `404`, `409`, `422`, `500`) including `project.update_required` and `project.code_update_separate`.
 </Accordion>
@@ -39,6 +48,14 @@ description: "Update one or more fields on a Project."
 | `409` | `project.slug_conflict` | Another Project already uses the requested `slug`. |
 | `409` | `project.code_conflict` | Another Project already uses the requested `code`. |
 | `409` | `project.repository_identity_conflict` | Another Project already owns the requested repository. |
+| `409` | `route.target_web_root_unsupported` | A routed Instance that inherits the root would be left without a web root. |
+| `409` | `project.type_requires_route` | The new type serves web pages and an active Instance has no Route. |
+| `409` | `project.type_in_use` | The type change would change what the Project's Instances run. |
+| `409` | `project.source_switch_failed` | The default development Instance follows the default branch. |
+| `409` | `project.production_repository_mismatch` | A production Instance serves the current repository. |
+| `409` | `project.repository_preflight_failed` | The Project's Instances hold checkouts of the current repository. |
+| `409` | `project.slug_projection_failed` | The Project has Instances. |
+| `409` | `project.root_in_use` | An Instance inherits the Project's root. |
 | `422` | `project.update_required` | Request body contained no updatable fields. |
 | `422` | `project.code_update_separate` | `code` was combined with source fields in one request. |
 | `422` | `validation_failed` | A field is invalid, `null` (other than `instructions`), unknown, or disallowed for the Project type. |

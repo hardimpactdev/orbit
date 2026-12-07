@@ -100,6 +100,19 @@ async fn create_validates_the_body_and_target(app: Application) {
         (json!({"restart_policy": "sometimes"}), "restart_policy"),
         (json!({"environment": {"1A": "x"}}), "environment"),
         (json!({"working_directory": "rel"}), "working_directory"),
+        // The agent renders only canonical paths, so the Gateway admits no other.
+        (
+            json!({"working_directory": "/srv/workspace/apps/web/"}),
+            "working_directory",
+        ),
+        (
+            json!({"working_directory": "/srv//workspace"}),
+            "working_directory",
+        ),
+        (
+            json!({"working_directory": "/srv/./workspace"}),
+            "working_directory",
+        ),
         (
             json!({"required_mount_paths": ["/a/"]}),
             "required_mount_paths",

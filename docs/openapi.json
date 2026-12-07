@@ -1111,7 +1111,7 @@
                   "repository_url": {
                     "type": "string",
                     "maxLength": 2048,
-                    "description": "HTTPS or SSH Git repository origin. Required for repository types; disallowed for `generic`.",
+                    "description": "https Git repository origin; a `github.com` SSH origin is stored in its https form. Required for repository types; disallowed for `generic`.",
                     "example": "https://github.com/acme/site.git"
                   },
                   "source_access": {
@@ -12878,7 +12878,7 @@
               "string",
               "null"
             ],
-            "description": "HTTPS or SSH Git repository URL, or null for a generic Project."
+            "description": "https Git repository URL, or null for a generic Project."
           },
           "source_access": {
             "$ref": "#/components/schemas/SourceAccess"

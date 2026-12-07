@@ -24,8 +24,8 @@ use super::{
     ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit,
     projects::{
         processes::{
-            StrictValue, check_mount_paths, has_line_break_or_nul, valid_absolute_path,
-            valid_env_name, valid_name,
+            CANONICAL_PATH, StrictValue, check_mount_paths, has_line_break_or_nul, valid_env_name,
+            valid_name,
         },
         rules::Errors,
     },
@@ -321,14 +321,9 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
         _ => e.add("command", "is required: a list of 1 to 64 arguments"),
     }
     if let Some(v) = body.get("working_directory").filter(|v| !v.is_null())
-        && !v
-            .as_str()
-            .is_some_and(|s| s.len() <= 4096 && valid_absolute_path(s))
+        && !v.as_str().is_some_and(orbit_proto::is_canonical_path)
     {
-        e.add(
-            "working_directory",
-            "must be an absolute path without .. segments, at most 4096 characters",
-        );
+        e.add("working_directory", CANONICAL_PATH);
     }
     if let Some(env) = body.get("environment") {
         check_environment(&mut e, env);

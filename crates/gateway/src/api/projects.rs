@@ -29,8 +29,11 @@ use serde_json::{Value, json};
 use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit};
 use crate::db::{
     self,
+    instances::{self as idb, Instance},
     projects::{self as pdb, Project, ProjectFields, ProjectUnique},
+    routes as rdb,
 };
+use crate::operations::instances as ops;
 use rules::{Errors, ProjectType};
 
 pub fn routes(route: &mut Router) {
@@ -139,15 +142,14 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
         if b.node.is_some() {
             e.add("node", "only a generic Project names a node");
         }
-        repository_url = e.required_str("repository_url", &b.repository_url);
-        if let Some(r) = repository_url {
-            rules::check_repository(&mut e, r);
-        }
+        repository_url = e
+            .required_str("repository_url", &b.repository_url)
+            .and_then(|r| rules::check_repository(&mut e, r));
         if let Some(a) = e.optional_str("source_access", &b.source_access) {
             source_access = rules::check_source_access(&mut e, a).unwrap_or(source_access);
         }
         if source_access == rules::GH_CLI
-            && let Some(r) = repository_url
+            && let Some(r) = &repository_url
             && !rules::is_github_origin(r)
         {
             e.add(
@@ -173,8 +175,8 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
             code: code.unwrap_or_default().to_owned(),
             slug,
             kind: kind.as_str().to_owned(),
-            repository_identity: repository_url.map(rules::repository_identity),
-            repository_url: repository_url.map(str::to_owned),
+            repository_identity: repository_url.as_deref().map(rules::repository_identity),
+            repository_url,
             source_access: source_access.to_owned(),
             default_branch: default_branch.map(str::to_owned),
             root: root.map(str::to_owned),
@@ -444,11 +446,12 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
             e.add("slug", "must be 1 to 63 letters, digits, - or _");
         }
     }
-    if let Some(r) = e.optional_str("repository_url", &b.repository_url)
-        && rules::check_repository(&mut e, r)
+    if let Some(r) = e
+        .optional_str("repository_url", &b.repository_url)
+        .and_then(|r| rules::check_repository(&mut e, r))
     {
-        f.repository_url = Some(r.to_owned());
-        f.repository_identity = Some(rules::repository_identity(r));
+        f.repository_identity = Some(rules::repository_identity(&r));
+        f.repository_url = Some(r);
     }
     if let Some(a) = e.optional_str("source_access", &b.source_access)
         && let Some(a) = rules::check_source_access(&mut e, a)
@@ -535,11 +538,154 @@ async fn update(
                 "the repository is already owned by another Project",
             ));
         }
-        // Check point: once Instances exist, a slug, repository, branch or root change must
-        // reconcile the Project's Instances (Orbit's identity update) before it is recorded.
+        check_instances(&p, &f, &body).await?;
         Ok(data(view(pdb::update_project(p.id, &f, Utc::now()).await?)))
     })
     .await
+}
+
+/// An Instance of the Project, with whether a Route serves it.
+struct Held {
+    instance: Instance,
+    routed: bool,
+}
+
+/// Orbit's rules for a source change on a Project with Instances (UpdateProjectAction), in its order:
+///
+/// 1. A root or type change keeps a web root for every routed Instance that inherits the root
+///    (`route.target_web_root_unsupported`).
+/// 2. A type that serves web needs a Route on every active Instance (`project.type_requires_route`).
+/// 3. A change running Instances would have to follow is refused while they exist, because no
+///    action carries it to them yet. Orbit's update moves them; these are the codes its steps fail
+///    with: the default Instance's branch switch (`project.source_switch_failed`), a production
+///    Instance serving another repository (`project.production_repository_mismatch`), another
+///    repository for development checkouts (`project.repository_preflight_failed`) and the slug's
+///    Route projection (`project.slug_projection_failed`). A root an Instance inherits
+///    (`project.root_in_use`) and a type that changes what Instances serve (`project.type_in_use`)
+///    follow Orbit's `project.nested_fleet_in_use`.
+///
+/// Another URL for the same repository passes: every action carries the Project's URL, and a
+/// checkout is matched by repository identity.
+async fn check_instances(p: &Project, f: &ProjectFields, b: &UpdateBody) -> ApiResult<()> {
+    let count = usize::try_from(idb::count_for_project(p.id).await?).unwrap_or_default();
+    if count == 0 {
+        return Ok(());
+    }
+    let filter = idb::Filter {
+        project_id: Some(p.id),
+        ..Default::default()
+    };
+    let mut held = Vec::with_capacity(count);
+    for instance in idb::list(&filter, count).await? {
+        let routed = !rdb::for_instance(instance.id).await?.is_empty();
+        held.push(Held { instance, routed });
+    }
+    check_held(p, f, b, &held)
+}
+
+/// [`check_instances`]' rules over the Project's Instances.
+fn check_held(p: &Project, f: &ProjectFields, b: &UpdateBody, held: &[Held]) -> ApiResult<()> {
+    let conflict = |code, message: String| Err(ApiError::conflict(code, message));
+    let inherits_root = |h: &&Held| h.instance.root.is_none();
+
+    if b.root.is_some() || b.kind.is_some() {
+        let web_root = f.root.as_deref().is_some_and(rules::valid_web_root);
+        if !web_root && held.iter().filter(inherits_root).any(|h| h.routed) {
+            let message = match (&b.root, &f.root) {
+                (None, Some(root)) => format!(
+                    "A Route targets an Instance that inherits root [{root}], which is not a web root. Send a web root with the change."
+                ),
+                _ => "A Route target requires a supported relative web root.".to_owned(),
+            };
+            return conflict("route.target_web_root_unsupported", message);
+        }
+    }
+
+    let kind_changes = f.kind != p.kind;
+    if kind_changes && ops::serves_web_kind(&f.kind) {
+        let unrouted: Vec<String> = held
+            .iter()
+            .filter(|h| h.instance.status == idb::status::ACTIVE && !h.routed)
+            .map(|h| h.instance.id.to_string())
+            .collect();
+        if !unrouted.is_empty() {
+            return Err(ApiError::conflict(
+                "project.type_requires_route",
+                format!(
+                    "A {} Project cannot be assigned while an active Instance has no Route.",
+                    f.kind
+                ),
+            )
+            .with_details(json!({"instance_ids": unrouted.join(",")})));
+        }
+    }
+
+    // What an Instance runs follows from the type: FrankenPHP for a web type, and a Laravel
+    // application's environment and shared storage.
+    let runs = |kind: &str| {
+        (
+            ops::serves_web_kind(kind),
+            kind == ProjectType::LaravelApp.as_str(),
+        )
+    };
+    if kind_changes && runs(&f.kind) != runs(&p.kind) {
+        return conflict(
+            "project.type_in_use",
+            format!(
+                "The Project has Instances; its type cannot change from {} to {} while they run.",
+                p.kind, f.kind
+            ),
+        );
+    }
+
+    if f.default_branch != p.default_branch
+        && let Some(h) = held.iter().find(|h| h.instance.is_default())
+    {
+        return conflict(
+            "project.source_switch_failed",
+            format!(
+                "The default Instance [{}] follows the default branch and cannot switch to another; destroy it before changing the default branch.",
+                h.instance.id
+            ),
+        );
+    }
+
+    if f.repository_identity != p.repository_identity {
+        if let Some(h) = held.iter().find(|h| h.instance.is_production()) {
+            return Err(ApiError::conflict(
+                "project.production_repository_mismatch",
+                format!(
+                    "Production Instance [{}] serves another repository. Only another URL for the same repository can replace it.",
+                    h.instance.id
+                ),
+            )
+            .with_details(json!({"instance_id": h.instance.id.to_string()})));
+        }
+        return conflict(
+            "project.repository_preflight_failed",
+            "The Project's Instances hold checkouts of another repository. Only another URL for the same repository can replace it.".to_owned(),
+        );
+    }
+
+    if f.slug != p.slug {
+        return conflict(
+            "project.slug_projection_failed",
+            "The Project has Instances whose Routes carry its slug; destroy them before changing the slug.".to_owned(),
+        );
+    }
+
+    if f.root != p.root
+        && let Some(h) = held.iter().find(inherits_root)
+    {
+        return conflict(
+            "project.root_in_use",
+            format!(
+                "Instance [{}] runs with the Project's root; destroy it before changing the root.",
+                h.instance.id
+            ),
+        );
+    }
+    Ok(())
 }
 
 // ---- destroy ----

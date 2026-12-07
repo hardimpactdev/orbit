@@ -195,14 +195,7 @@ pub fn valid_user(name: &str) -> bool {
 }
 
 fn valid_mount(path: &str) -> bool {
-    path == "/"
-        || path.strip_prefix('/').is_some_and(|rest| {
-            path.len() <= 4096
-                && !path.bytes().any(|byte| byte.is_ascii_control())
-                && rest
-                    .split('/')
-                    .all(|segment| !matches!(segment, "" | "." | ".."))
-        })
+    orbit_proto::is_canonical_path(path)
 }
 
 fn environment_key(name: &str) -> bool {

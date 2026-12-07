@@ -18,6 +18,21 @@ pub fn is_subject_token(token: &str) -> bool {
     !token.is_empty() && !token.contains(['.', '*', '>', ' '])
 }
 
+/// Whether `path` is a canonical absolute path a Process may name inside an Instance (a working
+/// directory, an environment file, a mount): `/`, or `/` and segments other than empty, `.` and
+/// `..`, so no trailing slash or `//`; at most 4096 bytes and no control character. The Gateway
+/// admits and the agent renders by this one rule.
+pub fn is_canonical_path(path: &str) -> bool {
+    path == "/"
+        || path.strip_prefix('/').is_some_and(|rest| {
+            path.len() <= 4096
+                && !path.bytes().any(|byte| byte.is_ascii_control())
+                && rest
+                    .split('/')
+                    .all(|segment| !matches!(segment, "" | "." | ".."))
+        })
+}
+
 /// The name prefix when `ORBIT_NAME_PREFIX` is unset.
 pub const DEFAULT_NAME_PREFIX: &str = "orbit";
 
@@ -946,5 +961,31 @@ mod tests {
         let req: ActionRequest =
             serde_json::from_value(json!({"id": Uuid::nil(), "kind": "ping"})).unwrap();
         assert_eq!(req.params, serde_json::Value::Null);
+    }
+}
+
+#[cfg(test)]
+mod canonical_path_tests {
+    use super::is_canonical_path;
+
+    #[test]
+    fn canonical_paths() {
+        for ok in ["/", "/srv/workspace", "/srv/workspace/.env", "/srv/a..b"] {
+            assert!(is_canonical_path(ok), "{ok}");
+        }
+        let long = format!("/{}", "a".repeat(4096));
+        for bad in [
+            "",
+            "srv",
+            "/srv/workspace/",
+            "/srv//workspace",
+            "/srv/./workspace",
+            "/srv/workspace/.",
+            "/srv/../etc",
+            "/srv/work\nspace",
+            long.as_str(),
+        ] {
+            assert!(!is_canonical_path(bad), "{bad}");
+        }
     }
 }

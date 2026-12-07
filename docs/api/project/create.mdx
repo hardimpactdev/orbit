@@ -16,7 +16,7 @@ description: "Create a Project record in the Gateway."
   - `code`: optional, exactly three uppercase ASCII letters. When omitted, Orbit derives a unique code from `slug` (first three ASCII letters padded with `X`, falling back to the first free code from `AAA` to `ZZZ`).
   - `instructions`: optional Markdown guidance for the agents that work on the Project, 1 to 32,768 bytes (32 KiB) of UTF-8 text with no control character other than a tab or a line end. `null` or omitted means none. Every Project type accepts it.
   - **Repository types** (all types except `generic`):
-    - `repository_url`: required HTTPS or SSH Git origin (`https://host/path` without credentials, `ssh://[user@]host/path` without a password, or `git@host:path`), at most 2048 characters, with no whitespace, control characters, `?`, or `#`.
+    - `repository_url`: required https Git origin (`https://host[:port]/path`), at most 2048 characters, with no user information, whitespace, control characters, `?`, `#`, or `%`. Instances fetch over https only, so a `github.com` SSH origin (`git@github.com:owner/repo` or `ssh://git@github.com/owner/repo`) is stored as `https://github.com/owner/repo`, and any other SSH origin is refused.
     - `root`: required normalized relative path, at most 255 characters, with no `.` or `..` segments. `.` is allowed only for `laravel-package` and `node-package`.
     - `source_access`: optional, `github_app` (default) or `gh_cli`. `gh_cli` requires a `github.com` repository URL.
     - `default_branch`: optional valid Git branch name, at most 255 bytes. Defaults to `null`.

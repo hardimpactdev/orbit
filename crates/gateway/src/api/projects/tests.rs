@@ -503,6 +503,10 @@ async fn project_process_bodies_are_checked(app: Application) {
         json!({"name": "web", "environments": ["production"], "spec": {"runtime": "systemd", "command": ["/x"]}, "extra": 1}),
         json!({"name": "web", "environments": ["production"]}),
         json!({"name": "web", "environments": ["production"], "spec": {"runtime": "docker", "image": "r", "command": ["x"], "volumes": [{"source": "a", "target": "/b", "mode": "rw"}]}}),
+        // Paths the agent would refuse at instance:create: a trailing slash, `//` and `.`.
+        json!({"name": "web", "environments": ["production"], "spec": {"runtime": "systemd", "command": ["/x"], "working_directory": "/srv/workspace/apps/web/"}}),
+        json!({"name": "web", "environments": ["production"], "spec": {"runtime": "systemd", "command": ["/x"], "working_directory": "/srv//workspace"}}),
+        json!({"name": "web", "environments": ["production"], "spec": {"runtime": "systemd", "command": ["/x"], "environment_file": "/srv/workspace/./.env"}}),
     ];
     for body in cases {
         let (status, res) = call(&s, Method::POST, &base, Some(body.clone())).await;
@@ -532,4 +536,212 @@ async fn duplicate_keys_are_refused(app: Application) {
         .body(body)
         .await;
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn github_ssh_origins_are_stored_as_https_and_others_refused(app: Application) {
+    let s = state(&app).await;
+    let mut ssh = laravel("orbit");
+    ssh["repository_url"] = json!("git@github.com:acme/orbit.git");
+    let (status, body) = create(&s, ssh.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["data"]["repository_url"],
+        "https://github.com/acme/orbit.git"
+    );
+    // A retry with the SSH spelling is the same Project.
+    assert_eq!(create(&s, ssh).await.0, StatusCode::OK);
+
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/orbit"),
+        Some(json!({"repository_url": "ssh://git@github.com/acme/orbit"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["repository_url"],
+        "https://github.com/acme/orbit"
+    );
+
+    for url in [
+        "git@gitlab.com:acme/app.git",
+        "ssh://git@gitlab.com/acme/app",
+    ] {
+        let mut other = laravel("other");
+        other["repository_url"] = json!(url);
+        let (status, body) = create(&s, other).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url}: {body}");
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            &format!("{P}/orbit"),
+            Some(json!({"repository_url": url})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url}: {body}");
+    }
+}
+
+/// Records an active Instance `name` of Project `slug` on node `dev`, with its own `root` when
+/// given, a Route when `routed`, and as production when `production`. Answers its id.
+async fn held(slug: &str, name: &str, root: Option<&str>, routed: bool, production: bool) -> i64 {
+    use crate::db::{instances as idb, routes as rdb};
+    if db::get_node("dev").await.unwrap().is_none() {
+        db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+    }
+    let p = crate::db::projects::get_project(slug)
+        .await
+        .unwrap()
+        .unwrap();
+    let i = idb::insert(
+        &idb::NewInstance {
+            project_id: p.id,
+            node: "dev".into(),
+            name: name.into(),
+            branch: Some("main".into()),
+            root: root.map(str::to_owned),
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    idb::set_status(i.id, idb::status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+    if production {
+        idb::set_production(i.id, i.id, "main", "abc1234", Utc::now())
+            .await
+            .unwrap();
+    }
+    if routed {
+        rdb::insert(
+            &rdb::NewRoute {
+                domain: format!("{name}.{slug}.test"),
+                publication: "private".into(),
+                node: "dev".into(),
+                instance_id: Some(i.id),
+                web_root: None,
+                upstream: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    i.id
+}
+
+async fn patch(s: &TestState, slug: &str, body: Value) -> (StatusCode, Value) {
+    call(s, Method::PATCH, &format!("{P}/{slug}"), Some(body)).await
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn update_refuses_changes_running_instances_cannot_follow(app: Application) {
+    let s = state(&app).await;
+    let mut shop = laravel("shop");
+    shop["default_branch"] = json!("main");
+    create(&s, shop).await;
+    held("shop", "prod", None, true, true).await;
+
+    let refused = [
+        // The routed production Instance inherits the root, so it needs a web root.
+        (
+            json!({"type": "laravel-package", "root": "."}),
+            "route.target_web_root_unsupported",
+        ),
+        (json!({"root": "apps/web/public"}), "project.root_in_use"),
+        (json!({"type": "symfony-app"}), "project.type_in_use"),
+        (
+            json!({"repository_url": "https://github.com/acme/elsewhere"}),
+            "project.production_repository_mismatch",
+        ),
+        (json!({"slug": "store"}), "project.slug_projection_failed"),
+    ];
+    for (body, expected) in refused {
+        let (status, res) = patch(&s, "shop", body.clone()).await;
+        assert_eq!(
+            (status, code(&res)),
+            (StatusCode::CONFLICT, expected),
+            "{body}: {res}"
+        );
+    }
+    let (_, res) = patch(
+        &s,
+        "shop",
+        json!({"repository_url": "https://github.com/acme/elsewhere"}),
+    )
+    .await;
+    assert!(res["error"]["details"]["instance_id"].is_string(), "{res}");
+
+    // Nothing was recorded.
+    let (_, shown) = call(&s, Method::GET, &format!("{P}/shop"), None).await;
+    assert_eq!(shown["data"]["type"], "laravel-app");
+    assert_eq!(shown["data"]["root"], "public");
+
+    // What reaches no Instance still changes: the name, another URL for the same repository, a
+    // type that runs the same, and the default branch while no default Instance follows it.
+    for body in [
+        json!({"name": "Shop"}),
+        json!({"repository_url": "git@github.com:acme/shop"}),
+        json!({"default_branch": "develop"}),
+        json!({"root": "public"}),
+    ] {
+        let (status, res) = patch(&s, "shop", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {res}");
+    }
+
+    // The default development Instance follows the default branch.
+    held("shop", "default", Some("public"), true, false).await;
+    let (status, res) = patch(&s, "shop", json!({"default_branch": "main"})).await;
+    assert_eq!(
+        (status, code(&res)),
+        (StatusCode::CONFLICT, "project.source_switch_failed"),
+        "{res}"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn update_checks_development_instances(app: Application) {
+    let s = state(&app).await;
+    let mut site = laravel("site");
+    site["type"] = json!("monorepo");
+    site["root"] = json!("apps/web/public");
+    create(&s, site).await;
+    let unrouted = held("site", "feature", Some("public"), false, false).await;
+
+    // A web type needs a Route on every active Instance.
+    let (status, res) = patch(&s, "site", json!({"type": "symfony-app"})).await;
+    assert_eq!(
+        (status, code(&res)),
+        (StatusCode::CONFLICT, "project.type_requires_route"),
+        "{res}"
+    );
+    assert_eq!(
+        res["error"]["details"]["instance_ids"],
+        unrouted.to_string()
+    );
+
+    // An Instance with its own root does not hold the Project's root.
+    let (status, res) = patch(&s, "site", json!({"root": "apps/site/public"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+
+    let (status, res) = patch(
+        &s,
+        "site",
+        json!({"repository_url": "https://github.com/acme/other-site"}),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&res)),
+        (StatusCode::CONFLICT, "project.repository_preflight_failed"),
+        "{res}"
+    );
 }

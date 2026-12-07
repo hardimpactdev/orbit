@@ -282,13 +282,11 @@ pub(crate) fn valid_name(n: &str) -> bool {
         && b[b.len() - 1] != b'-'
 }
 
+/// Why a path that breaks [`orbit_proto::is_canonical_path`] is refused.
+pub(crate) const CANONICAL_PATH: &str = "must be a canonical absolute path (no empty, . or .. segment, no trailing slash) of at most 4096 bytes without control characters";
+
 pub(crate) fn has_line_break_or_nul(s: &str) -> bool {
     s.contains(['\0', '\r', '\n'])
-}
-
-/// An absolute path without `..` segments, NUL or line breaks.
-pub(crate) fn valid_absolute_path(s: &str) -> bool {
-    s.starts_with('/') && !has_line_break_or_nul(s) && !s.split('/').any(|seg| seg == "..")
 }
 
 pub(crate) fn valid_env_name(n: &str) -> bool {
@@ -364,14 +362,7 @@ pub(crate) fn check_mount_paths(e: &mut Errors, field: &str, v: &Value) {
     };
     let mut seen = Vec::new();
     for p in paths {
-        let ok = p.as_str().is_some_and(|p| {
-            p.starts_with('/')
-                && p.len() <= 4096
-                && !p.chars().any(|c| c.is_ascii_control())
-                && !p.contains("//")
-                && (p == "/" || !p.ends_with('/'))
-                && !p.split('/').any(|s| s == "." || s == "..")
-        });
+        let ok = p.as_str().is_some_and(orbit_proto::is_canonical_path);
         if !ok {
             e.add(
                 field,
@@ -501,14 +492,9 @@ fn validate_spec(
 
     for key in ["working_directory", "environment_file"] {
         if let Some(v) = spec.get(key).filter(|v| !v.is_null())
-            && !v
-                .as_str()
-                .is_some_and(|s| s.len() <= 4096 && valid_absolute_path(s))
+            && !v.as_str().is_some_and(orbit_proto::is_canonical_path)
         {
-            e.add(
-                format!("spec.{key}"),
-                "must be an absolute path without .. segments, at most 4096 characters",
-            );
+            e.add(format!("spec.{key}"), CANONICAL_PATH);
         }
     }
 

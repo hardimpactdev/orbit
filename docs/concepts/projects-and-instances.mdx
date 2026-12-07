@@ -20,7 +20,7 @@ A Project holds the shared identity and defaults that every Instance of a reposi
 | `slug` | Unique URL-safe identifier (1 to 63 ASCII letters, digits, `-`, or `_`). |
 | `code` | Unique three-uppercase-letter code (such as `ORB`). Auto-suggested from `slug` when omitted. |
 | `type` | `monorepo`, `laravel-app`, `symfony-app`, `laravel-package`, `node-package`, or `generic`. |
-| `repository_url` | HTTPS or SSH Git origin for repository projects. Normalized internally so the same repository cannot be registered twice under different spellings. |
+| `repository_url` | https Git origin for repository projects; a `github.com` SSH origin is stored in its https form. Normalized internally so the same repository cannot be registered twice under different spellings. |
 | `source_access` | How Orbit accesses the repository: `github_app` (default) or `gh_cli` (requires a `github.com` URL). |
 | `default_branch` | Default Git branch (such as `main`). |
 | `root` | Normalized relative web root (such as `public` or `apps/web/public`, or `.` for package types). |

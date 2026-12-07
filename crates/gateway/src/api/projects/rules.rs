@@ -194,64 +194,55 @@ pub fn suggest_code(slug: &str, used: &[String]) -> Option<String> {
         .find(|c| !taken(c))
 }
 
-/// A valid HTTPS or SSH Git origin: `https://host/path` without credentials,
-/// `ssh://[user@]host/path`, or `git@host:path`; no whitespace, control characters,
-/// query or fragment.
+/// The SSH spellings of a `github.com` origin and the https origin each stands for. Orbit clones GitHub over https
+/// only (its `url.https://github.com/.insteadOf` rewrite), so a Project stores the https form.
+const GITHUB_SSH: [&str; 2] = ["git@github.com:", "ssh://git@github.com/"];
+const GITHUB_HTTPS: &str = "https://github.com/";
+
+/// A plain https Git origin, as the agent's fetch takes it: `https://host[:port]/path` with no user information,
+/// query, fragment, percent sign, whitespace or control character, at most 2048 bytes.
 pub fn valid_origin(r: &str) -> bool {
-    if r.is_empty() || r.len() > 2048 || r.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    if r.contains(['?', '#']) {
-        return false;
-    }
-    if let Some(rest) = r.strip_prefix("git@") {
-        return matches!(rest.split_once(':'), Some((host, path)) if !host.is_empty() && !path.is_empty());
-    }
-    let (scheme, rest) = match r.split_once("://") {
-        Some(("https", rest)) => ("https", rest),
-        Some(("ssh", rest)) => ("ssh", rest),
-        _ => return false,
-    };
-    let Some((authority, path)) = rest.split_once('/') else {
+    let Some((host, path)) = r
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+    else {
         return false;
     };
-    if path.is_empty() {
-        return false;
-    }
-    let host_port = match authority.rsplit_once('@') {
-        Some(_) if scheme == "https" => return false,
-        Some((user, _)) if user.contains(':') => return false,
-        Some((_, h)) => h,
-        None => authority,
-    };
-    let host = host_port.split(':').next().unwrap_or_default();
-    !host.is_empty()
+    r.len() <= 2048
+        && !host.is_empty()
+        && !path.is_empty()
+        && !r.contains(['@', '?', '#', '%'])
+        && !r.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Adds an error unless `r` is a valid origin; returns whether it is.
-pub fn check_repository(e: &mut Errors, r: &str) -> bool {
-    let ok = valid_origin(r);
-    if !ok {
+/// The origin as the Project stores it: a `github.com` SSH origin becomes its https form; any other origin stays
+/// as sent. `None` unless the result is a [`valid_origin`].
+pub fn normalize_origin(r: &str) -> Option<String> {
+    let origin = GITHUB_SSH
+        .iter()
+        .find_map(|p| r.strip_prefix(p))
+        .map_or_else(|| r.to_owned(), |path| format!("{GITHUB_HTTPS}{path}"));
+    valid_origin(&origin).then_some(origin)
+}
+
+/// The stored form of `r` (see [`normalize_origin`]); adds an error when there is none.
+pub fn check_repository(e: &mut Errors, r: &str) -> Option<String> {
+    let origin = normalize_origin(r);
+    if origin.is_none() {
         e.add(
             "repository_url",
-            "must be a valid HTTPS or SSH Git origin, at most 2048 characters",
+            "must be an https Git origin without credentials, or a github.com SSH origin, at most 2048 characters",
         );
     }
-    ok
+    origin
 }
 
 /// `host/path` with the host lowercased and a trailing `.git` dropped: the same
 /// repository however its origin is spelled. `r` must be a valid origin.
 pub fn repository_identity(r: &str) -> String {
-    let (host, path) = match r.strip_prefix("git@") {
-        Some(rest) => rest.split_once(':').expect("valid origin"),
-        None => {
-            let rest = r.split_once("://").expect("valid origin").1;
-            let (authority, path) = rest.split_once('/').expect("valid origin");
-            let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-            (host_port.split(':').next().unwrap_or_default(), path)
-        }
-    };
+    let rest = r.strip_prefix("https://").expect("valid origin");
+    let (authority, path) = rest.split_once('/').expect("valid origin");
+    let host = authority.split(':').next().unwrap_or_default();
     let path = path.trim_matches('/');
     let path = path
         .strip_suffix(".git")
@@ -260,15 +251,9 @@ pub fn repository_identity(r: &str) -> String {
     format!("{}/{path}", host.to_lowercase())
 }
 
-/// A `github.com` origin with an owner and a repository name.
+/// A stored `github.com` origin with an owner and a repository name.
 pub fn is_github_origin(r: &str) -> bool {
-    let Some(rest) = [
-        "https://github.com/",
-        "ssh://git@github.com/",
-        "git@github.com:",
-    ]
-    .iter()
-    .find_map(|p| r.strip_prefix(p)) else {
+    let Some(rest) = r.strip_prefix(GITHUB_HTTPS) else {
         return false;
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
@@ -328,9 +313,12 @@ pub fn check_branch(e: &mut Errors, b: &str) -> bool {
 /// `.` for a package type, else a normalized relative path of letters, digits, `.`, `_`
 /// and `-` segments, at most 255.
 pub fn valid_root(r: &str, kind: ProjectType) -> bool {
-    if kind.is_package() && r == "." {
-        return true;
-    }
+    (kind.is_package() && r == ".") || valid_web_root(r)
+}
+
+/// A normalized relative path of letters, digits, `.`, `_` and `-` segments, at most 255: a
+/// root a Route can serve (Orbit's `RelativeWebRoot`).
+pub fn valid_web_root(r: &str) -> bool {
     !r.is_empty()
         && r.len() <= 255
         && r.split('/').all(|s| {
@@ -390,43 +378,64 @@ mod tests {
     fn origins() {
         for ok in [
             "https://github.com/acme/app.git",
-            "ssh://git@github.com/acme/app",
-            "git@github.com:acme/app.git",
             "https://git.example.com:8443/team/app",
         ] {
             assert!(valid_origin(ok), "{ok}");
+            assert_eq!(normalize_origin(ok).as_deref(), Some(ok));
         }
         for bad in [
             "",
             "http://github.com/acme/app",
             "https://user:pw@github.com/acme/app",
             "https://user@github.com/acme/app",
-            "ssh://git:pw@github.com/acme/app",
             "https://github.com/acme/app?x=1",
+            "https://github.com/acme/app#x",
+            "https://github.com/acme/%61pp",
             "https://github.com",
             "https://github.com/",
-            "git@github.com:",
             "https://github.com/acme/my app",
             "/srv/repo",
+            // SSH origins no Instance can clone: the agent fetches over https only.
+            "git@gitlab.com:acme/app.git",
+            "ssh://git@gitlab.com/acme/app",
+            "ssh://deploy@github.com/acme/app",
+            "git@github.com:",
         ] {
-            assert!(!valid_origin(bad), "{bad}");
+            assert_eq!(normalize_origin(bad), None, "{bad}");
         }
+        assert!(normalize_origin(&format!("https://github.com/{}", "a".repeat(2030))).is_none());
+    }
+
+    #[test]
+    fn github_ssh_origins_become_https() {
+        assert_eq!(
+            normalize_origin("git@github.com:acme/app.git").as_deref(),
+            Some("https://github.com/acme/app.git")
+        );
+        assert_eq!(
+            normalize_origin("ssh://git@github.com/acme/app").as_deref(),
+            Some("https://github.com/acme/app")
+        );
     }
 
     #[test]
     fn identity_ignores_spelling() {
         let a = repository_identity("https://GitHub.com/acme/app.git");
-        let b = repository_identity("git@github.com:acme/app");
-        let c = repository_identity("ssh://git@github.com/acme/app/");
+        let b = repository_identity(&normalize_origin("git@github.com:acme/app").unwrap());
+        let c = repository_identity(&normalize_origin("ssh://git@github.com/acme/app/").unwrap());
         assert_eq!(a, "github.com/acme/app");
         assert_eq!(a, b);
         assert_eq!(a, c);
+        assert_eq!(
+            repository_identity("https://git.example.com:8443/team/app"),
+            "git.example.com/team/app"
+        );
     }
 
     #[test]
     fn github_origins() {
         assert!(is_github_origin("https://github.com/acme/app.git"));
-        assert!(is_github_origin("git@github.com:acme/app"));
+        assert!(is_github_origin("https://github.com/acme/app/"));
         assert!(!is_github_origin("https://gitlab.com/acme/app"));
         assert!(!is_github_origin("https://github.com/acme"));
     }
