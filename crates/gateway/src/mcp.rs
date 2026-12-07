@@ -10,12 +10,16 @@
 //!
 //! Every tool always registers, whatever the switches say; only the list and the call check them.
 
+use std::{net::SocketAddr, time::Instant};
+
 use axum::{
     Json,
     body::Bytes,
-    http::StatusCode,
+    extract::ConnectInfo,
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
+use chrono::Utc;
 use futures::future::BoxFuture;
 use laravel::{container::Inject, routing::Router};
 use orbit_extension::ToolCall;
@@ -23,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, extensions as ext},
+    api::{ApiError, ApiResult, audit, extensions as ext},
     db,
     extensions::registry,
 };
@@ -122,6 +126,24 @@ fn catalogue() -> Vec<Entry> {
             read_only: true,
             extension: None,
             call: Call::Core(|arguments| Box::pin(crate::api::activity::show_tool(arguments))),
+        },
+        Entry {
+            name: "operation-list",
+            description: "List Operations newest first with optional filters (node, kind, status) and cursor pagination (limit 1-200, default 50, cursor from meta.next_cursor). Rows omit input, result and progress; call operation-show with an id for the full record.",
+            input_schema: crate::api::operations::list_schema(),
+            read_only: true,
+            extension: None,
+            call: Call::CoreBody(|arguments| {
+                Box::pin(crate::api::operations::list_tool(arguments))
+            }),
+        },
+        Entry {
+            name: "operation-show",
+            description: "Show one Operation by UUID with its redacted compact public input, status, progress phases, result, error and poll_after_seconds backoff.",
+            input_schema: crate::api::operations::show_schema(),
+            read_only: true,
+            extension: None,
+            call: Call::Core(|arguments| Box::pin(crate::api::operations::show_tool(arguments))),
         },
         Entry {
             name: "websocket-sync",
@@ -228,20 +250,86 @@ fn error_result(error: &ApiError) -> Value {
     tool_result(body.to_string(), true)
 }
 
-async fn handle(state: Inject<AppState>, body: Bytes) -> Response {
+fn with_request_id(mut response: Response, request_id: &str) -> Response {
+    if let Ok(value) = HeaderValue::from_str(request_id) {
+        response
+            .headers_mut()
+            .insert(audit::REQUEST_ID_HEADER, value);
+    }
+    response
+}
+
+fn tool_command(name: &str) -> &str {
+    match name {
+        "extension-list" => "extension:list",
+        "extension-enable" => "extension:enable",
+        "extension-disable" => "extension:disable",
+        "activity-list" => "activity:list",
+        "activity-show" => "activity:show",
+        "operation-list" => "operation:list",
+        "operation-show" => "operation:show",
+        "websocket-sync" => "websocket:sync",
+        "github-app-show" => "github:app:show",
+        "github-app-install" => "github:app:install",
+        "github-app-sync" => "github:app:sync",
+        "github-app-destroy" => "github:app:destroy",
+        other => other,
+    }
+}
+
+fn tool_path_and_target<'a>(
+    name: &'a str,
+    arguments: &'a Value,
+) -> (String, Option<(&'static str, &'a str)>) {
+    match name {
+        "operation-show" => match arguments.get("id").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() => {
+                (format!("/api/v1/operations/{id}"), Some(("operation", id)))
+            }
+            _ => ("/api/v1/operations".into(), None),
+        },
+        "operation-list" => ("/api/v1/operations".into(), None),
+        "activity-list" => ("/api/v1/activities".into(), None),
+        "activity-show" => ("/api/v1/activities".into(), None),
+        "websocket-sync" => ("/api/v1/websocket-sync".into(), None),
+        "extension-list" | "extension-enable" | "extension-disable" => {
+            ("/api/v1/extensions".into(), None)
+        }
+        "github-app-show" | "github-app-destroy" => ("/api/v1/github/app".into(), None),
+        "github-app-install" => ("/api/v1/github/app/install".into(), None),
+        "github-app-sync" => ("/api/v1/github/app/sync".into(), None),
+        other => (format!("/mcp/{other}"), None),
+    }
+}
+
+async fn handle(
+    state: Inject<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request_id = audit::request_id(
+        headers
+            .get(audit::REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let caller_ip = peer.ip().to_canonical().to_string();
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
-        return rpc_error(
-            StatusCode::BAD_REQUEST,
-            &Value::Null,
-            -32700,
-            "Parse error: Invalid JSON was received by the server.",
+        return with_request_id(
+            rpc_error(
+                StatusCode::BAD_REQUEST,
+                &Value::Null,
+                -32700,
+                "Parse error: Invalid JSON was received by the server.",
+            ),
+            &request_id,
         );
     };
     let Some(id) = request.get("id").filter(|id| !id.is_null()) else {
-        return StatusCode::ACCEPTED.into_response();
+        return with_request_id(StatusCode::ACCEPTED.into_response(), &request_id);
     };
     let params = &request["params"];
-    match request["method"].as_str().unwrap_or_default() {
+    let response = match request["method"].as_str().unwrap_or_default() {
         "initialize" => {
             let requested = params["protocolVersion"].as_str().unwrap_or_default();
             let version = SUPPORTED_VERSIONS
@@ -261,9 +349,10 @@ async fn handle(state: Inject<AppState>, body: Bytes) -> Response {
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
         },
-        "tools/call" => call(&state, id, params).await,
+        "tools/call" => call(&state, id, params, &request_id, Some(&caller_ip)).await,
         _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
-    }
+    };
+    with_request_id(response, &request_id)
 }
 
 /// The tools of core and of every extension that is on.
@@ -286,7 +375,15 @@ async fn list() -> ApiResult<Vec<Value>> {
         .collect())
 }
 
-async fn call(state: &AppState, id: &Value, params: &Value) -> Response {
+async fn call(
+    state: &AppState,
+    id: &Value,
+    params: &Value,
+    request_id: &str,
+    caller_ip: Option<&str>,
+) -> Response {
+    let started = Instant::now();
+    let created_at = Utc::now();
     let name = params["name"].as_str().unwrap_or_default();
     let Some(entry) = catalogue().into_iter().find(|e| e.name == name) else {
         return rpc_error(
@@ -298,22 +395,50 @@ async fn call(state: &AppState, id: &Value, params: &Value) -> Response {
             ),
         );
     };
-    if let Some(slug) = entry.extension {
-        match db::extensions::is_enabled(slug).await {
-            Ok(true) => {}
-            Ok(false) => return rpc_result(id, error_result(&ext::disabled(slug))),
-            Err(err) => return rpc_result(id, error_result(&ApiError::from(err))),
-        }
-    }
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-    let outcome = match entry.call {
-        Call::Core(call) => call(arguments).await.map(|data| json!({ "data": data })),
-        Call::CoreBody(call) => call(arguments).await,
-        Call::CoreState(call) => call(state.clone(), arguments)
-            .await
-            .map(|data| json!({ "data": data })),
-        Call::Extension(call) => call(arguments).await.map_err(ApiError::from),
+    let (path, target) = tool_path_and_target(entry.name, &arguments);
+    let starts_operation = matches!(entry.call, Call::CoreState(_));
+    let outcome = if let Some(slug) = entry.extension {
+        match db::extensions::is_enabled(slug).await {
+            Ok(true) => match entry.call {
+                Call::Extension(call) => call(arguments.clone()).await.map_err(ApiError::from),
+                _ => unreachable!("extension entries always use Call::Extension"),
+            },
+            Ok(false) => Err(ext::disabled(slug)),
+            Err(err) => Err(ApiError::from(err)),
+        }
+    } else {
+        match entry.call {
+            Call::Core(call) => call(arguments.clone())
+                .await
+                .map(|data| json!({ "data": data })),
+            Call::CoreBody(call) => call(arguments.clone()).await,
+            Call::CoreState(call) => call(state.clone(), arguments.clone())
+                .await
+                .map(|data| json!({ "data": data })),
+            Call::Extension(call) => call(arguments.clone()).await.map_err(ApiError::from),
+        }
     };
+    let http_status = match &outcome {
+        Ok(_) if starts_operation => StatusCode::ACCEPTED.as_u16(),
+        Ok(_) => StatusCode::OK.as_u16(),
+        Err(err) => err.status().as_u16(),
+    };
+    audit::record_mcp(audit::McpCall {
+        request_id,
+        command: tool_command(entry.name),
+        tool: entry.name,
+        read_only: entry.read_only,
+        path: &path,
+        caller_ip,
+        arguments: &arguments,
+        target,
+        outcome: &outcome,
+        http_status,
+        duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        created_at,
+    })
+    .await;
     rpc_result(
         id,
         match outcome {

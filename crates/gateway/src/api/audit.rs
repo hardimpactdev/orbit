@@ -78,7 +78,7 @@ pub fn command(method: &Method, uri: &str) -> Option<&'static str> {
 }
 
 /// The caller's request id when it is a UUID, else a new one.
-fn request_id(sent: Option<&str>) -> String {
+pub(crate) fn request_id(sent: Option<&str>) -> String {
     sent.and_then(|s| uuid::Uuid::parse_str(s).ok())
         .filter(|u| !u.is_nil())
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), |u| u.to_string())
@@ -231,6 +231,101 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
         tracing::error!(%err, command, "record Activity");
     }
     laravel::http::Response::from_http(response)
+}
+
+/// One audited MCP `tools/call` invocation.
+pub(crate) struct McpCall<'a> {
+    pub request_id: &'a str,
+    pub command: &'a str,
+    pub tool: &'a str,
+    pub read_only: bool,
+    pub path: &'a str,
+    pub caller_ip: Option<&'a str>,
+    pub arguments: &'a Value,
+    pub target: Option<(&'a str, &'a str)>,
+    pub outcome: &'a Result<Value, super::ApiError>,
+    pub http_status: u16,
+    pub duration_ms: i64,
+    pub created_at: chrono::DateTime<Utc>,
+}
+
+/// Records one Activity row for an MCP `tools/call`, applying the same read-sampling, `activity:*`
+/// exemption, error recording, target resolution and secret redaction as HTTP [`record_activity`].
+pub(crate) async fn record_mcp(call: McpCall<'_>) {
+    if call.outcome.is_ok() && call.read_only && call.command.starts_with("activity:") {
+        return;
+    }
+    let method = if call.read_only { "GET" } else { "POST" };
+    let record = async {
+        if call.outcome.is_ok()
+            && call.read_only
+            && db::activities::read_sampled(
+                call.command,
+                call.caller_ip,
+                call.path,
+                call.created_at,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+        let mut node = match call.target {
+            Some((kind, id)) => target_node(kind, id).await?,
+            None => None,
+        };
+        let (status, error_code, message, operation_id) = match call.outcome {
+            Ok(body) => {
+                let op_id = (call.http_status == axum::http::StatusCode::ACCEPTED.as_u16())
+                    .then(|| body["data"]["id"].as_str().map(str::to_owned))
+                    .flatten();
+                if node.is_none()
+                    && (op_id.is_some() || matches!(call.target, Some(("operation", _))))
+                {
+                    node = body["data"]["node"].as_str().map(str::to_owned);
+                }
+                ("succeeded", None, None, op_id)
+            }
+            Err(err) => {
+                let body = err.body();
+                let error = &body["error"];
+                (
+                    "failed",
+                    error["code"].as_str().map(str::to_owned),
+                    error["message"].as_str().map(orbit_redact::redact_text),
+                    None,
+                )
+            }
+        };
+        db::activities::insert(&NewActivity {
+            request_id: call.request_id.to_owned(),
+            command: call.command.to_owned(),
+            method: method.to_owned(),
+            path: call.path.to_owned(),
+            status,
+            http_status: call.http_status,
+            error_code,
+            message,
+            caller_ip: call.caller_ip.map(str::to_owned),
+            target_node: node,
+            target_type: call.target.map(|(kind, _)| kind.to_owned()),
+            target_id: call.target.map(|(_, id)| id.to_owned()),
+            operation_id,
+            duration_ms: call.duration_ms,
+            properties: json!({
+                "transport": "mcp",
+                "tool": call.tool,
+                "method": method,
+                "path": call.path,
+                "input": sanitize(call.arguments),
+            }),
+            created_at: call.created_at,
+        })
+        .await
+        .map(|_| ())
+    };
+    if let Err(err) = record.await {
+        tracing::error!(%err, command = call.command, tool = call.tool, "record MCP Activity");
+    }
 }
 
 #[cfg(test)]
