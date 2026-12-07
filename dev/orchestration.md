@@ -18,9 +18,20 @@ Rules for every slice orchestrator and every agent it starts. AGENTS.md applies 
 
 ## Machine load
 
-- Beast has 14 cores and runs many agents. Before you start an agent, check `uptime` on Beast. When the 1-minute load is above 20, start no new build agent; queue it.
-- Shark (`192.168.6.40` from Beast, LAN only) has 12 mostly idle cores. Agents may build there: install the Rust toolchain for the user with rustup (no sudo), copy the clone to `~/omega-builds/<task>` with rsync over the LAN, and run cargo there. Sabre never builds.
-- Never use WireGuard addresses for transfers. Never use sudo on Beast. Never touch the running Orbit's Instances, Processes or nodes, and never restart a host.
+Use every machine well, and overload none. Check load before you start an agent, and move work to the machine with room.
+
+- **Beast** (14 cores) is overloaded. Start no new build agent there while its 1-minute load is above 14. At most 6 build agents on Beast across all orchestrators; queue the rest or send them to Shark. Never use sudo on Beast.
+- **Shark** (12 cores, `192.168.6.40` from Beast, LAN only) takes builds. Install the Rust toolchain for the user with rustup (no sudo), copy the clone to `~/omega-builds/<task>` with rsync over the LAN, and run cargo there. Keep its load under 12.
+- **Sabre** never builds. It only runs fan-out clones for proofs.
+- **Nick's Mac** (16 cores, GitHub access to hardimpactdev/orbit-omega) runs orchestrators and review agents. Reviewers read code from a fresh clone under `/tmp`; they do not run full builds there. Keep its load under 16.
+- Never use WireGuard addresses for transfers. Never touch the running Orbit's Instances, Processes or nodes, and never restart a host.
+
+## Reviews
+
+- When every workstream of a family in a slice is done, that family gets an independent review. Two reviewers, both on Nick's Mac, both read-only: Gemini 4 Neon (`thought_level: xhigh`) and Claude Fable 5.2 (`effort: high`). They review the family's code on main against the slice's decisions, Orbit's behavior and AGENTS.md.
+- A finding counts only for a real defect plausibly hit in normal use: data loss, security, crash, wrong result, regression. No nitpicks.
+- The review orchestrator runs the reviews and sends confirmed findings to the slice orchestrator, which starts a fix agent at once. After fixes land, the family is reviewed again. A family is done only when its review is clean.
+- Tell the review orchestrator when a family's workstreams are all done.
 
 ## Proofs and docs
 
