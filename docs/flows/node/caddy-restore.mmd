@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/route/caddy-converge.mmd
   %% command: node:caddy:restore
   %% kind: caddy.restore
   autonumber
@@ -6,13 +7,16 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane and POST /api/v1/nodes/{node}/caddy/restore replace Gateway-only artisan orbit:caddy-build — new API endpoint for restoring a Caddy adoption backup (no Orbit equivalent)
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
+  %% deviation: NATS JetStream whole-action order (caddy.adopt_restore) and journaled receipt replace Swamp workflow and SSH steps — whole-action JetStream orders (ADR 0271)
   participant A as Node agent<br/>orbit-agent
   participant N as Node Caddy<br/>systemd unit
   C->>GW: node:caddy:restore<br/>POST /api/v1/nodes/{node}/caddy/restore
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/caddy/restore` with optional `{"backup": "<UTC stamp>"}` (defaults to the active adoption's backup)
+  %% deviation: bearer token auth (401 unauthorized), per-node Caddy publication lock, and single Caddy Operation guard (409 operation.target_busy) replace SSH target/identity checks and Orbit's cluster publication hold — bearer auth and per-node lock
   Note over GW: Authenticate, admit and resolve backup<br/>online · single Caddy Operation · known backup
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and optional JSON body (`422 validation_failed`)
@@ -27,10 +31,12 @@ sequenceDiagram
     %% path: restore
     Note over GW: Start Operation<br/>caddy.restore
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %% deviation: verifies backed-up Caddyfile digest against manifest.json, restores it via guarded caddy_publish in one validated reload, removes adopted-*.caddy site files and adoption record, and keeps certificate storage untouched — adoption rollback
     GW->>A: Order caddy.adopt_restore<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - reads `/var/lib/orbit/adopted-caddy/backups/<backup>/manifest.json` and `Caddyfile` and checks the backed-up digest (`caddy.backup_missing` on mismatch)
     Note over A: Lock and verify backup digest
+    %% deviation: leaves out symlink revision guard in guarded caddy_publish — agent file_read reads plain files only
     A->>N: Publish backed-up Caddyfile and reload once<br/>guarded candidate · caddy validate · rename · reload
     alt restore succeeds
       %% path: succeeded

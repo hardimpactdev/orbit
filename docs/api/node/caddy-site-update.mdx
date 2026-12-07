@@ -34,9 +34,9 @@ curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 <div className="flow-at" data-chart="node/caddy-site-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Drawn from Orbit's `docs/cli/route/caddy-converge.mmd` staged Caddy publication flow; Orbit had no per-site adopted upstream switch endpoint.
-- Replaced Swamp and SSH steps with a single `caddy.adopted_publish` JetStream order and journaled receipt.
-- Replaced Orbit's cluster publication hold with the per-node Caddy publication lock and single Caddy Operation guard (`operation.target_busy`).
+- Drawn from Orbit's `route:converge` (`caddy-converge`) staged Caddy publication flow; Orbit had no per-site adopted upstream switch endpoint (`PUT /api/v1/nodes/{node}/caddy/sites/{site}` replaces Gateway-only `artisan orbit:caddy-build`).
+- Replaced Swamp and SSH steps with a single `caddy.adopted_publish` NATS JetStream order and journaled receipt, staging numbered adopted site files in Caddyfile order (retargeting only `{site}`'s `reverse_proxy` upstreams while keeping every other site byte-for-byte unchanged) instead of rendering a whole-node Caddyfile.
+- Replaced SSH target/identity checks and Orbit's cluster publication hold with bearer token authentication (`401 unauthorized`), the per-node Caddy publication lock, and the single Caddy Operation guard (`operation.target_busy`).
 </Accordion>
 
 ## Error codes

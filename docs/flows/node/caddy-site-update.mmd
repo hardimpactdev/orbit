@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/route/caddy-converge.mmd
   %% command: node:caddy:site:update
   %% kind: caddy.site_update
   autonumber
@@ -6,13 +7,16 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane and PUT /api/v1/nodes/{node}/caddy/sites/{site} replace Gateway-only artisan orbit:caddy-build — new API endpoint for per-site adopted upstream switch (no Orbit equivalent)
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
+  %% deviation: NATS JetStream whole-action order (caddy.adopted_publish) and journaled receipt replace Swamp workflow and SSH steps — whole-action JetStream orders (ADR 0271)
   participant A as Node agent<br/>orbit-agent
   participant N as Node Caddy<br/>adopted Caddy
   C->>GW: node:caddy:site:update<br/>PUT /api/v1/nodes/{node}/caddy/sites/{site}
   %%> Request:
   %%> - `PUT /api/v1/nodes/{node}/caddy/sites/{site}` with `{"upstreams": ["https://..."]}`
+  %% deviation: bearer token auth (401 unauthorized), per-node Caddy publication lock, and single Caddy Operation guard (409 operation.target_busy) replace SSH target/identity checks and Orbit's cluster publication hold — bearer auth and per-node lock
   Note over GW: Authenticate, validate and retarget<br/>upstreams · adopted · site exists
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and JSON body (`422 validation_failed`)
@@ -28,6 +32,7 @@ sequenceDiagram
     %% path: update
     Note over GW: Start Operation<br/>caddy.site_update
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %% deviation: stages numbered adopted site files in Caddyfile order (retargeting only {site}'s reverse_proxy upstreams while keeping all other sites byte-for-byte unchanged) instead of rendering a whole-Node Caddyfile — per-Project production upstream switch
     GW->>A: Order caddy.adopted_publish<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - sends the full adopted site list with only `{site}`'s `reverse_proxy` upstreams updated; every other site stays byte-for-byte unchanged

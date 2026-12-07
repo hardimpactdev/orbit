@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/route/caddy-converge.mmd
   %% command: node:caddy:adopt
   %% kind: caddy.adopt
   autonumber
@@ -6,13 +7,16 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane and POST /api/v1/nodes/{node}/caddy/adopt replace Gateway-only artisan orbit:caddy-build — new API endpoint for in-place Caddy adoption (no Orbit equivalent)
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
+  %% deviation: NATS JetStream whole-action orders (caddy.adopt_inspect, caddy.adopt) and journaled receipts replace Swamp workflow and SSH steps — whole-action JetStream orders (ADR 0271)
   participant A as Node agent<br/>orbit-agent
   participant N as Node Caddy<br/>systemd unit
   C->>GW: node:caddy:adopt<br/>POST /api/v1/nodes/{node}/caddy/adopt
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/caddy/adopt` with optional `{"unit": "caddy.service"}`
+  %% deviation: bearer token auth (401 unauthorized), per-node Caddy publication lock, and single Caddy Operation guard (409 operation.target_busy) replace SSH target/identity checks and Orbit's cluster publication hold — bearer auth and per-node lock
   Note over GW: Authenticate and admit<br/>online · single Caddy Operation · not adopted
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `unit` service name (`422 validation_failed`)
@@ -36,6 +40,7 @@ sequenceDiagram
     GW->>A: Order caddy.adopt<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - passes the inspected `sha256` and `unit` to the agent
+    %% deviation: adds full backup of /etc/caddy and certificate storage, numbered site splitting in Caddyfile order, caddy adapt JSON identity check, and served TLS certificate fingerprint verification with automatic backup restore — in-place adoption safety guards
     Note over A: Lock, check digest and probe certs<br/>backup config and storage
     %%> What it does:
     %%> - acquires the Caddy publication lock and verifies the live Caddyfile still matches `sha256` (`caddy.adopt_changed` otherwise)
@@ -46,9 +51,10 @@ sequenceDiagram
     %%> Why:
     %%> - splits each site unchanged into `adopted-000-<name>.caddy` in Caddyfile order and compares `caddy adapt` JSON of old and new configurations
     %%> - refuses with `caddy.adopt_changes_config` without touching live files if the JSON differs
+    %% deviation: leaves out symlink revision guard in guarded caddy_publish — agent file_read reads plain files only
     A->>N: Publish Caddyfile and reload once<br/>guarded candidate · caddy validate · rename · reload
     %%> What it does:
-    %%> - writes the numbered site files into `/etc/orbit/caddy/sites/` and publishes the Caddyfile over the guarded digest with one validated reload
+    %%> - writes the numbered site files into `/etc/orbit/caddy/sites/` and publishes the Caddyfile over the guarded digest with one validated reload, then checks the installed file on disk
     A->>N: Re-probe served certificate fingerprints
     alt reload and fingerprints match
       %% path: succeeded

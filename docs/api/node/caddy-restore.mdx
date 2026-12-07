@@ -31,9 +31,9 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 <div className="flow-at" data-chart="node/caddy-restore"></div>
 
 <Accordion title="Changes from Orbit">
-- Drawn from Orbit's `docs/cli/route/caddy-converge.mmd` staged Caddy publication flow; Orbit had no Caddy adoption restore endpoint.
-- Replaced Swamp and SSH steps with a single `caddy.adopt_restore` JetStream order and journaled receipt, backed by guarded single-file publication (`caddy_publish`).
-- Replaced Orbit's cluster publication hold with the per-node Caddy publication lock and single Caddy Operation guard (`operation.target_busy`).
+- Drawn from Orbit's `route:converge` (`caddy-converge`) staged Caddy publication flow; Orbit had no Caddy adoption restore endpoint (`POST /api/v1/nodes/{node}/caddy/restore` replaces Gateway-only `artisan orbit:caddy-build`).
+- Replaced Swamp and SSH steps with a single `caddy.adopt_restore` NATS JetStream order and journaled receipt that verifies the backed-up Caddyfile digest against `manifest.json`, restores it through guarded single-file publication (without the symlink revision guard) in one validated reload, removes `adopted-*.caddy` site files and the adoption record, and leaves certificate storage untouched.
+- Replaced SSH target/identity checks and Orbit's cluster publication hold with bearer token authentication (`401 unauthorized`), the per-node Caddy publication lock, and the single Caddy Operation guard (`operation.target_busy`).
 </Accordion>
 
 ## Error codes

@@ -40,9 +40,9 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 <div className="flow-at" data-chart="node/caddy-adopt"></div>
 
 <Accordion title="Changes from Orbit">
-- Drawn from Orbit's `docs/cli/route/caddy-converge.mmd` staged Caddy publication pattern; Orbit had no in-place Caddy adoption endpoint.
-- Replaced Swamp and SSH steps with NATS JetStream whole-action orders (`caddy.adopt_inspect`, `caddy.adopt`) and journaled receipts, guarded single-file publication, `caddy adapt` JSON equivalence verification, and certificate fingerprint verification with automatic backup restore.
-- Replaced WireGuard peer identity with bearer token authentication (`401 unauthorized`) and replaced Orbit's cluster publication hold with the per-node Caddy publication lock and single Caddy Operation guard (`operation.target_busy`).
+- Drawn from Orbit's `route:converge` (`caddy-converge`) staged Caddy publication pattern; Orbit had no in-place Caddy adoption endpoint (`POST /api/v1/nodes/{node}/caddy/adopt` replaces Gateway-only `artisan orbit:caddy-build`).
+- Replaced Swamp and SSH steps with NATS JetStream whole-action orders (`caddy.adopt_inspect`, `caddy.adopt`) and journaled receipts, guarded single-file publication (leaving out the symlink revision guard because agent reads cover plain files only), full `/etc/caddy` and storage backup, numbered site splitting in Caddyfile order, `caddy adapt` JSON equivalence verification, and served TLS certificate fingerprint verification with automatic backup restore.
+- Replaced WireGuard peer identity and SSH target/identity checks with bearer token authentication (`401 unauthorized`), and replaced Orbit's cluster publication hold with the per-node Caddy publication lock and single Caddy Operation guard (`operation.target_busy`).
 </Accordion>
 
 ## Error codes

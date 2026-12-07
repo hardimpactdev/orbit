@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/role-relocate.mmd
   %% command: node:role:relocate
   %% kind: node.role_relocate
   autonumber
@@ -6,7 +7,9 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane N icon=server pill=target tone=amber
   %% lane S icon=server pill=target tone=purple
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no interactive prompt, --json, or --idempotency-key) — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: NATS JetStream whole-action orders (role.add, websocket.registry_apply, caddy.adopted_publish, role.remove) and journaled receipts replace Swamp workflow runs, Ansible phases, SSH probes, and run-folder cleanup — whole-action JetStream orders (ADR 0271)
   participant GW as Gateway<br/>orbit-gateway
   participant N as Target node<br/>gets the role
   participant S as Source node<br/>gives up the role
@@ -15,6 +18,8 @@ sequenceDiagram
   %%> Input:
   %%> - the target node and the role: `gateway`, `websocket`, or `ingress`
   %%> - `from` names the source; without it, the role's only holder is the source
+  %% deviation: dropped swamp role refusal (node.role_relocate_swamp_held) and metrics role (operation-metrics-enable and follow_up Metrics reconcile) — Orbit has no swamp role (ADR 0271) and metrics belongs to an extension
+  %% deviation: bearer token auth (401 unauthorized), node names for from, per-node lock (409 node.busy), and adopted-Caddy source guard (409 ingress.sites_unknown) replace WireGuard node_access checks, SSH management checks, Cluster Router/Process admission guards, and cluster-wide Route publication hold — bearer auth, per-node lock, and adopted-Caddy ingress
   Note over GW: Validate, hold both nodes
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and consent `force: true` (`422 validation_failed`)
@@ -33,12 +38,27 @@ sequenceDiagram
     %%> What it does:
     %%> - installs what the role needs on the target via JetStream order and receipt, as `node:role:add` does
     N-->>GW: Receipt on orbit.agent.{target}.receipts
+    %% deviation: websocket applies the Gateway app registry via websocket.registry_apply instead of copying APP_KEY and building a Reverb release over Ansible — agent-managed Reverb role
     opt role is websocket
       GW->>N: Order websocket.registry_apply<br/>orbit.agent.{target}.orders
       %%> What it does:
       %%> - Reverb on the target serves every WebSocket app; the check signs a request for the first app
       N-->>GW: Receipt on orbit.agent.{target}.receipts
     end
+    %% deviation: dropped gateway Ansible dns-route and vpn/metrics access grants — gateway role is a marker only and uses bearer auth
+    %% not built yet: role certificate publication (role-certificate-publish) during node:role:relocate
+    opt role needs a certificate (being built)
+      GW->>N: Publish role certificate (being built)<br/>Orbit CA
+      %%> Status:
+      %%> - being built: signing and installing role certificates for `websocket` or `gateway` on the target
+    end
+    %% not built yet: opening and closing websocket/gateway role firewall ports during node:role:relocate
+    opt role is websocket or gateway (being built)
+      GW->>N: Open role ports on target (being built)<br/>nftables
+      %%> Status:
+      %%> - being built: opening role ports on the target and closing retired ports on the source (`ingress` firewall rules are intentionally left out)
+    end
+    %% deviation: for ingress, replaced SSH Process/Router/certificate probes and ingress firewall rules (orbit:ingress-http, orbit:ingress-https) with caddy.adopted_publish (Orbit-Ingress header) and Gateway public DNS watch (ORBIT_PUBLIC_DNS, ORBIT_INGRESS_DNS_WATCH_SECS) plus one TTL (up to 300 s); dropped --keep-source so the old ingress is always withdrawn once DNS names the target
     opt role is ingress
       GW->>N: Order caddy.adopted_publish (marked)<br/>Orbit-Ingress: {target}
       %%> What it does:
@@ -58,6 +78,12 @@ sequenceDiagram
       GW->>S: Order caddy.adopted_publish (empty)<br/>withdraw sites from source
       S-->>GW: Receipt on orbit.agent.{source}.receipts
     end
+    %% not built yet: private DNS publication (route-dns-publish) and withdrawal grace wait (route-dns-grace) for relocated roles and production cluster Router on ingress
+    opt role publishes private DNS (being built)
+      Note over GW: Publish private DNS and wait grace (being built)<br/>private zone · withdrawal grace
+      %%> Status:
+      %%> - being built: switching private DNS records (including production cluster Router on `ingress` and private production Routes) and waiting the private DNS grace window
+    end
     %%> Order:
     %%> - the target serves (and for `ingress`, public DNS has moved plus one TTL) before anything leaves the source
     GW->>S: Order role.remove<br/>orbit.agent.{source}.orders
@@ -69,6 +95,7 @@ sequenceDiagram
       Note over GW: Role on the target<br/>source role deleted
     else a step fails
       %% path: failed
+      %% deviation: keeps source role active on any failure before source removal (no source_kept flag or --from cleanup retry) — source stays active until removal starts
       Note over GW: Operation failed
       %%> Result:
       %%> - before removal (including `ingress.dns_unchanged`): the source keeps the role `active` and keeps serving
