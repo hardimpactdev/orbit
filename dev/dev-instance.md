@@ -1,6 +1,7 @@
 # Omega dev Instance (outer container)
 
-Status on 2026-12-07: **ready**. Instance 4401 runs on Beast with nested Incus working. No inner fleet exists yet.
+Status on 2026-12-07: **ready**. Instance 4401 runs on Beast with nested Incus working and an inner fleet of three containers
+(`gateway`, `app-dev`, `app-prod`). The Gateway and NATS run on `gateway`. `app-dev` and `app-prod` are fresh, not bootstrapped.
 
 ## Instance
 
@@ -26,7 +27,7 @@ Status on 2026-12-07: **ready**. Instance 4401 runs on Beast with nested Incus w
 
 ## Nesting check
 
-- Inner Incus: storage pool `inner` (btrfs on `/srv/inner-pool`, 30 GiB), no managed network, no instances.
+- Inner Incus: storage pool `inner` (btrfs on `/srv/inner-pool`, 30 GiB), network `oe-nested`, the three containers under "Inner fleet".
 - Probe: `incus launch images:alpine/3.22 nest-probe -s inner --no-profiles` started, `incus exec` ran (root, write OK), then
   `incus delete -f` removed it and its cached image. Passed.
 
@@ -35,23 +36,127 @@ Status on 2026-12-07: **ready**. Instance 4401 runs on Beast with nested Incus w
 ```
 security.nesting: "true"
 security.idmap.isolated: "true"
-security.idmap.size: "101000000"      # 2454 has 2000000, see below
+security.idmap.size: "2000000"        # converted 2026-12-07, see below
 security.syscalls.intercept.mknod: "true"
 security.syscalls.intercept.setxattr: "true"
 limits.cpu: "4"
 limits.memory: 12GiB
 limits.memory.swap: 12GiB
 limits.processes: "4096"
-volatile.idmap.base: "107963776"
+volatile.idmap.base: "70832704"
 ```
 
 Disk device `inner-pool`: volume `inner-4401` (pool `orbit-instances`) at `/srv/inner-pool`.
 
-**ID map size differs from 2454.** Orbit makes every new nested-fleet default with 101,000,000 ids
-(`InstanceHostIntent::TaskPlaceIds`) until it is converted. 2454 was converted to 2,000,000. The conversion is
-`php artisan gateway:instance-idmap-size 4401 2000000` on the Gateway
-(docs/reference/development-containers.md#the-id-map-size). It was not run: the approved Gateway change was one env key only.
-Nested Incus works at 101M. Beast has room for it (about 890M ids were free).
+## ID map size (converted 2026-12-07 10:20 UTC)
+
+4401 now runs at 2,000,000 ids, like 2454.
+
+1. Gateway: `gateway:instance-idmap-size 4401 2000000` in the live release container (`gateway-ec57b7b2aa10`, Incus project
+   `orbit-releases` on host `gateway`, `runuser -u orbit -- /usr/bin/php8.5 /home/orbit/orbit/apps/gateway/artisan ...`). Output:
+   `{"instance_id":4401,"idmap_size":2000000,"from":101000000,"seed_commit":null}`. The command only records the size and clears
+   the seed; it does not touch the container.
+2. Beast: `incus stop`, `incus config set instance-4401 security.idmap.size=2000000`, `incus start` (project
+   `orbit-instances-nested`). New map: host ids 70,832,704 + 2,000,000. The start took under a second (idmapped mounts).
+3. Checks: Orbit shows 4401 `active`; `/srv/workspace` files still owned by `agent`; inner Incus probe (Alpine on pool `inner`)
+   started, ran as root, wrote a file, and was deleted. The inner Incus maps its containers at 1,000,000 + 1,000,000, as in 2454.
+
+## Inner fleet
+
+Copied from 2454's inner fleet (`nested-gateway`, `nested-app-dev`, `nested-app-prod`), with Omega's names and Ubuntu 24.04
+(the version Omega's bootstrap tests target; 2454's inner nodes run 26.04).
+
+All commands below run as root in 4401 (`ssh beast incus exec instance-4401 --project orbit-instances-nested -- bash`).
+
+| Container | Address | CPU / memory | Extra |
+| --- | --- | --- | --- |
+| `gateway` | 10.232.2.11 | 2 / 4 GiB | NATS and Gateway services |
+| `app-dev` | 10.232.2.12 | 2 / 5 GiB | `mknod`/`setxattr` intercept, `apparmor-off` disk |
+| `app-prod` | 10.232.2.13 | 2 / 5 GiB | `mknod`/`setxattr` intercept, `apparmor-off` disk |
+
+- Image `images:ubuntu/24.04/cloud`, storage pool `inner`, no profiles, `security.nesting=true`, `boot.autostart=true`,
+  label `user.omega.role=<name>`.
+- Network `oe-nested`: bridge 10.232.2.1/24, NAT, no IPv6, `raw.dnsmasq: no-resolv` (same as 2454). Static addresses on `eth0`.
+- Egress goes through the Beast proxy, as in 2454: `environment.{HTTP,HTTPS}_PROXY=http://10.253.0.1:3128` (and lowercase),
+  `NO_PROXY=localhost,127.0.0.1,::1,10.232.2.0/24`. Cloud-init also sets the apt proxy
+  (`/etc/apt/apt.conf.d/90cloud-init-aptproxy`), because apt did not pick up the environment. This file is the one difference
+  from a fresh server.
+- `app-dev` and `app-prod` bind-mount `/etc/orbit/apparmor-off` (`N`) read-only over
+  `/sys/module/apparmor/parameters/enabled`, as 2454's app nodes do.
+- Cloud-init: disables the `wg`/`wg-quick` AppArmor profiles (as 2454), no default user (`users: []`), `disable_root: false`,
+  `ssh_pwauth: false`, installs `openssh-server`, writes the fleet key to `/root/.ssh/authorized_keys`. So each node is a fresh
+  server with root login by key only, as Orbit's node add and Omega's `node-bootstrap` expect for the first run.
+- The setup script is `/root/inner-setup.sh` in 4401 (idempotent: it skips containers that exist).
+
+### SSH
+
+- Key: `/home/agent/.ssh/omega-fleet` (ed25519, no passphrase, owner `agent`), public half `omega-fleet.pub`.
+- From 4401 as `agent`: `ssh -i ~/.ssh/omega-fleet root@10.232.2.12`. Host keys of all three are in `agent`'s `known_hosts`.
+- For `node-bootstrap`: `ssh_identity_file=/home/agent/.ssh/omega-fleet`, `public_key` = the contents of `omega-fleet.pub`.
+- Without SSH: `incus exec app-dev -- bash`.
+
+## Runtime folder
+
+`/srv/omega-runtime` in 4401 is mounted read-only at `/opt/orbit-runtime` in all three containers (disk device `runtime`,
+`readonly=true`, `shift=false`). 4401's own `/opt/orbit-runtime` is Orbit's toolchain mount from Beast, so the folder lives
+elsewhere in 4401.
+
+```
+/srv/omega-runtime/
+  current -> 26d3a5c41e93
+  26d3a5c41e93/            # first 12 hex of the sha256 of bin/*
+    VERSION                # commit, build time, NATS version
+    bin/orbit-gateway
+    bin/orbit-agent
+    bin/nats-server        # v2.15.2, Orbit's version, checked against the release SHA256SUMS
+  cache/nats-server-v2.15.2
+```
+
+Everything is owned by 1,000,000:1,000,000 in 4401, which is root inside the inner containers (their map base), so the nodes see
+`root:root` files, as on a real node.
+
+Current version: commit 17c0b4d (the checkout in 4401), built 2026-12-07.
+
+### Rebuild and refresh
+
+```
+su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-gateway -p orbit-agent'
+/usr/local/sbin/omega-runtime-refresh
+```
+
+The refresh copies `target/release/orbit-{gateway,agent}` and NATS into a new version folder, switches `current` atomically,
+restarts `nats-server` and `orbit-gateway` on `gateway` and `orbit-agent` on the app nodes where those units are enabled, and
+keeps the 3 newest versions. A release build takes about 1 minute cold.
+
+## Gateway and NATS (container `gateway`)
+
+- `nats-server.service`: user `nats`, `/opt/orbit-runtime/current/bin/nats-server -c /etc/nats/nats.conf`, `listen 0.0.0.0:4222`,
+  JetStream in `/var/lib/nats` (same shape as Orbit's unit, no auth). Reachable from `app-dev` and `app-prod` at
+  `nats://10.232.2.11:4222` (checked: both get the NATS `INFO` line).
+- `orbit-gateway.service`: user `orbit-gateway`, `/opt/orbit-runtime/current/bin/orbit-gateway`, `EnvironmentFile=/etc/orbit/gateway.env`,
+  `StateDirectory=orbit`, `Restart=always`, `ProtectSystem=strict`.
+- `/etc/orbit/gateway.env` (root, mode 0600): `ORBIT_TOKEN` (random 32 bytes, hex), `ORBIT_DB=/var/lib/orbit/gateway.db`,
+  `ORBIT_LISTEN=0.0.0.0:8080`, `ORBIT_NATS_URL=nats://127.0.0.1:4222`, `ORBIT_SUBJECT_PREFIX=orbit`.
+- SQLite at `/var/lib/orbit/gateway.db`, WAL mode (header bytes 18-19 are 2, `-wal` and `-shm` files present).
+- Agents on the app nodes use `ORBIT_NATS_URL=nats://10.232.2.11:4222`, `ORBIT_SUBJECT_PREFIX=orbit`.
+- Both units are enabled and came back after `incus restart gateway`.
+
+Health check from 4401 (2026-12-07 10:30 UTC), with the token read into a shell variable from the env file, never printed:
+
+```
+TOKEN=$(incus exec gateway -- sed -n 's/^ORBIT_TOKEN=//p' /etc/orbit/gateway.env)
+curl http://10.232.2.11:8080/health
+{"status":"ok"}                                              # HTTP 200
+curl -H "Authorization: Bearer $TOKEN" http://10.232.2.11:8080/api/v1/gateway/status
+{"data":{"database_ok":true,"nats_connected":true,"nodes":{"online":0,"total":0},"started_at":"2026-12-07T10:30:06.848392446Z","uptime_secs":8,"version":"0.1.0"}}   # HTTP 200
+```
+
+Without the token, `/api/v1/gateway/status` answers 401.
+
+## Next
+
+`app-dev` and `app-prod` are not bootstrapped and have no agent. The reworked Swamp `node-bootstrap` runs against them next
+(as root by key, then as `orbit`).
 
 ## Project
 
