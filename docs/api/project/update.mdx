@@ -12,9 +12,9 @@ description: "Update one or more fields on a Project."
 - **Rules**:
   - Send at least one updatable field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, or `instructions`). An empty body returns `422` (`project.update_required`).
   - A Project cannot switch `type` between `generic` and a repository type.
-  - `instructions` takes the rules of [`project:create`](/api/project/create); an omitted member keeps them, and `null` clears them. Every type takes it, alongside any other field.
+  - `instructions` follows the rules of [`project:create`](/api/project/create): omitting it keeps the stored text, and `null` clears it. Every Project type accepts it, alone or alongside any other field.
   - A `generic` Project accepts only `name`, `code`, `instructions`, and `type: "generic"`; sending `slug`, `repository_url`, `source_access`, `default_branch`, or `root` fails validation.
-  - On repository Projects, `code` cannot be updated in the same request as source fields (`type`, `slug`, `repository_url`, `source_access`, `default_branch`, or `root`); doing so returns `422` (`project.code_update_separate`). Updating `code` alongside `name` alone is allowed.
+  - On repository Projects, `code` cannot be updated in the same request as source fields (`type`, `slug`, `repository_url`, `source_access`, `default_branch`, or `root`); doing so returns `422` (`project.code_update_separate`). Updating `code` alongside `name` or `instructions` is allowed.
   - Changing `type` away from a package type (`laravel-package` or `node-package`) while the stored `root` is `.` requires sending a valid web `root` in the same request.
   - Setting `source_access` to `gh_cli` requires the resulting `repository_url` to be a `github.com` URL.
   - Changing `slug` moves the Project to the new slug immediately.
@@ -26,6 +26,7 @@ description: "Update one or more fields on a Project."
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
 - Omitted `engine_composed` and task settings, the remote default-branch read, and Instance source reconciliation; `orbit-gateway` currently updates only the stored Project record by `slug`.
+- Added `instructions` as a nullable Project field (`null` clears it), replacing Project Documents `agent/AGENTS.md`.
 - Added the built refusal branch (`401`, `404`, `409`, `422`, `500`) including `project.update_required` and `project.code_update_separate`.
 </Accordion>
 

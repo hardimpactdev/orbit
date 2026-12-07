@@ -11,6 +11,7 @@ description: "List Projects ordered by name with optional node filter and cursor
 - **Execution**: Reads Projects from the Gateway database ordered by `name`, then `id`. Makes no node contact and starts no Operation.
 - **Filtering**: Pass `node` to return only the generic Project associated with that node name.
 - **Pagination**: Pass `limit` (`1` to `200`, default `50`) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
+- **Instructions**: Each Project record includes `instructions` with its Markdown guidance for agents, or `null` when it has none.
 
 ## Flow
 

@@ -18,6 +18,7 @@ description: "Show one Project by slug."
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP/Rust proxy contrast and derived `task_check`/`merge_check` fields; looks up the Project by `slug` in `orbit-gateway`.
+- Replaced `agent_instructions` (derived from Project Documents) with the Project's stored `instructions` field (Markdown text or `null`).
 </Accordion>
 
 ## Error codes

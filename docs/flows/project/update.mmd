@@ -10,8 +10,8 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Update a Project<br/>PATCH /api/v1/projects/{project}
   %%> Request:
-  %%> - `PATCH /api/v1/projects/{project}` with a bearer token and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`)
-  %%> - omitted fields stay unchanged; unknown fields and `null` values are refused (`422 validation_failed`)
+  %%> - `PATCH /api/v1/projects/{project}` with a bearer token and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`)
+  %%> - omitted fields stay unchanged; unknown fields and `null` values (other than `instructions: null`, which clears instructions) are refused (`422 validation_failed`)
   Note over G: Authenticate and load Project<br/>bearer token · lookup by slug
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
@@ -21,8 +21,8 @@ sequenceDiagram
   Note over G: Validate update rules<br/>fields · type · code separation
   %%> Requirements:
   %%> - at least one updatable field (`422 project.update_required`)
-  %%> - cannot switch between `generic` and a repository type, and `generic` accepts only `name`, `code`, and `type: "generic"` (`422 validation_failed`)
-  %%> - on repository Projects, `code` cannot be combined with source fields (`422 project.code_update_separate`); combining `code` with `name` alone is allowed
+  %%> - cannot switch between `generic` and a repository type, and `generic` accepts only `name`, `code`, `instructions`, and `type: "generic"` (`422 validation_failed`)
+  %%> - on repository Projects, `code` cannot be combined with source fields (`422 project.code_update_separate`); combining `code` with `name` or `instructions` is allowed
   %%> - changing away from a package type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
   alt valid and unique
     G->>D: Check conflicts and save<br/>projects

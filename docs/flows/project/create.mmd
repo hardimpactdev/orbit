@@ -11,15 +11,15 @@ sequenceDiagram
   C->>G: Create a Project<br/>POST /api/v1/projects
   %%> Request:
   %%> - `POST /api/v1/projects` with a bearer token
-  %%> - body: `slug`, `type`, optional `name` and `code`, plus either repository fields (`repository_url`, `root`, optional `source_access`, `default_branch`) or `node` for `generic`
+  %%> - body: `slug`, `type`, optional `name`, `code`, and `instructions` (1 to 32,768 bytes of UTF-8 text or `null`), plus either repository fields (`repository_url`, `root`, optional `source_access`, `default_branch`) or `node` for `generic`
   Note over G: Authenticate and validate<br/>bearer token · fields
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - rejects unknown JSON fields, missing required fields, or disallowed fields for the Project `type` (`422 validation_failed`)
+  %%> - rejects unknown JSON fields, missing required fields, invalid `instructions`, or disallowed fields for the Project `type` (`422 validation_failed`)
   alt allowed
     G->>D: Check slug, node, and conflicts<br/>projects · nodes
     %%> What it does:
-    %%> - checks whether `slug` already exists (an exact match is an idempotent retry; omitted `code` or `default_branch` matches stored values)
+    %%> - checks whether `slug` already exists (an exact match is an idempotent retry; omitted `code`, omitted `default_branch`, and omitted or `null` `instructions` match stored values)
     %%> - for a new Project: checks that `node` exists (`422 validation_failed`) and enforces unique `node`, normalized `repository_identity`, and `code`
     %%> - derives a unique three-letter `code` from `slug` (or the first free code from `AAA` to `ZZZ`) when omitted
     D-->>G: Lookup result
