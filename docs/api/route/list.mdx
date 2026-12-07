@@ -9,6 +9,8 @@ description: "List Routes across the fleet newest first with cursor pagination."
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Query parameters**:
+  - `node`: optional node name; returns only Routes served on this node.
+  - `instance`: optional numeric Instance ID; returns only Routes targeting that Instance.
   - `limit`: optional page size (`1` to `200`, default `50`).
   - `cursor`: optional opaque pagination cursor from `meta.next_cursor`.
 - **Execution**: Reads Route records from SQLite ordered by `id` descending. Makes no node contact and starts no Operation.
@@ -28,5 +30,5 @@ description: "List Routes across the fleet newest first with cursor pagination."
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | `limit` is outside `1` to `200` or `cursor` is invalid. |
+| `422` | `validation_failed` | `instance` is not an integer, `limit` is outside `1` to `200`, or `cursor` is invalid. |
 | `500` | `internal` | Internal database error. |

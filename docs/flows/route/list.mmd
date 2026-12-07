@@ -10,12 +10,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: route:list<br/>GET /api/v1/routes
   %%> Request:
-  %%> - `GET /api/v1/routes` with optional `limit` (1 to 200, default 50) and `cursor`
+  %%> - `GET /api/v1/routes` with optional `node`, `instance` (Instance ID), `limit` (1 to 200, default 50), and `cursor`
   %%> - MCP: `tools/call route-list`
   Note over G: Check bearer token<br/>Authorization header
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - validates `limit` and `cursor` (`422 validation_failed`)
+  %%> - validates `instance`, `limit`, and `cursor` (`422 validation_failed`)
   alt allowed
     G->>D: Read the Routes<br/>id descending
     %%> What it does:

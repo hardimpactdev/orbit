@@ -1,0 +1,30 @@
+sequenceDiagram
+  %% command: realtime:show
+  %% kind: realtime.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  participant C as HTTP<br/>API client
+  participant G as Gateway<br/>orbit-gateway
+  C->>G: realtime:show<br/>GET /api/v1/realtime
+  %%> Request:
+  %%> - `GET /api/v1/realtime`
+  Note over G: Check bearer token<br/>Authorization header
+  %%> Why:
+  %%> - the caller is authenticated by its bearer token in `Authorization`
+  %%> - a missing or invalid token is refused with `401 unauthorized`
+  alt valid token
+    Note over G: Read realtime settings<br/>ORBIT_REALTIME_URL · prefix · event types
+    %%> What it does:
+    %%> - builds `url` from `ORBIT_REALTIME_URL` (`null` if unset), `subject` as `<prefix>.events.>` (default `orbit.events.>`), and the list of 15 event types
+    %%> - holds no secrets
+    %%> Not included:
+    %%> - no database write, no node contact, no Operation, no NATS order
+    G-->>C: 200 Realtime<br/>url · subject · events[]
+    %%> Result:
+    %%> - client connects to `url` with NATS (`nats.ws` or native NATS) using the API bearer token as the NATS `token` and subscribes to `subject`
+  else refused
+    G--xC: Error reply<br/>401 unauthorized
+    %%> Result:
+    %%> - the standard error envelope (`unauthorized`)
+  end

@@ -197,6 +197,7 @@
             "group": "Processes",
             "pages": [
               "api/process/list",
+              "api/process/show",
               "api/process/create",
               "api/process/start",
               "api/process/stop",
@@ -298,6 +299,12 @@
             "pages": [
               "api/activity/list",
               "api/activity/show"
+            ]
+          },
+          {
+            "group": "Realtime",
+            "pages": [
+              "api/realtime/show"
             ]
           },
           {

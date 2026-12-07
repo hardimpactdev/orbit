@@ -9,10 +9,13 @@ Use `process:list` to see an owner's Processes with what Orbit intends for each 
 
 ## Query parameters
 
+Pass `target_type` and `target_id` together to list one owner's Processes, or omit both to list Processes across the whole fleet (optionally filtered by `node`).
+
 | Parameter | Required | Description |
 | --- | --- | --- |
-| `target_type` | yes | `node` or `instance`. |
-| `target_id` | yes | The node name, or the numeric Instance ID. |
+| `target_type` | no | Owner kind: `node` or `instance`. Must be paired with `target_id`; cannot be combined with `node`. |
+| `target_id` | no | The node name (for `node`) or numeric Instance ID (for `instance`). Must be paired with `target_type`; cannot be combined with `node`. |
+| `node` | no | Without `target_type` and `target_id`: returns only Processes on this node, whether owned by the node or by an Instance on it. Cannot be combined with `target_type` or `target_id`. |
 | `limit` | no | Page size, 1 to 200 (default 50). |
 | `cursor` | no | `meta.next_cursor` from the previous page. |
 
@@ -48,5 +51,5 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The node or Instance does not exist. |
-| `422` | `validation_failed` | `target_type`, `target_id`, `limit`, or `cursor` is missing or invalid. |
+| `422` | `validation_failed` | Only one of `target_type`/`target_id` was given, `node` was combined with `target_type` or `target_id`, or `target_type`, `target_id`, `limit`, or `cursor` is invalid. |
 | `500` | `internal` | Internal database error. |

@@ -12863,12 +12863,12 @@
               "string",
               "null"
             ],
-            "description": "NATS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.omega:4223`), or null when not configured."
+            "description": "NATS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.orbit:4223`), or null when not configured."
           },
           "subject": {
             "type": "string",
             "description": "Subject to subscribe to, `<prefix>.events.>`.",
-            "example": "omega.events.>"
+            "example": "orbit.events.>"
           },
           "events": {
             "type": "array",

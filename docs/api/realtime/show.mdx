@@ -1,0 +1,34 @@
+---
+title: "realtime:show"
+sidebarTitle: "realtime:show"
+openapi: "/openapi.json GET /api/v1/realtime"
+description: "Show the NATS URL, subject, and event types for subscribing to live record events."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized` if missing or invalid).
+- **Execution**: Returns the Gateway's live-event subscription details from configuration without contacting any node or starting an Operation. The response contains no secrets.
+- **Response fields**:
+  - `url`: NATS URL for clients from `ORBIT_REALTIME_URL` (for example `wss://gateway.orbit:4223`), or `null` when `ORBIT_REALTIME_URL` is not configured on the Gateway.
+  - `subject`: NATS wildcard subject to subscribe to (`<prefix>.events.>`, default `orbit.events.>`).
+  - `events`: list of event types the Gateway publishes (`node.created`, `node.updated`, `node.deleted`, `instance.created`, `instance.updated`, `instance.deleted`, `route.created`, `route.updated`, `route.deleted`, `process.created`, `process.updated`, `process.deleted`, `operation.created`, `operation.updated`, `activity.created`). Each event arrives on `<prefix>.events.<type>`.
+- **Subscribing**: Connect to `url` with NATS (`nats.ws` in a browser, or a native NATS client on the NATS port), passing the API bearer token as the NATS `token`, and subscribe to `subject`. The Gateway's NATS auth callout grants subscribe-only access to `<prefix>.events.>` and denies publishing. Credentials expire after one hour and reconnect through the same check. There is no replay: reload lists over HTTP after a reconnect.
+
+## Flow
+
+<div className="flow-at" data-chart="realtime/show"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced Reverb discovery (`url`, `key`, `channel: "orbit"`) with NATS live-event discovery (`url` from `ORBIT_REALTIME_URL`, `subject`, and `events`).
+- Replaced WireGuard peer identity and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Clients authenticate directly to NATS with the API bearer token through the Gateway's auth callout rather than calling a separate broadcasting auth endpoint.
+- HTTP API only; no CLI command or MCP tool is wired for `realtime:show`.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `500` | `internal` | Internal server error. |

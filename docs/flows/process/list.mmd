@@ -10,12 +10,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: List Processes<br/>GET /api/v1/processes
   %%> Request:
-  %%> - `GET /api/v1/processes`, query parameters `target_type` (`instance` or `node`), `target_id`, and optional `limit` (1 to 200, default 50) and `cursor`
+  %%> - `GET /api/v1/processes`, optional `target_type` (`instance` or `node`) + `target_id` (one owner) or optional `node` (fleet list filtered by node), plus `limit` (1 to 200, default 50) and `cursor`
   %%> - MCP: `tools/call process-list`
-  Note over G: Check bearer token and query<br/>token · target · limit · cursor
+  Note over G: Check bearer token and query<br/>token · filters · limit · cursor
   %%> Guards:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
-  %%> - validates `target_type`, `target_id`, `limit`, and `cursor` (`422 validation_failed`)
+  %%> - validates `target_type` + `target_id` (paired; cannot combine with `node`), `limit`, and `cursor` (`422 validation_failed`)
   alt allowed
     G->>D: Read the records<br/>processes
     %%> What it does:
