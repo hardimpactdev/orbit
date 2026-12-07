@@ -2,51 +2,62 @@ sequenceDiagram
   %% command: conn.pairing_revoke
   %% kind: conn.pairing_revoke
   autonumber
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
-  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
   %% lane S icon=server pill=target tone=purple
-  participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway records
-  participant NATS as NATS<br/>message bus
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
   participant A as Node agent<br/>orbit-agent
   participant S as Conn Server<br/>Instance container
-  Note over G: Triggered by grant removal or withdraw<br/>node:access:remove · uncertain hold
-  %%> When:
-  %%> - starts when `node:access:remove` revokes a caller's access to the serving node, when an uncertain `conn.session_hold` withdraws a pairing, or when a replacement session supersedes an older one
-  G->>D: Withdraw pairing and start Operation<br/>conn.pairing_revoke · lock environment
+  Note over GW: Select held pairings to revoke<br/>conn.pairing_revoke · server lock
+  %%> Triggered by:
+  %%> - `node:access:remove` revoking the consumer's access to the serving node, or a withdrawn held pairing from an uncertain `conn.session_hold`
+  %%> Requirements:
+  %%> - the environment is recorded and the Gateway's admin session there has not expired (`conn.session_expired`)
+  %%> - the serving node's `orbit-agent` is online and reports revoke support (`conn.executor_unavailable`)
+  %%> - no other revocation runs for this environment; the Gateway holds one lock per server
   %%> What it does:
-  %%> - clears the stored bearer and sets `withdrawn_at` immediately so `conn:environment:session` stops serving it at once
-  %%> - captures the pairing's client label, held subject, and any unused link ID under the per-environment lock
-  %%> - records a `conn.pairing_revoke` Operation as `running`
-  D-->>G: Pairing target and Operation ID
-  G->>NATS: Request conn.pairing_revoke<br/>orbit.agent.{node}.action
+  %%> - captures the held pairing's ID, exact client label, held subject (`orbit-held-session`), and any unused link ID
+  %%> - withdraws the held pairing immediately (`session` cleared, `withdrawn_at` set) so `conn:environment:session` stops serving it at once; if its hold still runs, records that
+  GW->>B: Request conn.pairing_revoke<br/>orbit.agent.{node}.action
+  %%> Inputs:
+  %%> - the Instance container target, captured client labels, expected subject `orbit-held-session`, and unused link IDs; never a bearer secret
+  B->>A: Deliver revoke action
+  A->>S: Read session inventory
+  %%> How:
+  %%> - reads live client sessions on the Instance's Conn Server
+  %%> - an invalid or failed inventory lookup refuses before any revoke
+  Note over A: Select matching sessions<br/>subject: orbit-held-session · exact label
   %%> What it does:
-  %%> - sends the signed revoke action over NATS without placing any bearer secret on the wire
-  NATS->>A: Deliver revoke action
-  %%> What it does:
-  %%> - delivers the action to `orbit-agent` on the node hosting the Instance
-  A->>S: List and revoke matching sessions<br/>subject: orbit-held-session · exact label
-  %%> What it does:
-  %%> - reads live sessions from the Instance's Conn Server and revokes those matching `orbit-held-session` and the exact client label
-  %%> - confirms already-absent sessions without touching other callers' sessions
-  A->>S: Revoke unused pairing links<br/>link ID · exact label
-  %%> What it does:
-  %%> - lists live pairing links and revokes any recorded unused link that is still present
-  alt sessions and links confirmed revoked
-    S-->>A: Revocation confirmed
-    A-->>NATS: ActionResult reply<br/>status: ok
-    NATS-->>G: Deliver ActionResult
-    G->>D: Mark pairing revoked<br/>revoked_at · status: succeeded
+  %%> - matches held sessions by subject `orbit-held-session` and exact client label, preserving the Gateway admin session and other nodes' sessions
+  A->>S: Revoke the sessions
+  %%> How:
+  %%> - revokes each matched session on the Conn Server; sessions already absent from the live list are confirmed absent
+  A->>S: Revoke unused links
+  %%> How:
+  %%> - lists live pairing links and revokes any recorded unused link that still matches its ID and label; a failed session phase blocks link revocation
+  alt every revoke done
+    S-->>A: Sessions and links revoked
+    %%> Returns:
+    %%> - each session and link confirmed revoked or absent
+    A-->>B: ActionResult reply<br/>status: ok · revoked
+    B-->>GW: Deliver ActionResult
+    Note over GW: Mark pairings revoked<br/>revoked_at · status: succeeded
     %%> Result:
-    %%> - sets `revoked_at` on the pairing row, clears any owed-revoke flag, and marks `conn.pairing_revoke` as `succeeded`
-  else Conn Server unreachable or revoke fails
-    S--xA: Error or timeout
-    A--xNATS: ActionResult error<br/>conn.revocation_failed
-    NATS--xG: Deliver failure
-    G->>D: Keep withdrawn and owed<br/>status: failed
+    %%> - sets `revoked_at` on the pairing row and clears stored links
+    %%> - the held pairing is settled and owes no further revoke
+    %%> - the next owed held revoke on this environment starts
+    %%> - `conn.pairing_revoke` succeeds
+  else listing, matching, or a revoke fails
+    S--xA: Error or no answer
+    %%> When:
+    %%> - the Conn Server refuses the request, cannot be reached, or answers with invalid data
+    A--xB: ActionResult error<br/>conn.* error_code
+    B--xGW: Deliver failure
+    Note over GW: Mark revoked ones only<br/>status: failed · rerun is safe
     %%> Result:
-    %%> - marks `conn.pairing_revoke` as `failed` (`conn.revocation_failed`)
-    %%> - leaves the pairing withdrawn and owed so a later retry finishes revoking it on the Conn Server
+    %%> - an unmatched revoke of one held pairing by ID proves nothing of it is left, so it is settled unless its hold was still running at admission (then it stays withdrawn and the hold's end revokes it again)
+    %%> - other failures (`conn.revocation_failed`) mark only pairings whose sessions and links completed and leave the rest withdrawn and owed for a later retry
+    %%> - the next owed held revoke on this environment starts; one whose hold still runs waits for that hold's end
   end

@@ -27,9 +27,20 @@ description: "Read the calling node's held bearer session for an Instance's Conn
 
 <div className="flow-at" data-chart="conn/environment-session"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP` and replaced WireGuard identity with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp runs, vault copies, private temp files, and `curl` calls with a single `conn.session_hold` action over NATS executed by `orbit-agent` on the serving node.
+- Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, updated Operation polling to `GET /api/v1/operations/{id}`, and removed host-server unregister, hourly dated-session renewal, and pre-mint branches not used for container Instance Conn Servers.
+</Accordion>
+
 ### conn.pairing_revoke
 
 <div className="flow-at" data-chart="conn/pairing-revoke"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced Swamp runs, vault copies, WebSocket RPC, and `curl` calls with a `conn.pairing_revoke` action over NATS executed by `orbit-agent` on the serving node.
+- Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, and scoped the flow to held sessions triggered by `node:access:remove` or a withdrawn `conn.session_hold` (no separate `conn:pairing:revoke` endpoint or WireGuard IP/window selectors).
+</Accordion>
 
 ## Error codes
 

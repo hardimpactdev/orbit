@@ -3,76 +3,97 @@ sequenceDiagram
   %% kind: conn.session_hold
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
   %% lane S icon=server pill=target tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant NATS as NATS<br/>message bus
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
   participant A as Node agent<br/>orbit-agent
   participant S as Conn Server<br/>Instance container
-  C->>G: Read held session<br/>GET /api/v1/conn/environments/{environment}/session
+  C->>GW: Read the held session<br/>GET /api/v1/conn/environments/{environment}/session
   %%> Request:
-  %%> - `GET /api/v1/conn/environments/{environment}/session` with a bearer token
-  %%> - MCP: `tools/call` with name `conn-environment-session` and `{"environment": "..."}`
-  Note over G: Check token, access, and hold<br/>Authorization · node access · SQLite
-  %%> Validation:
-  %%> - checks the bearer token (`401 unauthorized`) and access to the serving node (`403 node_access.required`)
-  %%> - looks up the environment (`404 not_found`) and any active held pairing for the calling node
-  alt caller already holds a session
-    G-->>C: 200 OK · access_token<br/>url · expires_at · no-store
+  %%> - `GET /api/v1/conn/environments/{environment}/session`
+  %%> - MCP: `tools/call` with name `conn-environment-session` and `environment`
+  %%> Input:
+  %%> - a container Instance's Conn Server; the calling node is whose session it is
+  Note over GW: Check token, access, find session<br/>held pairing · node · environment
+  %%> Requirements:
+  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
+  %%> - the caller has an access grant to the node that serves this environment, else `403 node_access.required`
+  %%> - unknown environment returns `404 not_found`
+  %%> Result:
+  %%> - a held session of the calling node that has not ended answers at once; nothing else runs
+  alt the node holds a session
+    GW-->>C: 200 OK · access_token<br/>url · expires_at
     %%> Returns:
-    %%> - `environment_id`, `url`, `pairing_id`, `token_type: "Bearer"`, `access_token`, and `expires_at` with `Cache-Control: no-store`
-    %%> - caller connects to `url` directly; no NATS action and no Operation started
+    %%> - `environment_id`, `url`, `pairing_id`, `token_type: Bearer`, `access_token`, `expires_at`; `Cache-Control: no-store`
+    %%> Next:
+    %%> - the caller connects to `url` directly with the token as its bearer; the Gateway is not in that path
+    %%> Why no Operation:
+    %%> - a read of recorded state starts no action and contacts no node
   else no held session yet
-    Note over G: Validate guards and start Operation<br/>conn.session_hold · row lock
-    %%> Checks:
-    %%> - requires a running container Instance not being removed (`conn.environment_not_instance`, `conn.environment_asleep`, `instance.removal_conflict`), a valid admin session (`conn.session_expired`), and an agent reporting hold support (`conn.executor_unavailable`)
-    %%> Concurrency:
-    %%> - under the environment lock, concurrent first reads attach to the same open `conn.session_hold` Operation
-    %%> - otherwise inserts a held pairing row with a unique client label and starts `conn.session_hold`
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the `conn.session_hold` Operation ID and `poll_after_seconds`
-    %%> - caller polls `operation:show` until `succeeded`, then repeats the GET for the `200 OK` bearer
-    G->>NATS: Request conn.session_hold<br/>orbit.agent.{node}.action
+    Note over GW: Record held pairing<br/>conn.session_hold · row lock
+    %%> Requirements:
+    %%> - must belong to a container Instance (`conn.environment_not_instance`), not removing (`instance.removal_conflict`), and not asleep (`conn.environment_asleep`)
+    %%> - the Gateway's admin session on the environment has not ended (`conn.session_expired`)
+    %%> - the serving node's `orbit-agent` is online and reports hold support (`conn.executor_unavailable`)
     %%> What it does:
-    %%> - sends the signed hold action over NATS with the Instance container target, client label, scopes, and `until-revoked` TTL
-    NATS->>A: Deliver hold action
-    %%> What it does:
-    %%> - delivers the action to `orbit-agent` on the node hosting the Instance
-    A->>S: Issue pairing link<br/>until-revoked · orbit-held
-    %%> What it does:
-    %%> - issues a scoped one-time pairing link on the Instance's Conn Server with `until-revoked` TTL and Orbit-held provenance
+    %%> - takes the environment row lock: an open hold of the same node answers instead, so concurrent first reads start one Operation
+    %%> - ignores `Idempotency-Key`: a repeated read answers the current state, never a replay
+    %%> - records a held pairing row with a unique label, such as `<node> via Orbit <suffix>`
+    GW->>B: Request conn.session_hold<br/>orbit.agent.{node}.action
+    %%> Inputs:
+    %%> - the Instance container target, label, administrative scopes, `session_ttl: "until-revoked"`, and `orbit_held: true`; never a bearer secret
+    B->>A: Deliver hold action
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Next:
+    %%> - the caller polls `GET /api/v1/operations/{id}` (`operation:show`) and reads the session again after success
+    A->>S: Mint a pairing link<br/>until-revoked · orbitHeld
+    %%> How:
+    %%> - issues a scoped one-time pairing link on the Instance's Conn Server with `session_ttl: "until-revoked"` and `orbit_held: true` (subject `orbit-held-session`)
+    %%> - checks the echoed label matches and keeps the one-time link private
     S-->>A: One-time pairing link
-    A->>S: Redeem link on loopback<br/>OAuth token exchange
-    %%> What it does:
-    %%> - redeems the one-time link on the Conn Server's loopback endpoint to obtain a bearer session with subject `orbit-held-session`
-    %%> - seals the bearer to the Gateway key so it never appears in plain text in receipts or logs
-    alt Conn Server issued session
+    A->>S: Redeem the link<br/>loopback token exchange
+    %%> How:
+    %%> - exchanges the one-time link on the Conn Server's loopback pairing endpoint for a bearer session
+    %%> - seals the bearer to the Gateway key and reports only public metadata (expiry and scopes)
+    alt Conn Server issued the session
       S-->>A: Bearer session<br/>expires_at · scopes
-      A-->>NATS: ActionResult reply<br/>sealed bearer · expiry
-      NATS-->>G: Deliver ActionResult
-      Note over G: Store encrypted session<br/>status: succeeded
+      A-->>B: ActionResult reply<br/>sealed bearer · expiry
+      B-->>GW: Deliver ActionResult
+      Note over GW: Keep the session<br/>encrypted · status: succeeded
+      %%> What it does:
+      %%> - opens the seal, stores the bearer encrypted on the held pairing row
+      %%> - a revoke that named this pairing while it ran wins, whether it ended first or not: the pairing is withdrawn, never served, and revoked again by ID
       %%> Result:
-      %%> - opens the seal, stores the bearer encrypted on the held pairing row, and marks `conn.session_hold` as `succeeded`
-      %%> - if a revoke withdrew this pairing while the hold ran, discards the bearer and starts `conn.pairing_revoke`
-    else Conn Server refused or outcome unknown
-      S--xA: Refusal or timeout
-      A--xNATS: ActionResult error<br/>conn.* error code
-      NATS--xG: Deliver failure
-      Note over G: Record failure<br/>status: failed
-      %%> Result:
-      %%> - marks `conn.session_hold` as `failed` (`conn.session_rejected` or `conn.session_outcome_unknown`)
-      %%> - on `conn.session_outcome_unknown`, withdraws the pairing row and schedules `conn.pairing_revoke`
+      %%> - `conn.session_hold` succeeds; its result holds only the pairing ID, link ID, and expiry
+    else Conn Server refuses, answers badly, or not at all
+      S--xA: Error or timeout
+      A--xB: ActionResult error<br/>conn.* error_code
+      B--xGW: Deliver failure
+      Note over GW: Record failure<br/>status: failed
+      %%> The Gateway reads:
+      %%> - `conn.session_rejected`, `conn.request_refused`, `conn.response_invalid`, or `conn.redeem_refused`: the Conn Server answered, no session exists, the pairing is settled
+      %%> - anything else is `conn.session_outcome_unknown`: the pairing is withdrawn and revoked by its label
+      %%> - the revoke is owed in the pairing row until a revoke covers it
+      %%> Retry:
+      %%> - the next read starts a new `conn.session_hold` Operation with a new label
     end
     loop until finished
-      C->>G: GET /api/v1/operations/{id}
+      C->>GW: GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
-      %%> Next:
-      %%> - once `succeeded`, repeat `GET /api/v1/conn/environments/{environment}/session` to receive the `200 OK` bearer
+      GW-->>C: 200 Operation<br/>status + result
     end
+  end
+  opt a withdrawn session owes its revoke
+    Note over GW: Admit the owed revoke<br/>conn/pairing-revoke.mmd
+    %%> Who starts it:
+    %%> - the end of the hold or revoke that held the server, `node:access:remove`, or a container Instance's wake
+    %%> Settles:
+    %%> - a revoke that covered the session; a matched session whose revoke timed out or failed stays withdrawn and owed as `conn.revocation_failed`
+    %%> Not included:
+    %%> - a container whose Instance sleeps or is being removed starts nothing until it runs again
   end
