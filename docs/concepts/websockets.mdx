@@ -6,30 +6,36 @@ description: "How Orbit runs one Reverb server per websocket node, isolates one 
 Orbit provides managed realtime messaging for your applications by running **one Reverb server per `websocket` node**, serving isolated **websocket apps**—with **one websocket app per Project**. Reverb serves your Projects' apps; Orbit's own live fleet record updates stream directly over NATS (see [Live events](/concepts/live-events)).
 
 <Note>
-  **What is built vs. being built:** `websocket:app:create/list/show/destroy/rotate`, `websocket:registry:show`, and `instance:websocket:add/remove` are built. Reverb's registry pulls, boots, and runtime reports go to the node's own agent, not the Gateway. Public websocket routing and per-node sealed credentials in orders are being built.
+  **What is built vs. being built:** `websocket:app:create/list/show/destroy/rotate`, `websocket:registry:show`, and `instance:websocket:add/remove` (on development and production Instances) are built. Reverb's registry pulls, boots, and runtime reports go to the node's own agent, not the Gateway. Public websocket routing (`public: true` on an app's public Route) and per-node sealed credentials in orders are being built.
 </Note>
 
 ## Websocket nodes and apps
 
-Instead of running a separate realtime server and port for every application, each node with the `websocket` [role](/concepts/nodes-and-roles#roles) runs one shared Reverb server that loads its app registry from the Gateway. Each Project gets its own isolated **websocket app** (with separate apps for development and production when needed).
+Instead of running a separate realtime server and port for every application, each node with the `websocket` [role](/concepts/nodes-and-roles#roles) runs one shared Reverb server (`orbit-reverb`) that loads its app registry from the Gateway. Each Project gets its own isolated **websocket app** (with separate apps for development and production when needed).
 
 Each websocket app has its own generated credentials stored in the Gateway:
 
 | Field | Description |
 | --- | --- |
-| `name` | Fleet-unique lowercase slug identifying the app (for example `acme` or `acme-prod`). The name `gateway` is reserved for the Gateway itself. |
-| `app_id` | Server-assigned identifier used by the websocket server. |
+| `name` | Fleet-unique lowercase slug of at most 63 characters (for example `acme` or `acme-prod`). The name `gateway` is reserved for the Gateway itself. |
+| `app_id` | Server-assigned Reverb identifier (independent of Orbit Project or Instance IDs). |
 | `key` | Public app key used by browser or native clients to open a websocket connection. |
 | `secret` | Private signing secret stored encrypted in the Gateway and never returned by API endpoints. |
 | `credential_generation` | Integer counter starting at `1` and incremented on each secret rotation. |
 
 Reverb isolates channels per app. Clients connect with an app's public `key` and can only subscribe to that app's channels, while backend broadcast requests must be signed with that app's `secret`.
 
+- **Reserved `gateway` app:** The `gateway` app belongs to Orbit itself; its secret never leaves the Gateway, and it cannot be attached to an Instance (`409 websocket.app_reserved`) or destroyed.
+- **Registry limit:** The registry holds up to 10,000 apps (`409 websocket.app_limit`).
+- **Apps outlive the role:** Removing or relocating the `websocket` role keeps every app record and its credentials intact.
+
 ## Managing websocket apps
 
-All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations). Each change advances the Gateway's registry revision and sends the updated snapshot to every online `websocket` node at once, where `orbit-agent` publishes the snapshot to Reverb and verifies with a signed request that Reverb serves, dropped, or rotated the app—leaving existing connections for other apps open.
+All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations). Each change advances the Gateway's registry revision and sends the updated snapshot to every online `websocket` node at once, where `orbit-agent` publishes the snapshot to Reverb without cycling the Reverb process and verifies with a signed request that Reverb serves, dropped, or rotated the app—leaving existing connections for other apps open.
 
-- **Secret rotation:** [`websocket:app:rotate`](/api/websocket/app-rotate) generates a new signing secret, increments `credential_generation`, updates the stored `REVERB_*` keys for every attached Instance in the same transaction, and verifies on every `websocket` node that Reverb accepts the new secret and rejects the previous one. Attached Instances pick up the new secret in `.env` on their next environment sync.
+- **Create:** [`websocket:app:create`](/api/websocket/app-create) registers a new app, generates its `app_id`, `key`, and encrypted `secret`, advances the registry revision, and verifies that every `websocket` node activates it.
+- **Rotate secret:** [`websocket:app:rotate`](/api/websocket/app-rotate) keeps the public `key`, generates a new signing `secret`, increments `credential_generation`, updates the stored `REVERB_*` keys for every attached Instance in the same transaction, closes only that app's existing sockets, and verifies on every `websocket` node that Reverb accepts the new secret and rejects the previous one. Attached Instances pick up the new secret in `.env` on their next environment sync.
+- **Destroy:** [`websocket:app:destroy`](/api/websocket/app-destroy) refuses the reserved `gateway` app (`409 websocket.app_reserved`) and any app still attached to an Instance (`409 websocket.app_in_use`). Once detached everywhere, it deletes the app, advances the registry revision, and drops only that app's connections on every `websocket` node.
 - **Registry status:** [`websocket:registry:show`](/api/websocket/registry-show) reports the registry's `epoch` and `revision` together with each `websocket` node's last applied revision and private listener addresses, without returning secrets or certificates.
 
 | Endpoint | Operation kind | Purpose |
@@ -45,7 +51,7 @@ All mutating websocket endpoints return HTTP `202 Accepted` with an [Operation](
 
 Websocket apps connect to [Instances](/concepts/projects-and-instances#instances) through the same explicit attachment pattern used for [databases](/concepts/databases#attaching-a-database-to-an-instance):
 
-- **Attach:** Call [`instance:websocket:add`](/api/instance/websocket-add) (`PUT /api/v1/instances/{instance}/websocket-apps/{app}`) with no request body. When the attachment changes the Instance, the Gateway starts an `instance.websocket_add` Operation (`202 Accepted`), lets the container reach Reverb's private listener `reverb.<suffix>:8443` (an `allow` rule in its network ACL, a hosts line, and the listener's certificate authority in its trust store), writes the managed realtime keys into `.env` in place, clears cached Laravel config, cycles running units, and records the attachment and encrypted keys only after `.env` is written. Repeating an unchanged attach returns `200 OK` with `changed: false`.
+- **Attach:** Call [`instance:websocket:add`](/api/instance/websocket-add) (`PUT /api/v1/instances/{instance}/websocket-apps/{app}`) with no request body. When the attachment changes the Instance, the Gateway starts an `instance.websocket_add` Operation (`202 Accepted`), chooses Reverb's private listener (the Instance's own node over the container bridge when that node serves Reverb, else the first `websocket` node by name over its private address), lets the container reach `reverb.<suffix>:8443` (adding an `allow` rule for port `8443` in its network ACL, a managed `/etc/hosts` line, and the listener's certificate authority in its trust store), writes the managed realtime keys into `.env` in place, clears cached Laravel config, reloads active units, and records the attachment and encrypted keys only after `.env` is written. Repeating an unchanged attach returns `200 OK` with `changed: false` (`websocket.attachment_unchanged`).
 
 | Key | Value |
 | --- | --- |
@@ -57,12 +63,31 @@ Websocket apps connect to [Instances](/concepts/projects-and-instances#instances
 | `REVERB_PORT` | `8443` |
 | `REVERB_SCHEME` | `https` |
 
-- **Detach:** Call [`instance:websocket:remove`](/api/instance/websocket-remove) (`DELETE /api/v1/instances/{instance}/websocket-apps/{app}`) to start an `instance.websocket_remove` Operation (`202 Accepted`) that clears only the `.env` lines Orbit wrote (by fingerprint) and deletes the attachment while leaving the rest of `.env` untouched.
+- **Detach:** Call [`instance:websocket:remove`](/api/instance/websocket-remove) (`DELETE /api/v1/instances/{instance}/websocket-apps/{app}`) to start an `instance.websocket_remove` Operation (`202 Accepted`) that removes the Reverb ACL rule, hosts line, and CA certificate, clears only the `.env` lines Orbit wrote (by SHA-256 fingerprint, leaving hand-edited lines and `${...}` references untouched), and deletes the attachment while leaving the app registered.
 
-An Instance attaches at most one websocket app at a time (attaching a different app replaces the previous values). Both endpoints also work on [production Instances](/concepts/production-instances#attachments): they update the live release under the release lock, or only store or remove the keys when no release serves yet, and every release and cloned candidate keeps the attachment's network access, hosts line, and certificate trust.
+An Instance attaches at most one websocket app at a time (attaching a different app replaces the previous values). A production clone does not copy a development candidate's websocket keys; attach an app to the production Instance directly. Both endpoints also work on [production Instances](/concepts/production-instances#attachments): they update the live release under the release lock, or only store or remove the keys when no release serves yet, and every release and cloned candidate keeps the attachment's network access, hosts line, and certificate trust.
+
+## Public websocket routing (being built)
+
+Exposing an app's WebSocket endpoint on its existing public app [Route](/concepts/routes) (`public: true` on `instance:websocket:add`) is being built. When built, it will reuse the application's public hostname and certificate (setting `REVERB_HOST` to the public Route domain and `REVERB_PORT=443`) while Caddy proxies only the attached app's `/app/<key>` upgrades and `/apps/<app_id>` Pusher paths after checking Laravel routes for `/app` and `/apps` collisions.
+
+## The Reverb server
+
+Each `websocket` node runs `orbit-reverb` with stock Pusher protocol handling and no static app list. Each Reverb process loads its registry snapshot through the node's own agent. A running process keeps serving its last applied snapshot during a Gateway outage so active apps stay online, while a newly started process waits for a current snapshot before opening its listener so deleted apps and revoked secrets cannot return.
+
+## Why it works this way
+
+- **One server, one app per Project.** Reverb isolates channels by key and secret. Running one shared server per `websocket` node avoids extra Processes, ports, and certificates while keeping each Project isolated from other Projects and from the Gateway.
+- **One durable registry with stock protocol handling.** Making the Gateway the single credential authority and delivering full registry snapshots keeps cold starts and live updates on one path, with no per-node static secret files.
+- **Availability during an outage.** Letting running Reverb processes keep serving their last applied snapshot keeps active connections online during a Gateway pause, while requiring a current snapshot on startup prevents revoked secrets from returning.
+- **An app is an attachment, like a database.** Tracking attachments in the Gateway keeps signing secrets off terminals and lets `websocket:app:destroy` refuse apps that an Instance still uses.
 
 ## Next steps
 
-- Learn how Instances combine code, routes, databases, and websockets in [Projects and instances](/concepts/projects-and-instances).
+- Learn how Instances combine code, routes, databases, and websockets in [Projects and instances](/concepts/projects-and-instances) and [Production instances](/concepts/production-instances#attachments).
 - See how database credentials are attached the same way in [Databases](/concepts/databases).
 - Follow websocket app creation, rotation, and removal in [Operations](/concepts/operations).
+
+---
+
+*Based on Orbit's reference page: Reverb apps.*

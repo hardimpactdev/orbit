@@ -1,22 +1,37 @@
 ---
 title: "Routes"
-description: "How Orbit maps .orbit domains to targets such as Instances, keeps the web proxy on each node in step, and serves Clusters through a Router."
+description: "How Orbit maps .orbit and public domains to Instances and node services, keeps the web proxy on each node in step, adopts existing Caddy setups, and serves Clusters through a Router."
 ---
 
 A **Route** maps a `.orbit` or public domain to a target such as a running [Instance](/concepts/projects-and-instances#instances) or an explicit upstream URL. Instead of tracking raw container addresses or ports, humans, browsers, and coding agents reach every application by a stable domain name.
 
-## Domains and targets
+## Route kinds and record
 
-Every Route owns one unique domain in your fleet (such as `acme-dev.orbit` for a private development Instance or `acme.example.com` for a public production Instance) and points it at a **Route target**—an Instance (forwarded to FrankenPHP on port `8080`) or an explicit upstream address.
+Each Route owns one unique, immutable domain in your fleet and carries a kind, publication mode, target, and lifecycle status:
+
+| Kind | Serves | Status |
+| --- | --- | --- |
+| `app` | An Instance (forwarded to FrankenPHP on port `8080`, or via `upstream.caddy` for a production Instance). Created automatically for web-serving Projects when an Instance has a domain. | Built (single target; multi-target production pools are being built) |
+| `custom_proxy` | An explicit upstream URL or node service without creating a Project. | Built for explicit upstream URLs (node Process and public Process hostnames are being built) |
+| `analytics_tracking` | Tracking script and event paths for one Instance. | Being built |
+
+An `app` Route for a production Instance whose first release has not been deployed yet answers HTTP `503` with `Orbit Route unavailable` and serves no file.
 
 | Concept | Role |
 | --- | --- |
-| **Domain** | Fleet-unique hostname (such as `<name>.orbit`). Immutable on a Route so URLs stay predictable. |
+| **Domain** | Fleet-unique hostname (such as `acme-dev.orbit` or `acme.example.com`). Immutable on a Route so URLs stay predictable; reserved platform names (`gateway.orbit`, `metrics.orbit`, `reverb.orbit`, `analytics.orbit`) cannot be claimed. |
 | **Publication** | `private` (domains ending in the Gateway's domain suffix, default `.orbit`) or `public`. |
 | **Target** | The destination serving requests for that domain: an Instance on the serving node, a web root, or an upstream URL. |
+| **Status** | Lifecycle state on the Gateway: `pending`, `active`, `removing`, or `failed`. |
 | **Web proxy** | The node-level HTTP and HTTPS proxy that terminates TLS and forwards requests to the target. |
 
-Separating the Route from the underlying container keeps a domain stable across container updates and production deploys. When an Instance is created with a `domain`, [`instance:create`](/api/instance/create) reserves and publishes its Route automatically; [`instance:destroy`](/api/instance/destroy) withdraws its Routes during cleanup.
+Separating the Route from the underlying container keeps a domain stable across container updates and production deploys. When an Instance is created with a `domain`, [`instance:create`](/api/instance/create) (or [`instance:clone`](/api/instance/clone)) reserves and publishes its Route automatically; [`instance:destroy`](/api/instance/destroy) withdraws its Routes during cleanup.
+
+## Domains and targets
+
+- **Explicit and generated domains:** Pass an explicit `domain` when creating an Instance or Route. On development Instances, generated domains follow the node's or Cluster's top-level domain; production clones supply explicit domains.
+- **Multiple web roots (being built):** Serving extra directories from one Instance checkout via extra `web_root` Routes is being built.
+- **Production target pools (being built):** Multi-node Cluster production pools with round-robin balancing (no sticky sessions, 10-second unhealthy window on connection/TLS failure, never replaying failed requests) are being built.
 
 ### Changing a Route target
 
@@ -24,7 +39,7 @@ Use [`route:target:set`](/api/route/target-set) (`route.target_set` Operation) t
 
 - Only an `active` Route changes target. A `pending` or `failed` Route is not on the web proxy, so it is refused; remove a `failed` Route with [`route:destroy`](/api/route/destroy).
 - If a target fails validation or the proxy configuration does not validate, the existing Route stays intact so live traffic is not disrupted.
-- During production deploys (being built), traffic switches through the Instance's `upstream.caddy` file imported by its Route.
+- During [production deploys](/concepts/production-instances#deploy-flow), traffic switches through the Instance's `upstream.caddy` file imported by its Route, without re-converging the node's full Route catalog.
 
 ## Keeping the web proxy in step
 
@@ -51,11 +66,11 @@ If rendering or validation fails, the live proxy keeps serving its previous vali
 
 A Cluster can have one **Router**: a member node whose web proxy serves the Cluster's Routes for every member. Private DNS answers the Cluster's names with the Router's address, and the Router forwards each request over HTTPS to the member node that hosts the Instance.
 
-- **Certificates.** The Router and each member serve their Routes with certificates signed by the Gateway's Orbit CA. Each node generates its own private key, and the key never leaves the node. The Gateway signs the node's certificate request and sends back only the certificate. A certificate that does not match the node's key or domain is refused before anything changes.
+- **Certificates.** The Router and each member serve their Routes with certificates signed by the Gateway's Orbit CA. Each node generates its own private key, and the key never leaves the node. The Gateway signs the node's certificate request (with the domain in the SAN) and sends back only the certificate. A certificate that does not match the node's key or domain is refused before anything changes.
 - **Checked forwarding.** The Router verifies each member's certificate against the Orbit root CA for the Route's domain. Before private DNS moves to the Router, the Router probes every member and its own sites over TLS.
+- **Shared firewall tuples.** LAN forwarding (`443/tcp` from the Router's LAN address) and public ingress (`80/tcp` and `443/tcp`) converge as deduplicated `(port, protocol, source)` tuples—with no silent fallback from a configured LAN path to WireGuard—and remove unused tuples only after sites withdraw and any DNS grace window finishes.
 - **Who reaches what.** Only the Cluster's members reach the Router's sites; other connections are closed. Once the Router serves a Route, the member that hosts it answers only the Router and sends everyone else HTTP `421` with `Orbit Route served by the Cluster Router`.
-- **Activate and deactivate.** Activating a Cluster publishes all its Routes on the Router; deactivating it withdraws them, and members serve their Routes directly again.
-- **Unset.** Clearing the Router lets members serve directly again, moves DNS back, and removes the Router's sites and certificates while keeping the web proxy installed.
+- **Activate, replace, and unset.** Activating a Cluster publishes all its Routes on the Router; replacing a Router serves on the candidate alongside the current Router, probes workloads, moves private DNS, waits the withdrawal grace window, and retires the old Router; clearing the Router lets members serve directly again, moves DNS back, and removes the Router's sites and certificates while keeping the web proxy installed.
 
 ## Adopting a node's Caddy and relocating ingress
 
@@ -87,6 +102,13 @@ Move the `ingress` role from an adopted source node to another Linux node with [
 3. **Watch public DNS.** Public DNS is managed outside Orbit. The Gateway resolves each public hostname on public resolvers (`ORBIT_PUBLIC_DNS`, default `1.1.1.1:53,8.8.8.8:53`), sends a direct HTTPS request to every answered IP address until all carry the target's `Orbit-Ingress` header (so it works behind a proxying CDN), and waits one more TTL (at most `300` seconds). If DNS never moves within `ORBIT_INGRESS_DNS_WATCH_SECS` (default `3600` seconds), the Operation fails with `ingress.dns_unchanged` and the source keeps serving.
 4. **Finalize and withdraw.** Once DNS and the TTL wait pass, Orbit republishes the target's sites without the `Orbit-Ingress` header, withdraws the sites from the source, and removes `ingress` from the source.
 
+## Why it works this way
+
+- **Routes own domains, not Instances.** A Route can serve a zero-downtime production release swap or point at an explicit upstream without coupling the domain to one container.
+- **Whole-file convergence avoids drift.** Rendering the node's complete desired Route set, validating it before swapping, and reloading atomically keeps every node consistent with the Gateway.
+- **Direct local and fleet upstreams.** Because Route upstreams live on the node or inside the fleet, bypassing the node's egress proxy prevents container bridge addresses from failing with proxy errors.
+- **Separate Ingress, Router, and workload.** Separating public TLS (`ingress`), backend routing (`router`), and app serving (`app-prod`) keeps public DNS and certificates stable across workload deploys and moves.
+
 ## Route endpoints
 
 All mutating Route and adopted Caddy endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations).
@@ -108,6 +130,10 @@ All mutating Route and adopted Caddy endpoints return HTTP `202 Accepted` with a
 ## Next steps
 
 - Learn how nodes and the `ingress` role work in [Nodes and roles](/concepts/nodes-and-roles#roles).
-- Learn how Instances are placed on `app-dev` and `app-prod` nodes in [Projects and instances](/concepts/projects-and-instances).
+- Learn how Instances are placed on `app-dev` and `app-prod` nodes in [Projects and instances](/concepts/projects-and-instances) and [Production instances](/concepts/production-instances).
 - See how the services behind a Route are run in [Processes](/concepts/processes).
 - Track Route creation and proxy convergence in [Operations](/concepts/operations).
+
+---
+
+*Based on Orbit's reference pages: Routes, Native Route targets, Native Cluster Router transitions, and Route LAN firewall.*

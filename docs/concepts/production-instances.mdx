@@ -1,9 +1,9 @@
 ---
 title: "Production instances"
-description: "How production Instances build each release in an off-traffic preparation container, verify a cloned candidate, switch Routes with zero downtime, and keep the previous release stopped for rollback."
+description: "How production Instances build each release in an off-traffic preparation container, clone and verify the candidate, switch traffic with zero downtime, and keep the previous release stopped for rollback."
 ---
 
-A **production Instance** keeps one stable record in Orbit—its ID, [Route](/concepts/routes), encrypted `.env`, Project setup steps, and attachments—while each deploy runs in its own isolated **release container** on an `app-prod` node.
+A **production Instance** keeps one stable record in Orbit—its ID, [Route](/concepts/routes), encrypted `.env`, deploy steps, and attachments—while each release runs in its own unprivileged Incus container inside project `orbit-releases` on an `app-prod` node. Each container runs as user `orbit` with no coding agent, no model route, and **FrankenPHP** in classic mode on port `8080` (no PCOV or PHP Data Bridge).
 
 Production differs from development in four ways:
 
@@ -12,11 +12,27 @@ Production differs from development in four ways:
 - Workers and scheduled tasks must never run in two releases at once.
 - Uploads, keys, and shared files must survive every release.
 
-Each release runs as an unprivileged Incus container in the node's `orbit-releases` project, sharing the default unprivileged ID map so every release container mounts the Instance's shared custom volume at `/srv/shared`. **FrankenPHP** serves port `8080` from the node's static PHP runtime with no PCOV or PHP Data Bridge.
-
 <Note>
-  **What is built vs. being built:** Creating production Instances with [`instance:clone`](/api/instance/clone), release deploys with [`instance:deploy`](/api/instance/deploy) (including capacity checks, best-effort build steps, private readiness checks, zero-downtime Route switching, handover of production Project processes, public checks, 600-second drain and retirement, and phase resume after stops), [`instance:rollback`](/api/instance/rollback), [`instance:destroy`](/api/instance/destroy), and database and websocket attachments ([`instance:database:add`](/api/instance/database-add), [`instance:database:remove`](/api/instance/database-remove), [`instance:websocket:add`](/api/instance/websocket-add), [`instance:websocket:remove`](/api/instance/websocket-remove)) are built. Standalone [`process:*`](/concepts/processes) operations on production Instances, `after_activation` steps, [Schedule](/concepts/schedules) handover on switch, guest-loopback SQL listeners, capacity reservations across parallel deploys, automatic deploys, and production sleep and wake (freezing preparation to swap and sleeping idle live containers) are being built.
+  **What is built vs. being built:** Creating production Instances with [`instance:clone`](/api/instance/clone), release deploys with [`instance:deploy`](/api/instance/deploy) (capacity checks, `before_activation` and `after_activation` deploy steps, private readiness checks, zero-downtime Route switching, handover of production Project processes, public checks, 600-second drain and retirement, and phase resume after stops), [`instance:rollback`](/api/instance/rollback), [`instance:destroy`](/api/instance/destroy), production `env:sync`, deployment history and automatic deploys, and database and websocket attachments ([`instance:database:add`](/api/instance/database-add), [`instance:database:remove`](/api/instance/database-remove), [`instance:websocket:add`](/api/instance/websocket-add), [`instance:websocket:remove`](/api/instance/websocket-remove)) are built. Standalone [`process:*`](/concepts/processes) operations on production Instances, [Schedule](/concepts/schedules) handover on switch, guest-loopback SQL and Valkey listeners, capacity reservations across parallel deploys, and production sleep and wake (freezing preparation into swap and sleeping idle live containers) are being built.
 </Note>
+
+## Prepare the app-prod node
+
+Assign the `app-prod` role with [`node:role:add`](/api/node/role-add) to prepare the container project, stock image, pinned production PHP runtime, bridge, and web proxy.
+
+### Releases pool
+
+On a non-nested `app-prod` node, the operator creates the `orbit-releases` Incus storage pool on its own ZFS dataset before assigning the `app-prod` role (`dir` pools are refused). If the pool is missing, role installation refuses with `instance.host_unavailable` and prints the exact command:
+
+```bash
+incus storage create orbit-releases zfs source=<zpool>/orbit-releases
+```
+
+On a nested container node, the `app-prod` role creates a btrfs pool in `/var/lib/orbit/release-pool` automatically and marks it as role-owned so removing `app-prod` removes only that pool. An operator-created ZFS pool is never deleted when the role is removed.
+
+### The pinned runtime
+
+The `app-prod` role installs a dedicated production PHP runtime that leaves out development-only tools such as `laravel-lsp` and `phpactor`. Production releases build no PHP symbol index.
 
 ## Release states and records
 
@@ -45,17 +61,7 @@ On the `app-prod` node, Orbit stores per-Instance release state under `/var/lib/
 - `.release/operation.json`: the active Operation's phase journal, used to resume after a node or Gateway stop and to recover an abandoned run on the next Operation.
 - `.release/<container>.json`: each serving release's artifact digest, unit list, and build size.
 
-After every deploy or rollback—whether it succeeds or fails—the Gateway reads the node's state back (`instance.release_read`) and stores `container`, `address`, and `release` (`live`, `old`, and `artifact`) on the Instance record.
-
-## Releases pool
-
-On a non-nested `app-prod` node, the operator creates the `orbit-releases` Incus storage pool on its own ZFS dataset before assigning the `app-prod` role. If the pool is missing, role installation refuses with `instance.host_unavailable` and prints the exact command:
-
-```bash
-incus storage create orbit-releases zfs source=<zpool>/orbit-releases
-```
-
-On a nested container node, the `app-prod` role creates a btrfs pool in `/var/lib/orbit/release-pool` automatically and marks it as role-owned so removing `app-prod` removes only that pool. An operator-created ZFS pool is never deleted when the role is removed.
+Persistent data lives on custom volume `instance-<id>-shared`, mounted at `/srv/shared` in every container. After every deploy or rollback—whether it succeeds or fails—the Gateway reads the node's state back (`instance.release_read`) and stores `container`, `address`, and `release` (`live`, `old`, and `artifact`) on the Instance record.
 
 ## Creating a production Instance
 
@@ -70,14 +76,14 @@ No release container exists yet. The first [`instance:deploy`](/api/instance/dep
 
 ## Deploy flow
 
-[`instance:deploy`](/api/instance/deploy) updates a production Instance through one whole-action order on NATS JetStream (`instance.deploy`, `flavor: "production"`):
+[`instance:deploy`](/api/instance/deploy) and automatic deploys run one Operation per Instance through a whole-action order on NATS JetStream (`instance.deploy`, `flavor: "production"`):
 
-1. **Commit and capacity:** The first deploy defaults to the clone's commit; later deploys require an explicit `commit` (`deployment.commit_required`). Commits already retained as `live` or `old` are refused (`deployment.selection_invalid`). The node reports free RAM, pool space, and container cgroup memory; the Gateway runs the [capacity check](#capacity) (`deployment.node_capacity`).
-2. **Recover and build:** If an earlier Operation left an unfinished journal on the node, the agent cleans it up first (`recover`). It then creates or starts `prepare-instance-<id>` with `/srv/shared`, fetches the branch into the node's mirror, verifies `commit` is on the first-parent chain, checks out into `/srv/workspace` (preserving warm `/vendor/` and `/node_modules/`), symlinks shared paths into `/srv/shared` (and `public/storage` for Laravel apps), writes `.env`, installs FrankenPHP and production Project process units disabled, runs the Project's [setup steps](/concepts/projects-and-instances#instance-setup-steps) as build steps (honoring `required: false` best-effort steps), and computes the build's SHA-256 content digest and size.
-3. **Seal, clone, and stop preparation:** The agent sets `user.orbit.release.*` keys on preparation, snapshots `built-<operation>`, clones the candidate `instance-<id>-<sha12>` with `boot.autostart=false`, starts it, deletes `built-<operation>`, and checks that its content digest matches the build. Preparation then stops.
+1. **Commit and capacity:** The first deploy defaults to the clone's commit; later deploys build the given `commit` or read the deployment branch's head. Commits already retained as `live` or `old` are refused (`deployment.selection_invalid`). The node reports free RAM, pool space, and container cgroup memory; the Gateway runs the [capacity check](#capacity) (`deployment.node_capacity`).
+2. **Recover and build:** If an earlier Operation left an unfinished journal on the node, the agent cleans it up first (`recover`). It then creates or starts `prepare-instance-<id>` with `/srv/shared`, fetches the branch into the node's mirror, verifies `commit` is on the first-parent chain, checks out into `/srv/workspace` (preserving warm `/vendor/` and `/node_modules/`), symlinks shared paths into `/srv/shared` (and `public/storage` for Laravel apps), applies attachment access, writes `.env`, installs FrankenPHP and production Project process units disabled, runs `before_activation` deploy steps (honoring `required: false` best-effort steps), and computes the build's SHA-256 content digest and size.
+3. **Seal, clone, and stop preparation:** The agent sets `user.orbit.release.*` keys on preparation, snapshots `built-<operation>`, clones the candidate `instance-<id>-<sha12>` with `boot.autostart=false`, starts it, deletes `built-<operation>`, verifies its content digest matches the build, and restores the attachments' `/etc/hosts` lines. Preparation then stops.
 4. **Readiness:** The agent confirms `HEAD` equals `commit`, verifies `public/storage` resolves, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the candidate's bridge IPv4 on `eth0`, and probes three consecutive exact HTTP `200` replies on `/up` (Laravel) or `/` for every Route `Host` within 60 seconds (5 seconds per request).
-5. **Switch:** Under the node's routing lock, the agent writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, disables `boot.autostart` and stops the previous live's units, and enables and starts the candidate's FrankenPHP, production Project processes, and `boot.autostart=true`. Any failure reverts `upstream.caddy`, `live`, and the previous live's units.
-6. **Public check:** Every Route must answer `200` over HTTPS through Caddy, and every desired unit must be active. The agent then writes `<container>.json` and `inventory.json` (`live` and `old`). A failure switches back to the previous live.
+5. **Switch and handover:** Under the node's routing lock, the agent writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, disables `boot.autostart` and stops the previous live's units, and enables and starts the candidate's FrankenPHP, production Project processes, and `boot.autostart=true`. Any failure reverts `upstream.caddy`, `live`, and the previous live's units.
+6. **Public check and after-activation steps:** Every Route must answer `200` over HTTPS through Caddy, and every desired unit must be active. The agent writes `<container>.json` and `inventory.json` (`live` and `old`), then runs `after_activation` deploy steps in the new live container (a failed required step fails the Operation while the new live keeps serving, and a step interrupted by a crash is never run twice). A public check failure switches back to the previous live.
 7. **Drain and retire:** Once verified, the previous live stops its web server, waits up to 600 seconds for queued TCP response bytes on port `8080` to clear, and stops as `old`. The release before it is deleted.
 8. **Cleanup and readback:** On any failure before verification, `release_unused` restores the previous live (if switched), discards the candidate and `built-<operation>`, and stops preparation. The Gateway then always runs `instance.release_read` and records the observed `live`, `old`, `address`, and `artifact`.
 
@@ -88,10 +94,10 @@ Every phase records its completion in `.release/operation.json`, so an interrupt
 [`instance:rollback`](/api/instance/rollback) serves the retained `old` release again (`rollback.release_not_retained` when none exists):
 
 1. Starts the stopped `old` container after verifying its artifact matches its saved record.
-2. Writes the current `.env`, regenerates Laravel's cached configuration (`php artisan config:cache`) when `bootstrap/cache/config.php` is present, and installs current production Project process units disabled.
+2. Applies current attachment access, writes the current `.env`, regenerates Laravel's cached configuration (`php artisan config:cache`) when `bootstrap/cache/config.php` is present, and installs current production Project process units disabled.
 3. Runs the readiness check (skipping the `public/storage` link check), switches Routes under the routing lock, checks the public site, and drains and stops the rolled-away live as the new `old`.
 
-A second rollback goes forward again. Rollback runs no build steps, runs no capacity check, and never restores database data. A failure before verification keeps the current live serving and drains and stops `old` again.
+Rollback pauses automatic deploys and blocks the rolled-away commit from automatic redeploy. A second rollback goes forward again. Rollback runs no deploy steps, runs no capacity check, and never restores database data. A failure before verification keeps the current live serving and drains and stops `old` again.
 
 ## Attachments
 
@@ -100,29 +106,30 @@ Database attachments ([`instance:database:add`](/api/instance/database-add), [`i
 - **Live release vs. no release yet:** When a live release serves, `orbit-agent` holds the release lock and changes the live release container (`instance-<id>-<sha12>`) in place—network ACL rules, managed `/etc/hosts` lines, certificate authority trust, and `{application}/.env`—clears cached Laravel config, and reloads active units. When no release serves yet (between `instance:clone` and the first `instance:deploy`), the node changes nothing (`status: deferred`) and the Gateway only stores or removes the attachment record and encrypted keys.
 - **Carried into every release:** Every `instance:deploy` and `instance:rollback` plan carries the Instance's stored keys and current attachment network access. `orbit-agent` applies access to preparation before writing `.env`, restores the attachments' hosts lines on each cloned candidate after the digest check (cloning rewrites `/etc/hosts`), and applies access to a rolled-back release before its `.env`.
 - **Waits for clone or rollback:** Attachment calls refuse with `409 instance.lifecycle_busy` while `instance.clone`, `instance.rollback`, `instance.deploy`, `instance.destroy`, or another attachment Operation runs on the Instance.
+- **Environment sync:** Running `env:sync` on a production Instance writes the rendered `.env` to the live release container, regenerates Laravel's config cache when present, reloads the web server, and cycles running Processes whose `restart_on_deploy` is not `false`.
 
 ## Shared storage and database rules
 
-- **Shared volume:** Each production Instance owns one Incus filesystem custom volume, `instance-<id>-shared`, mounted at `/srv/shared` in preparation and every release container. For Laravel apps, `storage` symlinks into `/srv/shared/storage`, and `public/storage` links to `../storage/app/public` when absent. Keep release-specific compiled views and caches off `/srv/shared`.
+- **Shared volume:** Each production Instance owns one Incus filesystem custom volume, `instance-<id>-shared`, mounted at `/srv/shared` in preparation and every release container. For Laravel apps, shared paths (default `storage`) symlink into `/srv/shared`, and `public/storage` links to `../storage/app/public` when absent. Keep release-specific compiled views and caches off `/srv/shared`.
 - **Expand-only schema changes:** Because `live` and `old` share one database, keep every database schema change and queued job payload expand-only across one release so both releases run safely against the current schema. Remove old columns or shapes in a following release once neither `live` nor `old` reads them.
-- **SQL listeners (being built):** Guest-loopback `127.64.x.y` SQL and Valkey listeners and preflight database endpoint checks are being built.
+- **SQL and Valkey listeners (being built):** Guest-loopback `127.64.x.y` SQL and Valkey listeners and preflight database endpoint checks (`deployment.database_endpoint_unconfirmed`) are being built.
 
 ## Capacity
 
-Before waking preparation on a deploy, the agent reads host memory (`/proc/meminfo`), releases pool space, and the cgroups of preparation and `live`; the Gateway checks two limits and refuses with `deployment.node_capacity` when either is short:
+Before waking preparation on a deploy, the agent reads host memory (`/proc/meminfo`), releases pool space, and the cgroups of preparation and `live`; the Gateway checks two limits and refuses with `deployment.node_capacity` when either is short (capacity refusals retry without counting toward automatic-deploy commit blocks):
 
-- **RAM:** `2 × working + max(0, live_need - live_resident) + 1 GiB - prep_resident`, where `working = max(prep_need, live_need)`. This ensures `live` keeps serving while preparation and a candidate run beside it, plus 1 GiB headroom.
+- **RAM:** `2 × working + max(0, live_need - live_resident) + 1 GiB - prep_resident`, where `working = max(prep_need, live_need)`. This reserves two working copies because preparation and a separate candidate run beside `live`, plus `1 GiB` headroom.
 - **Pool space:** `release_bytes + max(1 GiB, pool_total / 10)`.
 
-A running container's held memory is `memory.current - active_file - inactive_file` from its cgroup (with `limits.memory` counting when larger); a stopped container counts as `0` and reserves no limit. If a running container's memory cannot be measured, the check refuses with `deployment.node_capacity`.
+The memory a running container holds is its cgroup's `memory.current` less `active_file` and `inactive_file` from `memory.stat` (file cache is excluded because the kernel reclaims it on demand and `MemAvailable` already counts it as free; anonymous, shared, locked, socket, and kernel memory count in full). A configured `limits.memory` counts when larger; a stopped container counts as `0` and reserves no limit. If a running container's memory cannot be measured, the check refuses with `deployment.node_capacity`.
 
-Rollback runs no capacity check. Swap checks for frozen preparation and capacity reservations across parallel deploys are being built.
+Rollback runs no capacity check. If a build is interrupted after preparation wakes, starting a rollback can briefly leave three containers running (`live`, preparation, and the rollback target). Swap checks for frozen preparation and capacity reservations across parallel deploys are being built.
 
 ## Sleep, wake, and work handover (being built)
 
-- **Production sleep and wake:** Preparation currently stops between deploys. Freezing preparation into swap and sleeping idle `live` release containers—holding visitor requests in Caddy up to 10 seconds during wake, or returning `503` with `Retry-After`—are being built.
+- **Production sleep and wake:** Preparation currently stops between deploys. Freezing preparation into swap and sleeping idle `live` release containers after an idle period (kept awake by `never_sleep` or `keep_alive`)—holding visitor requests in Caddy up to 10 seconds during wake, or returning `503` with `Retry-After`—are being built.
 - **Standalone Processes on production Instances:** Production Project processes are installed and handed over during `instance:deploy` and `instance:rollback`. Managing individual Processes on a production Instance directly through `process:*` endpoints is being built.
-- **After-activation steps and Schedule handover:** `after_activation` steps and [Schedule](/concepts/schedules) handover on switch (container timers and native cron Schedules) are being built.
+- **Schedule handover:** [Schedule](/concepts/schedules) handover on switch (stopping old container timers and starting new ones) is being built.
 
 ## Destroying a production Instance
 
@@ -130,11 +137,11 @@ Rollback runs no capacity check. Swap checks for frozen preparation and capacity
 
 ## Failure rules and error codes
 
-Failures before or during `switch` (or on the `public` check) leave the previous `live` serving and discard the candidate; failures during `retire` leave the new `live` serving.
+Failures before or during `switch` (or on the `public` check) leave the previous `live` serving and discard the candidate; failures during `after_activation` or `retire` leave the new `live` serving.
 
 | Code | Cause |
 | --- | --- |
-| `deployment.commit_required` | A production Instance that already serves requires an explicit `commit` on `instance:deploy`. |
+| `deployment.commit_required` | A production Instance requires a commit when none can be resolved. |
 | `deployment.commit_not_on_branch` | The requested commit is not on the first-parent chain of the Instance's branch. |
 | `deployment.fetch_failed` | The node failed to fetch the repository branch into its mirror. |
 | `deployment.node_capacity` | Insufficient RAM or releases pool headroom, or a running release container's memory could not be measured. |
@@ -143,7 +150,7 @@ Failures before or during `switch` (or on the `public` check) leave the previous
 | `deployment.response_wait` | The former live's web server did not stop during drain. |
 | `deployment.selection_invalid` | Live link, inventory, upstream file, or release digest drifted, or the commit is already retained as `live` or `old`. |
 | `deployment.selection_unconfirmed` | The post-release readback (`instance.release_read`) failed to confirm what serves. |
-| `deployment.step_failed` | Checkout, a required build step, `config:cache`, or unit stop failed. |
+| `deployment.step_failed` | Checkout, a required deploy step, `config:cache`, or unit stop failed. |
 | `deployment.switch_failed` | Caddy validation, reload, or switch-back failed during cutover. |
 | `instance.clone_source_dirty` | The clone candidate's workspace has uncommitted changes. |
 | `instance.clone_source_detached` | The clone candidate's workspace is on no branch. |
@@ -156,4 +163,8 @@ Failures before or during `switch` (or on the `public` check) leave the previous
 
 - [Projects and instances](/concepts/projects-and-instances) for Projects, development `default` seeds, and setup steps.
 - [`instance:clone`](/api/instance/clone), [`instance:deploy`](/api/instance/deploy), [`instance:rollback`](/api/instance/rollback), and [`instance:destroy`](/api/instance/destroy).
-- [Routes](/concepts/routes) and [Processes](/concepts/processes).
+- [Routes](/concepts/routes), [Databases](/concepts/databases), [Websockets](/concepts/websockets), and [Processes](/concepts/processes).
+
+---
+
+*Based on Orbit's reference page: Production containers.*
