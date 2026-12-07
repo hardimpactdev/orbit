@@ -1,3 +1,115 @@
-//! Carries out actions the Gateway sends, such as instance.create.
+//! Carries out actions the Gateway sends over `omega.agent.<node>.action`.
+//!
+//! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
+//! action module and add one arm to `dispatch`.
 
-pub fn start() {}
+mod ping;
+
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use orbit_omega_proto::{ActionRequest, ActionResult, subject};
+use uuid::Uuid;
+
+/// What an action may need to know about the agent.
+pub struct Context {
+    pub started_at: DateTime<Utc>,
+}
+
+/// Runs one action by its kind.
+pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
+    let result = match req.kind.as_str() {
+        "ping" => ping::ping(ctx, &req.params),
+        other => Err(format!("unknown action kind: {other}")),
+    };
+    match result {
+        Ok(output) => ActionResult::success(req.id, output),
+        Err(error) => ActionResult::failure(req.id, error),
+    }
+}
+
+/// Answers action requests until the subscription ends.
+pub async fn run(
+    client: async_nats::Client,
+    node: String,
+    started_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let ctx = std::sync::Arc::new(Context { started_at });
+    let mut sub = client.subscribe(subject::action(&node)).await?;
+    while let Some(msg) = sub.next().await {
+        let Some(reply) = msg.reply.clone() else {
+            tracing::warn!("action request without reply subject, ignored");
+            continue;
+        };
+        let client = client.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let result = match serde_json::from_slice::<ActionRequest>(&msg.payload) {
+                Ok(req) => {
+                    tracing::info!(id = %req.id, kind = %req.kind, "action");
+                    // Actions may block (commands, files); keep them off the async workers.
+                    tokio::task::spawn_blocking(move || dispatch(&ctx, &req))
+                        .await
+                        .unwrap_or_else(|err| {
+                            ActionResult::failure(Uuid::nil(), format!("action panicked: {err}"))
+                        })
+                }
+                Err(err) => {
+                    ActionResult::failure(Uuid::nil(), format!("invalid action request: {err}"))
+                }
+            };
+            match serde_json::to_vec(&result) {
+                Ok(body) => {
+                    if let Err(err) = client.publish(reply, body.into()).await {
+                        tracing::warn!(%err, "action reply failed");
+                    }
+                }
+                Err(err) => tracing::warn!(%err, "action reply encode failed"),
+            }
+        });
+    }
+    anyhow::bail!("action subscription ended")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn req(kind: &str) -> ActionRequest {
+        ActionRequest {
+            id: Uuid::new_v4(),
+            kind: kind.into(),
+            params: json!({}),
+        }
+    }
+
+    #[test]
+    fn ping_succeeds() {
+        let ctx = Context {
+            started_at: Utc::now(),
+        };
+        let r = req("ping");
+        let res = dispatch(&ctx, &r);
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.id, r.id);
+        assert!(
+            res.output["hostname"]
+                .as_str()
+                .is_some_and(|h| !h.is_empty())
+        );
+        assert!(res.output["agent_uptime_secs"].is_number());
+        assert!(res.error.is_none());
+    }
+
+    #[test]
+    fn unknown_kind_fails() {
+        let ctx = Context {
+            started_at: Utc::now(),
+        };
+        let r = req("nope");
+        let res = dispatch(&ctx, &r);
+        assert!(!res.ok);
+        assert_eq!(res.id, r.id);
+        assert_eq!(res.error.as_deref(), Some("unknown action kind: nope"));
+    }
+}
