@@ -8,15 +8,15 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 ## Before you start
 
 - A running Orbit Gateway reachable at a URL (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
-- A Linux machine reachable over SSH (as `root` on a new machine, or as an existing sudo user).
-- The `orbit-agent` binary installed in `/opt/orbit-runtime/<version>/bin/orbit-agent` on the machine, with `/opt/orbit-runtime/current` symlinked to `<version>`.
-- An SSH key pair: the private key on the machine running Swamp, and the matching public key line ready for the `orbit` login user.
+- A new Linux machine reachable over SSH as `root` (or an already-bootstrapped machine reachable as `orbit`).
+- The runtime folder on the machine with `/opt/orbit-runtime/current/bin/orbit-agent` pointing to the active version.
+- An SSH key pair: the private key on the machine running Swamp, and its public key line ready for the `orbit` login user.
 
 <Steps>
-  <Step title="Prepare the machine with node-bootstrap" titleSize="h2">
-    Run the `node-bootstrap` Swamp workflow from the `swamp/` directory to prepare the Linux machine and start `orbit-agent`.
+  <Step title="Bootstrap the machine" titleSize="h2">
+    Run the `node-bootstrap` workflow from the `swamp/` directory so Orbit prepares the machine and starts `orbit-agent`.
 
-    Write the node's bootstrap inputs to a JSON file and pass it to Swamp:
+    Write the inputs to a JSON file and pass it to Swamp:
 
     ```bash
     cat > /tmp/app-dev.json <<'EOF'
@@ -31,13 +31,23 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     swamp workflow run node-bootstrap --stdin < /tmp/app-dev.json
     ```
 
-    What `node-bootstrap` does on the machine:
+    Optional inputs let you adjust defaults when needed:
 
-    1. Connects as `ssh_user` (defaults to `root` on a new machine; pass `"ssh_user": "orbit"` on later runs).
-    2. Creates the `orbit` login user, installs `public_key` into its `authorized_keys`, grants validated passwordless sudo (`/etc/sudoers.d/orbit-orbit`), and verifies key login plus `sudo -n true`.
-    3. Confirms `/opt/orbit-runtime/current/bin/orbit-agent` exists, writes `/etc/orbit/agent.env` with mode `0600`, and enables and starts `orbit-agent.service`.
-    4. Checks that `orbit-agent.service` stays active without crashing.
-    5. Disables root SSH login (`/etc/ssh/sshd_config.d/01-orbit.conf`) only after the `orbit` login check passes and `sshd -t` / `sshd -T` confirm key login still works. If any check fails, it restores the previous SSH state and stops.
+    | Input | Default | Meaning |
+    | --- | --- | --- |
+    | `ssh_user` | `root` | SSH user for connecting. Use `root` on a new machine, and `orbit` on later runs. |
+    | `ssh_port` | `22` | SSH port on the machine. |
+    | `login_user` | `orbit` | Login user Orbit creates on the machine (cannot be `root`). |
+    | `name_prefix` | `orbit` | Prefix for Orbit paths and the agent service name. |
+    | `subject_prefix` | `orbit` | NATS subject prefix matching the Gateway. |
+
+    What Orbit does on the machine:
+
+    1. Connects over SSH as `root` on a new machine (or as `ssh_user` on later runs).
+    2. Creates the `orbit` login user, adds `public_key`, grants passwordless sudo, and proves both key login and sudo work over a new SSH connection.
+    3. Confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the runtime folder.
+    4. Writes `/etc/orbit/agent.env`, sets up and starts `orbit-agent.service`, and checks that the agent stays active.
+    5. Locks root SSH login as the last step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, Orbit restores the previous SSH state and stops.
 
     Every step is idempotent. Once `orbit-agent` is running, it publishes heartbeats every 5 seconds. The Gateway ignores heartbeats from unregistered nodes until you register the machine in the next step.
   </Step>

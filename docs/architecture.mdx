@@ -14,7 +14,7 @@ Each part of Orbit has one clear responsibility and lives in its own directory i
 | Gateway | `crates/gateway` | Control plane running on the `gateway` node. Serves the HTTP API (`/api/v1`) and MCP server, checks bearer authentication, stores fleet state in SQLite, and drives Operations over NATS. |
 | Node agent | `crates/agent` | Single Rust binary running as a systemd unit on every managed Linux node. Its `observer` reports heartbeats and node state; its `executor` carries out whole actions from the Gateway. |
 | Protocol | `crates/proto` | Shared Rust message types and NATS subject builders used by both the Gateway and the agent. |
-| Bootstrap | `swamp/` | Swamp workflows that prepare a new Linux node over SSH, harden SSH access, and install the agent unit. |
+| Bootstrap | `swamp/` | Swamp workflow that prepares a new Linux machine over SSH, sets up the `orbit` login user, starts the agent, and locks root SSH login. |
 
 Orbit has no CLI. Panels, scripts, and coding agents talk directly to the Gateway through the HTTP API or MCP server.
 
@@ -46,15 +46,15 @@ Every managed Linux node runs `orbit-agent` as a systemd service (`orbit-agent.s
 
 ## Node bootstrap with Swamp
 
-Before a machine can communicate over NATS, it needs the agent binary and system configuration. Orbit uses Swamp (`swamp/`) over SSH strictly for that initial node bootstrap:
+Before a machine can talk to the Gateway over NATS, Orbit prepares it over SSH with Swamp (`swamp/`). You provide a new machine with SSH root access and the runtime folder in place. Orbit handles the rest:
 
-1. Validates all inputs and refuses `root` as the connecting SSH user.
-2. Creates the `orbit` system user and installs its SSH public key.
-3. Hardens SSH by disabling root and password login, verifying with `sshd -t` and `sshd -T` and rolling back automatically if key-based login would break.
-4. Installs the `orbit-agent` binary, writes `/etc/orbit/agent.env` with mode `0600`, and enables `orbit-agent.service`.
-5. Verifies the unit stays active and connects to NATS.
+1. Connects as `root` on a new machine (or as `orbit` on later runs) after checking all inputs.
+2. Creates the `orbit` login user, installs its SSH public key, grants it passwordless sudo, and proves both key login and sudo work over a new SSH connection.
+3. Confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the runtime folder. Orbit runs the agent from this versioned folder rather than downloading a binary per node.
+4. Writes `/etc/orbit/agent.env`, sets up and starts `orbit-agent.service`, and checks that the agent stays active and connected to NATS.
+5. Disables root SSH login as the final step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, Orbit restores the previous SSH state and stops.
 
-Every bootstrap step is idempotent. Once the agent is active and reporting over NATS, Swamp is no longer in the loop; ongoing node management runs from the Gateway to the agent over NATS.
+Every step is idempotent. Once the agent is running and sending heartbeats over NATS, Swamp is no longer involved. Ongoing node management runs from the Gateway to the agent over NATS.
 
 ## Nodes and roles
 

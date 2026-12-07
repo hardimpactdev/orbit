@@ -27,11 +27,11 @@ A **node** is a Linux machine enrolled in your fleet. Each node record stores:
 
 ### Enrollment and liveness
 
-Enrolling a machine takes two steps: registering it in the Gateway and bringing its node agent online.
+Enrolling a new machine brings its node agent online over SSH and registers it in the Gateway:
 
-1. Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, and optional initial `roles`.
-2. The Gateway records the node with each requested role set to `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted`.
-3. Once `orbit-agent` is installed and connected, it sends its first heartbeat. The Gateway detects the check-in, applies each pending role on the node, and marks the Operation `succeeded`.
+1. **Bootstrap the machine.** Give Orbit a new Linux machine with SSH root access and the runtime folder (`/opt/orbit-runtime/current/bin/orbit-agent`) in place. Orbit connects as `root`, creates the `orbit` login user with passwordless sudo, proves its key login and sudo work, starts `orbit-agent` from the runtime folder, and locks root SSH login as the final step. See [Add a node](/guides/add-a-node) for the exact command and inputs.
+2. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, and optional initial `roles`. The Gateway records each requested role as `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted`.
+3. **First check-in.** Once `orbit-agent` connects and sends its first heartbeat, the Gateway applies each pending role on the node and marks the Operation `succeeded`.
 
 If no heartbeat arrives within the enrollment timeout (600 seconds by default), the `node.add` Operation ends as `failed`. Heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
@@ -47,7 +47,7 @@ A node counts as `online` while its last heartbeat is less than 15 seconds old. 
 
 ## The node agent
 
-Every managed Linux node runs one daemon, `orbit-agent`. It connects the machine to the Gateway over `orbit.>` messaging subjects and splits its responsibilities into two modules:
+Every managed Linux node runs one daemon, `orbit-agent`, from `/opt/orbit-runtime/current/bin/orbit-agent`. It connects the machine to the Gateway over `orbit.>` messaging subjects and splits its responsibilities into two modules:
 
 - **Observer.** Watches node liveness and publishes a heartbeat every 5 seconds containing the node name, agent version, agent start time, and send timestamp. The Gateway checks that the payload node name matches the subject before updating `last_seen`.
 - **Executor.** Listens for action requests from the Gateway and runs whole, self-contained actions locally on the machine, replying with a structured result (`ok`, `output`, `error`). Actions time out after 30 seconds if the node does not reply.
