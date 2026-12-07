@@ -4621,10 +4621,8 @@ fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
     });
     let hold = std::fs::File::open(&tree).unwrap();
     // SAFETY: the live directory descriptor belongs to this test.
-    assert_eq!(
-        unsafe { libc::flock(hold.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    let locked = unsafe { libc::flock(hold.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(locked, 0);
     assert_eq!(code(checkout(&s.system, &order)), "git.checkout_busy");
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
     drop(hold);

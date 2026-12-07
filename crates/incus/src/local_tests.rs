@@ -63,7 +63,7 @@ impl Fake {
                     Arc::clone(&finished),
                 );
                 thread::spawn(move || {
-                    serve(stream, script, &state, &logs, &stdout, &stderr, &finished)
+                    serve(stream, script, &state, &logs, &stdout, &stderr, &finished);
                 });
             }
         });

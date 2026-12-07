@@ -7,6 +7,7 @@ Path prefixes in the tables:
 - `gw:` is `apps/gateway-rust/src/` on `feat/gateway-rust-migration`.
 - `agent:` is `apps/agent/src/` on `main`.
 - `crates:` is `apps/agent/crates/` on `main`.
+- `branch:` is `apps/agent/crates/` on `feat/gateway-rust-migration` (`e3644ad`). It is newer than `crates:` (459 Rust files against 333) and is the source for every agent port from now on (AGENTS.md). Section 4 lists what came over from it and what has not yet.
 - New paths are relative to `crates/` in this repository.
 
 ## Findings
@@ -96,16 +97,68 @@ Verdicts: **port as is** (copy the code with at most a shim), **adapt** (take th
 | Operation and receipt types | `crates:orbit-nats/src/{machine,ids,crypto,seal}.rs`; `crates:executor-core/src/order.rs` | `proto` | adapt later | Bring them with node identity: signed orders, nonce and expiry, sealed secret output. |
 | Operation view | `gw:operation_show.rs` (`summary`, `public_input`) | `api/operations.rs` | adapt | Steps, trimmed input and failure detail. |
 | Caddy route publication | `gw:route_publication/caddy/routes.rs`, `gw:route_publication/caddy.rs`; `agent:commands/caddy.rs` | `agent/src/executor/route.rs` | adapt (parts) | The lock now. The websocket and wake handlers when those features land. |
-| Incus wrappers | `crates:incus` (REST client `api.rs`; `instance`, `snapshot`, `project`, `network`, `profile`, `pool`, `acl`, `volume`, `exec`; `fake.rs` for tests) | new `crates/incus`, called from `executor/instance` and `roles/instances.rs` | port as is | No `executor-core` dependency. 232 tests. |
-| Host primitives | `crates:host` (`file`, `line`, `dotenv`, `json`, `unit`, `unit_once`, `package`, `account_ensure`, `acl`, `probe`, `postgres`, `trust`, `lock`, `fs`) | new `crates/host`, called from `roles/runner.rs`, `executor/instance`, `executor/database.rs` | port as is, with a shim | It needs only `relay::output_fits` and `seal::seal` from `executor-core`. |
-| Docker | `crates:docker` | new `crates/docker`, called from `roles/database.rs` | port as is | Engine API instead of the `docker` command. |
-| Git | `crates:git` (`fetch`, `checkout`, `read`) | new `crates/git`, called from `executor/instance` | port as is | Its `Guest`/`at` support covers Git inside a container. 194 tests. |
+| Incus wrappers | `crates:incus` (REST client `api.rs`; `instance`, `snapshot`, `project`, `network`, `profile`, `pool`, `acl`, `volume`, `exec`; `fake.rs` for tests); then `branch:incus` (`local`, `image`, `snapshot_rename`, graceful stop, read additions) | `crates/incus`, called from `executor/instance` and `roles/instances.rs` | ported | No `executor-core` dependency. Brought up to the branch on 2026-12-07; see section 4. |
+| Host primitives | `crates:host` (`file`, `line`, `dotenv`, `json`, `unit`, `unit_once`, `package`, `account_ensure`, `acl`, `probe`, `postgres`, `trust`, `lock`, `fs`) | `crates/host`, called from `roles/runner.rs`, `executor/instance`, `executor/database.rs` | ported (part) | The lock guard came from `branch:host` on 2026-12-07. The branch's other host work sits on its guest-staging layer; see section 4. |
+| Docker | `crates:docker` | `crates/docker`, called from `roles/database.rs` and `executor/processes/docker.rs` | ported | Engine API instead of the `docker` command. Nothing from `branch:docker` yet; see section 4. |
+| Git | `crates:git` (`fetch`, `checkout`, `read`); then `branch:git` (`fetch`, `checkout`, `read`, `bundle`, `blob`, `tree`) | `crates/git`, called from `executor/instance` | ported | Its `Guest`/`at` support covers Git inside a container. Brought up to the branch on 2026-12-07; see section 4. |
 | Facts, packages, metrics | `agent:facts.rs`, `agent:packages.rs`, `agent:metrics.rs` | `agent/src/observer/` | adapt | Read-only and start no program. Needed for the HUD in slice 3 and for `gateway:status`. |
 | Logs | `agent:logs/journalctl.rs`, `agent:logs/mod.rs` | `executor/process` | adapt | One cut rule for `process:logs` and for live tails. |
 | SCRAM verifier | `gw:families/database/user_create.rs` (`scram`) | `executor/database.rs` | keep new | Duplicate. Keep one copy and add the old test vectors. |
 | GitHub App token | `gw:github_app.rs` | `gateway/src/github.rs` | port as is | See `github:token`. |
 | Firewall | `crates:firewall` on `feat/gateway-rust-migration` (`nl`, `nft`, `kernel`, `policy`, `store`), `gw:firewall_policy.rs` | `crates/firewall`, `agent/src/executor/firewall.rs` | ported (slice 5) | The netlink encoder as is; the rule matches and read-back; `FirewallRuleOrder`. Left out: the ufw path, the whole-node policy (enforce and shadow, confirm, generations, `WireGuard` floor). |
 | WireGuard hub, peer and peer DNS; private DNS | `agent:commands/{wireguard,wireguard_peer,peer_dns}.rs`; PHP `WireGuardServerConfigRenderer`, `PeerDnsPolicy`, the private DNS listener and catalog; Swamp `node-converge-hub*.yml` | `agent/src/executor/vpn/` | ported (slice 5) | Hub render, keys, peer render and restore, `post_up`, uplink rules and their tests; the listener's answer rules on hickory-server. Left out: the peer transaction and recovery records, the underlay DNS migration, the hub source unit and LAN SSH, `vpn_ordering`. See `dev/vpn-contract.md`. |
+
+## 4. The agent crates on `feat/gateway-rust-migration`
+
+Compared on 2026-12-07 with `git diff origin/main origin/feat/gateway-rust-migration -- apps/agent` (`e3644ad`). Each Omega file was merged three ways (base `crates:`, ours, theirs `branch:`, all through rustfmt first), so Omega's changes stayed: whole actions, the configurable prefix, content handed over in memory, and no signed orders, journal or capability report.
+
+### Ported from the branch
+
+| Old path (`branch:`) | New path | What came over | Tests |
+| --- | --- | --- | --- |
+| `git/src/{fetch,checkout,read,bundle}.rs`, `git/src/lib.rs` | `git/src/` | fetch mirrors tracking heads and takes a private credential in memory (`fetch_with_private`); fetch and checkout run as a named non-root host account; checkout holds the work tree lock (a `flock` guard that unlocks explicitly) and checks the revision it recreates; the work tree read answers `tracked`, `head_tree`, `index_flags`, `source_identity`, `excludes_file` and untracked pages; a bundle from a repository inside an instance | 96 → 107 |
+| `git/src/{blob,tree}.rs` | `git/src/{blob,tree}.rs` | one blob at a revision; one tree page (the untracked pages use it) | in the above |
+| `incus/src/local.rs`, `local_tests.rs`, `api.rs` (`envelope`, `stream`) | `incus/src/` | `Local`: one command in a container through the exec websockets; its output stays in memory and never in Incus's log folder | 179 → 193 (all of incus) |
+| `incus/src/image.rs` | `incus/src/image.rs` | `image_read`: one local image by fingerprint or alias | in the above |
+| `incus/src/{instance,snapshot,read,device,exec,fake}.rs` | same | a graceful stop that forces a non-ephemeral instance after its grace; copies that take the snapshot's profiles and isolation (`inherit_snapshot_settings`); `snapshot_rename` and `created_at`; reads of `last_used_at` and an interface's global IPv4 addresses; device `grow_only` and the guarded read-only bind | in the above |
+| `host/src/lock.rs` (`FileLock`) | `host/src/lock.rs` | `lock_exclusive` answers a guard that unlocks on drop; closing the file alone leaves the `flock` held while a forked child shares it. The role lock uses it. | 160 → 161 |
+
+### Left out, and why
+
+| Old path (`branch:`) | Why |
+| --- | --- |
+| `git/src/{merge,push,snapshot,cleanup,ref_move/*}.rs`, `git/src/reference.rs`, `git/src/config.rs`, `git/src/history.rs`, `git/src/export.rs`, checkout's `guarded_rename` | Conn task work (commit, merge, push, guarded branch rename) and the export scan. No Omega slice uses them; `history.rs` needs `executor-core`. |
+| `incus/src/{push,listener}.rs` | Remote Incus migration. Omega moves an Instance as its export over the NATS object store (`executor/instance/transfer.rs`). |
+| `incus/src/launch.rs` | Same job as Omega's `incus/src/create.rs` (a stopped container from a local image). |
+| `incus/src/{volume,volume_read,volume_snapshot,list,config,acl_read}.rs`, `features()` | Nested-fleet inner volumes, the capability report. Omega has neither. |
+| `docker/src/{container,api,volume}.rs` changes | They serve the journal: `Attempt`, journaled restart, `replay`, `parity`; `exact_*` reads for the database ACL and Conn work; `unlabelled` for older Orbit volumes (a compatibility path). Omega's docker crate already reads health and parks a replaced container. |
+| `docker/src/{process,promtool,pull}.rs` | `analytics.update` Process containers and Prometheus checks; Omega's docker Processes take pinned digests through `image_ensure`. |
+| `host/src/{file,dotenv,read,probe,unit,package,account,guest,at,fs}.rs` changes | Each one calls the guest-staging layer (`guest_stage`, `guest_directory`, `guest_file_move`, `guest_metadata`, `private_file`, `conditional`, `file_revision`) or `executor-core`; the probe adds reqwest and network namespaces. Omega's `unit_ensure` already waits for a queued start or stop, and its `package_read` and `new_dependencies` cover the branch's `verify_only`. |
+| `host/src/{laravel_cache,phpactor_index,vite_node,php_version,grafana}.rs` | PHP and app tooling, and Grafana, tied to Orbit's PHP side. |
+| `firewall/src/{owned,plan}.rs`, `tests/gateway_input.rs` | The ufw path, a port of the Swamp `plan.ts`. |
+| `executor-core`, `executor`, `orbit-nats` (`crypto`, `seal`, `machine`) | Signed orders, receipt plans, the journal and the relay (AGENTS.md). |
+| `instance/src/{t3,t3_thread,t3_thread.mjs,club,fleet,work}.rs` | Conn T3 threads and nested fleets. |
+
+### Not ported yet, needed by upcoming work
+
+| Old path (`branch:`) | Suggested new path | For |
+| --- | --- | --- |
+| `firewall/src/{policy,store}.rs` (whole-node policy: generations, enforce and shadow, confirm, the `WireGuard` floor), `firewall/tests/netns.rs`, `firewall/scripts/netns-tests` | `firewall/src/{policy,store}.rs`, `firewall/tests/netns.rs` | Orbit's managed firewall rules after slice 5's operator rules. The netns tests prove the rules with real packets as root in private namespaces. |
+| `firewall/src/netread.rs` | `firewall/src/netread.rs`, used by `agent/src/observer/` | Read-only `nf_tables` digest, link, address and route reads and the public `WireGuard` device state over netlink: node facts (slice 3) and VPN checks. |
+| `firewall/src/dnat.rs` | `firewall/src/dnat.rs` | Reads a container's exact published port from Docker's DNAT chain, when a firewall rule names a container port. |
+| `route/src/csr.rs` (with `tests/fixtures/*.pem`) | `agent/src/executor/tls.rs` | The leaf key and its request in-process through rcgen instead of `openssl` processes; it refuses an encrypted, broken or non-RSA key and keeps it. Adds `aws-lc-rs`. |
+| `instance/src/guest_process.rs` | `agent/src/executor/processes/container.rs` | Transient units for one-off guest commands (setup steps, task checks). |
+| `instance/src/{stop,env,prepare}.rs` changes | `agent/src/executor/instance/` | Stop with the graceful-then-force order (the incus primitive now has it); `.env` merge rules moved into `executor-core/src/dotenv_merge.rs` on the branch. |
+| `host/src/{postgres_*,sql_create,sql_destroy,sql_dump,sql_load,sql_read,sql_user,sql_write,sqlite_read,database_run}.rs` | `host/src/database/` or `agent/src/executor/database/` | `database.create`, `destroy`, `import`, `read` and user grants through sqlx for PostgreSQL and MySQL, and SQLite reads (slice 5 database work; Omega runs SQL through `docker exec psql` today). Adds sqlx and tokio-postgres. |
+| `host/src/{valkey,valkey_file}.rs` | `host/src/valkey.rs` | Valkey servers and their ACL users, when Valkey database servers come. |
+| `host/src/{systemd_bus,unit_active,unit_failed,unit_executable,unit_guarded_stop,unit_transient,unit_transient_launch,process_unit,process_environment}.rs` | `host/src/unit/` | Unit reads over D-Bus (zbus) instead of `systemctl`, and guarded Process unit publication; for `process.*` and schedules. |
+| `host/src/{caddy_publish,directory,directory_publish,conditional,file_revision,file_stat,overwrite}.rs` | `host/src/publish/` | Guarded single-file and folder publication; the basis for the branch's newer `file`, `read` and `dotenv`, and for the Caddy publication lock (`executor/route.rs`). |
+| `host/src/{guest_stage,guest_directory,guest_file_move,guest_metadata,guest_dotenv_merge,private_file}.rs` | `host/src/guest/` | Guest file staging under a numeric account; with it the branch's `file.rs`, `read.rs` and `dotenv.rs` can come over. |
+| `host/src/{download,executable,file_version,program_version}.rs` | `host/src/download.rs`, `agent/src/executor/tools/` | Digest-pinned HTTPS downloads in-process (today `node/scripts/fetch.sh`) and version checks for tools and runtimes. |
+| `host/src/{apt,apt_apply}.rs` | `host/src/apt.rs` | The APT database and source index reads and writes behind `tool:apt-repository:*`. |
+| `host/src/{wireguard,private_dns,ipv4_address,ipv4_link,ipv4_route,veth,netns,bridge,bridge_endpoint,tcp_connect}.rs` | `agent/src/executor/vpn/`, `agent/src/observer/` | Native `WireGuard` peer reads, private DNS reads and IPv4 link, address and route changes; cluster and VPN work beyond slice 5. |
+| `host/src/{conn_access,local_bearer,guest_conn,guest_conn_message,guest_conn_project,guest_conn_transport,guest_task,guest_check}.rs` | `agent/src/executor/conn/` | Conn sessions, pairing revocation and task checks (slice 4). Their sealing and signed orders stay out; NATS carries the reply. |
+| `host/src/{leaf_retire,trust,snapshot,observe}.rs` | `host/src/` | Certificate retirement, trust store, host snapshots and bounded platform reads. |
 
 ## Port list (biggest win first)
 
