@@ -976,6 +976,7 @@ mod retired_tests {
             node: "n".into(),
             instance_id: None,
             project_process_id: None,
+            project_copy: false,
             name: "a".into(),
             runtime: "systemd".into(),
             spec: back,

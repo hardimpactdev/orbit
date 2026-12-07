@@ -72,7 +72,14 @@ Values inside `spec.environment` are stored encrypted in the Gateway:
 
 ### Development presets
 
-A development-only `systemd` Project process can declare the `vite` preset (`preset: "vite"`, `preset_version: 1`) with the canonical command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`. Existing captured `vp-dev` templates can also be edited while keeping their preset metadata. Presets refuse `required_mount_paths` because the preset owns that configuration.
+A development-only `systemd` Project process can declare the `vite` preset (`preset: "vite"`, `preset_version: 1`) with the canonical command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`. Existing captured `vp-dev` templates, with the canonical command `["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"]`, can also be edited while keeping their preset metadata and command. Presets refuse `required_mount_paths` because the preset owns that configuration.
+
+In the Instance container a preset runs its own command:
+
+- `vite` runs the Project's `<application>/node_modules/.bin/vite --host=0.0.0.0 --port=5173 --strictPort`. The Project installs its Node dependencies, for example in a setup step.
+- `vp-dev` runs `vp dev --host=0.0.0.0 --port=5173 --strictPort --base=/__orbit/vite/`, with `vp` from the runtime folder's `current/bin`.
+
+A preset Process reads the application's `.env` like every Instance Process. A preset template with any other command fails the create or deploy with `process.container_command_unsupported`.
 
 ### Project process endpoints
 
@@ -86,10 +93,10 @@ A development-only `systemd` Project process can declare the `vite` preset (`pre
 
 ### How Project processes install into Instances
 
-Editing or deleting a Project process updates the template without mutating already-running Processes immediately. Deleting a Project deletes all of its Project processes.
+Editing or deleting a Project process changes no running Process at once; the next deploy of each Instance applies it. Deleting a Project deletes all of its Project processes.
 
 1. **Match environment.** Development Instances receive Project processes whose `environments` include `development`; production Instances receive those matching `production`. Only `systemd` templates can be installed inside an Instance container; a matching `docker` template refuses the install before anything changes (`process.target_unsupported`).
-2. **Development `instance:create` and `instance:deploy`.** The Gateway records one Process per matching template (defaulting `working_directory` to the Instance's application directory) and passes them in the whole action order. `orbit-agent` removes stale units copied from a seed container, renders and verifies each unit, and starts them alongside FrankenPHP. The plan travels with the order and the records change only when it succeeds, also when the default stays at its commit and only its Processes converge: new Processes become `active`, changed ones take their new spec, and Processes whose template was renamed or removed from the environment are deleted. A failed deploy leaves the records as they were; Processes created directly by [`process:create`](/api/process/create) or left by a deleted template stay installed.
+2. **Development `instance:create` and `instance:deploy`.** The Gateway records one Process per matching template (defaulting `working_directory` to the Instance's application directory) and passes them in the whole action order. `orbit-agent` removes stale units copied from a seed container, renders and verifies each unit, and starts them alongside FrankenPHP. The plan travels with the order and the records change only when it succeeds, also when the default stays at its commit and only its Processes converge: new Processes become `active`, changed ones take their new spec, and Processes whose template was renamed, deleted or removed from the environment are deleted. A new template with the name of such a Process takes its record over. A failed deploy leaves the records as they were; Processes created directly by [`process:create`](/api/process/create) stay installed.
 3. **Production `instance:deploy`, `instance:rollback`, and `env:sync`.** Production deploys and rollbacks install and start matching `production` Project processes inside the release container (see [Production instances](/concepts/production-instances)). Running `env:sync` on a production Instance rewrites `.env` in the live release container, reloads the web server, and cycles running Processes whose `restart_on_deploy` is not `false`.
 4. **Independent tracking.** Every installed unit is its own Process record owned by that Instance (`orbit-process-<id>-<name>.service`). A name conflict with an existing Instance Process returns `process.name_taken`.
 

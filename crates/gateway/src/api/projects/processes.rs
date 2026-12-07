@@ -26,19 +26,13 @@ use super::{find_project, rules::Errors};
 use crate::{
     api::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit},
     db::projects::{self as pdb, ProjectProcess},
+    presets::{self, VITE, VP_DEV},
 };
 
 pub const REDACTED: &str = "[REDACTED]";
 
 const PRODUCTION: &str = "production";
 const DEVELOPMENT: &str = "development";
-const VITE: &str = "vite";
-const VP_DEV: &str = "vp-dev";
-
-/// The vite preset command in a project process.
-fn vite_command() -> Value {
-    json!(["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"])
-}
 
 const SPEC_KEYS: &[&str] = &[
     "runtime",
@@ -600,7 +594,7 @@ fn validate_spec(
         e.add("spec.preset", "is required with preset_version");
     }
     if let Some(p) = spec.get("preset")
-        && !p.as_str().is_some_and(|p| p == VITE || p == VP_DEV)
+        && !p.as_str().is_some_and(presets::is_known)
     {
         e.add("spec.preset", "must be vite or vp-dev");
     }
@@ -659,7 +653,9 @@ fn validate_spec(
         let sent_null_version = sent
             .and_then(|s| s.get("preset_version"))
             .is_some_and(Value::is_null);
-        let canonical = expected == Some(VITE) && spec.get("command") == Some(&vite_command());
+        let canonical = expected
+            .and_then(presets::definition_command)
+            .is_some_and(|c| spec.get("command") == Some(&c));
         if !development
             || expected.is_none()
             || spec.get("preset").and_then(Value::as_str) != expected
@@ -669,7 +665,7 @@ fn validate_spec(
         {
             e.add(
                 "spec.preset",
-                if expected == Some(VITE) {
+                if expected == Some(VITE) && spec.get("preset").and_then(Value::as_str) != Some(VP_DEV) {
                     "a vite process must be a development-only systemd process with the canonical vite command"
                 } else {
                     "only an existing captured vp-dev process with its canonical command and preset metadata can be edited"
@@ -879,7 +875,7 @@ mod tests {
             .is_empty()
         );
         assert!(check(&["development"], json!({"runtime": "systemd", "command": ["php", "artisan", "horizon"], "environment": {"X": "1"}, "restart_on_deploy": true, "required_mount_paths": ["/srv/a"]})).is_empty());
-        assert!(check(&["development"], json!({"runtime": "systemd", "command": vite_command(), "preset": "vite", "preset_version": 1})).is_empty());
+        assert!(check(&["development"], json!({"runtime": "systemd", "command": presets::definition_command(VITE).unwrap(), "preset": "vite", "preset_version": 1})).is_empty());
     }
 
     #[test]
@@ -943,7 +939,7 @@ mod tests {
             ),
             (
                 &["development"],
-                json!({"runtime": "systemd", "command": vite_command(), "preset": "vp-dev"}),
+                json!({"runtime": "systemd", "command": presets::definition_command(VITE).unwrap(), "preset": "vp-dev"}),
             ),
             (
                 &["development"],
@@ -953,6 +949,57 @@ mod tests {
         for (envs, spec) in bad {
             assert!(!check(envs, spec.clone()).is_empty(), "{spec}");
         }
+    }
+
+    /// nckrtl's captured vp-dev Process, as Orbit captures one.
+    fn vp_dev_spec() -> Map<String, Value> {
+        obj(json!({
+            "runtime": "systemd",
+            "command": ["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"],
+            "working_directory": "/srv/workspace",
+            "restart_policy": "on-failure",
+            "keep_alive": false,
+            "restart_on_deploy": false,
+            "environment_file": "/srv/workspace/.env",
+            "preset": "vp-dev",
+            "preset_version": 1,
+        }))
+    }
+
+    fn check_edit(stored: &Map<String, Value>, sent: Value) -> Vec<String> {
+        let sent = obj(sent);
+        let merged = merge_spec(stored, &sent);
+        let mut e = Errors::default();
+        validate_spec(
+            &mut e,
+            &merged,
+            &["development".to_owned()],
+            Some(stored),
+            Some(&sent),
+        );
+        match e.finish() {
+            Ok(()) => vec![],
+            Err(err) => vec![format!("{err:?}")],
+        }
+    }
+
+    #[test]
+    fn a_captured_vp_dev_process_can_be_edited() {
+        let stored = vp_dev_spec();
+        assert_eq!(
+            check_edit(&stored, json!({"restart_on_deploy": true})),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            check_edit(&stored, json!({"environment": {"A": "1"}})),
+            Vec::<String>::new()
+        );
+        // The preset owns its command, its name and its version.
+        assert!(!check_edit(&stored, json!({"command": ["vp", "dev"]})).is_empty());
+        assert!(!check_edit(&stored, json!({"preset": "vite"})).is_empty());
+        assert!(!check_edit(&stored, json!({"preset_version": null})).is_empty());
+        // A new Project process may not name vp-dev.
+        assert!(!check(&["development"], Value::Object(stored)).is_empty());
     }
 
     #[test]

@@ -718,6 +718,7 @@ fn logs_redact_the_instance_env_and_secret_patterns() {
         node: "n1".into(),
         instance_id: Some(5),
         project_process_id: None,
+        project_copy: false,
         name: "queue".into(),
         runtime: "systemd".into(),
         spec: json!({"command": ["/bin/true"], "environment": {"API_KEY": "process-own-secret"}})

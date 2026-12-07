@@ -15,6 +15,7 @@ mod logs;
 mod mcp;
 mod nats_auth;
 mod operations;
+mod presets;
 mod realtime;
 mod redact;
 mod schedule_runs;

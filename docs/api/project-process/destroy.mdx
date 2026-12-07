@@ -8,7 +8,8 @@ description: "Delete a Project process template."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Deletes the Project process from the Gateway database and returns HTTP `200 OK` with the deleted record (including `spec.command`, with `spec.environment` values redacted as `[REDACTED]`). Changes Project configuration only; makes no node contact and starts no Operation. Existing Processes already installed on Instances stay intact with `project_process_id` set to `null`.
+- **Execution**: Deletes the Project process from the Gateway database and returns HTTP `200 OK` with the deleted record (including `spec.command`, with `spec.environment` values redacted as `[REDACTED]`). Makes no node contact and starts no Operation. Each Instance Process made from this Project process keeps running, with `project_process_id` set to `null`, until the Instance's next [`instance:deploy`](/api/instance/deploy) removes its unit and deletes its record. An Instance's own Processes, made with [`process:create`](/api/process/create), stay as they are.
+- **Re-creating the name**: A new Project process with the same name may be created at once. The next deploy installs it in the old Process's record, which then names the new Project process.
 
 ## Flow
 

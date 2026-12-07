@@ -16,6 +16,7 @@ use crate::{
         processes::{self as pdb, NewProcess, Owner, Process},
         projects::ProjectProcess,
     },
+    presets,
 };
 
 /// The Process spec members the agent's `process.create` takes.
@@ -228,7 +229,7 @@ pub fn plan(
             docker.join(", ")
         ));
     }
-    Ok(matching
+    matching
         .into_iter()
         .map(|d| {
             let mut spec: Map<String, Value> = SPEC_KEYS
@@ -240,22 +241,48 @@ pub fn plan(
                         .map(|v| ((*k).to_owned(), v.clone()))
                 })
                 .collect();
+            place_preset(d, &mut spec, application)?;
             place_in_container(&mut spec, application);
-            Planned {
+            Ok(Planned {
                 project_process_id: d.id.clone(),
                 name: d.name.clone(),
                 spec,
-            }
+            })
         })
-        .collect())
+        .collect()
+}
+
+/// A preset Project process runs its preset's command placed in the container (Orbit's
+/// `attributesForDefinition`); [`place_in_container`] then gives it the application's folder and
+/// `.env`. A preset Project process with any other command is refused.
+fn place_preset(
+    d: &ProjectProcess,
+    spec: &mut Map<String, Value>,
+    application: &str,
+) -> Result<(), String> {
+    let Some(preset) = d.spec.get("preset").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    match (
+        presets::definition_command(preset),
+        presets::container_command(preset, application),
+    ) {
+        (Some(canonical), Some(placed)) if d.spec.get("command") == Some(&canonical) => {
+            spec.insert("command".into(), placed);
+            Ok(())
+        }
+        _ => Err(format!(
+            "process.container_command_unsupported: Project process {} has a custom preset command",
+            d.name
+        )),
+    }
 }
 
 /// An Instance's Processes for a create or deploy: the plan that travels with the whole action's order.
 #[derive(Debug, Default)]
 pub struct InstancePlan {
-    /// One per matching Project process, with its current spec, then the Instance's own Processes that no Project
-    /// process made (made by `process:create`, or left by a deleted Project process); the whole action installs them
-    /// all and removes every other unit.
+    /// One per matching Project process, with its current spec, then the Instance's own Processes, made by
+    /// `process:create`; the whole action installs them all and removes every other unit.
     pub records: Vec<Process>,
     /// Records whose Project process went or no longer matches: their units go with the action, then the records.
     pub removing: Vec<Process>,
@@ -274,6 +301,10 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
             .await
             .map_err(db_err)?;
     let planned = plan(&definitions, &target.environment, &target.application)?;
+    let planned_ids: Vec<String> = planned
+        .iter()
+        .map(|i| i.project_process_id.clone())
+        .collect();
     let mut records = Vec::new();
     for item in planned {
         let p = match pdb::find_by_name(&owner, &item.name)
@@ -283,6 +314,22 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
             Some(p) if p.project_process_id.as_deref() == Some(&item.project_process_id) => {
                 Process {
                     spec: item.spec,
+                    ..p
+                }
+            }
+            // The copy of a deleted (or no longer matching) Project process of the same name: the new Project
+            // process takes the record over once the plan is applied, and the action replaces its unit.
+            Some(p)
+                if p.project_copy
+                    && !p
+                        .project_process_id
+                        .as_ref()
+                        .is_some_and(|id| planned_ids.contains(id)) =>
+            {
+                Process {
+                    project_process_id: Some(item.project_process_id),
+                    spec: item.spec,
+                    desired_state: RUNNING.into(),
                     ..p
                 }
             }
@@ -317,10 +364,10 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
         if records.iter().any(|r| r.id == p.id) {
             continue;
         }
-        if p.project_process_id.is_none() {
-            records.push(p);
-        } else {
+        if p.project_copy {
             removing.push(p);
+        } else {
+            records.push(p);
         }
     }
     Ok(InstancePlan { records, removing })
@@ -353,7 +400,7 @@ pub async fn apply_instance_plan(
         } else {
             "inactive"
         });
-        pdb::set_spec(p.id, &p.spec, now).await?;
+        pdb::set_planned(p, now).await?;
         pdb::set_state(p.id, "active", None, Some(observed), now).await?;
     }
     let mut names = Vec::new();
@@ -424,7 +471,7 @@ mod tests {
                 &["development", "production"],
                 json!({"runtime": "systemd", "command": ["php", "artisan", "queue:work"],
                        "environment": {"A": "x"}, "environment_file": "/srv/workspace/.env",
-                       "preset": "vite", "restart_on_deploy": true, "user": null}),
+                       "preset_version": 1, "restart_on_deploy": true, "user": null}),
             ),
             definition(
                 "reverb",
@@ -477,12 +524,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn plan_places_preset_commands_in_the_container() {
+        let vite = definition(
+            "vite",
+            &["development"],
+            json!({"runtime": "systemd", "preset": "vite", "preset_version": 1,
+                   "command": ["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]}),
+        );
+        let vp = definition(
+            "vp-dev",
+            &["development"],
+            json!({"runtime": "systemd", "preset": "vp-dev", "preset_version": 1,
+                   "restart_policy": "on-failure", "environment_file": "/srv/workspace/apps/.env",
+                   "command": ["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}",
+                               "--strictPort", "--base=/__orbit/vite/"]}),
+        );
+        let planned = plan(&[vite.clone(), vp], "development", "/srv/workspace").unwrap();
+        assert_eq!(
+            Value::Object(planned[0].spec.clone()),
+            json!({"command": ["/srv/workspace/node_modules/.bin/vite", "--host=0.0.0.0",
+                               "--port=5173", "--strictPort"],
+                   "environment_file": "/srv/workspace/.env",
+                   "working_directory": "/srv/workspace"})
+        );
+        assert_eq!(
+            Value::Object(planned[1].spec.clone()),
+            json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
+                               "--base=/__orbit/vite/"],
+                   "restart_policy": "on-failure",
+                   "environment_file": "/srv/workspace/apps/.env",
+                   "working_directory": "/srv/workspace"})
+        );
+        let mut custom = vite;
+        custom
+            .spec
+            .insert("command".into(), json!(["vite", "--port=1"]));
+        assert!(
+            plan(&[custom], "development", "/srv/workspace")
+                .unwrap_err()
+                .starts_with("process.container_command_unsupported")
+        );
+    }
+
     fn process(instance_id: Option<i64>) -> Process {
         Process {
             id: 3,
             node: "n".into(),
             instance_id,
             project_process_id: None,
+            project_copy: false,
             name: "web".into(),
             runtime: "systemd".into(),
             spec: json!({"command": ["/bin/true"], "user": null, "keep_alive": true})
@@ -611,18 +702,63 @@ mod tests {
             json!(["/bin/false"])
         );
         assert!(get(queue_id).await.is_none());
-        // A Process whose Project process was deleted stays the Instance's own and stays installed.
+        // A Process whose Project process was deleted goes with the next deploy; the Instance's own Process stays.
         save("queue", "/bin/true").await;
         let third = plan_instance_processes(&target).await.unwrap();
         apply_instance_plan(&third, &json!([])).await.unwrap();
+        let queue_id = third.records.iter().find(|p| p.name == "queue").unwrap().id;
+        let own = pdb::insert_process(
+            &NewProcess {
+                node: "n1".into(),
+                instance_id: Some(9),
+                project_process_id: None,
+                name: "own".into(),
+                runtime: "systemd".into(),
+                spec: Map::from_iter([("command".to_owned(), json!(["/bin/true"]))]),
+                desired_state: RUNNING.into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(!own.project_copy);
         db::projects::delete_project_process("id-queue")
             .await
             .unwrap();
+        assert!(get(queue_id).await.unwrap().project_copy);
+        let ids = |all: &[Process]| all.iter().map(|p| p.id).collect::<Vec<_>>();
         let fourth = plan_instance_processes(&target).await.unwrap();
-        assert_eq!(fourth.records.len(), 2);
-        assert!(fourth.removing.is_empty());
+        assert_eq!(ids(&fourth.records), [web_id, own.id]);
+        assert_eq!(ids(&fourth.removing), [queue_id]);
+        // Created again, the Project process takes the copy's name and record over once the plan is applied.
+        db::projects::save_project_process(
+            &ProjectProcess {
+                id: "id-queue-2".into(),
+                ..definition(
+                    "queue",
+                    &["development"],
+                    json!({"runtime": "systemd", "command": ["/bin/sleep", "1"]}),
+                )
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let fifth = plan_instance_processes(&target).await.unwrap();
+        assert!(fifth.removing.is_empty());
+        let queue = fifth.records.iter().find(|p| p.name == "queue").unwrap();
+        assert_eq!(queue.id, queue_id);
+        assert_eq!(get(queue_id).await.unwrap().project_process_id, None);
+        assert_eq!(
+            apply_instance_plan(&fifth, &json!([])).await.unwrap(),
+            Vec::<String>::new()
+        );
+        let queue = get(queue_id).await.unwrap();
+        assert_eq!(queue.project_process_id.as_deref(), Some("id-queue-2"));
+        assert_eq!(queue.spec["command"], json!(["/bin/sleep", "1"]));
+        assert!(get(own.id).await.is_some());
         // A failed create fails each planned Process.
-        fail_instance_plan(&fourth).await.unwrap();
+        fail_instance_plan(&fifth).await.unwrap();
         assert_eq!(get(web_id).await.unwrap().status, "failed");
     }
 }

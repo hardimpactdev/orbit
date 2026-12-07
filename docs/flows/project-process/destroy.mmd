@@ -22,7 +22,7 @@ sequenceDiagram
     G->>D: Write the record<br/>project_processes
     %%> What it does:
     %%> - loads the Project by slug and Project process by the `id` the list answers (`404 not_found` if missing)
-    %%> - deletes the Project process (`processes.project_process_id` on existing Instances becomes `null`)
+    %%> - deletes the Project process (`processes.project_process_id` on existing Instances becomes `null`); the Instance's next `instance:deploy` removes those Processes, and an Instance's own Processes (`process:create`) stay
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order
     %% deviation: single-record response returns data without meta, with spec.environment values replaced by [REDACTED]

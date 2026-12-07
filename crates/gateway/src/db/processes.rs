@@ -15,8 +15,11 @@ pub struct Process {
     pub node: String,
     /// The owning Instance; `None` for a Process the node itself owns.
     pub instance_id: Option<i64>,
-    /// The Project process this Process was installed from.
+    /// The Project process this Process was installed from; `None` once that Project process is deleted.
     pub project_process_id: Option<String>,
+    /// Whether a Project process made this Process. It stays when the Project process is deleted, so the
+    /// Instance's next deploy removes the copy; a Process made by `process:create` has it unset.
+    pub project_copy: bool,
     pub name: String,
     pub runtime: String,
     pub spec: Map<String, Value>,
@@ -48,6 +51,7 @@ fn row(r: &AnyRow) -> Result<Process> {
         node: r.try_get(1)?,
         instance_id: r.try_get(2)?,
         project_process_id: r.try_get(3)?,
+        project_copy: r.try_get::<i64>(12)? != 0,
         name: r.try_get(4)?,
         runtime: r.try_get(5)?,
         spec: secret_map(r, 6)?,
@@ -74,13 +78,13 @@ pub async fn instance_node(instance_id: i64) -> Result<Option<String>> {
 }
 
 pub async fn get_process(id: i64) -> Result<Option<Process>> {
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
 }
 
 /// The owner's Process named `name`.
 pub async fn find_by_name(owner: &Owner, name: &str) -> Result<Option<Process>> {
     let (node, instance) = owner_params(owner);
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
              WHERE name = ?3 AND ((?2 IS NULL AND instance_id IS NULL AND node = ?1)
                 OR (?2 IS NOT NULL AND instance_id = ?2))")?.bind(node).bind(instance).bind(name).select_one().await?.as_ref().map(row).transpose()
 }
@@ -100,7 +104,7 @@ pub async fn list_processes(
 ) -> Result<Vec<Process>> {
     let (node, instance) = owner_params(owner);
 
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
          WHERE ((?2 IS NULL AND instance_id IS NULL AND node = ?1)
                 OR (?2 IS NOT NULL AND instance_id = ?2))
            AND (?3 IS NULL OR id > ?3)
@@ -113,7 +117,7 @@ pub async fn list_all(
     after: Option<i64>,
     limit: usize,
 ) -> Result<Vec<Process>> {
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at, project_copy FROM processes
          WHERE (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR id > ?2)
          ORDER BY id LIMIT ?3")?.bind(node).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
@@ -121,9 +125,9 @@ pub async fn list_all(
 /// Records a new Process as `creating`.
 pub async fn insert_process(p: &NewProcess, now: DateTime<Utc>) -> Result<Process> {
     let id = sql(
-        "INSERT INTO processes (node, instance_id, project_process_id, name, runtime, spec,
+        "INSERT INTO processes (node, instance_id, project_process_id, project_copy, name, runtime, spec,
              desired_state, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'creating', ?8, ?8) RETURNING id",
+         VALUES (?1, ?2, ?3, ?3 IS NOT NULL, ?4, ?5, ?6, ?7, 'creating', ?8, ?8) RETURNING id",
     )?
     .bind(&p.node)
     .bind(p.instance_id)
@@ -163,7 +167,7 @@ pub async fn set_state(
     Ok(())
 }
 
-/// Replaces the Process's spec, as a deploy does when its Project process changed. Encrypted like on insert.
+/// Replaces the Process's spec. Encrypted like on insert.
 pub async fn set_spec(id: i64, spec: &Map<String, Value>, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE processes SET spec = ?2, updated_at = ?3 WHERE id = ?1")?
         .bind(id)
@@ -171,6 +175,23 @@ pub async fn set_spec(id: i64, spec: &Map<String, Value>, now: DateTime<Utc>) ->
         .bind(ts(now))
         .update()
         .await?;
+    Ok(())
+}
+
+/// Records what a passed deploy installed for a Project process copy: its Project process, spec and desired state.
+/// The spec is encrypted like on insert.
+pub async fn set_planned(p: &Process, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "UPDATE processes SET project_process_id = ?2, spec = ?3, desired_state = ?4, updated_at = ?5
+         WHERE id = ?1",
+    )?
+    .bind(p.id)
+    .bind(&p.project_process_id)
+    .bind(&encrypt(Value::Object(p.spec.clone())).await?)
+    .bind(&p.desired_state)
+    .bind(ts(now))
+    .update()
+    .await?;
     Ok(())
 }
 
