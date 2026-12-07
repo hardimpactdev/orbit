@@ -11,7 +11,7 @@ sequenceDiagram
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   participant N as NATS JetStream<br/>orders · receipts
-  participant A as app-dev agent<br/>orbit-agent · Incus
+  participant A as Node agent<br/>orbit-agent · Incus
   C->>G: Attach a WebSocket app<br/>PUT /api/v1/instances/{instance}/websocket-apps/{app}
   %%> Request:
   %%> - `PUT /api/v1/instances/{instance}/websocket-apps/{app}` with a bearer token (no request body)
@@ -19,7 +19,7 @@ sequenceDiagram
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`)
   %%> - WebSocket app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
-  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle or attach Operation (`409 instance.lifecycle_busy`)
+  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
   %%> - at least one `websocket` node has applied the registry (`409 websocket.runtime_unavailable`)
   alt already attached with matching stored values
     G-->>C: 200 OK<br/>changed: false · websocket.attachment_unchanged
@@ -33,13 +33,26 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - chooses Reverb's listener (own node's bridge address if it serves Reverb, else first `websocket` node's private address) and publishes ACL endpoint, hosts line, listener CA, and the seven Reverb keys on NATS JetStream (5 min timeout; NATS auth and sealed credentials are being built)
+    %%> - chooses Reverb's listener (own node's bridge address if it serves Reverb, else first `websocket` node's private address) and publishes ACL endpoint, hosts line, listener CA, and the seven Reverb keys on NATS JetStream, adding `flavor: "production"` for production Instances (5 min timeout; NATS auth and sealed credentials are being built)
     N->>A: Deliver order<br/>journal check first
-    Note over A: Update ACL, hosts, CA trust, and .env<br/>Incus ACL · /etc/hosts · CA · dotenv edit · reload units
-    %%> What it does:
-    %%> - adds port `8443` `allow` rule to the container's network ACL, writes the `reverb.{suffix}` hosts line, and installs the listener's CA certificate
-    %%> - edits `{application}/.env` in place (preserving owner, mode, and `${...}` references)
-    %%> - when `.env` changed, removes `bootstrap/cache/config.php` and reloads active container units
+    alt development Instance
+      Note over A: Update ACL, hosts, CA trust, and .env<br/>Incus ACL · /etc/hosts · CA · dotenv edit · reload units
+      %%> What it does:
+      %%> - targets `instance-{id}`: adds port `8443` `allow` rule to the container's network ACL, writes the `reverb.{suffix}` hosts line, and installs the listener's CA certificate
+      %%> - edits `{application}/.env` in place (preserving owner, mode, and `${...}` references)
+      %%> - when `.env` changed, removes `bootstrap/cache/config.php` and reloads active container units
+    else production Instance with live release
+      Note over A: Lock release, update access, and edit .env<br/>release lock · live container · reload units
+      %%> What it does:
+      %%> - holds the release lock and targets the live release container (`instance-{id}-{sha12}`)
+      %%> - updates its network ACL, `reverb.{suffix}` hosts line, CA trust, and `{application}/.env`, clears `bootstrap/cache/config.php`, and reloads active units
+      %%> - every later release plan (`instance:deploy` and `instance:rollback`) carries the stored keys and attachment access, and release candidates keep the hosts lines
+    else production Instance with no release yet
+      Note over A: Defer container update<br/>status: deferred
+      %%> What it does:
+      %%> - no release serves yet, so the node changes nothing and answers `environment.status: deferred`
+      %%> - the Gateway still saves the attachment and stored keys so the first release picks them up
+    end
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
     %%> What it does:
     %%> - journals and publishes key names only (never secret values), then acknowledges the order

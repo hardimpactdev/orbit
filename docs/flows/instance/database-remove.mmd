@@ -11,14 +11,14 @@ sequenceDiagram
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   participant N as NATS JetStream<br/>orders · receipts
-  participant A as app-dev agent<br/>orbit-agent · Incus
+  participant A as Node agent<br/>orbit-agent · Incus
   C->>G: Detach a database connection<br/>DELETE /api/v1/instances/{instance}/database-connections/{database}
   %%> Request:
   %%> - `DELETE /api/v1/instances/{instance}/database-connections/{database}` with a bearer token and optional `prefix` (default `DB`)
   Note over G: Authenticate and check guards<br/>bearer token · Instance · attachment
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`) and valid `prefix` / JSON body (`422 validation_failed`)
-  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle or attach Operation (`409 instance.lifecycle_busy`)
+  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
   %%> - database exists (`404 not_found`) and is attached to this Instance under `prefix` (`404 database.attachment_missing`)
   alt allowed
     G->>D: Record Operation<br/>instance.database_remove
@@ -28,13 +28,24 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never secret values) and the remaining attachment access list (5 min timeout; NATS auth is being built)
+    %%> - sends SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never secret values) and the remaining attachment access list, adding `flavor: "production"` for production Instances (5 min timeout; NATS auth and sealed credentials are being built)
     N->>A: Deliver order<br/>journal check first
-    Note over A: Update container ACL and edit .env<br/>drop ACL rule · remove matched lines · reload units
-    %%> What it does:
-    %%> - drops the server's `allow` rule from the container's network ACL unless another attachment shares that server (and deletes the container's own ACL when no attachments remain)
-    %%> - removes each `<PREFIX>_*` line matching its fingerprint; keeps hand-edited or `${...}` lines under `kept`
-    %%> - when `.env` changed, removes `bootstrap/cache/config.php` and reloads active container units
+    alt development Instance
+      Note over A: Update container ACL and edit .env<br/>drop ACL rule · remove matched lines · reload units
+      %%> What it does:
+      %%> - targets `instance-{id}`: drops the server's `allow` rule from the container's network ACL unless another attachment shares that server (and deletes the container's own ACL when no attachments remain)
+      %%> - removes each `<PREFIX>_*` line matching its fingerprint; keeps hand-edited or `${...}` lines under `kept`
+      %%> - when `.env` changed, removes `bootstrap/cache/config.php` and reloads active container units
+    else production Instance with live release
+      Note over A: Lock release, update ACL, and edit .env<br/>release lock · live container · reload units
+      %%> What it does:
+      %%> - holds the release lock and updates the live release container (`instance-{id}-{sha12}`) in place: drops the unused ACL rule, removes matched `<PREFIX>_*` lines, clears `bootstrap/cache/config.php`, and reloads active units
+    else production Instance with no release yet
+      Note over A: Defer container update<br/>status: deferred
+      %%> What it does:
+      %%> - no release serves yet, so the node changes nothing and answers `environment.status: deferred`
+      %%> - the Gateway still deletes the attachment and stored keys so later releases do not receive them
+    end
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
     %%> What it does:
     %%> - journals and publishes key names only (`removed`, `kept`), then acknowledges the order

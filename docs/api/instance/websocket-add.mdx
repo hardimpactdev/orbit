@@ -9,17 +9,17 @@ description: "Attach a WebSocket app to an Instance and write its Reverb keys in
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**: None.
-- **Requirements**: The app is not the reserved `gateway` app, the numeric Instance ID is `active`, its node is online, no other lifecycle or attachment Operation of the Instance is running, and at least one `websocket` node has applied the registry (`409` `websocket.runtime_unavailable` otherwise).
+- **Requirements**: The app is not the reserved `gateway` app, the numeric Instance ID is `active`, its node is online, no other lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running, and at least one `websocket` node has applied the registry (`409` `websocket.runtime_unavailable` otherwise).
 - **Execution**:
   1. Builds the seven keys `BROADCAST_CONNECTION=reverb`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST=reverb.<suffix>` (using the Gateway's domain suffix, such as `reverb.orbit`), `REVERB_PORT=8443`, and `REVERB_SCHEME=https`.
   2. When the Instance already holds this app with the same stored values, answers HTTP `200 OK` with `changed: false` and `code: websocket.attachment_unchanged`. Nothing runs.
-  3. Otherwise starts an `instance.websocket_add` Operation and answers HTTP `202 Accepted`. The Instance uses Reverb's listener on its own node when that node serves Reverb (at the Instance bridge's address), else on the first `websocket` node by name (at its private address). The Gateway publishes an `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`). NATS authentication and sealed credentials for agent orders are being built.
+  3. Otherwise starts an `instance.websocket_add` Operation and answers HTTP `202 Accepted`. The Instance uses Reverb's listener on its own node when that node serves Reverb (at the Instance bridge's address), else on the first `websocket` node by name (at its private address). The Gateway publishes an `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`), adding `flavor: "production"` for production Instances. NATS authentication and sealed credentials for agent orders are being built.
   4. On the node, `orbit-agent` adds an `allow` rule for the listener (port `8443`) to the Incus container's own network ACL, writes the hosts line `reverb.<suffix>` with the listener's address, installs the listener's certificate authority into the container's trust store, edits `{application}/.env` in place, removes Laravel's cached configuration (`bootstrap/cache/config.php`), reloads the Instance's active units, and publishes a journaled receipt on `orbit.agent.{node}.receipts`. An Instance holds one app, so adding another app replaces the first one's values.
   5. After the receipt succeeds, the Gateway records the attachment and stores the encrypted keys.
-- **Production Instances**: the node changes the live release container in the same way, under the release lock. Before the first release nothing serves, so the node changes nothing and the Gateway only stores the keys. Every release build writes the stored keys into `.env` and gives the release container the same network rule, hosts line and certificate authority, so each new release and a rollback keep the attachment.
-- **Result**: `instance_id`, `name`, `keys`, `operation` (`attach`), `changed`, `key_count`, and the node's report of key names. Secret values never appear.
+- **Production Instances**: When a live release serves, `orbit-agent` holds the release lock and changes the live release container (`instance-<id>-<sha12>`) in place. Before the first release nothing serves, so `orbit-agent` changes nothing (`environment.status: deferred`) and the Gateway records the attachment and stores the keys. Every release plan (`instance:deploy` and `instance:rollback`) carries the stored keys and attachment access (network rule, `reverb.<suffix>` hosts line, and certificate authority), and release candidates keep the attachments' hosts lines after cloning, so each new release and every rollback keep the attachment.
+- **Result**: `instance_id`, `name`, `keys`, `operation` (`attach`), `changed`, `key_count`, and the node's report (`environment` status—`changed`, `unchanged`, or `deferred`—and key names, plus `access` flags). Secret values never appear.
 
-Publishing an app on a public Route (`public`) is not supported.
+Public websocket routing is being built; this endpoint attaches private Reverb access only.
 
 ## Flow
 
@@ -28,6 +28,7 @@ Publishing an app on a public Route (`public`) is not supported.
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the attachment write from a synchronous Gateway-only record write into a short `instance.websocket_add` Operation (`202 Accepted`, or `200 OK` when unchanged) over NATS JetStream (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that configures the container's network ACL, hosts entry, and Reverb CA trust; NATS authentication and sealed credentials are being built.
+- Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), carries access into every release plan and candidate hosts lines, and waits for running `instance.clone` and `instance.rollback` Operations.
 - Omitted the `public` body option and public web-proxy publication, and aligned refusal codes (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.runtime_unavailable`) with `orbit-gateway`.
 </Accordion>
 
@@ -39,6 +40,6 @@ Publishing an app on a public Route (`public`) is not supported.
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
 | `409` | `websocket.app_reserved` | The reserved `gateway` WebSocket app cannot be attached to an Instance. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
-| `409` | `instance.lifecycle_busy` | Another lifecycle or attachment Operation of the Instance is running. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running. |
 | `409` | `websocket.runtime_unavailable` | No `websocket` node has applied the registry yet, so there is no listener to reach. |
 | `500` | `internal` | Internal database error. |

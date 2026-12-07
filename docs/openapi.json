@@ -2369,7 +2369,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.database_add` Operation that attaches a database connection, updates the container's network ACL, writes `<PREFIX>_*` keys into `.env`, and records the attachment after the node answers. Returns `200 OK` with `changed: false` when already attached with identical stored values.",
+        "description": "Starts an `instance.database_add` Operation that attaches a database connection, updates the container's network ACL, writes `<PREFIX>_*` keys into `.env`, and records the attachment after the node answers. On a production Instance, updates the live release under the release lock, or only stores the keys when no release serves yet; every release plan carries the attachment access. Returns `200 OK` with `changed: false` when already attached with identical stored values.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -2465,7 +2465,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.database_remove` Operation that removes Orbit-written `<PREFIX>_*` lines from `.env`, updates the container's network ACL, and deletes the attachment record.",
+        "description": "Starts an `instance.database_remove` Operation that removes Orbit-written `<PREFIX>_*` lines from `.env`, updates the container's network ACL, and deletes the attachment record. On a production Instance, updates the live release under the release lock, or only removes the stored keys when no release serves yet.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -2540,7 +2540,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.websocket_add` Operation that updates the container's network ACL, hosts entry, and Reverb CA trust, writes the seven Reverb environment keys into `.env`, and records the attachment after the node answers. Returns `200 OK` with `changed: false` when already attached with identical stored values.",
+        "description": "Starts an `instance.websocket_add` Operation that updates the container's network ACL, hosts entry, and Reverb CA trust, writes the seven Reverb environment keys into `.env`, and records the attachment after the node answers. On a production Instance, updates the live release under the release lock, or only stores the keys when no release serves yet; every release plan carries the attachment access and release candidates keep the hosts lines. Returns `200 OK` with `changed: false` when already attached with identical stored values.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -2602,7 +2602,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.websocket_remove` Operation that removes the Reverb network ACL rule, hosts line, CA trust, and Orbit-written Reverb keys from `.env`, and deletes the attachment record.",
+        "description": "Starts an `instance.websocket_remove` Operation that removes the Reverb network ACL rule, hosts line, CA trust, and Orbit-written Reverb keys from `.env`, and deletes the attachment record. On a production Instance, updates the live release under the release lock, or only removes the stored keys when no release serves yet.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"

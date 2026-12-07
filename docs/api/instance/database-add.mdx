@@ -11,15 +11,15 @@ description: "Attach a database connection to an Instance and write its environm
 - **Request body** (optional; unknown fields are rejected with `422`):
   - `prefix`: uppercase environment key prefix matching `^[A-Z][A-Z0-9_]{0,31}$`. Defaults to `DB`.
   - `replace`: when `true`, allows the add to change keys the Instance already stores. Defaults to `false`.
-- **Requirements**: The numeric Instance ID is `active` and its node is online, no other lifecycle or attachment Operation of the Instance is running, the database is `active`, and its database server records the addresses it publishes on.
+- **Requirements**: The numeric Instance ID is `active` and its node is online, no other lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running, the database is `active`, and its database server records the addresses it publishes on.
 - **Execution**:
   1. Builds the six keys `<PREFIX>_CONNECTION` (`pgsql`), `_HOST`, `_PORT` (the server's port), `_DATABASE`, `_USERNAME`, and `_PASSWORD`. `_HOST` is the Instance bridge's address when the server runs on the Instance's node, else the server node's private address.
   2. When the Instance already attaches this database under `prefix` and stores the same values, answers HTTP `200 OK` with `changed: false` and `code: database.attachment_unchanged`. Nothing runs.
-  3. Otherwise starts an `instance.database_add` Operation and answers HTTP `202 Accepted`. The Gateway publishes an `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`). NATS authentication and sealed credentials for agent orders are being built.
+  3. Otherwise starts an `instance.database_add` Operation and answers HTTP `202 Accepted`. The Gateway publishes an `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`), adding `flavor: "production"` for production Instances. NATS authentication and sealed credentials for agent orders are being built.
   4. On the node, `orbit-agent` adds an `allow` rule for the server's address and port to the Incus container's own network ACL (every container NIC otherwise rejects the node's server ports), writes the keys into `{application}/.env` in place, removes Laravel's cached configuration (`bootstrap/cache/config.php`), reloads the Instance's active units, and publishes a journaled receipt on `orbit.agent.{node}.receipts`.
   5. Only after the receipt succeeds does the Gateway record the attachment and store the encrypted keys. A failed run records nothing, so the same call can run again.
-- **Production Instances**: the node changes the live release container in the same way, under the release lock. Before the first release nothing serves, so the node changes nothing and the Gateway only stores the keys. Every release build writes the stored keys into `.env` and gives the release container the same network rule, so each new release and a rollback keep the attachment.
-- **Result**: `instance_id`, `slug`, `prefix`, `keys`, `host`, `port`, `operation` (`attach`), `changed`, `key_count`, and the node's report of key names (`written`, `added`, `kept`, `unchanged`). Secret values never appear in the answer or the Operation.
+- **Production Instances**: When a live release serves, `orbit-agent` holds the release lock and changes the live release container (`instance-<id>-<sha12>`) in place. Before the first release nothing serves, so `orbit-agent` changes nothing (`environment.status: deferred`) and the Gateway records the attachment and stores the keys. Every release plan (`instance:deploy` and `instance:rollback`) carries the stored keys and attachment network access, and release candidates keep the attachments' hosts lines, so each new release and every rollback keep the attachment.
+- **Result**: `instance_id`, `slug`, `prefix`, `keys`, `host`, `port`, `operation` (`attach`), `changed`, `key_count`, and the node's report (`environment` status—`changed`, `unchanged`, or `deferred`—and key names `written`, `added`, `kept`, `unchanged`, plus `access` flags). Secret values never appear in the answer or the Operation.
 
 The `.env` edit updates existing keys in place, appends missing keys at the end, preserves values containing `${...}` references, and keeps every other byte, owner, and file mode intact.
 
@@ -30,6 +30,7 @@ The `.env` edit updates existing keys in place, appends missing keys at the end,
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the attachment write from a synchronous Gateway-only record write (deferred to `env:sync`) into a short `instance.database_add` Operation (`202 Accepted`, or `200 OK` when unchanged) that sends an `instance.connection_environment` order over NATS JetStream (`orbit.agent.{node}.orders`) with a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), and waits for running `instance.clone` and `instance.rollback` Operations.
 - Omitted `network` and `shared` options and aligned refusal codes (`env.owner_unavailable`, `instance.lifecycle_busy`, `operation.target_busy`, `database.environment_conflict`, `database.network_unavailable`) with `orbit-gateway`.
 </Accordion>
 
@@ -40,7 +41,7 @@ The `.env` edit updates existing keys in place, appends missing keys at the end,
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The Instance or database connection does not exist. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
-| `409` | `instance.lifecycle_busy` | Another lifecycle or attachment Operation of the Instance is running. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running. |
 | `409` | `operation.target_busy` | The database is not `active`. |
 | `409` | `database.environment_conflict` | The add would change keys the Instance stores and `replace` is not `true`. |
 | `409` | `websocket.runtime_unavailable` | The Instance also attaches a WebSocket app, but no websocket node has applied the registry yet. |
