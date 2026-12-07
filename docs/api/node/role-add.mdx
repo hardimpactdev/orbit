@@ -16,7 +16,7 @@ description: "Assign a role to a node, or retry a failed role."
   5. Checks that the node is online (`last_seen` within 15 seconds) and publishes a sealed `role.add` order to NATS JetStream (`orbit.agent.<node>.orders`, deterministic ID `<operation>.<n>`, 30-minute timeout), waiting for its receipt (`orbit.agent.<node>.receipts`). `node.role_add` resumes automatically after Gateway downtime.
   6. On success, the role becomes `active` and the Operation succeeds.
 - **What each role installs**:
-  - `app-dev` — Incus development container host, Caddy (the web proxy), and the shared development runtime (PHP with FrankenPHP and Composer).
+  - `app-dev` — Incus development container host, Caddy (the web proxy), and the shared development runtime (PHP with FrankenPHP and Composer). A node inside a container gets its btrfs Incus pool `<prefix>-instances` in `/var/lib/<prefix>/instance-pool`, which the role makes. A real node must hold that pool on ZFS first. If the pool cannot be made, the role becomes `failed` with `instance.host_unavailable`.
   - `app-prod` — Incus production container host, Caddy (the web proxy), and the shared production runtime (PHP with FrankenPHP and Composer).
   - `database` — Docker. [`database:server:create`](/api/database/server-create) then runs the PostgreSQL server.
   - `websocket` — Caddy (the web proxy), the shared development runtime, and Reverb (the realtime websocket server).

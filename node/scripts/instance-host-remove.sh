@@ -1,9 +1,11 @@
 # Removes a container host's Incus project (its images and profile with it) once it holds no container, and the bridge
 # once no other project's container or profile uses it, with the ufw rules instance-host.sh made for it (comment
-# `<bridge>-<what>`). The pool and the Incus packages stay: an operator made a ZFS pool, and apt packages stay as with every role.
-# Args: project bridge. Prints `changed` or `unchanged`.
+# `<bridge>-<what>`). The pool goes when it carries the role's owner key (`<owner>=true`), and then its folder, unless the
+# folder is a mount; a pool the role owns that something still uses refuses. An operator's pool and the Incus packages stay,
+# as apt packages do with every role.
+# Args: project bridge pool owner folder. Prints `changed` or `unchanged`.
 set -eu
-project=$1 bridge=$2
+project=$1 bridge=$2 pool=$3 owner=$4 folder=$5
 changed=unchanged
 if ! command -v incus >/dev/null 2>&1; then
 	echo unchanged
@@ -21,6 +23,19 @@ if incus project show "$project" >/dev/null 2>&1; then
 	printf 'config: {}\ndevices: {}\n' | incus profile edit default --project "$project"
 	incus project delete "$project"
 	changed=changed
+fi
+if incus storage show "$pool" >/dev/null 2>&1 && [ "$(incus storage get "$pool" "$owner")" = true ]; then
+	if ! incus storage show "$pool" | grep -qx 'used_by: \[\]'; then
+		echo "instance.host_busy: Incus pool $pool is still in use; remove what uses it first" >&2
+		exit 1
+	fi
+	incus storage delete "$pool"
+	changed=changed
+	# Incus takes the pool's subvolume; the folder the role made goes with it.
+	if [ -d "$folder" ] && ! mountpoint -q "$folder"; then
+		rmdir "$folder/pool" 2>/dev/null || true
+		rmdir "$folder"
+	fi
 fi
 if incus network show "$bridge" >/dev/null 2>&1 && incus network show "$bridge" | grep -qx 'used_by: \[\]'; then
 	incus network delete "$bridge"

@@ -66,12 +66,16 @@ struct EnsureInput {
     #[serde(default)]
     socket: Option<String>,
     pool: String,
-    /// The new folder a missing pool's btrfs subvolumes go in, inside a btrfs mount.
+    /// The new folder a missing pool's btrfs subvolumes go in, on a btrfs filesystem.
     source: String,
+    /// `user.*` keys a new pool carries, such as the owner key of the role that made it.
+    #[serde(default)]
+    config: BTreeMap<String, String>,
     timeout_ms: u64,
 }
 
-/// Makes a missing storage pool with the `btrfs` driver in the folder `source`, which Incus creates, and answers 1. A pool
+/// Makes a missing storage pool with the `btrfs` driver in the folder `source`, which Incus creates, with the `user.*` keys
+/// of `config`, and answers 1. A pool
 /// that is there answers 0 when its driver is `zfs` or `btrfs`, the two drivers that copy by clone; its source is not
 /// compared, as an operator may have made it.
 ///
@@ -89,6 +93,12 @@ pub fn pool_ensure(raw: &serde_json::Value) -> Result<u32, Failure> {
             "source is not a plain absolute path",
         ));
     }
+    if input.config.keys().any(|key| !key.starts_with("user.")) {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "config holds a key outside user.*",
+        ));
+    }
     let client = connect(input.socket.as_deref(), input.timeout_ms, &[])?;
     let url = format!("/1.0/storage-pools/{}", encode(&input.pool));
     let driver = |pool: &serde_json::Value| pool["driver"].as_str().map(str::to_owned);
@@ -101,7 +111,9 @@ pub fn pool_ensure(raw: &serde_json::Value) -> Result<u32, Failure> {
             )),
         };
     }
-    let body = serde_json::json!({"name": input.pool, "driver": "btrfs", "config": {"source": input.source}});
+    let mut config = input.config;
+    config.insert("source".to_owned(), input.source);
+    let body = serde_json::json!({"name": input.pool, "driver": "btrfs", "config": config});
     client.change("POST", "/1.0/storage-pools", Some(&body), None)?;
     match client.get(&url)? {
         Some((pool, _)) if driver(&pool).as_deref() == Some("btrfs") => Ok(1),
@@ -133,6 +145,19 @@ mod ensure_tests {
     }
 
     #[test]
+    fn a_new_pool_carries_its_owner_key() {
+        let fake = Fake::new();
+        let mut input = order(&fake);
+        input["config"] = json!({"user.orbit.instance-host": "true"});
+        assert_eq!(pool_ensure(&input), Ok(1));
+        let doc = fake
+            .doc("/1.0/storage-pools/orbit-instances")
+            .expect("the pool");
+        assert_eq!(doc["config"]["user.orbit.instance-host"], "true");
+        assert_eq!(doc["config"]["source"], "/var/lib/orbit/instance-pool/pool");
+    }
+
+    #[test]
     fn a_pool_that_is_there_must_clone() {
         let fake = Fake::new();
         fake.insert(
@@ -159,6 +184,7 @@ mod ensure_tests {
             ("source", json!("/var/../etc")),
             ("pool", json!("a/b")),
             ("driver", json!("dir")),
+            ("config", json!({"source": "/elsewhere"})),
         ] {
             let mut input = order(&fake);
             input[field] = value.clone();

@@ -20,6 +20,7 @@ description: "Remove an active role or clear a failed role from a node."
   5. On success, the Gateway deletes the role assignment, releases the node lock, and marks the Operation `succeeded`.
 - **What removal removes and keeps**:
   - Stops and removes the services and software installed for the role (`app-dev`: Incus development container host and Caddy; `app-prod`: Incus production container host, Caddy, and the shared production runtime; `database`: PostgreSQL container; `websocket`: Reverb and Caddy; `vpn`: stops the WireGuard hub and private DNS and deletes their files; `gateway`: removes no node software).
+  - Deletes the Incus pool and its folder when the role made them. A pool the role did not make stays.
   - Keeps shared parts (Caddy, shared runtimes, and container hosts) when another installed role on the node still uses them. The agent runs from its own folder, which no role removes.
   - Keeps database data and the `vpn` WireGuard private key, unless `purge_data: true` with `force: true` is sent. Installed system packages and the agent user stay on the node.
 - **Safe to repeat and failure handling**: Every removal step is idempotent. If a step fails, the run stops at that step and finished removals stay on the node with no rollback. On failure (including when the node is offline or times out after 30 minutes), the role keeps its previous status (`active` or `failed`), the node lock is released, and the Operation fails. Call `node:role:remove` again to retry; completed steps are skipped.

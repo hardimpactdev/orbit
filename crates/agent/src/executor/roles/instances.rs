@@ -2,13 +2,15 @@
 //! convergence prepares a Node (`instance-host.yml`, `task-container-host-prepare.yml`, `instance-image.yml`).
 //!
 //! Incus comes from Orbit's pinned packages and is never upgraded in place. A node inside a container (a nested node) gets
-//! a btrfs pool at [`nested_pool_source`]; every other node must hold the ZFS pool its operator made. Containers get the
-//! shared development runtime folder read-only at the same path.
+//! a btrfs pool in [`nested_pool_source`], which the role makes on the node's btrfs root and removes with the role; every
+//! other node must hold its ZFS pool already. Containers get the shared development runtime folder read-only at the same
+//! path.
 //!
 //! The pool, bridge, project and profile go through `orbit-incus` ([`converge`]). The image build and the removal stay
 //! scripts: `orbit-incus` has no image primitives.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::DirBuilderExt;
 
 use serde_json::json;
 
@@ -52,13 +54,19 @@ pub fn bridge(s: &Settings) -> String {
     format!("{base}inst0")
 }
 
-/// The btrfs filesystem a nested node's pool of the flavor lives on.
+/// The folder a nested node's pool of the flavor lives in, on the node's btrfs root. The role makes it.
 pub fn nested_pool_source(s: &Settings, flavor: Flavor) -> String {
     format!(
         "{}/{}-pool",
         s.lib(),
         &kind(flavor)[..kind(flavor).len() - 1]
     )
+}
+
+/// The `user.*` key on a pool the role made, so its removal deletes only that pool and never an operator's (Orbit's
+/// `user.orbit.ci-runner`).
+pub fn pool_owner(s: &Settings) -> String {
+    format!("user.{}.instance-host", s.prefix)
 }
 
 /// The alias creates start from; it points at the newest build of the image definition.
@@ -123,6 +131,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
             project: project(s, flavor),
             bridge: bridge(s),
             pool: pool(s, flavor),
+            pool_owner: pool_owner(s),
             nested_source: nested_pool_source(s, flavor),
             runtime: runtime::root(s, flavor),
             path: path(s, flavor),
@@ -144,12 +153,19 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
     ]
 }
 
-/// Removes the flavor's project once it holds no container, and the bridge once no project uses it. The pool and Incus stay.
+/// Removes the flavor's project once it holds no container, the bridge once no project uses it, and the pool and its
+/// folder when the role made them ([`pool_owner`]) and nothing uses the pool. An operator's pool and Incus stay.
 pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
     vec![script(
         "instance-host-remove",
         REMOVE,
-        vec![project(s, flavor), bridge(s)],
+        vec![
+            project(s, flavor),
+            bridge(s),
+            pool(s, flavor),
+            pool_owner(s),
+            nested_pool_source(s, flavor),
+        ],
     )]
 }
 
@@ -159,7 +175,9 @@ pub struct Host {
     pub project: String,
     pub bridge: String,
     pub pool: String,
-    /// The btrfs filesystem a nested node's pool lives on.
+    /// The `user.*` key a pool the role makes carries ([`pool_owner`]).
+    pub pool_owner: String,
+    /// The folder on the node's btrfs root a nested node's pool lives in.
     pub nested_source: String,
     /// The runtime folder every container mounts read-only at its own path.
     pub runtime: String,
@@ -243,8 +261,7 @@ pub fn free_subnet(used: &str) -> Option<String> {
         .find(|subnet| !used.contains(&format!("{subnet}.")))
 }
 
-/// Converges the pool, the bridge, the project and its default profile. A real node must already hold its pool; a nested
-/// node gets a btrfs pool in [`Host::nested_source`], which must be a btrfs mount. Answers whether anything changed.
+/// Converges the pool ([`pool_order`]), the bridge, the project and its default profile. Answers whether anything changed.
 pub fn converge(host: &Host) -> Result<bool, String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let nested = std::process::Command::new("systemd-detect-virt")
@@ -258,25 +275,8 @@ pub fn converge(host: &Host) -> Result<bool, String> {
         Err(f) if f.code == "incus.pool_missing" => true,
         Err(f) => return Err(incus(f)),
     };
-    if missing && !nested {
-        return Err(format!(
-            "instance.host_unavailable: the node has no Incus pool {}; create it on its own ZFS dataset first: \
-             incus storage create {} zfs source=<zpool>/{}",
-            host.pool, host.pool, host.pool
-        ));
-    }
-    if missing && filesystem(&host.nested_source).as_deref() != Some("btrfs") {
-        return Err(format!(
-            "instance.host_unavailable: {} must be a btrfs filesystem for the pool of a nested node",
-            host.nested_source
-        ));
-    }
-    // As Orbit's inner pool: a new folder inside the mount, so Incus makes the subvolume itself and never lists the
-    // mount's subvolumes, which an unprivileged nested node may not.
-    changes += orbit_incus::pool_ensure(&json!({
-        "pool": host.pool, "source": format!("{}/pool", host.nested_source), "timeout_ms": 60_000,
-    }))
-    .map_err(|f| match f.code {
+    let order = pool_order(host, missing, nested, filesystem)?;
+    changes += orbit_incus::pool_ensure(&order).map_err(|f| match f.code {
         "incus.pool_driver_unsupported" => format!(
             "instance.pool_driver_unsupported: pool {} must use zfs or btrfs",
             host.pool
@@ -336,6 +336,52 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     .map_err(incus)?;
     changes += orbit_incus::profile_ensure(&profile(host, nested)).map_err(incus)?;
     Ok(changes > 0)
+}
+
+/// The `incus.pool.ensure` order for the host's pool. A pool that is there needs nothing made. A missing pool on a nested
+/// node goes in [`Host::nested_source`], which this makes (root only, others may pass through, as Incus's own pool folder)
+/// and which must lie on btrfs; `filesystem` names a path's filesystem type. As Orbit's inner pool, Incus makes the pool's
+/// subvolume in a new folder inside it and never lists the root's other subvolumes, which an unprivileged nested node may
+/// not. A missing pool on any other node refuses: its ZFS dataset comes from the Gateway, and this is where its order will
+/// attach.
+pub fn pool_order(
+    host: &Host,
+    missing: bool,
+    nested: bool,
+    filesystem: impl Fn(&str) -> Option<String>,
+) -> Result<serde_json::Value, String> {
+    let order = json!({
+        "pool": host.pool, "source": format!("{}/pool", host.nested_source),
+        "config": {host.pool_owner.as_str(): "true"}, "timeout_ms": 60_000,
+    });
+    if !missing {
+        return Ok(order);
+    }
+    if !nested {
+        return Err(format!(
+            "instance.host_unavailable: the node has no Incus pool {}; create it on its own ZFS dataset first: \
+             incus storage create {} zfs source=<zpool>/{}",
+            host.pool, host.pool, host.pool
+        ));
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o711)
+        .create(&host.nested_source)
+        .map_err(|e| {
+            format!(
+                "instance.host_unavailable: cannot make the pool folder {}: {e}",
+                host.nested_source
+            )
+        })?;
+    match filesystem(&host.nested_source).as_deref() {
+        Some("btrfs") => Ok(order),
+        other => Err(format!(
+            "instance.host_unavailable: the pool folder {} must lie on btrfs, not {}",
+            host.nested_source,
+            other.unwrap_or("an unreadable filesystem")
+        )),
+    }
 }
 
 /// The ufw rules a container bridge needs, as Orbit's `task-container-host-prepare.yml` adds them: DHCP and DNS from
@@ -484,6 +530,9 @@ case "$1 $2" in
 "storage list") echo 'omega-instances,zfs' ;;
 "network get") echo 10.253.9.1/24 ;;
 "network show") [ -e "$d/bridge-gone" ] && exit 1; echo 'used_by: []' ;;
+"storage show") [ -e "$d/pool" ] || exit 1; cat "$d/pool" ;;
+"storage get") [ -e "$d/pool-owned" ] && echo true ;;
+"storage delete") rm "$d/pool" ;;
 "project show") exit 1 ;;
 "list "*) ;;
 esac
@@ -560,7 +609,17 @@ esac
         kept.insert_str(0, "ufw allow 22/tcp comment 'orbit:ssh'\n");
         std::fs::write(&rules, &kept).unwrap();
         std::fs::write(dir.join("bridge-gone"), "").unwrap();
-        let (out, _) = with_stubs(&dir, REMOVE, &[project.as_str(), &bridge]);
+        let args = |folder: &str| {
+            [
+                project.clone(),
+                bridge.clone(),
+                pool(&s, f),
+                pool_owner(&s),
+                folder.to_owned(),
+            ]
+        };
+        let none = dir.join("no-folder").display().to_string();
+        let (out, _) = with_stubs(&dir, REMOVE, &args(&none).each_ref().map(String::as_str));
         assert_eq!(out, "changed\n");
         assert_eq!(
             std::fs::read_to_string(&rules).unwrap(),
@@ -662,6 +721,44 @@ exit 0
     }
 
     #[test]
+    fn removal_deletes_only_the_pool_and_folder_the_role_made() {
+        let dir = std::env::temp_dir().join(format!("orbit-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bridge-gone"), "").unwrap();
+        let s = settings("omega");
+        let f = Flavor::Development;
+        let folder = dir.join("instance-pool");
+        std::fs::create_dir_all(folder.join("pool")).unwrap();
+        let args = [
+            project(&s, f),
+            bridge(&s),
+            pool(&s, f),
+            pool_owner(&s),
+            folder.display().to_string(),
+        ];
+        let args = args.each_ref().map(String::as_str);
+        // An operator's pool (no owner key) stays, with its folder.
+        std::fs::write(dir.join("pool"), "used_by: []\n").unwrap();
+        let (out, log) = with_stubs(&dir, REMOVE, &args);
+        assert_eq!(out, "unchanged\n");
+        assert!(!log.contains("storage delete"), "{log}");
+        assert!(folder.exists());
+        // The role's own pool goes, and its folder with it.
+        std::fs::write(dir.join("pool-owned"), "").unwrap();
+        let (out, log) = with_stubs(&dir, REMOVE, &args);
+        assert_eq!(out, "changed\n");
+        assert!(
+            log.contains("incus storage delete omega-instances"),
+            "{log}"
+        );
+        assert!(!folder.exists());
+        // A second run has nothing left to do.
+        let (out, _) = with_stubs(&dir, REMOVE, &args);
+        assert_eq!(out, "unchanged\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn install_ends_with_the_host_then_the_image() {
         let s = settings("orbit");
         let steps = install(&s, Flavor::Production);
@@ -723,6 +820,7 @@ exit 0
             project: "orbit-instances".into(),
             bridge: "orbitinst0".into(),
             pool: "orbit-instances".into(),
+            pool_owner: "user.orbit.instance-host".into(),
             nested_source: "/var/lib/orbit/instance-pool".into(),
             runtime: "/opt/orbit-runtime".into(),
             path: path(&s, Flavor::Development),
@@ -760,6 +858,65 @@ exit 0
             false,
         );
         assert!(plain["config"].get("environment.http_proxy").is_none());
+    }
+
+    fn nested_host(dir: &std::path::Path) -> Host {
+        let s = settings("orbit-omega");
+        let Some(Step::InstanceHost(mut host)) = install(&s, Flavor::Development)
+            .into_iter()
+            .find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("no host step")
+        };
+        host.nested_source = dir.join("instance-pool").display().to_string();
+        host
+    }
+
+    #[test]
+    fn a_fresh_nested_node_gets_its_pool_folder_and_a_pool_the_role_owns() {
+        let dir = std::env::temp_dir().join(format!("orbit-pool-{}", uuid::Uuid::new_v4()));
+        let host = nested_host(&dir);
+        assert_eq!(host.pool, "orbit-omega-instances");
+        let btrfs = |_: &str| Some("btrfs".to_owned());
+        let order = pool_order(&host, true, true, btrfs).expect("the pool order");
+        let folder = std::fs::metadata(&host.nested_source).expect("the pool folder");
+        assert!(folder.is_dir());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(folder.permissions().mode() & 0o777, 0o711);
+        assert_eq!(order["pool"], "orbit-omega-instances");
+        assert_eq!(order["source"], format!("{}/pool", host.nested_source));
+        assert_eq!(order["config"]["user.orbit-omega.instance-host"], "true");
+        // A second run finds the folder and makes the same order; with the pool there, `pool_ensure` answers 0.
+        assert_eq!(pool_order(&host, true, true, btrfs), Ok(order.clone()));
+        assert_eq!(pool_order(&host, false, true, btrfs), Ok(order));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_pool_that_cannot_be_made_fails_the_role() {
+        let dir = std::env::temp_dir().join(format!("orbit-pool-{}", uuid::Uuid::new_v4()));
+        let host = nested_host(&dir);
+        let ext4 = |_: &str| Some("ext2/ext3".to_owned());
+        let refused = pool_order(&host, true, true, ext4).unwrap_err();
+        assert!(
+            refused.starts_with("instance.host_unavailable:"),
+            "{refused}"
+        );
+        assert!(refused.contains("must lie on btrfs"), "{refused}");
+        // A file where the folder belongs.
+        let blocked = nested_host(&dir.join("blocked"));
+        std::fs::create_dir_all(dir.join("blocked")).unwrap();
+        std::fs::write(&blocked.nested_source, "").unwrap();
+        let refused = pool_order(&blocked, true, true, |_: &str| Some("btrfs".into())).unwrap_err();
+        assert!(refused.contains("cannot make the pool folder"), "{refused}");
+        // A real node never gets a btrfs pool: its ZFS dataset is not this role's to make.
+        let real = pool_order(&nested_host(&dir.join("real")), true, false, |_: &str| {
+            Some("btrfs".into())
+        })
+        .unwrap_err();
+        assert!(real.starts_with("instance.host_unavailable:"), "{real}");
+        assert!(!dir.join("real").exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
