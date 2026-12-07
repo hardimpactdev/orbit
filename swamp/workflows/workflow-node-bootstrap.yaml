@@ -168,6 +168,30 @@ jobs:
           echo "$(id -un) logs in by key and runs sudo"
       inputs: {}
 
+  # Signed apt repositories need gpg (tool.repository_failed without it), and the stock Ubuntu 26.04 image lacks it. dpkg's
+  # package state alone decides: a node that holds gnupg (`hold ok installed`) has it, and apt would refuse to touch it.
+  - name: Install gnupg
+    dependsOn: [{step: Check the inputs, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/cfgmgmt/exec'
+      behaviorName: ${{ inputs.name_prefix + "-gnupg-" + inputs.node }}
+      methodName: apply
+      globalArgs:
+        nodeHost: ${{ inputs.host }}
+        nodeUser: ${{ inputs.ssh_user }}
+        nodePort: ${{ inputs.ssh_port }}
+        nodeIdentityFile: ${{ inputs.ssh_identity_file }}
+        become: ${{ inputs.ssh_user != "root" }}
+        command: |-
+          set -eu
+          if [ "$(dpkg-query -W -f '${db:Status-Status}' gnupg 2>/dev/null || true)" = installed ]; then echo unchanged; exit 0; fi
+          export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+          apt-get -o DPkg::Lock::Timeout=300 update -q >/dev/null
+          apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends gnupg >/dev/null
+          echo changed
+      inputs: {}
+
   - name: Create the config folder
     dependsOn: [{step: Check the inputs, condition: {type: succeeded}}]
     task:
@@ -333,6 +357,7 @@ jobs:
     - {step: Stage the SSH hardening, condition: {type: succeeded}}
     - {step: Prove the login user, condition: {type: succeeded}}
     - {step: Check the agent runs, condition: {type: succeeded}}
+    - {step: Install gnupg, condition: {type: succeeded}}
     # Skipped when harden_ssh is false: root login stays as the node has it.
     guard: ${{ !inputs.harden_ssh }}
     task:

@@ -48,7 +48,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 
     1. Connects over SSH as `root` on a new machine (or as `ssh_user` on later runs).
     2. Creates the `orbit` login user, adds `public_key`, grants passwordless sudo, and proves both key login and sudo work over a new SSH connection.
-    3. Confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the runtime folder.
+    3. Installs `gnupg` if it is missing (signed apt repositories need it), and confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the runtime folder.
     4. Writes `/etc/orbit/agent.env` (with `ORBIT_NAME_PREFIX`), sets up and starts `orbit-agent.service`, and checks that the agent stays active.
     5. Locks root SSH login as the last step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, Orbit restores the previous SSH state and stops. With `harden_ssh` set to `false`, Orbit skips this step and root login stays as it was.
 

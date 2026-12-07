@@ -150,6 +150,11 @@ class DefaultPrefix(unittest.TestCase):
         for name, step in self.steps.items():
             self.assertNotIn(step["task"].get("behaviorType"), ("@swamp/cfgmgmt/fetch", "@swamp/cfgmgmt/copy_file"), name)
 
+    def test_installs_gnupg_by_package_state(self):
+        command = global_args(self.steps, "Install gnupg")["command"]
+        self.assertIn("dpkg-query -W -f '${db:Status-Status}' gnupg", command)
+        self.assertIn("install -y -q --no-install-recommends gnupg", command)
+
     def test_refuses_bad_inputs_before_connecting(self):
         # 192.0.2.1 is TEST-NET-1: nothing answers there, so a step that tried to connect would hang or fail.
         cases = ({"ssh_user": "ubuntu;id"}, {"login_user": "root"}, {"login_user": "orbit;id"}, {"node": "app.dev"},
@@ -349,7 +354,11 @@ class FreshNode(unittest.TestCase):
         self.assertEqual(self.in_container("sshd", "-T", "-C", "user=root,host=h,addr=127.0.0.1").count("permitrootlogin no"), 1)
         self.assertEqual(self.ssh("root"), 255, "root login still works")
         self.assertEqual(self.ssh("orbit"), 0, "orbit cannot log in and sudo")
-        # Later runs connect as orbit and change nothing in SSH.
+        self.assertEqual(self.in_container("dpkg-query", "-W", "-f=${db:Status-Status}", "gnupg"), "installed")
+        # Later runs connect as orbit and change nothing in SSH. A held gnupg counts as installed: apt-get, which now
+        # fails, never runs.
+        self.in_container("apt-mark", "hold", "gnupg")
+        self.in_container("ln", "-s", "/bin/false", "/usr/local/sbin/apt-get")
         code, steps = run_workflow(self.inputs(ssh_user="orbit"))
         self.assertEqual(code, 0, {n: (s["status"], s.get("error")) for n, s in steps.items()})
         self.assertEqual(self.in_container("grep", "-c", "reload-or-restart ssh", "/var/log/systemctl.log"), "1\n")
