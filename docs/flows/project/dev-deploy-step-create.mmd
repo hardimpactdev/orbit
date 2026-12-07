@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% command: project:dev-deploy-step:create
+  %% kind: project.dev_deploy_step.create
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: project:dev-deploy-step:create<br/>POST /api/v1/projects/{project}/dev-deploy-steps
+  %%> Request:
+  %%> - `POST /api/v1/projects/{project}/dev-deploy-steps` with a bearer token
+  %%> - body: `name`, `command`, optional `timeout_seconds` (`1` to `900`, default `300`), `required` (default `true`), `inputs` (up to 16 paths, or `null`), and `before` or `after`
+  %%> - MCP: `tools/call project-dev-deploy-step-create`
+  Note over G: Authenticate and validate fields<br/>token · name · command · timeout · inputs
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - rejects unknown JSON fields and validates `name`, `command` (1 to 16 KiB, no NUL), `timeout_seconds` (`1` to `900`), and `inputs` (`422 validation_failed`)
+  G->>D: Load Project and current steps<br/>projects · project_dev_deploy_steps
+  %%> What it does:
+  %%> - looks up the Project by `slug` (`404 not_found`) and reads the ordered step list in one transaction
+  D-->>G: Project and step list
+  Note over G: Place step and check limits<br/>max 32 steps · max 3,600 s total
+  %%> Checks:
+  %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step (otherwise appended last), at most 32 steps, and total timeout within 3,600 s (`422 validation_failed`)
+  alt valid
+    G->>D: Save ordered dev deploy steps<br/>project_dev_deploy_steps (command encrypted)
+    %%> What it does:
+    %%> - encrypts each step's `command` with `APP_KEY` and saves the updated ordered list in one transaction
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    D-->>G: Saved
+    G-->>C: 201 Created<br/>data
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `422 validation_failed`, or `500 internal`
+  end

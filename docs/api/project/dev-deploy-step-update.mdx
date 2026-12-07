@@ -1,21 +1,29 @@
 ---
 title: "project:dev-deploy-step:update"
 sidebarTitle: "project:dev-deploy-step:update"
+openapi: "/openapi.json PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}"
 description: "Change a dev deploy step."
 ---
-
-`PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Changes only the fields sent; at least one is required. `inputs: null` or `[]` clears the inputs.
-- **Validation**:
-  - `command`: 1 to 16 KiB, no NUL. A secret: stored encrypted, shown in full only to callers with the token.
-  - `timeout_seconds`: 1 to 900, default `300`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds.
-  - `required`: boolean, default `true`. A step that is not required may fail: the deploy goes on and records its exit code in `best_effort_steps`.
-  - `inputs`: at most 16 unique paths relative to the workspace, 1 to 255 bytes each, without a leading `/`, `*`, `?`, `[`, control characters, or empty, `.` or `..` parts. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run. A step without inputs runs on every new commit.
-  - `before` / `after`: the name of a step to place this one before or after; only one of them. Without either, the step goes last.
+- **Execution**: Updates only the fields sent in the Gateway database and returns `200 OK` with the updated step. At least one field is required (`422 validation_failed` on an empty body). Makes no node contact and starts no Operation. Omitting `inputs` keeps the stored inputs; sending `inputs: null` or `[]` clears them.
+- **Validation** (unknown JSON fields are refused with `422 validation_failed`):
+  - `command`: optional, 1 to 16 KiB (16,384 bytes), no NUL bytes. Stored encrypted with `APP_KEY` and shown in full only to authenticated callers.
+  - `timeout_seconds`: optional integer from `1` to `900`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds.
+  - `required`: optional boolean. A step with `required: false` may fail without failing the deploy; its exit code is recorded in `best_effort_steps`.
+  - `inputs`: optional array (or `null` to clear) of at most 16 unique workspace-relative paths (1 to 255 bytes each, without a leading `/`, `*`, `?`, `[`, control or line-separator characters, or empty, `.`, or `..` segments).
+  - `before` / `after`: optional name of another existing step to move this step before or after (mutually exclusive). When both are omitted, the step keeps its current position.
+
+## Flow
+
+<div className="flow-at" data-chart="project/dev-deploy-step-update"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Stored steps in `project_dev_deploy_steps` with commands encrypted at rest and returned `404 development_deploy_step.not_found` when the step does not exist; removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
 
 ## Error codes
 
@@ -24,5 +32,5 @@ description: "Change a dev deploy step."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
 | `404` | `development_deploy_step.not_found` | The Project has no dev deploy step of this name. |
-| `422` | `validation_failed` | No field was sent, a field is invalid or unknown, or the list breaks a limit. |
+| `422` | `validation_failed` | No field was sent, a field is invalid or unknown, `before` and `after` are both set, a referenced step is unknown, or the 3,600-second budget is exceeded. |
 | `500` | `internal` | Internal database error. |

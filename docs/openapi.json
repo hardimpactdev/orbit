@@ -7183,6 +7183,310 @@
           }
         }
       }
+    },
+    "/api/v1/projects/{project}/dev-deploy-steps": {
+      "get": {
+        "operationId": "project-dev-deploy-step-list",
+        "summary": "List dev deploy steps",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Lists a Project's dev deploy steps in run order.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered dev deploy steps for the Project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DevDeployStep"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "project-dev-deploy-step-create",
+        "summary": "Add a dev deploy step",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Adds a named dev deploy step to a Project.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "command"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "description": "Unique step name within the Project.",
+                    "example": "composer"
+                  },
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16384,
+                    "description": "Shell command (1 to 16 KiB, no NUL bytes).",
+                    "example": "composer install --no-interaction"
+                  },
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 900,
+                    "default": 300,
+                    "description": "Step timeout in seconds (1 to 900, default 300)."
+                  },
+                  "required": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether failure fails the deploy (`true`, default) or is best-effort (`false`)."
+                  },
+                  "inputs": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": "Optional list of up to 16 unique workspace-relative paths (`null` is treated as empty)."
+                  },
+                  "before": {
+                    "type": "string",
+                    "description": "Place this step before the named existing step (mutually exclusive with `after`)."
+                  },
+                  "after": {
+                    "type": "string",
+                    "description": "Place this step after the named existing step (mutually exclusive with `before`)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The created dev deploy step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DevDeployStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/dev-deploy-steps/{step}": {
+      "patch": {
+        "operationId": "project-dev-deploy-step-update",
+        "summary": "Update a dev deploy step",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Updates one or more fields or moves a named dev deploy step on a Project.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/DevDeployStepName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16384,
+                    "description": "New shell command (1 to 16 KiB, no NUL bytes)."
+                  },
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 900,
+                    "description": "New timeout in seconds (1 to 900)."
+                  },
+                  "required": {
+                    "type": "boolean",
+                    "description": "Whether failure fails the deploy (`true`) or is best-effort (`false`)."
+                  },
+                  "inputs": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": "Replace inputs; omit to keep existing inputs, or send `null` or `[]` to clear."
+                  },
+                  "before": {
+                    "type": "string",
+                    "description": "Move this step before another existing step (mutually exclusive with `after`)."
+                  },
+                  "after": {
+                    "type": "string",
+                    "description": "Move this step after another existing step (mutually exclusive with `before`)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated dev deploy step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DevDeployStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Project not found (`not_found`) or dev deploy step not found (`development_deploy_step.not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "project-dev-deploy-step-destroy",
+        "summary": "Delete a dev deploy step",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Deletes a named dev deploy step from a Project and returns the removed step.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/DevDeployStepName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deleted dev deploy step.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DevDeployStep"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Project not found (`not_found`) or dev deploy step not found (`development_deploy_step.not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7463,6 +7767,19 @@
           "maxLength": 63,
           "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
           "example": "scheduler"
+        }
+      },
+      "DevDeployStepName": {
+        "name": "step",
+        "in": "path",
+        "required": true,
+        "description": "Dev deploy step name.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+          "example": "composer"
         }
       }
     },
@@ -10548,6 +10865,58 @@
           },
           "spec": {
             "$ref": "#/components/schemas/ProjectScheduleSpec"
+          }
+        }
+      },
+      "DevDeployStep": {
+        "type": "object",
+        "required": [
+          "name",
+          "command",
+          "timeout_seconds",
+          "required",
+          "inputs"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+            "description": "Unique step name within the Project.",
+            "example": "composer"
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384,
+            "description": "Shell command run as `agent` in the application folder. Stored encrypted at rest.",
+            "example": "composer install --no-interaction"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 900,
+            "description": "Step timeout in seconds (1 to 900).",
+            "example": 300
+          },
+          "required": {
+            "type": "boolean",
+            "description": "When `false`, a failing step does not fail the deploy and its exit code is recorded in `best_effort_steps`.",
+            "example": true
+          },
+          "inputs": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "description": "Workspace-relative paths whose Git object IDs decide whether a deploy runs the step again.",
+            "example": [
+              "composer.lock"
+            ]
           }
         }
       }
