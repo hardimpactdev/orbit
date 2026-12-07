@@ -17,7 +17,7 @@ use crate::read::encode;
 
 /// One request the fake answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Call {
+pub struct Call {
     /// The HTTP method.
     pub method: String,
     /// The path and query, as the client sent them.
@@ -47,15 +47,27 @@ struct State {
 }
 
 /// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
-pub(crate) struct Fake {
+pub struct Fake {
     _dir: tempfile::TempDir,
     socket: String,
     state: Arc<Mutex<State>>,
 }
 
+impl std::fmt::Debug for Fake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fake")
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Fake {
     /// An empty Incus on a socket in a scratch folder.
-    pub(crate) fn new() -> Self {
+    ///
+    /// # Panics
+    ///
+    /// Panics if a temporary directory or Unix listener socket cannot be created.
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("a scratch folder");
         let socket = dir.path().join("unix.socket");
         let listener = UnixListener::bind(&socket).expect("the fake socket");
@@ -80,7 +92,7 @@ impl Fake {
     }
 
     /// The socket path an order names.
-    pub(crate) fn socket(&self) -> String {
+    pub fn socket(&self) -> String {
         self.socket.clone()
     }
 
@@ -88,7 +100,11 @@ impl Fake {
     ///
     /// A network that omits `project` takes the project in the query, as Incus fills that field from the project that
     /// holds the network. A body that already names one, such as `default` for a shared bridge, keeps it.
-    pub(crate) fn insert(&self, target: &str, mut body: Value) {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fake's internal lock is poisoned.
+    pub fn insert(&self, target: &str, mut body: Value) {
         stamp_network_project(target, &mut body);
         let target = canonical_target(target);
         self.state.lock().expect("state").docs.insert(
@@ -103,6 +119,7 @@ impl Fake {
     }
 
     /// After the next successful `PUT` or `PATCH` of `target`, one `GET` answers `body` and stores nothing of it.
+    #[cfg(test)]
     pub(crate) fn answer_after_write(&self, target: &str, body: Value) {
         self.state
             .lock()
@@ -112,6 +129,7 @@ impl Fake {
     }
 
     /// The next `GET` of `target` answers no `ETag`.
+    #[cfg(test)]
     pub(crate) fn hide_etag(&self, target: &str) {
         let target = canonical_target(target);
         if let Some(doc) = self.state.lock().expect("state").docs.get_mut(&target) {
@@ -120,7 +138,11 @@ impl Fake {
     }
 
     /// The document at `target`, after the primitive ran.
-    pub(crate) fn doc(&self, target: &str) -> Option<Value> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fake's internal lock is poisoned.
+    pub fn doc(&self, target: &str) -> Option<Value> {
         let target = canonical_target(target);
         self.state
             .lock()
@@ -131,8 +153,18 @@ impl Fake {
     }
 
     /// Every request, in order.
-    pub(crate) fn calls(&self) -> Vec<Call> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fake's internal lock is poisoned.
+    pub fn calls(&self) -> Vec<Call> {
         self.state.lock().expect("state").calls.clone()
+    }
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -223,7 +255,14 @@ fn answer(
             .remove(&canonical_target(target))
             .map_or_else(not_found, |_| (200, Value::Null, None)),
         "POST" => create(state, target, body),
-        "PUT" | "PATCH" => write(state, method, target, body, if_match),
+        "PUT" | "PATCH" => {
+            if method == "PUT" {
+                if let Some(answer) = instance_state(state, target, body) {
+                    return answer;
+                }
+            }
+            write(state, method, target, body, if_match)
+        }
         _ => (400, json!({"error": "method"}), None),
     }
 }
@@ -493,6 +532,35 @@ fn percent_decode(input: &str) -> Option<String> {
 /// `QueryUnescape`: a literal `+` is a space, then the percent escapes are decoded.
 fn query_unescape(input: &str) -> Option<String> {
     percent_decode(&input.replace('+', " "))
+}
+
+fn instance_state(
+    state: &mut State,
+    target: &str,
+    body: &Value,
+) -> Option<(u16, Value, Option<String>)> {
+    let (path, query) = split_query(target);
+    let instance_path = path.strip_suffix("/state")?;
+    let name = instance_path.strip_prefix("/1.0/instances/")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let key = match query {
+        Some(q) => format!("{instance_path}?{q}"),
+        None => instance_path.to_owned(),
+    };
+    let Some(doc) = state.docs.get_mut(&key) else {
+        return Some(not_found());
+    };
+    let next = match body["action"].as_str() {
+        Some("start" | "unfreeze") => "Running",
+        Some("stop") => "Stopped",
+        Some("freeze") => "Frozen",
+        _ => return Some((400, json!({"error": "invalid state action"}), None)),
+    };
+    doc.body["status"] = json!(next);
+    doc.version += 1;
+    Some((200, Value::Null, None))
 }
 
 fn not_found() -> (u16, Value, Option<String>) {

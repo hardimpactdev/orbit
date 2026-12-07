@@ -30,8 +30,8 @@ mod device;
 mod exec;
 #[cfg(test)]
 mod exec_tests;
-#[cfg(test)]
-mod fake;
+#[cfg(any(test, feature = "test-util"))]
+pub mod fake;
 mod image;
 mod instance;
 mod local;

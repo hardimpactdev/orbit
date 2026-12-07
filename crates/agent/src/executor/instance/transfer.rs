@@ -108,13 +108,9 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
     let name = container_name(p.instance_id);
     let instance =
         incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
-    // A sleeping container is woken by the stop; its power state and asleep marker go with the stop.
-    if instance.status != "Stopped" {
-        if instance.status == "Frozen" {
-            incus::command(60, &["incus", "start", "--project", &project, &name])?;
-        }
-        incus::ensure(&project, &name, 120, json!({"state": "stopped"}))?;
-    }
+    // A sleeping (frozen) container is stopped directly via `instance_ensure` with `force: true`;
+    // a running container takes a graceful stop. Power state and asleep marker go with the stop.
+    stop_for_export(None, &project, &name, &instance.status)?;
     power_discard(ctx, p.instance_id)?;
     let file = archive(ctx, &p.transfer)?;
     let _ = fs::remove_file(&file);
@@ -412,6 +408,35 @@ fn shape_seed(ctx: &Context, project: &str, name: &str) -> Result<(), String> {
     )
 }
 
+/// Stops `name` through `orbit_incus::instance_ensure` before exporting it. A frozen (sleeping)
+/// container takes a forced stop (`force: true`), which `instance_ensure` handles directly without
+/// spawning `incus start`; a running container takes a graceful stop.
+fn stop_for_export(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    status: &str,
+) -> Result<(), String> {
+    if status == "Stopped" {
+        return Ok(());
+    }
+    let mut order = json!({
+        "project": project,
+        "name": name,
+        "timeout_seconds": 120,
+        "state": "stopped",
+    });
+    if status == "Frozen" {
+        order["force"] = json!(true);
+    }
+    if let Some(socket) = socket {
+        order["socket"] = json!(socket);
+    }
+    orbit_incus::instance_ensure(&order)
+        .map(drop)
+        .map_err(incus::incus_error)
+}
+
 fn delete_object(ctx: &Context, transfer: &str) {
     if let Some(nats) = &ctx.nats {
         let result = nats.runtime.block_on(async {
@@ -599,5 +624,66 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "params.conn.port must be 1024 or higher");
+    }
+
+    #[test]
+    fn stop_for_export_stops_frozen_and_running_containers_through_instance_ensure() {
+        let fake = orbit_incus::fake::Fake::new();
+        let target = "/1.0/instances/instance-7?project=orbit-instances";
+
+        // Frozen container: stopped directly via instance_ensure with force: true (no `incus start`).
+        fake.insert(target, json!({"name": "instance-7", "status": "Frozen"}));
+        stop_for_export(
+            Some(&fake.socket()),
+            "orbit-instances",
+            "instance-7",
+            "Frozen",
+        )
+        .expect("frozen stop succeeds");
+        assert_eq!(fake.doc(target).unwrap()["status"], "Stopped");
+        let puts: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].target,
+            "/1.0/instances/instance-7/state?project=orbit-instances"
+        );
+        assert_eq!(puts[0].body["action"], "stop");
+        assert_eq!(puts[0].body["force"], true);
+
+        // Running container: graceful stop via instance_ensure (force: false).
+        let fake_running = orbit_incus::fake::Fake::new();
+        fake_running.insert(target, json!({"name": "instance-7", "status": "Running"}));
+        stop_for_export(
+            Some(&fake_running.socket()),
+            "orbit-instances",
+            "instance-7",
+            "Running",
+        )
+        .expect("running stop succeeds");
+        assert_eq!(fake_running.doc(target).unwrap()["status"], "Stopped");
+        let puts: Vec<_> = fake_running
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].body["action"], "stop");
+        assert_eq!(puts[0].body["force"], false);
+
+        // Already stopped container: makes no Incus calls.
+        let fake_stopped = orbit_incus::fake::Fake::new();
+        fake_stopped.insert(target, json!({"name": "instance-7", "status": "Stopped"}));
+        stop_for_export(
+            Some(&fake_stopped.socket()),
+            "orbit-instances",
+            "instance-7",
+            "Stopped",
+        )
+        .expect("stopped is a no-op");
+        assert!(fake_stopped.calls().is_empty());
     }
 }
