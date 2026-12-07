@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{JobResult, db_err, send_action, send_step};
+use super::{JobResult, db_err, load_step, record_step, send_step};
 use crate::{
     AppState,
     db::{self, conn as cdb, instances as idb},
@@ -53,9 +53,18 @@ fn seal_key(secret: &Value) -> Result<SealKey, String> {
     Ok(SealKey::from_bytes(bytes))
 }
 
+const STEP_BEFORE_ISSUE: &str = "forward.before_issue";
+const STEP_ROLLBACK_START: &str = "rollback.start";
+const STEP_ROLLBACK_MARK: &str = "rollback.mark";
+const STEP_ROLLBACK_REVOKE: &str = "rollback.revoke";
+
 /// conn.session_hold: issues the held session of row `held` and stores its token. A failed issue leaves nothing held:
-/// the row turns `revoking`, and a session the node may have issued goes with it.
+/// the row turns `revoking`, and a session the node may have issued goes with it. Rollback start and steps are
+/// recorded in `operation_steps` so a Gateway restart mid-rollback continues revoking and never re-issues a session.
 pub async fn hold(state: AppState, operation: Uuid, held: i64) -> JobResult {
+    if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
+        return finish_hold_rollback(&state, held, &rollback).await;
+    }
     let row = cdb::get_held(held)
         .await
         .map_err(db_err)?
@@ -63,17 +72,41 @@ pub async fn hold(state: AppState, operation: Uuid, held: i64) -> JobResult {
     match issue(&state, operation, &row).await {
         Ok(out) => Ok(out),
         Err(e) => {
-            cdb::mark_held_revoking(held, Utc::now())
-                .await
-                .map_err(db_err)?;
-            if let Err(r) =
-                revoke_instance_step(&state, row.instance_id, &row.consumer, "after-failure").await
-            {
-                tracing::warn!(held, error = %r, "conn: revoking a failed hold failed; the next hold retries");
-            }
-            Err(e)
+            let rollback = json!({
+                "error": e,
+                "instance_id": row.instance_id,
+                "consumer": row.consumer,
+            });
+            record_step(STEP_ROLLBACK_START, &rollback).await?;
+            finish_hold_rollback(&state, held, &rollback).await
         }
     }
+}
+
+async fn finish_hold_rollback(state: &AppState, held: i64, rollback: &Value) -> JobResult {
+    let error = rollback["error"]
+        .as_str()
+        .unwrap_or("conn.session_hold failed")
+        .to_owned();
+    let instance_id = rollback["instance_id"]
+        .as_i64()
+        .ok_or("conn.session_hold: recorded rollback has no instance_id")?;
+    let consumer = rollback["consumer"]
+        .as_str()
+        .ok_or("conn.session_hold: recorded rollback has no consumer")?;
+    if load_step(STEP_ROLLBACK_MARK).await?.is_none() {
+        cdb::mark_held_revoking(held, Utc::now())
+            .await
+            .map_err(db_err)?;
+        record_step(STEP_ROLLBACK_MARK, &json!({})).await?;
+    }
+    if load_step(STEP_ROLLBACK_REVOKE).await?.is_none() {
+        if let Err(r) = revoke_instance_step(state, instance_id, consumer, "after-failure").await {
+            tracing::warn!(held, error = %r, "conn: revoking a failed hold failed; the next hold retries");
+        }
+        record_step(STEP_ROLLBACK_REVOKE, &json!({})).await?;
+    }
+    Err(error)
 }
 
 async fn issue(state: &AppState, operation: Uuid, row: &cdb::Held) -> JobResult {
@@ -82,7 +115,10 @@ async fn issue(state: &AppState, operation: Uuid, row: &cdb::Held) -> JobResult 
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", row.instance_id))?;
     // What an earlier hold of this consumer left to revoke goes first, so the server holds one session per hold.
-    revoke_instance_step(state, row.instance_id, &row.consumer, "before-issue").await?;
+    if load_step(STEP_BEFORE_ISSUE).await?.is_none() {
+        revoke_instance_step(state, row.instance_id, &row.consumer, "before-issue").await?;
+        record_step(STEP_BEFORE_ISSUE, &json!({})).await?;
+    }
     let key = seal_key(&super::secret(operation).await?)?;
     let params = json!({
         "instance_id": row.instance_id,
@@ -90,7 +126,14 @@ async fn issue(state: &AppState, operation: Uuid, row: &cdb::Held) -> JobResult 
         "label": label(&row.consumer),
         "seal_to": key.public(),
     });
-    let out = send_action(state, &instance.node, action::CONN_SESSION_ISSUE, params).await?;
+    let out = send_step(
+        state,
+        &instance.node,
+        action::CONN_SESSION_ISSUE,
+        "issue",
+        params,
+    )
+    .await?;
     let session_id = out["session_id"]
         .as_str()
         .ok_or("conn.session_failed: the node answered no session")?;

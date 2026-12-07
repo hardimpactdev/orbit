@@ -19,10 +19,13 @@ use orbit_proto::action;
 use serde_json::{Value, json};
 
 use super::instances::{
-    self as ops, application, load, publish_routes, render_env, secs, web_root, withdraw_routes,
+    self as ops, application, finish_failed_provision_rollback, load, publish_routes, render_env,
+    secs, web_root,
 };
 use super::processes as jobs;
-use super::{JobResult, current_operation, db_err, require_online, send_action};
+use super::{
+    JobResult, current_operation, db_err, load_step, record_step, require_online, send_action,
+};
 use crate::{
     AppState,
     db::{
@@ -42,23 +45,25 @@ pub const PRODUCTION: &str = "production";
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
+const STEP_ROLLBACK_START: &str = "rollback.start";
+
 /// instance.clone: checks the candidate, then makes the volume and upstream file and publishes the Route.
 pub async fn clone(state: AppState, id: i64) -> JobResult {
-    let res = clone_phases(&state, id).await;
-    let next = if res.is_ok() {
-        status::ACTIVE
-    } else {
-        status::FAILED
-    };
-    idb::set_status(id, next, Utc::now())
-        .await
-        .map_err(db_err)?;
-    match res {
-        Ok(out) => Ok(out),
-        Err(e) => match withdraw_routes(&state, id, false).await {
-            Ok(()) => Err(e),
-            Err(w) => Err(format!("{e}; withdrawing the Route also failed: {w}")),
-        },
+    if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
+        return finish_failed_provision_rollback(&state, id, &rollback).await;
+    }
+    match clone_phases(&state, id).await {
+        Ok(out) => {
+            idb::set_status(id, status::ACTIVE, Utc::now())
+                .await
+                .map_err(db_err)?;
+            Ok(out)
+        }
+        Err(e) => {
+            let rollback = json!({"error": e});
+            record_step(STEP_ROLLBACK_START, &rollback).await?;
+            finish_failed_provision_rollback(&state, id, &rollback).await
+        }
     }
 }
 

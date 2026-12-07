@@ -329,6 +329,8 @@ pub mod fake {
         hold: AtomicBool,
         /// As `hold`, for orders of these kinds only.
         hold_kinds: Mutex<Vec<String>>,
+        /// As `hold`, for the Nth (1-based) run of a given action kind.
+        hold_nth_kinds: Mutex<HashMap<String, usize>>,
         /// Each order's kind and result, by id.
         journal: Mutex<HashMap<String, (String, ActionResult)>>,
         runs: Mutex<Vec<Run>>,
@@ -342,6 +344,7 @@ pub mod fake {
                 keys: Mutex::default(),
                 hold: AtomicBool::new(false),
                 hold_kinds: Mutex::default(),
+                hold_nth_kinds: Mutex::default(),
                 journal: Mutex::default(),
                 runs: Mutex::default(),
                 resent: Mutex::default(),
@@ -363,12 +366,21 @@ pub mod fake {
             self.hold.store(hold, Ordering::SeqCst);
             if !hold {
                 self.hold_kinds.lock().unwrap().clear();
+                self.hold_nth_kinds.lock().unwrap().clear();
             }
         }
 
         /// Holds the receipts of orders of `kind`, until `hold(false)`.
         pub fn hold_kind(&self, kind: &str) {
             self.hold_kinds.lock().unwrap().push(kind.to_owned());
+        }
+
+        /// Holds the receipt of the `nth` (1-based) order of `kind`, until `hold(false)`.
+        pub fn hold_nth_kind(&self, kind: &str, nth: usize) {
+            self.hold_nth_kinds
+                .lock()
+                .unwrap()
+                .insert(kind.to_owned(), nth);
         }
 
         /// Every order carried out, once each.
@@ -420,8 +432,23 @@ pub mod fake {
                 journal.insert(order.id.clone(), (order.kind.clone(), done.clone()));
                 done
             };
+            let nth_held = self
+                .hold_nth_kinds
+                .lock()
+                .unwrap()
+                .get(&order.kind)
+                .is_some_and(|&nth| {
+                    self.runs
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r.kind == order.kind)
+                        .count()
+                        >= nth
+                });
             let held = self.hold.load(Ordering::SeqCst)
-                || self.hold_kinds.lock().unwrap().contains(&order.kind);
+                || self.hold_kinds.lock().unwrap().contains(&order.kind)
+                || nth_held;
             (!held).then_some(result)
         }
     }

@@ -632,10 +632,18 @@ pub(crate) async fn start_update(
     Ok(op)
 }
 
+const STEP_RECORD: &str = "forward.record";
+const STEP_CONVERGE: &str = "forward.converge";
+const STEP_APP_URL: &str = "forward.app_url";
+const STEP_ROLLBACK_START: &str = "rollback.start";
+const STEP_ROLLBACK_RECORD: &str = "rollback.record";
+const STEP_ROLLBACK_CONVERGE: &str = "rollback.converge";
+
 /// Records the new domain and publication (and an Instance's own domain with it), then renders the node's Caddy. A
 /// new domain also becomes the target Instance's `APP_URL` (Orbit's route.update step "Write the new APP_URL"), stored
-/// and written to the Instance's `.env`. A failed render or write puts the records back; the agent swaps Caddy's
-/// configuration only when the whole of it is valid.
+/// and written to the Instance's `.env`. A failed render or write records `rollback.start` in `operation_steps` and
+/// puts the records (and Caddy, when already converged) back; a Gateway restart mid-rollback continues the rollback
+/// and never replays the forward path.
 async fn update_job(
     state: AppState,
     route: Route,
@@ -656,54 +664,110 @@ async fn update_job(
         None => None,
     };
     let app_url = route.instance_id.filter(|_| domain != route.domain);
-    let record = async |domain: &str, publication: &str| -> Result<(), String> {
-        if !rdb::update(route.id, domain, publication, None, Utc::now())
-            .await
-            .map_err(db_err)?
-        {
-            return Err(format!(
-                "route.domain_conflict: another Route already serves {domain}"
-            ));
-        }
-        if let Some(i) = own {
-            crate::db::instances::rename(i, None, Some(domain), Utc::now())
-                .await
-                .map_err(db_err)?;
-        }
-        if let Some(i) = app_url {
-            crate::db::instances::put_environment(
-                i,
-                "APP_URL",
-                &json!(format!("https://{domain}")),
-            )
-            .await
-            .map_err(db_err)?;
-        }
-        Ok(())
-    };
-    record(&domain, &publication).await?;
-    let caddy = match converge(&state, &route.node, &[], None).await {
-        Ok(caddy) => caddy,
-        Err(e) => {
-            record(&route.domain, &route.publication).await?;
-            return Err(e);
-        }
+    if let Some(rollback) = operations::load_step(STEP_ROLLBACK_START).await? {
+        return finish_update_rollback(&state, &route, own, app_url, &rollback).await;
+    }
+    if operations::load_step(STEP_RECORD).await?.is_none() {
+        record_route_update(route.id, own, app_url, &domain, &publication).await?;
+        operations::record_step(STEP_RECORD, &json!({})).await?;
+    }
+    let caddy = match operations::load_step(STEP_CONVERGE).await? {
+        Some(done) => done,
+        None => match converge_step(&state, &route.node, &[], None, "forward").await {
+            Ok(caddy) => {
+                operations::record_step(STEP_CONVERGE, &caddy).await?;
+                caddy
+            }
+            Err(e) => {
+                let rollback = json!({"error": e, "converge": false});
+                operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
+                return finish_update_rollback(&state, &route, own, app_url, &rollback).await;
+            }
+        },
     };
     let written = match app_url {
-        Some(i) => match write_app_url(&state, i).await {
-            Ok(written) => Some(written),
-            Err(e) => {
-                record(&route.domain, &route.publication).await?;
-                if let Err(again) = converge(&state, &route.node, &[], None).await {
-                    tracing::warn!(route = route.id, error = %again, "putting the previous Route back failed");
+        Some(i) => match operations::load_step(STEP_APP_URL).await? {
+            Some(done) => done["written"].as_bool(),
+            None => match write_app_url(&state, i).await {
+                Ok(written) => {
+                    operations::record_step(STEP_APP_URL, &json!({"written": written})).await?;
+                    Some(written)
                 }
-                return Err(format!("route.app_url_failed: {e}"));
-            }
+                Err(e) => {
+                    let rollback = json!({
+                        "error": format!("route.app_url_failed: {e}"),
+                        "converge": true,
+                    });
+                    operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
+                    return finish_update_rollback(&state, &route, own, app_url, &rollback).await;
+                }
+            },
         },
         None => None,
     };
     let route = rdb::get(route.id).await.map_err(db_err)?.map(view);
     Ok(json!({"route": route, "caddy": caddy, "app_url_written": written}))
+}
+
+async fn record_route_update(
+    route_id: i64,
+    own: Option<i64>,
+    app_url: Option<i64>,
+    domain: &str,
+    publication: &str,
+) -> Result<(), String> {
+    if !rdb::update(route_id, domain, publication, None, Utc::now())
+        .await
+        .map_err(db_err)?
+    {
+        return Err(format!(
+            "route.domain_conflict: another Route already serves {domain}"
+        ));
+    }
+    if let Some(i) = own {
+        crate::db::instances::rename(i, None, Some(domain), Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
+    if let Some(i) = app_url {
+        crate::db::instances::put_environment(i, "APP_URL", &json!(format!("https://{domain}")))
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+async fn finish_update_rollback(
+    state: &AppState,
+    route: &Route,
+    own: Option<i64>,
+    app_url: Option<i64>,
+    rollback: &Value,
+) -> JobResult {
+    let error = rollback["error"]
+        .as_str()
+        .unwrap_or("route.update failed")
+        .to_owned();
+    let revert_caddy = rollback["converge"].as_bool().unwrap_or(false);
+    if operations::load_step(STEP_ROLLBACK_RECORD).await?.is_none() {
+        record_route_update(route.id, own, app_url, &route.domain, &route.publication).await?;
+        operations::record_step(STEP_ROLLBACK_RECORD, &json!({})).await?;
+    }
+    if revert_caddy
+        && operations::load_step(STEP_ROLLBACK_CONVERGE)
+            .await?
+            .is_none()
+    {
+        if let Err(again) = converge_step(state, &route.node, &[], None, "rollback").await {
+            tracing::warn!(
+                route = route.id,
+                error = %again,
+                "putting the previous Route back failed"
+            );
+        }
+        operations::record_step(STEP_ROLLBACK_CONVERGE, &json!({})).await?;
+    }
+    Err(error)
 }
 
 /// Writes the stored `APP_URL` to Instance `id`'s `.env`: the line itself on an active development Instance, the whole
@@ -924,6 +988,28 @@ pub async fn converge(
     publishing: &[i64],
     retarget: Option<(i64, i64)>,
 ) -> JobResult {
+    converge_with(state, node, publishing, retarget, None).await
+}
+
+/// [`converge`] with an explicit order step name, so multi-step jobs and rollbacks never share or shift order ids on
+/// resume.
+pub async fn converge_step(
+    state: &AppState,
+    node: &str,
+    publishing: &[i64],
+    retarget: Option<(i64, i64)>,
+    step: &str,
+) -> JobResult {
+    converge_with(state, node, publishing, retarget, Some(step)).await
+}
+
+async fn converge_with(
+    state: &AppState,
+    node: &str,
+    publishing: &[i64],
+    retarget: Option<(i64, i64)>,
+    step: Option<&str>,
+) -> JobResult {
     let sites = {
         let mut routes = published(rdb::served_on(node).await.map_err(db_err)?, publishing);
         if let Some((id, instance)) = retarget {
@@ -941,13 +1027,27 @@ pub async fn converge(
         }
         sites
     };
-    let out = operations::send_action(
-        state,
-        node,
-        action::ROUTE_CADDY_CONVERGE,
-        json!({"sites": sites}),
-    )
-    .await?;
+    let out = match step {
+        Some(step) => {
+            operations::send_step(
+                state,
+                node,
+                action::ROUTE_CADDY_CONVERGE,
+                step,
+                json!({"sites": sites}),
+            )
+            .await?
+        }
+        None => {
+            operations::send_action(
+                state,
+                node,
+                action::ROUTE_CADDY_CONVERGE,
+                json!({"sites": sites}),
+            )
+            .await?
+        }
+    };
     let required: Vec<i64> = publishing
         .iter()
         .copied()

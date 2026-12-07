@@ -2389,3 +2389,632 @@ fn node_remove_resumes_at_second_role_when_first_role_step_is_recorded() {
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Finding 2 regression test: an `instance.transfer` whose rollback is cut short by a Gateway
+/// restart finishes the rollback, keeps the Instance on the source node (never sending
+/// `instance.destroy` to the source), and reports `failed` — even when the transient failure that
+/// triggered the rollback has cleared before the restart.
+#[test]
+fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fails() {
+    fn transfer_answer(kind: &str, params: &Value) -> Result<Value, String> {
+        Ok(match kind {
+            action::INSTANCE_TRANSFER_EXPORT => {
+                json!({"sha256": "a".repeat(64), "bytes": 4096})
+            }
+            action::INSTANCE_TRANSFER_IMPORT => {
+                json!({"container": "orbit-dst-copy", "address": "10.253.0.99"})
+            }
+            _ => answer(kind, params)?,
+        })
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-transfer-mid-rollback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(transfer_answer);
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (op_id, inst_id, blocker_id, route_id) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let now = Utc::now();
+        for (node, host) in [("src", "10.0.0.11"), ("dst", "10.0.0.12")] {
+            db::insert_node(node, host, &[], now).await.unwrap();
+            db::set_role(node, "app-dev", "active", now).await.unwrap();
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+            db::record_heartbeat(node, "0.1.0", now).await.unwrap();
+        }
+        let inst_id = crate::api::instances::tests::instance_on(
+            "src",
+            "shop",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+        let pid = idb::get(inst_id).await.unwrap().unwrap().project_id;
+        idb::rename(inst_id, None, Some("shop.orbit"), now)
+            .await
+            .unwrap();
+        idb::set_container(
+            inst_id,
+            "orbit-src-orig",
+            "10.253.0.20",
+            "main",
+            "deadbeef",
+            now,
+        )
+        .await
+        .unwrap();
+        let route_id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "shop.orbit".into(),
+                publication: "private".into(),
+                node: "src".into(),
+                instance_id: Some(inst_id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route_id, "active", now).await.unwrap();
+        crate::db::conn::reserve(inst_id, "src", "10.0.0.11", (3800, 3810), now)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A second Instance on `dst` occupies port 3800 so `conn::relocate` fails after
+        // `idb::move_to(dst)` runs, triggering rollback — and we release this blocker before
+        // restart so an unfixed resume would replay forward steps, destroy `src`, and succeed.
+        let blocker_id = idb::insert(
+            &idb::NewInstance {
+                project_id: pid,
+                node: "dst".into(),
+                name: "other".into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .id;
+        crate::db::conn::reserve(blocker_id, "dst", "10.0.0.12", (3800, 3810), now)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let plan = operations::transfer::Plan {
+            instance_id: inst_id,
+            source: "src".into(),
+            destination: "dst".into(),
+            transfer: transfer_id,
+            container: "orbit-src-orig".into(),
+            address: "10.253.0.20".into(),
+            conn_from: Some(3800),
+            conn_to: Some(3800),
+        };
+
+        // Hold rollback's restore order so the first Gateway stops mid-rollback, AFTER rollback
+        // has already destroyed the destination container.
+        agent.hold_kind(action::INSTANCE_TRANSFER_RESTORE);
+        let op = operations::start(
+            &state,
+            "src",
+            operations::transfer::TRANSFER,
+            plan.input(),
+            move |s| operations::transfer::transfer(s, plan),
+        )
+        .await
+        .unwrap();
+        let op_id = op.id.to_string();
+
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.order.starts_with(&op_id) && r.kind == action::INSTANCE_TRANSFER_RESTORE)
+        };
+        for _ in 0..200 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            reached(),
+            "transfer rollback never reached restore: {:?}",
+            agent.runs()
+        );
+        // Rollback start and completed rollback steps are persisted before restart.
+        assert!(
+            db::operation_step(op.id, "rollback.start")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db::operation_step(op.id, "rollback.destroy")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // Clear the transient port conflict before restart so unfixed code would falsely succeed.
+        idb::delete(blocker_id).await.unwrap();
+        (op_id, inst_id, blocker_id, route_id)
+    }));
+    let _ = blocker_id;
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("conn.port_unavailable"),
+            "{done}"
+        );
+
+        // Source Instance, Route, and Conn Server remain on `src` with original container/address.
+        let inst = idb::get(inst_id).await.unwrap().unwrap();
+        assert_eq!(inst.node, "src");
+        assert_eq!(inst.container.as_deref(), Some("orbit-src-orig"));
+        assert_eq!(inst.address.as_deref(), Some("10.253.0.20"));
+        let route = rdb::get(route_id).await.unwrap().unwrap();
+        assert_eq!(route.node, "src");
+        let conn = crate::db::conn::get(inst_id).await.unwrap().unwrap();
+        assert_eq!(conn.node, "src");
+        assert_eq!(conn.port, 3800);
+
+        // Source container was NEVER destroyed; only destination container was destroyed by rollback.
+        let destroys: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::INSTANCE_DESTROY)
+            .collect();
+        assert_eq!(destroys.len(), 1, "{destroys:?}");
+        assert_eq!(destroys[0].node, "dst");
+        assert_eq!(
+            destroys[0].order,
+            format!("{op_id}.instance.destroy.rollback-destroy")
+        );
+
+        // Rollback finished with restore and wake on `src`.
+        let runs = agent.runs();
+        assert!(runs.iter().any(|r| {
+            r.node == "src"
+                && r.kind == action::INSTANCE_TRANSFER_RESTORE
+                && r.order == format!("{op_id}.instance.transfer-restore.rollback-restore")
+        }));
+        assert!(runs.iter().any(|r| {
+            r.node == "src"
+                && r.kind == action::INSTANCE_WAKE
+                && r.order == format!("{op_id}.instance.wake.rollback-wake")
+        }));
+
+        // After restart, only the in-flight rollback restore was resent; NO forward step replayed.
+        assert_eq!(
+            agent.resent(),
+            [format!(
+                "{op_id}.instance.transfer-restore.rollback-restore"
+            )]
+        );
+        // Finished Operation cleaned up its operation_steps.
+        assert!(
+            db::operation_step(op_id.parse().unwrap(), "rollback.start")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Finding 2 regression test: a `route.update` whose rollback is cut short by a Gateway restart
+/// continues the rollback, keeps the previous domain and `APP_URL`, never replays the forward path,
+/// and reports `failed`.
+#[test]
+fn route_update_resumed_mid_rollback_finishes_rollback_restores_route_and_fails() {
+    static FAIL_ENV_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    FAIL_ENV_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    fn route_update_answer(kind: &str, params: &Value) -> Result<Value, String> {
+        if kind == action::INSTANCE_SYNC_ENVIRONMENT
+            && FAIL_ENV_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("env write failed".into());
+        }
+        answer(kind, params)
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-route-update-mid-rollback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(route_update_answer);
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (op_id, inst_id, route_id) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let inst_id = fleet(&agent).await;
+        let now = Utc::now();
+        idb::rename(inst_id, None, Some("old.orbit"), now)
+            .await
+            .unwrap();
+        idb::put_environment(inst_id, "APP_URL", &json!("https://old.orbit"))
+            .await
+            .unwrap();
+        let route_id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "old.orbit".into(),
+                publication: "private".into(),
+                node: "n".into(),
+                instance_id: Some(inst_id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route_id, "active", now).await.unwrap();
+
+        // Hold the 2nd ROUTE_CADDY_CONVERGE (the rollback converge putting old.orbit back).
+        agent.hold_nth_kind(action::ROUTE_CADDY_CONVERGE, 2);
+        let (status, res) = call(
+            &state,
+            Method::PATCH,
+            &format!("/api/v1/routes/{route_id}"),
+            Some(json!({"domain": "new.orbit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
+
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .filter(|r| r.order.starts_with(&op_id) && r.kind == action::ROUTE_CADDY_CONVERGE)
+                .count()
+                >= 2
+        };
+        for _ in 0..200 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            reached(),
+            "route.update never reached rollback converge: {:?}",
+            agent.runs()
+        );
+        let uuid: uuid::Uuid = op_id.parse().unwrap();
+        assert!(
+            db::operation_step(uuid, "rollback.start")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db::operation_step(uuid, "rollback.record")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        (op_id, inst_id, route_id)
+    }));
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("route.app_url_failed"),
+            "{done}"
+        );
+
+        let route = rdb::get(route_id).await.unwrap().unwrap();
+        assert_eq!(route.domain, "old.orbit");
+        let inst = idb::get(inst_id).await.unwrap().unwrap();
+        assert_eq!(inst.domain.as_deref(), Some("old.orbit"));
+        assert_eq!(
+            inst.environment.get("APP_URL"),
+            Some(&json!("https://old.orbit"))
+        );
+
+        // Only the rollback converge was resent after restart; forward converge & env sync were not.
+        assert_eq!(
+            agent.resent(),
+            [format!("{op_id}.route.caddy-converge.rollback")]
+        );
+        let converges: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .collect();
+        assert_eq!(converges.len(), 2, "{converges:?}");
+        assert_eq!(
+            converges[0].order,
+            format!("{op_id}.route.caddy-converge.forward")
+        );
+        assert_eq!(
+            converges[1].order,
+            format!("{op_id}.route.caddy-converge.rollback")
+        );
+        assert_eq!(converges[1].params["sites"][0]["domain"], "old.orbit");
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Resuming `instance.sleep` mid-rollback (during the recovery wake after
+/// `instance.container_sleep_incomplete`) finishes the wake without re-sending sleep and fails.
+#[test]
+fn instance_sleep_resumed_mid_rollback_finishes_wake_and_fails() {
+    fn sleep_answer(kind: &str, params: &Value) -> Result<Value, String> {
+        if kind == action::INSTANCE_SLEEP {
+            return Err("instance.container_sleep_incomplete: freeze failed".into());
+        }
+        answer(kind, params)
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("orbit-sleep-mid-rollback-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(sleep_answer);
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (op_id, inst_id) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let inst_id = fleet(&agent).await;
+        agent.hold_kind(action::INSTANCE_WAKE);
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            &format!("/api/v1/instances/{inst_id}/sleep"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.order.starts_with(&op_id) && r.kind == action::INSTANCE_WAKE)
+        };
+        for _ in 0..200 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            reached(),
+            "sleep never reached rollback wake: {:?}",
+            agent.runs()
+        );
+        (op_id, inst_id)
+    }));
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("instance.container_sleep_incomplete"),
+            "{done}"
+        );
+        let inst = idb::get(inst_id).await.unwrap().unwrap();
+        assert_eq!(inst.power, idb::power::AWAKE);
+        assert_eq!(
+            agent.resent(),
+            [format!("{op_id}.instance.wake.rollback-wake")]
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Resuming `conn.session_hold` mid-rollback (while revoking after a failed issue) finishes the
+/// revoke without re-running `conn.session_issue` and fails with the original error.
+#[test]
+fn conn_session_hold_resumed_mid_rollback_finishes_revoke_and_fails() {
+    fn hold_answer(kind: &str, params: &Value) -> Result<Value, String> {
+        if kind == action::CONN_SESSION_ISSUE {
+            return Err("conn.session_failed: server busy".into());
+        }
+        answer(kind, params)
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-conn-hold-mid-rollback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(hold_answer);
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (op_id, held_id) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let inst_id = fleet(&agent).await;
+        let now = Utc::now();
+        let held_id = crate::db::conn::insert_issuing(inst_id, "mac", "orbit-held-test", now)
+            .await
+            .unwrap();
+        agent.hold_kind(action::CONN_SESSION_REVOKE);
+        let secret = operations::conn::hold_secret();
+        let op = operations::start_with_secret(
+            &state,
+            "n",
+            operations::conn::HOLD,
+            json!({"held_id": held_id, "instance_id": inst_id, "consumer": "mac"}),
+            &secret,
+            move |s, id| operations::conn::hold(s, id, held_id),
+        )
+        .await
+        .unwrap();
+        let op_id = op.id.to_string();
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.order.starts_with(&op_id) && r.kind == action::CONN_SESSION_REVOKE)
+        };
+        for _ in 0..200 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            reached(),
+            "conn hold never reached rollback revoke: {:?}",
+            agent.runs()
+        );
+        (op_id, held_id)
+    }));
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("conn.session_failed: server busy"),
+            "{done}"
+        );
+        assert!(crate::db::conn::get_held(held_id).await.unwrap().is_none());
+        assert_eq!(
+            agent.resent(),
+            [format!("{op_id}.conn.session-revoke.after-failure")]
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Resuming `instance.create` after rollback started (status marked `failed`, routes withdrawn)
+/// finishes the rollback and reports `failed` instead of re-entering `create_phases` and falsely
+/// marking the Instance `active` with a `failed` Route.
+#[test]
+fn instance_create_resumed_mid_rollback_stays_failed_and_keeps_route_withdrawn() {
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-create-mid-rollback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        let inst_id = fleet(&agent).await;
+        let now = Utc::now();
+        idb::set_status(inst_id, idb::status::FAILED, now)
+            .await
+            .unwrap();
+        let route_id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "broken.orbit".into(),
+                publication: "private".into(),
+                node: "n".into(),
+                instance_id: Some(inst_id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Route was still pending when Gateway crashed after recording rollback.start & rollback.status.
+        let op = operations::record(
+            "n",
+            operations::instances::CREATE,
+            json!({"instance_id": inst_id}),
+        )
+        .await
+        .unwrap();
+        db::put_operation_step(
+            op.id,
+            "rollback.start",
+            &json!({"error": "route: caddy reload failed"}),
+            now,
+        )
+        .await
+        .unwrap();
+        db::put_operation_step(op.id, "rollback.status", &json!({}), now)
+            .await
+            .unwrap();
+
+        crate::operations::resume(&state).await.unwrap();
+        let op_id = op.id.to_string();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("route: caddy reload failed"),
+            "{done}"
+        );
+        let inst = idb::get(inst_id).await.unwrap().unwrap();
+        assert_eq!(inst.status, idb::status::FAILED);
+        let route = rdb::get(route_id).await.unwrap().unwrap();
+        assert_eq!(route.status, "failed");
+        assert!(
+            agent.runs().is_empty(),
+            "resumed rollback must not re-run instance.create phases: {:?}",
+            agent.runs()
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

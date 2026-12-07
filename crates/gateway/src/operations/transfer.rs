@@ -9,20 +9,37 @@
 //!
 //! A failure in steps 1 to 4 moves the records back, renders both nodes' Routes again, deletes the destination's
 //! container when the import made one, and runs `instance.transfer_restore` on the source, which starts the container
-//! again; then the Gateway waits until it serves. Every step's input comes from the Operation, so a Gateway restart runs
-//! the job again and the agent's journal answers the steps that already ran.
+//! again; then the Gateway waits until it serves. Every forward step, the rollback start, and every rollback step are
+//! recorded in `operation_steps` with distinct step keys (`forward.*`, `rollback.*`) and distinct order steps, so a
+//! Gateway restart mid-rollback always finishes the rollback and never replays the forward path.
 
 use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
-use super::{JobResult, db_err, power, require_online, send_action};
+use super::{JobResult, db_err, load_step, power, record_step, require_online, send_step};
 use crate::{
     AppState,
     db::instances::{self as idb, Instance},
 };
 
 pub const TRANSFER: &str = "instance.transfer";
+
+// Operation step keys recorded in `operation_steps`.
+const STEP_EXPORT: &str = "forward.export";
+const STEP_IMPORT: &str = "forward.import";
+const STEP_WAKE: &str = "forward.wake";
+const STEP_MOVE_INSTANCE: &str = "forward.move_instance";
+const STEP_MOVE_CONN: &str = "forward.move_conn";
+const STEP_CONVERGE_DEST: &str = "forward.converge.destination";
+const STEP_CONVERGE_SOURCE: &str = "forward.converge.source";
+const STEP_ROLLBACK_START: &str = "rollback.start";
+const STEP_ROLLBACK_RECORDS: &str = "rollback.records";
+const STEP_ROLLBACK_CONVERGE_DEST: &str = "rollback.converge.destination";
+const STEP_ROLLBACK_CONVERGE_SOURCE: &str = "rollback.converge.source";
+const STEP_ROLLBACK_DESTROY: &str = "rollback.destroy";
+const STEP_ROLLBACK_RESTORE: &str = "rollback.restore";
+const STEP_ROLLBACK_WAKE: &str = "rollback.wake";
 
 /// Where the transfer moves the Instance from and to, as its Operation records it.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,51 +98,94 @@ async fn load(id: i64) -> Result<Instance, String> {
         .ok_or_else(|| format!("instance {id} was removed"))
 }
 
-/// What the move reached before it failed, so the rollback undoes only that.
-#[derive(Default)]
-struct Reached {
-    imported: bool,
-    moved: bool,
+/// Why the forward path stopped: a failure before cutover triggers rollback, while a failure
+/// cleaning up the old source container after cutover does not roll the Instance back.
+enum StepError {
+    Rollback(String),
+    Cleanup(String),
+}
+
+impl From<String> for StepError {
+    fn from(e: String) -> Self {
+        Self::Rollback(e)
+    }
 }
 
 pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
-    let mut reached = Reached::default();
-    match steps(&state, &plan, &mut reached).await {
+    if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
+        return finish_rollback(&state, &plan, &rollback).await;
+    }
+    match steps(&state, &plan).await {
         Ok(out) => Ok(out),
-        Err(e) => match roll_back(&state, &plan, &reached).await {
-            Ok(()) => Err(e),
-            Err(r) => Err(format!(
-                "{e}; the rollback failed too, the Instance needs a person: {r}"
-            )),
-        },
+        Err(StepError::Cleanup(e)) => Err(e),
+        Err(StepError::Rollback(e)) => {
+            let rollback = json!({
+                "error": e,
+                "imported": load_step(STEP_IMPORT).await?.is_some(),
+                "moved": load_step(STEP_MOVE_INSTANCE).await?.is_some(),
+            });
+            record_step(STEP_ROLLBACK_START, &rollback).await?;
+            finish_rollback(&state, &plan, &rollback).await
+        }
     }
 }
 
-async fn steps(state: &AppState, plan: &Plan, reached: &mut Reached) -> JobResult {
-    let i = load(plan.instance_id).await?;
-    require_online(state, &plan.source).await?;
-    require_online(state, &plan.destination).await?;
-    let id = json!(plan.instance_id);
-    let exported = send_action(
-        state,
-        &plan.source,
-        action::INSTANCE_TRANSFER_EXPORT,
-        json!({"instance_id": id, "transfer": plan.transfer}),
-    )
-    .await?;
-    let mut import = json!({"instance_id": id, "transfer": plan.transfer,
-        "sha256": exported["sha256"], "bytes": exported["bytes"]});
-    if let Some(port) = plan.conn_to {
-        import["conn"] = super::instances::conn_publication(&i, &plan.destination, port).await?;
+async fn finish_rollback(state: &AppState, plan: &Plan, rollback: &Value) -> JobResult {
+    let error = rollback["error"]
+        .as_str()
+        .unwrap_or("instance.transfer failed")
+        .to_owned();
+    let imported = rollback["imported"].as_bool().unwrap_or(false);
+    let moved = rollback["moved"].as_bool().unwrap_or(false);
+    match roll_back(state, plan, imported, moved).await {
+        Ok(()) => Err(error),
+        Err(r) => Err(format!(
+            "{error}; the rollback failed too, the Instance needs a person: {r}"
+        )),
     }
-    let imported = send_action(
-        state,
-        &plan.destination,
-        action::INSTANCE_TRANSFER_IMPORT,
-        import,
-    )
-    .await?;
-    reached.imported = true;
+}
+
+async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
+    let i = load(plan.instance_id).await?;
+    let id = json!(plan.instance_id);
+    let exported = match load_step(STEP_EXPORT).await? {
+        Some(done) => done,
+        None => {
+            require_online(state, &plan.source).await?;
+            require_online(state, &plan.destination).await?;
+            let out = send_step(
+                state,
+                &plan.source,
+                action::INSTANCE_TRANSFER_EXPORT,
+                "export",
+                json!({"instance_id": id, "transfer": plan.transfer}),
+            )
+            .await?;
+            record_step(STEP_EXPORT, &out).await?;
+            out
+        }
+    };
+    let imported = match load_step(STEP_IMPORT).await? {
+        Some(done) => done,
+        None => {
+            let mut import = json!({"instance_id": id, "transfer": plan.transfer,
+                "sha256": exported["sha256"], "bytes": exported["bytes"]});
+            if let Some(port) = plan.conn_to {
+                import["conn"] =
+                    super::instances::conn_publication(&i, &plan.destination, port).await?;
+            }
+            let out = send_step(
+                state,
+                &plan.destination,
+                action::INSTANCE_TRANSFER_IMPORT,
+                "import",
+                import,
+            )
+            .await?;
+            record_step(STEP_IMPORT, &out).await?;
+            out
+        }
+    };
     let field = |k: &str| {
         imported[k]
             .as_str()
@@ -134,24 +194,32 @@ async fn steps(state: &AppState, plan: &Plan, reached: &mut Reached) -> JobResul
     };
     let (container, address) = (field("container")?, field("address")?);
     // Ready: the imported container serves before any visit goes to it.
-    send_action(
-        state,
-        &plan.destination,
-        action::INSTANCE_WAKE,
-        power::wake_params(&i, power::READY_SECONDS * 4).await?,
-    )
-    .await?;
-    idb::move_to(
-        plan.instance_id,
-        &plan.destination,
-        &container,
-        &address,
-        Utc::now(),
-    )
-    .await
-    .map_err(db_err)?;
-    reached.moved = true;
-    if let Some(port) = plan.conn_to {
+    if load_step(STEP_WAKE).await?.is_none() {
+        send_step(
+            state,
+            &plan.destination,
+            action::INSTANCE_WAKE,
+            "wake",
+            power::wake_params(&i, power::READY_SECONDS * 4).await?,
+        )
+        .await?;
+        record_step(STEP_WAKE, &json!({})).await?;
+    }
+    if load_step(STEP_MOVE_INSTANCE).await?.is_none() {
+        idb::move_to(
+            plan.instance_id,
+            &plan.destination,
+            &container,
+            &address,
+            Utc::now(),
+        )
+        .await
+        .map_err(db_err)?;
+        record_step(STEP_MOVE_INSTANCE, &json!({})).await?;
+    }
+    if let Some(port) = plan.conn_to
+        && load_step(STEP_MOVE_CONN).await?.is_none()
+    {
         let host = host(&plan.destination).await?;
         crate::db::conn::relocate(plan.instance_id, &plan.destination, &host, port, Utc::now())
             .await
@@ -161,30 +229,35 @@ async fn steps(state: &AppState, plan: &Plan, reached: &mut Reached) -> JobResul
                     plan.destination
                 )
             })?;
+        record_step(STEP_MOVE_CONN, &json!({})).await?;
     }
-    crate::api::routes::converge(state, &plan.destination, &[], None)
-        .await
-        .map_err(|e| format!("route on {}: {e}", plan.destination))?;
-    crate::api::routes::converge(state, &plan.source, &[], None)
-        .await
-        .map_err(|e| format!("route on {}: {e}", plan.source))?;
-    let cleaned = send_action(
+    if load_step(STEP_CONVERGE_DEST).await?.is_none() {
+        crate::api::routes::converge_step(state, &plan.destination, &[], None, "forward-dest")
+            .await
+            .map_err(|e| format!("route on {}: {e}", plan.destination))?;
+        record_step(STEP_CONVERGE_DEST, &json!({})).await?;
+    }
+    if load_step(STEP_CONVERGE_SOURCE).await?.is_none() {
+        crate::api::routes::converge_step(state, &plan.source, &[], None, "forward-source")
+            .await
+            .map_err(|e| format!("route on {}: {e}", plan.source))?;
+        record_step(STEP_CONVERGE_SOURCE, &json!({})).await?;
+    }
+    // The Instance has moved: a failed cleanup no longer rolls it back.
+    send_step(
         state,
         &plan.source,
         action::INSTANCE_DESTROY,
+        "cleanup",
         json!({"instance_id": id}),
     )
     .await
     .map_err(|e| {
-        format!(
+        StepError::Cleanup(format!(
             "instance.transfer_cleanup_failed: the Instance runs on {}, but its old container on {} stays: {e}",
             plan.destination, plan.source
-        )
-    });
-    // The Instance has moved: a failed cleanup no longer rolls it back.
-    reached.imported = false;
-    reached.moved = false;
-    cleaned?;
+        ))
+    })?;
     Ok(json!({
         "instance_id": plan.instance_id,
         "source": plan.source,
@@ -195,51 +268,77 @@ async fn steps(state: &AppState, plan: &Plan, reached: &mut Reached) -> JobResul
     }))
 }
 
-async fn roll_back(state: &AppState, plan: &Plan, reached: &Reached) -> Result<(), String> {
-    if reached.moved {
-        idb::move_to(
-            plan.instance_id,
-            &plan.source,
-            &plan.container,
-            &plan.address,
-            Utc::now(),
-        )
-        .await
-        .map_err(db_err)?;
-        if let Some(port) = plan.conn_from {
-            let host = host(&plan.source).await?;
-            crate::db::conn::relocate(plan.instance_id, &plan.source, &host, port, Utc::now())
-                .await
-                .map_err(db_err)?;
+async fn roll_back(
+    state: &AppState,
+    plan: &Plan,
+    imported: bool,
+    moved: bool,
+) -> Result<(), String> {
+    if moved {
+        if load_step(STEP_ROLLBACK_RECORDS).await?.is_none() {
+            idb::move_to(
+                plan.instance_id,
+                &plan.source,
+                &plan.container,
+                &plan.address,
+                Utc::now(),
+            )
+            .await
+            .map_err(db_err)?;
+            if let Some(port) = plan.conn_from {
+                let host = host(&plan.source).await?;
+                crate::db::conn::relocate(plan.instance_id, &plan.source, &host, port, Utc::now())
+                    .await
+                    .map_err(db_err)?;
+            }
+            record_step(STEP_ROLLBACK_RECORDS, &json!({})).await?;
         }
-        crate::api::routes::converge(state, &plan.destination, &[], None).await?;
-        crate::api::routes::converge(state, &plan.source, &[], None).await?;
+        if load_step(STEP_ROLLBACK_CONVERGE_DEST).await?.is_none() {
+            crate::api::routes::converge_step(state, &plan.destination, &[], None, "rollback-dest")
+                .await?;
+            record_step(STEP_ROLLBACK_CONVERGE_DEST, &json!({})).await?;
+        }
+        if load_step(STEP_ROLLBACK_CONVERGE_SOURCE).await?.is_none() {
+            crate::api::routes::converge_step(state, &plan.source, &[], None, "rollback-source")
+                .await?;
+            record_step(STEP_ROLLBACK_CONVERGE_SOURCE, &json!({})).await?;
+        }
     }
-    if reached.imported {
-        send_action(
+    if imported && load_step(STEP_ROLLBACK_DESTROY).await?.is_none() {
+        send_step(
             state,
             &plan.destination,
             action::INSTANCE_DESTROY,
+            "rollback-destroy",
             json!({"instance_id": plan.instance_id}),
         )
         .await?;
+        record_step(STEP_ROLLBACK_DESTROY, &json!({})).await?;
     }
-    send_action(
-        state,
-        &plan.source,
-        action::INSTANCE_TRANSFER_RESTORE,
-        json!({"instance_id": plan.instance_id, "transfer": plan.transfer}),
-    )
-    .await?;
+    if load_step(STEP_ROLLBACK_RESTORE).await?.is_none() {
+        send_step(
+            state,
+            &plan.source,
+            action::INSTANCE_TRANSFER_RESTORE,
+            "rollback-restore",
+            json!({"instance_id": plan.instance_id, "transfer": plan.transfer}),
+        )
+        .await?;
+        record_step(STEP_ROLLBACK_RESTORE, &json!({})).await?;
+    }
     // Restore answers once the container has an address; the Instance is back once it serves again.
-    let i = load(plan.instance_id).await?;
-    send_action(
-        state,
-        &plan.source,
-        action::INSTANCE_WAKE,
-        power::wake_params(&i, power::READY_SECONDS * 4).await?,
-    )
-    .await?;
+    if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
+        let i = load(plan.instance_id).await?;
+        send_step(
+            state,
+            &plan.source,
+            action::INSTANCE_WAKE,
+            "rollback-wake",
+            power::wake_params(&i, power::READY_SECONDS * 4).await?,
+        )
+        .await?;
+        record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
+    }
     Ok(())
 }
 

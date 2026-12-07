@@ -165,6 +165,28 @@ pub fn current_operation() -> Option<Uuid> {
     STEPS.try_with(|s| s.operation).ok()
 }
 
+/// The result of `step` previously recorded for the current Operation, if it already finished.
+pub(crate) async fn load_step(step: &str) -> Result<Option<Value>, String> {
+    let Some(op) = current_operation() else {
+        return Ok(None);
+    };
+    Ok(db::operation_step(op, step)
+        .await
+        .map_err(db_err)?
+        .map(|done| done.result))
+}
+
+/// Records that the current Operation finished `step` with `result`, so a resumed job skips it
+/// or continues an already-started rollback. Never pass secrets in `result`.
+pub(crate) async fn record_step(step: &str, result: &Value) -> Result<(), String> {
+    if let Some(op) = current_operation() {
+        db::put_operation_step(op, step, result, Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
 /// The order id of `kind`'s send named `step`, or of its next counted send; a random one outside an Operation.
 fn order_id(kind: &str, step: Option<&str>) -> String {
     STEPS

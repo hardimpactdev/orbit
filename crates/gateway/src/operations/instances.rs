@@ -17,7 +17,7 @@ use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
-use super::{JobResult, db_err, require_online, send_action};
+use super::{JobResult, db_err, load_step, record_step, require_online, send_action};
 use std::collections::BTreeSet;
 
 use super::attach;
@@ -185,26 +185,56 @@ pub fn merge_names(i: &Instance, source: Option<&SeedSource>) -> Value {
     })
 }
 
+const STEP_ROLLBACK_START: &str = "rollback.start";
+const STEP_ROLLBACK_STATUS: &str = "rollback.status";
+const STEP_ROLLBACK_WITHDRAW_ROUTES: &str = "rollback.withdraw_routes";
+
+/// Finishes the rollback of a failed `instance.create` or `instance.clone` (`rollback.start` already recorded):
+/// marks the Instance `failed` and withdraws its Routes, skipping any rollback step already recorded.
+pub(super) async fn finish_failed_provision_rollback(
+    state: &AppState,
+    id: i64,
+    rollback: &Value,
+) -> JobResult {
+    let error = rollback["error"]
+        .as_str()
+        .unwrap_or("instance provisioning failed")
+        .to_owned();
+    if load_step(STEP_ROLLBACK_STATUS).await?.is_none() {
+        idb::set_status(id, status::FAILED, Utc::now())
+            .await
+            .map_err(db_err)?;
+        record_step(STEP_ROLLBACK_STATUS, &json!({})).await?;
+    }
+    if load_step(STEP_ROLLBACK_WITHDRAW_ROUTES).await?.is_none() {
+        if let Err(w) = withdraw_routes(state, id, false).await {
+            return Err(format!("{error}; withdrawing the Route also failed: {w}"));
+        }
+        record_step(STEP_ROLLBACK_WITHDRAW_ROUTES, &json!({})).await?;
+    }
+    Err(error)
+}
+
 /// instance.create: makes the container and its checkout, runs the setup steps, starts the Instance, and seeds a
 /// default. A default with `seed_archive` adopts an existing seed: its container comes from that archive in place of
 /// the Instance image. Every phase's seconds go into the result.
 pub async fn create(state: AppState, id: i64, seed_archive: Option<Value>) -> JobResult {
-    let res = create_phases(&state, id, seed_archive).await;
-    let next = if res.is_ok() {
-        status::ACTIVE
-    } else {
-        status::FAILED
-    };
-    idb::set_status(id, next, Utc::now())
-        .await
-        .map_err(db_err)?;
-    match res {
-        Ok(out) => Ok(out),
+    if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
+        return finish_failed_provision_rollback(&state, id, &rollback).await;
+    }
+    match create_phases(&state, id, seed_archive).await {
+        Ok(out) => {
+            idb::set_status(id, status::ACTIVE, Utc::now())
+                .await
+                .map_err(db_err)?;
+            Ok(out)
+        }
         // As Orbit: a failed create withdraws the Instance's Route; the record stays for the destroy.
-        Err(e) => match withdraw_routes(&state, id, false).await {
-            Ok(()) => Err(e),
-            Err(w) => Err(format!("{e}; withdrawing the Route also failed: {w}")),
-        },
+        Err(e) => {
+            let rollback = json!({"error": e});
+            record_step(STEP_ROLLBACK_START, &rollback).await?;
+            finish_failed_provision_rollback(&state, id, &rollback).await
+        }
     }
 }
 
@@ -225,7 +255,7 @@ pub(super) async fn publish_routes(
     if ids.is_empty() {
         return Ok(None);
     }
-    crate::api::routes::converge(state, &i.node, &ids, None)
+    crate::api::routes::converge_step(state, &i.node, &ids, None, "publish")
         .await
         .map_err(|e| format!("route: {e}"))?;
     for id in ids {
@@ -258,13 +288,18 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
     } else {
         super::online(state, &node).await? == Some(true)
     };
+    let step = if delete {
+        "destroy-withdraw"
+    } else {
+        "rollback-withdraw"
+    };
     let res = if contact {
         for r in &routes {
             rdb::set_status(r.id, "removing", Utc::now())
                 .await
                 .map_err(db_err)?;
         }
-        crate::api::routes::converge(state, &node, &[], None).await
+        crate::api::routes::converge_step(state, &node, &[], None, step).await
     } else {
         Ok(Value::Null)
     };

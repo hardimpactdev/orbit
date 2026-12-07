@@ -8,7 +8,7 @@ use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
-use super::{JobResult, db_err, require_online, send_action};
+use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
 use crate::{
     AppState,
     db::{
@@ -43,22 +43,58 @@ pub async fn wake_params(i: &Instance, ready_seconds: u64) -> Result<Value, Stri
     Ok(json!({"instance_id": i.id, "web": serves_web(i).await?, "ready_seconds": ready_seconds}))
 }
 
+const STEP_SLEEP_ROUTE: &str = "forward.sleep_route";
+const STEP_ROLLBACK_START: &str = "rollback.start";
+const STEP_ROLLBACK_WAKE: &str = "rollback.wake";
+
 /// instance.sleep. When the node's Caddy does not yet send a visit to the wake handler, its Routes are rendered again
-/// and the sleep tried once more. A sleep the agent could not finish leaves the container unavailable, so it is woken.
+/// and the sleep tried once more. A sleep the agent could not finish leaves the container unavailable, so it is woken;
+/// the rollback start and wake step are recorded in `operation_steps` so a restart mid-rollback continues the wake.
 pub async fn sleep(state: AppState, id: i64) -> JobResult {
+    if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
+        return finish_sleep_rollback(&state, id, &rollback).await;
+    }
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
     let params = json!({"instance_id": i.id});
-    let mut res = send_action(&state, &i.node, action::INSTANCE_SLEEP, params.clone()).await;
-    if res
-        .as_ref()
-        .is_err_and(|e| e.starts_with("instance.sleep_route_unready"))
-    {
-        crate::api::routes::converge(&state, &i.node, &[], None)
+    let res = if load_step(STEP_SLEEP_ROUTE).await?.is_some() {
+        send_step(
+            &state,
+            &i.node,
+            action::INSTANCE_SLEEP,
+            "sleep-retry",
+            params,
+        )
+        .await
+    } else {
+        let first = send_step(
+            &state,
+            &i.node,
+            action::INSTANCE_SLEEP,
+            "sleep",
+            params.clone(),
+        )
+        .await;
+        if first
+            .as_ref()
+            .is_err_and(|e| e.starts_with("instance.sleep_route_unready"))
+        {
+            crate::api::routes::converge_step(&state, &i.node, &[], None, "sleep-route")
+                .await
+                .map_err(|e| format!("route: {e}"))?;
+            record_step(STEP_SLEEP_ROUTE, &json!({})).await?;
+            send_step(
+                &state,
+                &i.node,
+                action::INSTANCE_SLEEP,
+                "sleep-retry",
+                params,
+            )
             .await
-            .map_err(|e| format!("route: {e}"))?;
-        res = send_action(&state, &i.node, action::INSTANCE_SLEEP, params).await;
-    }
+        } else {
+            first
+        }
+    };
     match res {
         Ok(out) => {
             idb::set_power(id, power::ASLEEP, Utc::now())
@@ -67,20 +103,35 @@ pub async fn sleep(state: AppState, id: i64) -> JobResult {
             Ok(json!({"instance_id": id, "power": power::ASLEEP, "sleep": out}))
         }
         Err(e) if e.starts_with("instance.container_sleep_incomplete") => {
-            let woken = send_action(
-                &state,
-                &i.node,
-                action::INSTANCE_WAKE,
-                wake_params(&i, READY_SECONDS).await?,
-            )
-            .await;
-            Err(match woken {
-                Ok(_) => e,
-                Err(w) => format!("{e}; the wake that followed failed too: {w}"),
-            })
+            let rollback = json!({"error": e});
+            record_step(STEP_ROLLBACK_START, &rollback).await?;
+            finish_sleep_rollback(&state, id, &rollback).await
         }
         Err(e) => Err(e),
     }
+}
+
+async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResult {
+    let error = rollback["error"]
+        .as_str()
+        .unwrap_or("instance.container_sleep_incomplete")
+        .to_owned();
+    if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
+        let i = load(id).await?;
+        let woken = send_step(
+            state,
+            &i.node,
+            action::INSTANCE_WAKE,
+            "rollback-wake",
+            wake_params(&i, READY_SECONDS).await?,
+        )
+        .await;
+        match woken {
+            Ok(_) => record_step(STEP_ROLLBACK_WAKE, &json!({})).await?,
+            Err(w) => return Err(format!("{error}; the wake that followed failed too: {w}")),
+        }
+    }
+    Err(error)
 }
 
 /// instance.wake: resumes or boots the container and waits for the web.
