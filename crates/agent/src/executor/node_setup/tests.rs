@@ -277,6 +277,10 @@ fn restores_owned_dns_before_account_creation_and_repeats_without_duplicate_keys
             .iter()
             .find(|a| a[0] == "/usr/bin/apt-get" && a.iter().any(|x| x == "install"))
             .unwrap();
+        assert!(
+            install.iter().any(|x| x == "--no-upgrade"),
+            "apt-get install must pass --no-upgrade so held packages stay untouched: {install:?}"
+        );
         for pkg in BASE_PACKAGES {
             assert!(
                 install.iter().any(|x| x == pkg),

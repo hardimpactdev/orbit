@@ -1,7 +1,8 @@
 //! Base package installation and narrowly suspended owned DNS.
 //!
 //! Ported from `apps/agent/src/commands/node_bootstrap.rs` (`feat/gateway-rust-migration`):
-//! runs `apt-get update` and `apt-get install --no-install-recommends` for Orbit's base packages.
+//! runs `apt-get update` and `apt-get install --no-upgrade --no-install-recommends` for Orbit's
+//! base packages (so already-installed held packages on shared nodes are never upgraded).
 //! When `apt-get update` fails and package-source hosts do not resolve, inspects
 //! `/etc/wireguard/<prefix>.dns-link` and live `resolvectl` state under the WireGuard peer lock
 //! (`/run/lock/<prefix>-wireguard.lock`). Only a trusted Orbit route-all DNS record under
@@ -215,7 +216,13 @@ pub fn install_base_packages(
         let args = [
             &["/usr/bin/apt-get"][..],
             APT_OPTIONS,
-            &["install", "--yes", "--no-install-recommends", "--"],
+            &[
+                "install",
+                "--yes",
+                "--no-upgrade",
+                "--no-install-recommends",
+                "--",
+            ],
             &names,
         ]
         .concat();

@@ -272,7 +272,7 @@ impl Run {
             apt(&["update", "-q"])?;
             self.apt_updated = true;
         }
-        let mut args = vec!["install", "-y", "-q", "--no-install-recommends"];
+        let mut args = vec!["install", "-y", "-q", "--no-upgrade", "--no-install-recommends"];
         args.extend(missing);
         apt(&args)?;
         Ok(true)
