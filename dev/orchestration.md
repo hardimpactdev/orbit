@@ -10,7 +10,7 @@ Rules for every slice orchestrator and every agent it starts. AGENTS.md applies 
 
 ## Agents
 
-- One agent per workstream. Start a workstream as soon as its `needs` are done. Implementation agents use Claude Opus 5.5 medium.
+- One agent per workstream. Start a workstream as soon as its `needs` are done. Implementation agents use Gemini 4 Neon (`providerInstanceId: antigravity`, `model: gemini-4-neon`, `thought_level: high`). Other reviews (a PR, a fix check) use Claude Opus 5.5 medium.
 - Start agents with `delegate_task` in the Beast environment (`6822c6d8-bdd6-4a68-83dc-f0346a28dfc6`). Each agent gets its own clone. Make the clone with `conn_project_clone` under `/fast/apps/orbit-omega-<slice>-<n>` and register it with `conn_project_create` in the same environment. Reuse a clone when its agent is finished.
 - Every brief names AGENTS.md and this file. It says which old Orbit files to port (path on branch `feat/gateway-rust-migration`), the done-when, and "do not ask questions".
 - Each agent pushes to origin main: commit, `git pull --rebase`, run the tests, push. Small commits; rebase often, because many agents push to main.
@@ -29,7 +29,7 @@ Use every machine well, and overload none. Check load before you start an agent,
 
 ## Reviews
 
-- When every workstream of a family in a slice is done, that family gets an independent review. Two reviewers, both on Nick's Mac, both read-only: Gemini 4 Neon (`thought_level: xhigh`) and Claude Fable 5.2 (`effort: high`). They review the family's code on main against the slice's decisions, Orbit's behavior and AGENTS.md.
+- When every workstream of a family in a slice is done, that family gets an independent review. Two fresh reviewers per round, both on Nick's Mac, both read-only: Claude Opus 5.5 (`effort: high`) and Gemini 4 Neon (`thought_level: xhigh`). They review the family's code on main against the slice's decisions, Orbit's behavior and AGENTS.md.
 - A finding counts only for a real defect plausibly hit in normal use: data loss, security, crash, wrong result, regression. No nitpicks.
 - The review orchestrator runs the reviews and sends confirmed findings to the slice orchestrator, which starts a fix agent at once. After fixes land, the family is reviewed again. A family is done only when its review is clean.
 - Tell the review orchestrator when a family's workstreams are all done.
