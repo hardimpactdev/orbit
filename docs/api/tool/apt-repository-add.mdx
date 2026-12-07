@@ -1,0 +1,83 @@
+---
+title: "tool:apt-repository-add"
+sidebarTitle: "tool:apt-repository-add"
+openapi: "/openapi.json POST /api/v1/apt-repositories"
+description: "Publish a signed apt repository on a node so apt Tools can come from it."
+---
+
+Use `tool:apt-repository-add` to add a vendor's signed apt repository to a node, such as GitHub CLI's. An apt Tool can then name it in `repository`. The Gateway records the repository, holds the node, and sends one `tool.apt_repository_add` action. The agent checks the signing key and writes the source, keyring, and preference files described in [apt repositories](/concepts/tools#apt-repositories).
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"node":"web-1","name":"github-cli","definition":{
+        "uris":["https://cli.github.com/packages"],"suites":["stable"],"components":["main"],
+        "signing_key":{"url":"https://cli.github.com/packages/githubcli-archive-keyring.gpg",
+                       "fingerprint":"<40 or 64 uppercase hex>"}}}' \
+  https://gateway.example/api/v1/apt-repositories
+```
+
+## Request body
+
+Unknown fields are refused (`422 validation_failed`). Every other invalid value answers `422 tool.repository_invalid`.
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `node` | yes | The node name. |
+| `name` | yes | Lowercase letters and digits in words joined by `-`, starting with a letter, at most 63 characters. `caddy` and `php` are reserved. |
+| `definition.uris` | yes | 1 to 16 unique `https` URLs without a login, query, fragment, or spaces. |
+| `definition.suites` | yes | 1 to 16 unique names of 1 to 128 letters, digits, `.`, `_`, or `-`, starting with a letter or digit. |
+| `definition.components` | yes | 1 to 16 unique names, with the rules of `suites`. |
+| `definition.architectures` | no | 1 to 16 unique names of 1 to 32 lowercase letters, digits, or `-`, such as `amd64`. |
+| `definition.signing_key.url` | yes | An `https` URL of the vendor's signing key. |
+| `definition.signing_key.fingerprint` | yes | The primary key's fingerprint: 40 or 64 uppercase hex characters. |
+| `definition.auth` | no | A login for a private repository: `login` (1 to 255 characters, no whitespace) and `password` (1 to 1024 characters, no line breaks or NUL bytes). |
+
+### The login
+
+The Gateway stores `auth` encrypted and sends it only to the node's agent. It never appears in a response, an Operation, or a log. On the node it goes to a root-only file under `/etc/apt/auth.conf.d/`, never into command arguments.
+
+## Adding a repository again
+
+Two repositories on one node cannot serve the same URI and suite (`409 tool.repository_conflict`). Adding a name the node already has with another definition is refused with the same code; remove it first. Adding it with the same definition publishes it again. That also replaces the stored login, and clears it when `auth` is left out.
+
+## What happens
+
+1. The Gateway validates the body, checks for conflicts, and holds the node.
+2. It records the repository as `adding`, records a `tool.apt_repository_add` Operation with input `{repository_id, name}`, and answers `202 Accepted`.
+3. It checks that the node is online and publishes a `tool.apt_repository_add` order (`orbit.agent.{node}.orders`) with the definition, the login, and the packages Orbit owns from this repository.
+4. The agent downloads the key, checks that it holds the recorded fingerprint, writes the files, and reads the repository's package index.
+5. On success the repository becomes `ready`. On failure it becomes `failed` with its `error_code`; add it again to retry.
+
+On success, `result` is `{name, status: "ready", key_changed, sources, packages}`.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/apt-repository-add"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
+- Added the optional `auth` login for a private repository. It is stored encrypted and never shown.
+- Replaced Swamp and SSH steps with one whole-action `tool.apt_repository_add` order over NATS JetStream and a journaled receipt.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `tool.repository_conflict` | Another repository serves the same URI and suite, or this name has another definition. |
+| `409` | `node.busy` | Another Operation holds the node. |
+| `422` | `validation_failed` | The body is invalid, or has a missing or unknown field. |
+| `422` | `tool.repository_invalid` | `name` or a `definition` field is invalid. |
+| `500` | `internal` | Internal database error. |
+
+The Operation fails with `"<code>: <detail>"`, and the code is stored on the repository:
+
+| Code | Meaning |
+| --- | --- |
+| `tool.node_offline` | The node had no heartbeat in the last 15 seconds. |
+| `tool.repository_key_mismatch` | The downloaded key does not hold the recorded fingerprint. |
+| `tool.repository_unavailable` | apt could not read the repository's package index. |
+| `tool.repository_failed` | Writing the repository's files failed. |
+| `tool.manager_failed` | The order timed out or failed without a Tool code. |

@@ -77,7 +77,7 @@ curl -H "$A" $B/nodes/local/roles
 curl -X DELETE -H "$A" $B/nodes/local/roles/database
 curl -H "$A" $B/operations                 # ?node=&kind=&status=&limit=&cursor=
 curl -X POST -H "$A" $B/nodes/local/converge                     # only what differs; {"full":true} runs all
-curl -X POST -H "$A" $B/fleet/converge                           # every node at once
+curl -X POST -H "$A" $B/nodes/converge                           # every node at once; {"nodes":[...]} for some
 curl -H "$A" -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
 curl -X POST -H "$A" $B/nodes/local/credentials   # a new nkey seed; forgets the seal key
 curl -X DELETE -H "$A" $B/nodes/local

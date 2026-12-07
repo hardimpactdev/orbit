@@ -1,0 +1,77 @@
+---
+title: "tool:adopt"
+sidebarTitle: "tool:adopt"
+openapi: "/openapi.json POST /api/v1/tools/adopt"
+description: "Take ownership of an apt package that is already installed on a node, without changing the node."
+---
+
+Use `tool:adopt` when a node already has an apt package and you want Orbit to own it: to update it, pin it, or remove it later. Orbit never takes over a package on its own, and [`tool:install`](/api/tool/install) refuses a package that is present but not owned. Adopting writes nothing on the node and starts no Operation. The Gateway checks the node's newest state report and records the Tool as `installed` and owned.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"node":"web-1","manager":"apt","package":"jq","desired_version":"1.7.1-3"}' \
+  https://gateway.example/api/v1/tools/adopt
+```
+
+## Request body
+
+Unknown fields are refused (`422 validation_failed`).
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `node` | yes | The node name. |
+| `manager` | yes | `apt`. A `release` package cannot be adopted (`tool.adoption_unsupported`); install it instead. |
+| `package` | yes | The package name, with the rules of [`tool:install`](/api/tool/install#request-body). |
+| `desired_version` | no | An exact version. It must equal the installed version (`tool.installed_version_mismatch`). |
+| `repository` | no | The name of a `ready` apt repository on the same node that the package comes from. |
+
+## What Orbit checks
+
+The node's agent reports its installed packages at least every 30 seconds. Adopt uses the newest report, if it arrived in the last 75 seconds. It does not ask the node.
+
+- The report must cover apt (`409 tool.not_observed`). Wait for the next report when the node has just started.
+- The package must be in it (`409 tool.package_absent`).
+- With `desired_version`, the reported version must match (`409 tool.installed_version_mismatch`).
+
+## Response
+
+`201 Created` with:
+
+| Field | Description |
+| --- | --- |
+| `tool` | The Tool, with the fields of [`tool:list`](/api/tool/list#response), `installed_version` set to the reported version, and `outcome`: `applied` when ownership changed, or `unchanged` when Orbit already owned the installed package. |
+| `agent.online` | Whether the node had a heartbeat in the last 15 seconds. |
+| `agent.last_seen` | The node's last heartbeat time, or `null`. |
+
+When the node already has a Tool for this package, adopt updates that record and keeps its ID.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/adopt"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
+- Orbit read the package and repository files on the node. Orbit Omega reads the agent's newest state report and checks no repository file.
+- Removed Orbit's checks for role-owned and host-protected packages.
+- Removed `version_constraint`.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `tool.core` | `manager` is `agent`. |
+| `409` | `tool.adoption_unsupported` | `manager` is `release`. |
+| `409` | `tool.not_observed` | No fresh report covers the node's apt packages. |
+| `409` | `tool.package_absent` | The report does not list the package. |
+| `409` | `tool.installed_version_mismatch` | The package is installed at another version than `desired_version`. |
+| `409` | `tool.repository_not_ready` | The named repository is not `ready`. |
+| `409` | `tool.state_invalid` | The Tool's removal failed; run [`tool:remove`](/api/tool/remove) again first. |
+| `409` | `node.busy` | Another Operation holds the node. |
+| `422` | `validation_failed` | The body is invalid or has an unknown field. |
+| `422` | `tool.manager_unsupported` | `manager` is not `apt` or `release`. |
+| `422` | `tool.package_invalid` | `package` or `desired_version` is invalid. |
+| `422` | `tool.repository_missing` | The node has no repository with this name. |
+| `500` | `internal` | Internal database error. |

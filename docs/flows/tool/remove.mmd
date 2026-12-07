@@ -1,0 +1,48 @@
+sequenceDiagram
+  %% command: tool:remove
+  %% kind: tool.remove
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>apt · /opt/{prefix}/tools
+  C->>GW: tool:remove<br/>DELETE /api/v1/tools/{tool}
+  %%> Request:
+  %%> - `DELETE /api/v1/tools/{tool}` with the numeric Tool ID, no body
+  %%> - MCP: `tools/call tool-remove`
+  Note over GW: Validate and record<br/>Tool: removing · tool.remove
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and positive integer `tool` (`422 validation_failed`)
+  %%> - the Tool exists (`404 not_found`) and is not the agent Tool (`409 tool.core`)
+  %%> - no Process runs it (`409 tool.in_use`) and no other Operation holds the node (`409 node.busy`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW->>A: Publish tool.remove order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online (`tool.node_offline`), then sends the Tool and the repository's other owned packages
+    alt Orbit owns the package
+      A->>N: Remove the package<br/>simulate · dpkg --remove · or drop link
+      %%> An apt removal that would remove another package is refused (`tool.removal_plan_unsafe`). A release removal drops the link and Orbit's version folders.
+    else Orbit does not own it
+      A->>N: Repin the repository only<br/>outcome: record_only
+    end
+    alt removal succeeds
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Delete the record<br/>succeeded
+    else node offline, agent error, or timeout
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Keep the record<br/>Tool: failed · remove
+      %%> Result:
+      %%> - converge leaves the Tool out and `tool:install` refuses it until `tool:remove` succeeds
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

@@ -324,7 +324,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation. Orbit compares the node's last reported state with its assigned roles and Tools and sends work only for the items that differ; a node that matches gets no work.",
+        "description": "Starts a `node.converge` Operation. Orbit compares the node's last reported state with its assigned roles and Tools and sends work only for the items that differ; a node that matches gets no work. To converge several nodes, use `POST /api/v1/nodes/converge`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -4145,7 +4145,7 @@
             "name": "node",
             "in": "query",
             "required": false,
-            "description": "Filter by node name (or `*` for fleet-wide Operations).",
+            "description": "Filter by node name, or `*` for a `node.converge` over several nodes.",
             "schema": {
               "type": "string"
             }
@@ -4154,7 +4154,7 @@
             "name": "kind",
             "in": "query",
             "required": false,
-            "description": "Filter by Operation kind, such as `node.add`, `node.converge`, `fleet.converge`, `node.role_add`, or `node.action`.",
+            "description": "Filter by Operation kind, such as `node.add`, `node.converge`, `node.role_add`, or `node.action`.",
             "schema": {
               "type": "string"
             }
@@ -4682,14 +4682,521 @@
         }
       }
     },
-    "/api/v1/fleet/converge": {
+    "/api/v1/nodes/{node}/tools/converge": {
       "post": {
-        "operationId": "fleet-converge",
-        "summary": "Converge many nodes",
+        "operationId": "tool-converge",
+        "summary": "Converge a node's Tools",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Starts a `tool.converge` Operation that sends the chosen Tools, or every Tool converge compares, to the agent whatever the node reports.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "tool_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "description": "Tools of this node to converge."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `tool.converge` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Operation holds the node (`node.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`validation_failed`, or `tool.release_invalid` for an agent Tool without a pinned version.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tools/adopt": {
+      "post": {
+        "operationId": "tool-adopt",
+        "summary": "Adopt a Tool",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Records ownership of an apt package the node's newest state report shows installed. Changes nothing on the node and starts no Operation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "manager",
+                  "package"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "node": {
+                    "type": "string"
+                  },
+                  "manager": {
+                    "type": "string",
+                    "enum": [
+                      "apt"
+                    ]
+                  },
+                  "package": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 128
+                  },
+                  "desired_version": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Must equal the installed version."
+                  },
+                  "repository": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Name of a `ready` apt repository on the node."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Adopted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "tool",
+                        "agent"
+                      ],
+                      "properties": {
+                        "tool": {
+                          "allOf": [
+                            {
+                              "$ref": "#/components/schemas/Tool"
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "outcome"
+                              ],
+                              "properties": {
+                                "outcome": {
+                                  "type": "string",
+                                  "enum": [
+                                    "applied",
+                                    "unchanged"
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "agent": {
+                          "type": "object",
+                          "required": [
+                            "online",
+                            "last_seen"
+                          ],
+                          "properties": {
+                            "online": {
+                              "type": "boolean"
+                            },
+                            "last_seen": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`tool.core`, `tool.adoption_unsupported`, `tool.not_observed`, `tool.package_absent`, `tool.installed_version_mismatch`, `tool.repository_not_ready`, `tool.state_invalid`, or `node.busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`validation_failed`, `tool.manager_unsupported`, `tool.package_invalid`, or `tool.repository_missing`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tool-inventory": {
+      "get": {
+        "operationId": "tool-scan",
+        "summary": "Scan a node's packages",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Asks the node's agent for each Tool Manager's installed packages. Registers nothing and starts no Operation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The agent's answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "node",
+                        "managers"
+                      ],
+                      "properties": {
+                        "node": {
+                          "type": "string"
+                        },
+                        "managers": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "manager",
+                              "scan_state"
+                            ],
+                            "properties": {
+                              "manager": {
+                                "type": "string",
+                                "enum": [
+                                  "apt",
+                                  "composer",
+                                  "vp",
+                                  "brew"
+                                ]
+                              },
+                              "scan_state": {
+                                "type": "string",
+                                "enum": [
+                                  "complete",
+                                  "not_observed"
+                                ]
+                              },
+                              "scope": {
+                                "type": "string"
+                              },
+                              "packages": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object"
+                                }
+                              }
+                            },
+                            "additionalProperties": true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "The agent answered with an error or did not answer in time (`tool.scan_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node is offline (`node.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/apt-repositories/{repository}": {
+      "get": {
+        "operationId": "tool-apt-repository-show",
+        "summary": "Show an apt repository",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Shows one apt repository without its login.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AptRepositoryId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The apt repository.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AptRepository"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "tool-apt-repository-remove",
+        "summary": "Remove an apt repository",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Starts a `tool.apt_repository_remove` Operation. The record is deleted when the agent succeeds.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/AptRepositoryId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `tool.apt_repository_remove` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`tool.repository_in_use` or `node.busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/tools/{tool}/update": {
+      "post": {
+        "operationId": "tool-update",
+        "summary": "Update a Tool",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Stores a new intent for a Tool Orbit owns and starts a `tool.update` Operation. Sets the agent Tool's version; the Gateway then waits for the heartbeat that reports the swap.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ToolId"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "desired_version": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "apt: exact version (printable, no spaces, at most 255 characters). Release: 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit, not `current`. `null` clears an apt pin. A field left out keeps its stored value."
+                  },
+                  "repository": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "apt only: name of a `ready` apt repository, or `null`."
+                  },
+                  "release": {
+                    "$ref": "#/components/schemas/ToolRelease",
+                    "description": "New release pin; the agent Tool's pin has no `unit`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `tool.update` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`tool.state_invalid`, `tool.repository_not_ready`, or `node.busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`validation_failed`, `tool.package_invalid`, `tool.release_invalid`, `tool.repository_invalid`, or `tool.repository_missing`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/converge": {
+      "post": {
+        "operationId": "node-converge-many",
+        "summary": "Converge several nodes",
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `fleet.converge` Operation that converges every node, or the named ones, at the same time. Each node gets work only for the roles and Tools that differ.",
+        "description": "Starts one `node.converge` Operation with node `*` that converges the named nodes, or every node, at the same time. Each node gets work only for the roles and Tools that differ. A change of the agent Tool goes to one node first; the others follow only when it succeeds.",
         "requestBody": {
           "required": false,
           "content": {
@@ -4719,7 +5226,7 @@
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the running `fleet.converge` Operation.",
+            "description": "Accepted. Returns the running `node.converge` Operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4736,6 +5243,534 @@
           },
           "409": {
             "description": "Another converge or a role change holds one of the nodes (`node.busy`). No node is converged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid body, or there is no node to converge (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tools": {
+      "get": {
+        "operationId": "tool-list",
+        "summary": "List Tools",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Lists the Tools recorded for a node, ordered by ID, including the agent Tool. Reads only Gateway records.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node's Tools.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Tool"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "tool-install",
+        "summary": "Install a Tool",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Records an apt or release Tool and starts a `tool.install` Operation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "manager",
+                  "package"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "Node name."
+                  },
+                  "manager": {
+                    "type": "string",
+                    "enum": [
+                      "apt",
+                      "release"
+                    ],
+                    "description": "Tool Manager. `agent` answers `409 tool.core`."
+                  },
+                  "package": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 128,
+                    "pattern": "^[a-z0-9][a-z0-9+.-]+$"
+                  },
+                  "desired_version": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "apt: exact version (printable, no spaces, at most 255 characters). Release: 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit, not `current`. Required for `release`."
+                  },
+                  "repository": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "apt only: name of a `ready` apt repository on the node."
+                  },
+                  "release": {
+                    "$ref": "#/components/schemas/ToolRelease",
+                    "description": "Required for `release`; refused for `apt`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `tool.install` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`tool.core`, `tool.repository_not_ready`, `tool.state_invalid`, or `node.busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`validation_failed`, `tool.manager_unsupported`, `tool.package_invalid`, `tool.release_invalid`, `tool.repository_invalid`, or `tool.repository_missing`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tool-managers": {
+      "get": {
+        "operationId": "tool-manager-list",
+        "summary": "List a node's Tool Managers",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Asks the node's agent which Tool Managers are present and which Orbit writes. Starts no Operation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The agent's answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "node",
+                        "managers"
+                      ],
+                      "properties": {
+                        "node": {
+                          "type": "string"
+                        },
+                        "managers": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "manager",
+                              "state",
+                              "scope",
+                              "writes"
+                            ],
+                            "properties": {
+                              "manager": {
+                                "type": "string",
+                                "enum": [
+                                  "apt",
+                                  "composer",
+                                  "vp",
+                                  "brew",
+                                  "release"
+                                ]
+                              },
+                              "state": {
+                                "type": "string",
+                                "enum": [
+                                  "active",
+                                  "uninstalled"
+                                ]
+                              },
+                              "scope": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "writes": {
+                                "type": "boolean"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "The agent answered with an error or did not answer in time (`tool.manager_list_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node is offline (`node.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/apt-repositories": {
+      "get": {
+        "operationId": "tool-apt-repository-list",
+        "summary": "List apt repositories",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Lists a node's apt repositories ordered by ID, without their logins.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeQuery"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node's apt repositories.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AptRepository"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "tool-apt-repository-add",
+        "summary": "Add an apt repository",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Records a signed apt repository and starts a `tool.apt_repository_add` Operation. A login in `definition.auth` is stored encrypted and never shown.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "name",
+                  "definition"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "node": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+                    "description": "Unique per node; `caddy` and `php` are reserved."
+                  },
+                  "definition": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/AptRepositoryDefinition"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "auth": {
+                            "type": "object",
+                            "required": [
+                              "login",
+                              "password"
+                            ],
+                            "additionalProperties": false,
+                            "description": "Login for a private repository. Write-only.",
+                            "properties": {
+                              "login": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 255
+                              },
+                              "password": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 1024,
+                                "writeOnly": true
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `tool.apt_repository_add` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`tool.repository_conflict` or `node.busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`validation_failed` or `tool.repository_invalid`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tools/{tool}": {
+      "get": {
+        "operationId": "tool-show",
+        "summary": "Show a Tool",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Shows one Tool with the IDs of the Processes that run it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ToolId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Tool.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/Tool"
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "processes"
+                          ],
+                          "properties": {
+                            "processes": {
+                              "type": "array",
+                              "items": {
+                                "type": "integer"
+                              },
+                              "description": "IDs of the Processes that run this Tool."
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "tool-remove",
+        "summary": "Remove a Tool",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Starts a `tool.remove` Operation. The record is deleted when the agent succeeds.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ToolId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `tool.remove` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`tool.core`, `tool.in_use`, or `node.busy`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4972,6 +6007,40 @@
           "minimum": 1
         },
         "example": 12
+      },
+      "NodeQuery": {
+        "name": "node",
+        "in": "query",
+        "required": true,
+        "description": "Node name. No other query parameter is allowed.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63
+        },
+        "example": "web-1"
+      },
+      "ToolId": {
+        "name": "tool",
+        "in": "path",
+        "required": true,
+        "description": "Numeric Tool ID.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "example": 7
+      },
+      "AptRepositoryId": {
+        "name": "repository",
+        "in": "path",
+        "required": true,
+        "description": "Numeric apt repository ID.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "example": 3
       }
     },
     "responses": {
@@ -5280,11 +6349,11 @@
           },
           "node": {
             "type": "string",
-            "description": "Target node name, or `*` for fleet-wide Operations such as `fleet.converge`."
+            "description": "Target node name, or `*` for a `node.converge` over several nodes."
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `fleet.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `conn.session_hold`, or `conn.pairing_revoke`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
             "type": "object",
@@ -7366,6 +8435,294 @@
           "nats_seed": {
             "type": "string",
             "description": "The node's NATS nkey seed (`SU...`). Shown only in this response; install it on the node as the file `ORBIT_NATS_CREDENTIALS` names (root, mode 0600)."
+          }
+        }
+      },
+      "AptRepositoryDefinition": {
+        "type": "object",
+        "required": [
+          "uris",
+          "suites",
+          "components",
+          "signing_key"
+        ],
+        "properties": {
+          "uris": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "maxLength": 2048,
+              "pattern": "^https://"
+            },
+            "description": "`https` URLs without a login, query, or fragment."
+          },
+          "suites": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            }
+          },
+          "components": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            }
+          },
+          "architectures": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            }
+          },
+          "signing_key": {
+            "type": "object",
+            "required": [
+              "url",
+              "fingerprint"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^https://",
+                "description": "`https` URL of the signing key."
+              },
+              "fingerprint": {
+                "type": "string",
+                "pattern": "^([0-9A-F]{40}|[0-9A-F]{64})$",
+                "description": "Primary key fingerprint, uppercase hex."
+              }
+            }
+          }
+        }
+      },
+      "Tool": {
+        "type": "object",
+        "required": [
+          "id",
+          "node",
+          "manager",
+          "package",
+          "status",
+          "installed_version",
+          "failed_operation",
+          "error_code",
+          "repository",
+          "desired_version",
+          "release",
+          "owned",
+          "core",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric Tool ID."
+          },
+          "node": {
+            "type": "string",
+            "description": "The node the Tool belongs to."
+          },
+          "manager": {
+            "type": "string",
+            "enum": [
+              "apt",
+              "release",
+              "agent"
+            ],
+            "description": "Tool Manager."
+          },
+          "package": {
+            "type": "string",
+            "description": "Package name, such as `jq`, `conn-server`, or `orbit-agent`."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "installing",
+              "installed",
+              "updating",
+              "removing",
+              "failed"
+            ],
+            "description": "Record lifecycle."
+          },
+          "installed_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Version the last successful action reported."
+          },
+          "failed_operation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "install",
+              "update",
+              "remove",
+              null
+            ],
+            "description": "What failed last, or null."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Code of the last failure, such as `tool.package_held`."
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name of the apt repository the package comes from."
+          },
+          "desired_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pinned version, or null for any version."
+          },
+          "release": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ToolRelease"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Release pin of a `release` or `agent` Tool."
+          },
+          "owned": {
+            "type": "boolean",
+            "description": "Orbit installed or adopted the package on this node."
+          },
+          "core": {
+            "type": "boolean",
+            "description": "True for the agent Tool, which cannot be removed."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ToolRelease": {
+        "type": "object",
+        "required": [
+          "url",
+          "sha256",
+          "source"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^https://",
+            "description": "`https` URL of the tarball, without a login, query, fragment, or spaces."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The tarball's SHA-256, checked before anything is unpacked."
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The binary's relative path inside the tarball, without `..`."
+          },
+          "unit": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9@._][A-Za-z0-9@._-]*\\.service$",
+            "description": "systemd unit cycled after the link moves. Refused for the agent Tool."
+          }
+        }
+      },
+      "AptRepository": {
+        "type": "object",
+        "required": [
+          "id",
+          "node",
+          "name",
+          "definition",
+          "status",
+          "error_code",
+          "tool_count",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric apt repository ID."
+          },
+          "node": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "Repository name, unique per node."
+          },
+          "definition": {
+            "$ref": "#/components/schemas/AptRepositoryDefinition",
+            "description": "The definition without its login."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "adding",
+              "ready",
+              "removing",
+              "failed"
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Code of the last failure."
+          },
+          "tool_count": {
+            "type": "integer",
+            "description": "How many Tools name this repository."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       }

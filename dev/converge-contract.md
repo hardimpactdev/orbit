@@ -1,6 +1,6 @@
 # Converge contract: node state digest, skip rule and Tool hand-off
 
-How node, role and Tool convergence decide what to run. The Gateway records intent and compares; the agent reports state (`observer/`) and carries out whole actions (`executor/`). User-facing behavior is in `docs/api/node/converge.mdx` and `docs/api/fleet/converge.mdx`.
+How node, role and Tool convergence decide what to run. The Gateway records intent and compares; the agent reports state (`observer/`) and carries out whole actions (`executor/`). User-facing behavior is in `docs/api/node/converge.mdx` (one node at `POST /nodes/{node}/converge`, several or all at `POST /nodes/converge`) and `docs/api/tool/converge.mdx`.
 
 ## 1. Node state (agent → Gateway)
 
@@ -13,7 +13,11 @@ Subject `<prefix>.agent.<node>.state`, payload `orbit_proto::state::NodeState` (
   "roles": {
     "websocket": {"planned": "<32 hex>", "applied": "<32 hex>|null", "drift": ["service orbit-websocket.service"]}
   },
-  "tools": {"apt": {"jq": "1.7.1-3", "...": "..."}},
+  "tools": {
+    "apt": {"jq": "1.7.1-3", "...": "..."},
+    "release": {"conn-server": "1.2.0"},
+    "agent": {"orbit-agent": "2026.12.07-ab12cd3"}
+  },
   "settings": "<32 hex>"
 }
 ```
@@ -21,7 +25,9 @@ Subject `<prefix>.agent.<node>.state`, payload `orbit_proto::state::NodeState` (
 - `roles` lists each role with a mark in `/var/lib/<prefix>/agent/roles/`. A mark holds the SHA-256 of the role's planned steps (`roles::check::plan_digest`, the `Debug` form of `roles::install(role, settings)`) from its last successful apply. The mark is emptied before each apply and written only after success, so a failed or interrupted apply leaves no record.
 - `planned` and `applied` are HMAC-SHA256 (first 16 bytes, hex) of those digests under a random key the agent makes at start and never sends. They compare equal only within one agent run, and reveal nothing about what they cover (the plan can include `ORBIT_INSTANCE_PROXY`, which may carry a login). `settings` is the same keyed digest of the agent settings.
 - `drift` names each install step whose result is not in place: package missing (from one read of `/var/lib/dpkg/status`), file content or owner or mode differs, folder, link or user missing, service not enabled and active (one `systemctl show` for all units). A secret file is checked for presence, owner and mode only; its content is never read. Scripts and HTTP waits are not read; the plan digest covers them.
-- `tools.apt` is every installed dpkg package with its version. Other Tool Managers add their own key (`composer`, `vp`, `brew`) when the agent can write them.
+- `tools.apt` is every installed dpkg package with its version.
+- `tools.release` is each release Tool in place: every link in `/opt/<prefix>/tools/bin/` that points into `<package>/<version folder>`, with the version from that folder's `.orbit-version` (`observer::packages::release_versions`). A link Orbit did not make is left out.
+- `tools.agent` is `orbit-agent` at the runtime version the agent runs from (`/opt/<prefix>-runtime/<version>`), or empty outside the runtime folder.
 - **In sync:** `applied == planned` and `drift` is empty (`RoleState::in_sync`).
 
 When it is sent: after every action the executor answers, when dpkg's status or a role mark changes (stat every 5 s), and at least every `STATE_INTERVAL_SECS` (30 s). The observer publishes when the content (all but `observed_at`) changed or was not sent for 30 s. This is the change-or-resync rule of `FactSender` in old `apps/agent/src/facts.rs`.
@@ -37,28 +43,31 @@ The Gateway keeps the newest state per known node in memory (`converge::NodeStat
 | Role | the fresh state lists it and it is in sync | `role:<name>` |
 | Tool | `tools[manager][package]` exists, and equals `desired_version` when one is set (`DesiredTool::met_by`) | `tool:<manager>/<package>` |
 
-No fresh state, or `full: true`: nothing matches. A node with no differing item gets no request. Roles are sent in `orbit_proto::ROLES` order.
+No fresh state, or `full: true`: nothing matches. A Tool that is `removing`, whose removal failed, or the agent Tool without a release pin is not compared (`converge::desired_tool`). A node with no differing item gets no request. Roles are sent in `orbit_proto::ROLES` order.
 
 ## 3. Actions (Gateway → agent)
 
-All target nodes run concurrently (`operations::converge::run`, `join_all`), one request per node per action, each with the role timeout (30 min) as its deadline.
+All target nodes run concurrently (`operations::converge::run`, `join_all`), one request per node per action, each with the role timeout (30 min) as its deadline. One exception: when more than one node's plan changes the agent Tool, one of them runs first; the others with an agent change run only when it succeeded, and otherwise fail with `not converged: the agent change failed on node <name> first`. Nodes without an agent change run in parallel with the rest.
+
+`POST /nodes/{node}/converge` converges one node; `POST /nodes/converge` with `{nodes?, full?}` converges the named nodes or every node. Both start an Operation of kind `node.converge`; the second records node `*`.
 
 | Action | Params | Answer |
 | --- | --- | --- |
 | `node.converge` | `{"roles": [..], "full": bool}` | `{"roles": {role: {"status": "unchanged"\|"converged"\|"failed", "changed": [step..], "steps", "duration_ms", "error"?}}, "state": NodeState}` |
-| `tool.converge` | `{"tools": [<tool input>..]}` | the Tool family's answer, stored as `result.nodes.<node>.tools` |
+| `tool.converge` | `{"repositories": [{"repository", "packages"}..], "tools": [<tool input>..]}` | the Tool family's answer, stored as `result.nodes.<node>.tools` |
 
 The agent reads the node again and skips a role in sync by now unless `full`, runs the rest in order and stops at the first failure. The Gateway records the returned `state` at once.
 
-## 4. Hand-off to the Tool family (s5-2)
+## 4. Tools in converge
 
-The Tool family owns Tool records, `tool.converge` on the agent and its params. To plug in:
+Tools are wired into converge. The Tool family's records (`db::tools`, `docs/api/tool/`) are the desired state.
 
-1. Fill `Desired::tools` in `operations::converge::converge_node`. It is `Vec<(DesiredTool, Value)>`: the comparison fields (`manager`, `package`, `desired_version`) and the exact object `tool.converge` takes for that Tool (s5-2's `ToolInput`: `id`, `manager`, `package`, `desired_version`, `package_owned`, `repository`, `repository_packages`). Today it is empty, so no Tool work is sent.
-2. If `tool.converge` also needs repositories, extend the params built in `converge_node`; the Gateway sends whatever Tool inputs differ.
-3. `action::TOOL_CONVERGE` and the agent's `tool.converge` (`ConvergeInput`: `repositories`, `tools`, `removed_repositories`) are on main; the Gateway sends `{"tools": [...]}` and leaves the rest at its defaults.
-4. One dpkg reader: `observer/packages.rs` (`apt_packages`, and `installed` on top of it) serves `tool.scan`, the role runner and the state digest.
-5. A non-apt manager adds its packages under its own key in `NodeState.tools` (from s5-2's manager readers), so `met_by` works unchanged.
+1. `converge::desired(node, tools)` builds `Desired::tools` from the node's Tool records: for each Tool `desired_tool` gives the comparison fields (`manager`, `package`, `desired_version`) and the plan carries `{"id", "manager"}`. `node:converge` with `roles` leaves Tools out (`Target::tools`).
+2. For the Tools that differ, the job loads the records and calls `operations::tools::converge_tools`, which builds the `tool.converge` params (`converge_params`: each Tool's input, and the repositories they use first, with their login and owned packages), marks each Tool `installing` or `updating`, and records each Tool's result.
+3. The observer reports `release` and `agent` next to `apt` (section 1), so `met_by` compares all three managers unchanged.
+4. The agent Tool answers a version change with `status: swapping` and an `install_id`. `converge_tools` waits for the heartbeat that reports that swap (`operations::tools::wait_for_swap`, up to 80 s; see `dev/agent-tool-contract.md`).
+5. Agent canary: see section 3. A node's agent change counts when its plan has a Tool with manager `agent`.
+6. `tool:converge` (`POST /nodes/{node}/tools/converge`) sends the chosen Tools without comparing; `node:converge` sends only those that differ.
 
 ## 5. Drift record (no doctor endpoint)
 
@@ -78,7 +87,7 @@ Agent liveness is the heartbeat (`online`, `last_seen`) next to it. Reads: `node
 
 ## 6. Locks
 
-`converge::NodeLocks` holds a node for a converge, `node:role:add` and `node:role:remove`; a second one gets `409 node.busy`. A fleet claim is all or nothing. Converge admission also refuses a node with a `pending` or `removing` role (a `node.add` or role change in progress). Fleet rollout and reboot (s5-3) should hold nodes through the same `NodeLocks::claim`.
+`converge::NodeLocks` holds a node for a converge, `node:role:add` and `node:role:remove`; a second one gets `409 node.busy`. A claim over several nodes is all or nothing. Every Tool write (`tool:install`, `tool:update`, `tool:remove`, `tool:converge`, `tool:adopt`, apt repository add and remove) holds its node the same way. Converge admission also refuses a node with a `pending` or `removing` role (a `node.add` or role change in progress). There is no fleet family: an agent rollout is a converge of the agent Tool.
 
 ## 7. Measured on Beast (2026-12-07)
 
@@ -89,7 +98,7 @@ Orbit: `operation:list --kind=node.converge` on the running fleet (100 newest). 
 | No-op, 1 node | 9 to 19 s | 0.32 s (1 role) | 0.3 ms Operation, no request sent (35 to 38 ms over HTTP with polling) |
 | No-op, 3 nodes | 9 nodes one after another: 523 s (nightly run, 02:05 to 02:14) | 0.61 s | 0.3 ms, no request sent |
 | One item changed, 1 node | 70 s (only its tools phase ran, Operation 55221) | 0.27 s | 0.39 s; drift shown after 1 to 5 s |
-| One item on n1, fleet of 3 | | | 0.44 s; n2 and n3 got no request |
+| One item on n1, 3 nodes | | | 0.44 s; n2 and n3 got no request |
 | One item on each of 3 nodes | | 0.53 s | 0.52 s; drift shown after 4.6 s |
 | New agent changed a role's steps, 3 nodes | | | 2.6 s; only the changed steps ran (runtime build, link, service) |
 | `full: true` on installed nodes | median succeeded converge 161 s | (same as no-op) | 0.36 s (1 node), 0.47 s (3 nodes) |
@@ -106,7 +115,7 @@ A full install is bound by downloads (Caddy, static PHP, Composer, the Reverb re
 | `apps/agent/src/facts.rs` (`FactSender`, `digest`) | `agent/src/observer/state.rs` (`Sender`, `content`) | Send on change or after the resync interval; the digest leaves out the observation time. |
 | `apps/agent/src/packages.rs` (`apt_packages`), already ported to `agent/src/observer/packages.rs` | `agent/src/observer/packages.rs` (`installed`) | One read of dpkg's status gives every installed or held package with its version, for the runner and the digest. |
 | `apps/agent/src/commands/role_prerequisites.rs` (idempotent packages) | `agent/src/executor/roles/runner.rs` (`packages`) | Install only missing packages; now from one dpkg read per run instead of one `dpkg-query` per package. |
-| `docs/cli/node/converge.mmd`, `role-converge.mmd`, `docs/cli/tool/converge.mmd` | `docs/flows/node/converge.mmd`, `role-converge.mmd`, `docs/flows/fleet/converge.mmd` | Admission rules, scope, busy refusal, role status after success and failure (an active role stays active on failure). |
+| `docs/cli/node/converge.mmd`, `role-converge.mmd`, `docs/cli/tool/converge.mmd` | `docs/flows/node/converge.mmd`, `role-converge.mmd`, `docs/flows/tool/converge.mmd` | Admission rules, scope, busy refusal, role status after success and failure (an active role stays active on failure). |
 | `apps/gateway-rust/src/families/node_tool/scope.rs` (`Converge` with captured digests) | `gateway/src/converge.rs` (`plan`) | Compare each item with the record; skip when equal. |
 
 Left out: Orbit's phases that Omega has no counterpart for (agent, software, network, CI seed listener, CLI plan, Swamp run folders); the Gateway-held `converge_digests` column (the agent keeps the record next to what it describes, so a node rebuilt from scratch never inherits a stale record); the end check as a separate phase (the observer runs it continuously); `base` scope (Swamp sets up the base at node add); `agent_footprint.rs` and `recipe*` (agent self-install and the machine recipe: Swamp's job at node add, and s5-3's agent install); old Gateway handlers (receipt plans admitted by PHP, not usable).

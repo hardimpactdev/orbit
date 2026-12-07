@@ -5,11 +5,39 @@ description: "Optional host packages Orbit manages on a Node, signed apt reposit
 
 A **Tool** is a host package or release binary that the Gateway manages on one Node, named by `(node, manager, package)`. Orbit registers only packages you install or adopt. A scan reports installed packages without taking them over.
 
-The Gateway owns intent: which Tools exist, who owns each package, which packages are protected, and which versions are pinned. The desired version of each Tool—including `orbit-agent` and the Conn Server—is stored in the Gateway database. The agent on the Node carries out each step and reports what it found so the Gateway can record it and compare it with the observer's state.
+The Gateway owns intent: which Tools exist, which packages Orbit owns, and which versions are pinned. The desired version of each Tool, including `orbit-agent` and the Conn Server, lives only in the Gateway database. The agent on the Node carries out each step and reports what it found. The Gateway records the result and compares it with the state the agent reports, so [`node:converge`](/api/node/converge) sends only the Tools that differ and [`node:show`](/api/node/show) shows their drift.
 
-<Note>
-  **Being built:** `orbit-agent` carries out all Tool actions below today. The Gateway's `tool:*` HTTP API endpoints are under active development.
-</Note>
+## Tool records
+
+Each Tool record holds its node, `manager`, `package`, an optional exact `desired_version`, the apt `repository` it comes from, and for a release or agent Tool the `release` pin (`url`, `sha256`, `source`, and an optional `unit`). [`tool:list`](/api/tool/list#response) describes every field.
+
+A Tool's `status` follows its last action:
+
+| Status | Meaning |
+| --- | --- |
+| `installing` | A first install is running. |
+| `installed` | The last install, update, or converge succeeded. `installed_version` is what the agent reported. |
+| `updating` | An update or converge of an installed Tool is running. |
+| `removing` | A removal is running. The record is deleted when it succeeds. |
+| `failed` | The last action failed. `failed_operation` says which (`install`, `update`, or `remove`) and `error_code` why. |
+
+A Tool whose removal failed stays `failed` with `failed_operation: "remove"`. Converge leaves it out, and [`tool:install`](/api/tool/install) refuses it until [`tool:remove`](/api/tool/remove) succeeds. A [Process](/concepts/processes) may name the Tool it runs; such a Tool cannot be removed (`tool.in_use`).
+
+An apt repository record has its own `status`: `adding` while it is published, `ready` once the agent has published it, `removing` while its files are deleted, and `failed` with an `error_code` when the last add or remove failed. An apt Tool can name only a `ready` repository.
+
+## API
+
+| Endpoint | What it does |
+| --- | --- |
+| [`tool:list`](/api/tool/list), [`tool:show`](/api/tool/show) | Read a node's Tools from the Gateway. |
+| [`tool:install`](/api/tool/install) | Install an apt package or release binary as a Tool Orbit owns. |
+| [`tool:adopt`](/api/tool/adopt) | Take ownership of an apt package that is already installed. |
+| [`tool:update`](/api/tool/update) | Change a Tool's version or source, including the agent's version. |
+| [`tool:remove`](/api/tool/remove) | Remove a Tool from its node. |
+| [`tool:converge`](/api/tool/converge) | Send a node's Tools to its agent again, whatever the node reports. |
+| [`tool:scan`](/api/tool/scan), [`tool:manager:list`](/api/tool/manager-list) | Ask the agent what each Tool Manager has installed, and which managers the node has. |
+| [`tool:apt-repository-list`](/api/tool/apt-repository-list), [`tool:apt-repository-show`](/api/tool/apt-repository-show) | Read a node's apt repositories, without their logins. |
+| [`tool:apt-repository-add`](/api/tool/apt-repository-add), [`tool:apt-repository-remove`](/api/tool/apt-repository-remove) | Publish or remove a signed apt repository. |
 
 ## Tool Managers
 
@@ -20,11 +48,11 @@ The Gateway owns intent: which Tools exist, who owns each package, which package
 | `agent` | the agent itself, from a checksummed tarball | `orbit-agent` only | `/opt/<prefix>-runtime/<version>`, with `current` pointing at the version in use |
 | `composer`, `vp`, `brew` | read only | | `/opt/<prefix>/composer`, `/opt/<prefix>/vite-plus`, `/home/linuxbrew/.linuxbrew` |
 
-`tool.scan` reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) and never invokes a package manager binary.
+[`tool:scan`](/api/tool/scan) reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) and never invokes a package manager binary.
 
 ## Ownership
 
-A Tool owns its package only when Orbit installed it or you adopted it. The Gateway sends this as `package_owned`.
+A Tool owns its package only when Orbit installed it or you adopted it with [`tool:adopt`](/api/tool/adopt). The record shows this as `owned`, and the Gateway sends it to the agent as `package_owned`.
 
 - An install or converge never takes over a present package Orbit does not own (`tool.package_already_installed`). Adopt it first.
 - An update needs ownership (`tool.state_invalid`).
@@ -40,7 +68,7 @@ An install or update reads the package with `dpkg-query`, updates the package in
 
 ## apt repositories
 
-A signed apt repository is a record of its own on one Node. Its definition has `name`, `uris`, `suites`, `components`, optional `architectures`, `signing_key.url`, the 40 or 64 hex primary `signing_key.fingerprint`, and an optional `auth` login for a private repository.
+A signed apt repository is a record of its own on one Node, added with [`tool:apt-repository-add`](/api/tool/apt-repository-add). Its definition has `name`, `uris`, `suites`, `components`, optional `architectures`, `signing_key.url`, the 40 or 64 hex primary `signing_key.fingerprint`, and an optional `auth` login for a private repository. The Gateway stores the login encrypted, sends it only to the agent, and never shows it.
 
 Publishing reads the signing key into a private folder before writing anything. The downloaded keyring must hold the recorded primary key (`tool.repository_key_mismatch`). Only the recorded key, with its subkeys, goes into the keyring apt trusts, so an unverified key never signs packages. When a vendor rotates to a new key, update the recorded fingerprint. Publishing then:
 
@@ -76,7 +104,7 @@ An action that leaves the Tool `unchanged` restarts nothing.
 
 ## The agent Tool
 
-The agent is the core Tool `orbit-agent` (manager `agent`). Every node has it, and it cannot be removed or turned off: `tool.remove` refuses it with `tool.core`. Its desired version per node is stored in the Gateway database. A rollout converges one node, checks it, then converges the rest.
+The agent is the core Tool `orbit-agent` (manager `agent`). Every node has it, and it cannot be removed or turned off: `tool.remove` refuses it with `tool.core`. Its desired version per node is stored in the Gateway database and set with [`tool:update`](/api/tool/update). Until a version is pinned, converge does not compare it. When the agent Tool differs on several nodes, [`node:converge`](/api/node/converge) converges one node, checks it, then converges the rest.
 
 It takes the release Tools' pin: an exact `desired_version` and `release: {url, sha256, source}`, without `unit`. An install or update:
 
@@ -86,11 +114,11 @@ It takes the release Tools' pin: an exact `desired_version` and `release: {url, 
 4. Once the receipt is sent, starts a swap in the transient unit `<prefix>-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more. It then cycles the agent in each running Instance container that mounts the runtime folder read-only.
 5. When the new agent fails its checks, flips `current` back and starts the previous version again.
 
-The heartbeat reports the result: `runtime_version`, the binary's `sha256`, and `install` with the swap's `id` and `outcome` (`installed`, `rolled_back`, or `rollback_failed`). A version that already runs with the pinned digest is `unchanged`.
+The heartbeat reports the result: `runtime_version`, the binary's `sha256`, and `install` with the swap's `id` and `outcome` (`installed`, `rolled_back`, or `rollback_failed`). The Gateway waits up to 80 seconds for that heartbeat. A version that already runs with the pinned digest is `unchanged`.
 
 ## Agent actions
 
-Each result reports the installed version, its source, and digests so a repeat with the same intent is `unchanged` and the Gateway can compare it with the observer.
+The Gateway sends these actions to the node's agent. Each result reports the installed version, its source, and digests so a repeat with the same intent is `unchanged` and the Gateway can compare it with the observer.
 
 | Kind | Params | Result |
 | --- | --- | --- |

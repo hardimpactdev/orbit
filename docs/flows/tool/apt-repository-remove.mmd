@@ -1,0 +1,44 @@
+sequenceDiagram
+  %% command: tool:apt-repository-remove
+  %% kind: tool.apt_repository_remove
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>/etc/apt
+  C->>GW: tool:apt-repository-remove<br/>DELETE /api/v1/apt-repositories/{repository}
+  %%> Request:
+  %%> - `DELETE /api/v1/apt-repositories/{repository}` with the numeric repository ID, no body
+  %%> - MCP: `tools/call tool-apt-repository-remove`
+  Note over GW: Validate and record<br/>repository: removing · tool.apt_repository_remove
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and positive integer `repository` (`422 validation_failed`)
+  %%> - the repository exists (`404 not_found`) and no Tool uses it (`409 tool.repository_in_use`)
+  %%> - no other Operation holds the node (`409 node.busy`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW->>A: Publish tool.apt_repository_remove order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online (`tool.node_offline`), then sends the repository name
+    A->>N: Delete the repository files<br/>sources · keyring · preference · login
+    %%> Files already gone count as removed.
+    alt removed
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Delete the record<br/>succeeded
+    else node offline, agent error, or timeout
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Record failure<br/>repository: failed · error_code
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

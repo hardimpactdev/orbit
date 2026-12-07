@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% command: tool:update
+  %% kind: tool.update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>apt · release · runtime folder
+  C->>GW: tool:update<br/>POST /api/v1/tools/{tool}/update
+  %%> Request:
+  %%> - optional `desired_version`, `repository` and `release`; a field left out keeps its stored value, `null` clears it
+  %%> - MCP: `tools/call tool-update`
+  Note over GW: Validate and record<br/>Tool: updating · tool.update
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`), positive integer `tool` and known fields (`422 validation_failed`)
+  %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`)
+  %%> - Orbit owns an installed package (`409 tool.state_invalid`) and no other Operation holds the node (`409 node.busy`)
+  %%> Result:
+  %%> - stores the new intent, marks the Tool `updating` and starts a `tool.update` Operation
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW->>A: Publish tool.update order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online (`tool.node_offline`), then sends the Tool
+    alt apt or release Tool
+      A->>N: Install the new version<br/>same steps as tool:install
+      A-->>GW: Publish receipt<br/>orbit.agent.{node}.receipts
+    else agent Tool
+      A->>N: Build next version folder<br/>/opt/{prefix}-runtime/{version}
+      A-->>GW: Publish receipt<br/>status: swapping · install_id
+      Note over N: Swap in transient unit<br/>flip current · restart agent
+      %%> The new agent must publish a heartbeat within 30 s and stay active 5 s more; on failure the swap flips `current` back.
+      N-->>GW: Heartbeat<br/>install.id · outcome · runtime_version
+      %%> What it does:
+      %%> - the Gateway waits up to 80 s for the heartbeat that reports this swap
+      %%> - `installed` at the desired version succeeds; `rolled_back`, `rollback_failed`, a wrong version or no heartbeat fails
+    end
+    alt update succeeds
+      Note over GW: Record result<br/>Tool: installed
+    else node offline, agent error, swap failure, or timeout
+      Note over GW: Record failure<br/>Tool: failed · update
+      %%> Result:
+      %%> - the new intent stays recorded, so `node:converge` tries it again
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

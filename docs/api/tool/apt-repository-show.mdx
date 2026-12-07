@@ -1,0 +1,35 @@
+---
+title: "tool:apt-repository-show"
+sidebarTitle: "tool:apt-repository-show"
+openapi: "/openapi.json GET /api/v1/apt-repositories/{repository}"
+description: "Show one signed apt repository without its login."
+---
+
+Use `tool:apt-repository-show` to read one apt repository by its numeric ID. It reads only the Gateway's records and never shows the repository's login.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/apt-repositories/3
+```
+
+## Response
+
+`data` holds the repository, with the fields of [`tool:apt-repository-list`](/api/tool/apt-repository-list#response).
+
+## Flow
+
+<div className="flow-at" data-chart="tool/apt-repository-show"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit showed the repository with its `node_id`. Orbit Omega shows the node name.
+- A repository may hold an `auth` login. It is stored encrypted and never shown.
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No repository has this ID. |
+| `422` | `validation_failed` | `repository` is not a positive integer. |
+| `500` | `internal` | Internal database error. |

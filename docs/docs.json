@@ -115,7 +115,6 @@
               "api/node/credentials",
               "api/node/remove",
               "api/node/converge",
-              "api/fleet/converge",
               "api/node/role-list",
               "api/node/role-add",
               "api/node/role-remove",
@@ -203,6 +202,24 @@
               "api/schedule/run",
               "api/schedule/logs",
               "api/schedule/destroy"
+            ]
+          },
+          {
+            "group": "Tools",
+            "pages": [
+              "api/tool/list",
+              "api/tool/show",
+              "api/tool/install",
+              "api/tool/adopt",
+              "api/tool/update",
+              "api/tool/remove",
+              "api/tool/converge",
+              "api/tool/scan",
+              "api/tool/manager-list",
+              "api/tool/apt-repository-list",
+              "api/tool/apt-repository-show",
+              "api/tool/apt-repository-add",
+              "api/tool/apt-repository-remove"
             ]
           },
           {

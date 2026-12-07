@@ -1,0 +1,52 @@
+---
+title: "tool:manager:list"
+sidebarTitle: "tool:manager:list"
+openapi: "/openapi.json GET /api/v1/tool-managers"
+description: "Show which Tool Managers a node has and which of them Orbit writes."
+---
+
+Use `tool:manager:list` to see which Tool Managers are present on a node and which ones Orbit can install packages with. The Gateway asks the node's agent directly. It starts no Operation.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/tool-managers?node=web-1"
+```
+
+## Query parameters
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `node` | yes | The node name. Any other parameter is refused (`422 validation_failed`). |
+
+## Response
+
+`data.node` is the node name. `data.managers` holds one entry per manager, in the order `apt`, `composer`, `vp`, `brew`, `release`:
+
+| Field | Description |
+| --- | --- |
+| `manager` | The Tool Manager. |
+| `state` | `active` when the manager's folder is on the node, otherwise `uninstalled`. `release` is always `active`: its tarballs hold the binary. |
+| `scope` | The manager's folder, such as `/opt/<prefix>/tools` for `release`, or `null` when it is `uninstalled`. |
+| `writes` | `true` for `apt` and `release`, the managers [`tool:install`](/api/tool/install) uses. The others are only read by [`tool:scan`](/api/tool/scan). |
+
+The `agent` manager is not listed: it writes only `orbit-agent`, which every node has.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/manager-list"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
+- The Gateway asks the agent directly on each call, so the node must be online.
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `422` | `validation_failed` | `node` is missing, or the query has another parameter. |
+| `502` | `tool.manager_list_failed` | The agent answered with an error, or did not answer in time. |
+| `503` | `node.unavailable` | The node is offline. |
+| `500` | `internal` | Internal database error. |

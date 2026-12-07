@@ -38,7 +38,7 @@ Every Operation exposes the same fields:
 | Field | Type | Description |
 | --- | --- | --- |
 | `id` | UUID string | Unique identifier of the Operation. |
-| `node` | string | Target node name (or `*` for `fleet.converge`). |
+| `node` | string | Target node name, or `*` for a `node.converge` over several nodes. |
 | `kind` | string | Dot-separated action type (such as `node.add`, `node.converge`, or `instance.create`). |
 | `input` | object | Recorded request parameters for this Operation (secrets are never stored here). |
 | `status` | string | Lifecycle state: `running`, `succeeded`, or `failed`. |
@@ -95,12 +95,13 @@ Operation kinds use a `<family>.<verb>` naming pattern.
 
 | Family | Operation kinds |
 | --- | --- |
-| Nodes | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.converge`, `fleet.converge`, `node.action` (allowlisted diagnostic actions without secrets) |
+| Nodes | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.converge`, `node.action` (allowlisted diagnostic actions without secrets) |
 | Instances | `instance.create`, `instance.deploy`, `instance.destroy`, `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
 | Processes | `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy` |
 | Routes | `route.create`, `route.destroy`, `route.target_set`, `route.caddy_converge` |
 | Databases | `database_server.create`, `database.create`, `database.destroy`, `database_user.create` |
 | Websockets | `websocket.app_create`, `websocket.app_destroy` |
+| Tools | `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove` |
 
 ### Being built
 
@@ -113,7 +114,6 @@ Operation kinds use a `<family>.<verb>` naming pattern.
 | Instances | `instance.rollback`, `instance.sleep`, `instance.wake`, `instance.transfer` |
 | Schedules | `schedule.create`, `schedule.enable`, `schedule.disable`, `schedule.run`, `schedule.destroy` |
 | Firewall | `firewall.allow`, `firewall.deny`, `firewall.remove` |
-| Tools | `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove` |
 | VPN and Clusters | `vpn.converge`, `cluster.activate`, `cluster.deactivate`, `cluster.router_set`, `cluster.router_unset` |
 
 ## Following an Operation to the end

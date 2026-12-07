@@ -1,0 +1,28 @@
+sequenceDiagram
+  %% command: tool:show
+  %% kind: tool.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Show a Tool<br/>GET /api/v1/tools/{tool}
+  %%> Request:
+  %%> - `GET /api/v1/tools/{tool}` with the numeric Tool ID
+  %%> - MCP: `tools/call tool-show`
+  Note over G: Check bearer token and ID<br/>token · positive integer
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - `tool` must be a positive integer (`422 validation_failed`)
+  alt allowed
+    G->>D: Read the record<br/>tools · processes
+    %%> What it does:
+    %%> - reads the Tool (`404 not_found`) and the IDs of the Processes that run it
+    %%> Not included:
+    %%> - no node contact, no Operation, no NATS order
+    G-->>C: 200 Tool<br/>Tool fields · processes
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+  end

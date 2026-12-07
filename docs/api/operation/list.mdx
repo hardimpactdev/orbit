@@ -9,7 +9,7 @@ description: "List Operations newest first with optional filters and cursor pagi
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads Operations newest first from SQLite. Makes no node contact and starts no Operation. Operations start only through the HTTP API, MCP, or the Gateway itself; agents never start Operations.
-- **Filtering**: Supports optional query parameters `node` (a node name, or `*` for fleet-wide Operations such as `fleet.converge`), `kind` (such as `node.add`, `node.remove`, `node.converge`, `fleet.converge`, `node.role_add`, `node.role_remove`, or `node.action`), and `status` (`running`, `succeeded`, or `failed`).
+- **Filtering**: Supports optional query parameters `node` (a node name, or `*` for a `node.converge` over several nodes), `kind` (such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, or `node.action`), and `status` (`running`, `succeeded`, or `failed`).
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
 ## Flow

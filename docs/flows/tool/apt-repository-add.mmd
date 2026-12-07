@@ -1,0 +1,47 @@
+sequenceDiagram
+  %% command: tool:apt-repository-add
+  %% kind: tool.apt_repository_add
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>/etc/apt
+  C->>GW: tool:apt-repository-add<br/>POST /api/v1/apt-repositories
+  %%> Request:
+  %%> - `node`, `name`, and `definition` (`uris`, `suites`, `components`, optional `architectures`, `signing_key`, optional `auth`)
+  %%> - MCP: `tools/call tool-apt-repository-add`
+  Note over GW: Validate and record<br/>repository: adding · tool.apt_repository_add
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and known fields (`422 validation_failed`); the node exists (`404 not_found`)
+  %%> - a valid name and definition (`422 tool.repository_invalid`)
+  %%> - no other repository on the node serves the same URI and suite, and the name is not taken with another definition (`409 tool.repository_conflict`)
+  %%> - no other Operation holds the node (`409 node.busy`)
+  %%> Result:
+  %%> - stores the definition and the encrypted login, and marks the repository `adding`
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW->>A: Publish tool.apt_repository_add order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online (`tool.node_offline`), then sends the definition with its login and the repository's owned packages
+    A->>N: Check key, write files, read index<br/>keyring · preference · sources · login
+    %%> The downloaded key must hold the recorded fingerprint (`tool.repository_key_mismatch`); the package index must be readable (`tool.repository_unavailable`). The login is written to a root-only file and never to arguments or logs.
+    alt published
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Record result<br/>repository: ready
+    else node offline, agent error, or timeout
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Record failure<br/>repository: failed · error_code
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

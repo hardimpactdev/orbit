@@ -1,0 +1,43 @@
+---
+title: "tool:apt-repository-remove"
+sidebarTitle: "tool:apt-repository-remove"
+openapi: "/openapi.json DELETE /api/v1/apt-repositories/{repository}"
+description: "Remove an apt repository's files from its node and delete its record."
+---
+
+Use `tool:apt-repository-remove` to take an apt repository off a node. The agent deletes its source, keyring, preference, and login files. When it succeeds, the Gateway deletes the record. A repository that any Tool names cannot be removed (`409 tool.repository_in_use`); remove or update those Tools first.
+
+```sh
+curl -X DELETE -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/apt-repositories/3
+```
+
+## What happens
+
+1. The Gateway checks the repository, holds the node, marks the repository `removing`, records a `tool.apt_repository_remove` Operation with input `{repository_id, name}`, and answers `202 Accepted`.
+2. It checks that the node is online and publishes a `tool.apt_repository_remove` order (`orbit.agent.{node}.orders`) with the repository name.
+3. The agent deletes the repository's files. A file that is already gone counts as removed.
+4. On success the Gateway deletes the record. On failure the repository becomes `failed` with its `error_code`; remove it again to retry.
+
+On success, `result` is `{name, status: "removed", removed}`, where `removed` lists the deleted file names.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/apt-repository-remove"></div>
+
+<Accordion title="Changes from Orbit">
+- The login file, when the repository has one, is removed with the other files.
+- Replaced Swamp and SSH steps with one whole-action `tool.apt_repository_remove` order over NATS JetStream and a journaled receipt.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No repository has this ID. |
+| `409` | `tool.repository_in_use` | A Tool names this repository. |
+| `409` | `node.busy` | Another Operation holds the node. |
+| `422` | `validation_failed` | `repository` is not a positive integer. |
+| `500` | `internal` | Internal database error. |
+
+The Operation fails with `tool.node_offline` when the node is offline, `tool.repository_remove_failed` when a file cannot be deleted, or `tool.manager_failed` when the order times out.

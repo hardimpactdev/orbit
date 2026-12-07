@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% command: tool:manager:list
+  %% kind: tool.manager_list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>package state files
+  C->>GW: tool:manager:list<br/>GET /api/v1/tool-managers?node={node}
+  %%> Request:
+  %%> - query parameter `node`
+  %%> - MCP: `tools/call tool-manager-list`
+  Note over GW: Authenticate, validate, check node<br/>token · node · online
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`) and only `node` in the query (`422 validation_failed`)
+  %%> - the node exists (`404 not_found`) and is online (`503 node.unavailable`)
+  alt refused or node offline
+    GW--xC: Error reply<br/>401 · 404 · 422 · 503 · 500
+    %%> Failure:
+    %%> - contacts no node and starts no Operation
+  else node online
+    GW->>A: Publish tool.manager_list order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - asks the agent directly; starts no Operation
+    A->>N: Find each manager's folder<br/>apt · composer · vp · brew · release
+    %%> A manager is `active` when its folder is on the node and `uninstalled` otherwise; `writes` says whether Orbit installs its packages.
+    alt read succeeds
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      GW-->>C: 200 managers<br/>managers · node
+    else agent error or timeout
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      GW--xC: 502 tool.manager_list_failed<br/>agent error or timeout
+    end
+  end

@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% command: tool:converge
+  %% kind: tool.converge
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Target node<br/>apt · release · runtime folder
+  C->>GW: tool:converge<br/>POST /api/v1/nodes/{node}/tools/converge
+  %%> Request:
+  %%> - optional `tool_ids`; every Tool converge compares when absent
+  %%> - MCP: `tools/call tool-converge`
+  Note over GW: Validate and choose Tools<br/>tool.converge
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and the node exists (`404 not_found`)
+  %%> - `tool_ids` is not empty and names Tools of this node (`422 validation_failed`)
+  %%> - a named agent Tool has a pinned version (`422 tool.release_invalid`)
+  %%> - no other Operation holds the node (`409 node.busy`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    opt no Tool chosen, node online
+      Note over GW: Finish<br/>changed: 0
+    end
+    GW->>A: Publish tool.converge order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online (`tool.node_offline`), marks each Tool `installing` or `updating`, and sends every chosen Tool whatever the node reports
+    %%> - each repository the Tools use goes first, with its login and owned packages
+    A->>N: Publish repositories, then each Tool<br/>agent Tool last
+    A-->>GW: Publish receipt<br/>one result per Tool
+    opt the agent Tool swaps
+      N-->>GW: Heartbeat<br/>install.id · outcome
+      %%> The Gateway waits up to 80 s for the heartbeat that reports the swap.
+    end
+    alt every Tool passes
+      Note over GW: Record each Tool<br/>installed · succeeded
+    else a Tool fails, the node is offline, or a request times out
+      Note over GW: Record each failure<br/>Tool: failed · operation failed
+      %%> Result:
+      %%> - Tools that passed are recorded `installed`; the error lists each failed Tool
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

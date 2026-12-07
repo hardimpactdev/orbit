@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% command: tool:adopt
+  %% kind: tool.adopt
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant N as Target node<br/>orbit-agent
+  N-->>B: Node state<br/>orbit.agent.{node}.state
+  %%> What it carries:
+  %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`) with their versions
+  B-->>GW: Record node state<br/>kept in memory
+  C->>GW: tool:adopt<br/>POST /api/v1/tools/adopt
+  %%> Request:
+  %%> - `node`, `manager` (`apt`), `package`, and optional `desired_version` and `repository`
+  %%> - MCP: `tools/call tool-adopt`
+  Note over GW: Validate the request<br/>token · node · package · repository
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and known fields (`422 validation_failed`)
+  %%> - the node exists (`404 not_found`); only apt packages (`409 tool.adoption_unsupported`, `409 tool.core`)
+  %%> - a named repository exists and is `ready` (`422 tool.repository_missing`, `409 tool.repository_not_ready`)
+  Note over GW: Check the newest report<br/>younger than 75 s
+  %%> Requirements:
+  %%> - a fresh report lists the manager (`409 tool.not_observed`) and the package (`409 tool.package_absent`)
+  %%> - the installed version equals `desired_version` when set (`409 tool.installed_version_mismatch`)
+  %%> - no other Operation holds the node (`409 node.busy`)
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+  else adopted
+    Note over GW: Record ownership<br/>Tool: installed · owned
+    %%> Result:
+    %%> - creates the Tool or updates the existing one; nothing runs on the node and no Operation starts
+    GW-->>C: 201 Created<br/>tool · outcome · agent
+  end

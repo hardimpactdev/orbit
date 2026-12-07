@@ -1,0 +1,29 @@
+sequenceDiagram
+  %% command: tool:list
+  %% kind: tool.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: List Tools<br/>GET /api/v1/tools?node={node}
+  %%> Request:
+  %%> - `GET /api/v1/tools` with query parameter `node`
+  %%> - MCP: `tools/call tool-list`
+  Note over G: Check bearer token and query<br/>token · node
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - `node` is required and no other parameter is allowed (`422 validation_failed`)
+  alt allowed
+    G->>D: Read the records<br/>tools · apt_repositories
+    %%> What it does:
+    %%> - checks the node exists (`404 not_found`)
+    %%> - reads the node's Tools ordered by ID, the agent Tool first, with each Tool's repository name
+    %%> Not included:
+    %%> - no node contact, no Operation, no NATS order
+    G-->>C: 200 Tools<br/>data[]
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+  end

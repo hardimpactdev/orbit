@@ -1,0 +1,93 @@
+---
+title: "tool:update"
+sidebarTitle: "tool:update"
+openapi: "/openapi.json POST /api/v1/tools/{tool}/update"
+description: "Change a Tool's pinned version, repository, or release, including the version of the agent itself."
+---
+
+Use `tool:update` to move a Tool Orbit owns to a new version or source. It is also how you set the version of the agent on a node: the agent Tool (`orbit-agent`) has no other write endpoint. The Gateway stores the new intent, holds the node, and sends one `tool.update` action.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"desired_version":"1.7.1-3"}' \
+  https://gateway.example/api/v1/tools/7/update
+```
+
+Set the agent's version with an exact version and its release pin, without `unit`:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"desired_version":"2026.12.07-ab12cd3",
+       "release":{"url":"https://example.com/orbit-agent-linux-x86_64.tar.gz",
+                  "sha256":"<64 lowercase hex>","source":"orbit-agent"}}' \
+  https://gateway.example/api/v1/tools/1/update
+```
+
+## Request body
+
+The body is optional. A field you leave out keeps its stored value, so an empty body runs the update again with the current intent. Unknown fields are refused (`422 validation_failed`).
+
+| Field | Description |
+| --- | --- |
+| `desired_version` | The new version, with the rules of [`tool:install`](/api/tool/install#request-body). `null` clears an apt pin, so any version matches. `release` and `agent` Tools always need one. |
+| `repository` | apt only. The name of a `ready` apt repository on the Tool's node, or `null` to take the package from the node's other sources. |
+| `release` | A new [release pin](/api/tool/install#release-pin) for a `release` or `agent` Tool. It replaces the stored pin. The agent Tool's pin has no `unit`. |
+
+## When an update is allowed
+
+An update moves a package Orbit owns and has installed. It is refused with `409 tool.state_invalid` when Orbit does not own the package, when the Tool is still `installing`, when its first install failed (run [`tool:install`](/api/tool/install) again), or when its removal failed.
+
+## What happens
+
+1. The Gateway merges the body with the stored intent, validates the result, and holds the node.
+2. It stores the new intent, marks the Tool `updating`, records a `tool.update` Operation, and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, `package`, `desired_version`, and `repository`.
+3. The Gateway checks that the node is online and publishes a `tool.update` order (`orbit.agent.{node}.orders`).
+4. For apt and release Tools, the agent installs the new version as [`tool:install`](/api/tool/install#what-happens) does and answers with a receipt.
+5. On success the Tool becomes `installed` with its `installed_version`. On failure it becomes `failed` with `failed_operation: "update"`. The new intent stays recorded, so the next [`node:converge`](/api/node/converge) tries it again.
+
+### Updating the agent
+
+The agent cannot replace itself while it answers, so the update takes two steps. The agent builds the next version folder and answers with `status: "swapping"` and an `install_id`. A transient unit then flips `current` to the new version and restarts the agent, which must publish a heartbeat within 30 seconds and stay active 5 seconds more. Otherwise the swap flips back. [The agent Tool](/concepts/tools#the-agent-tool) has the full steps.
+
+The Gateway waits up to 80 seconds for the heartbeat that reports this swap. The update succeeds only when the heartbeat reports `installed` and the agent runs the desired version.
+
+To roll a new agent out to many nodes, set each node's version with `tool:update`, then run [`node:converge`](/api/node/converge#converge-several-nodes). Converge sends the agent change to one node first and the others only when it succeeds.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/update"></div>
+
+<Accordion title="Changes from Orbit">
+- Removed `version_constraint`; a Tool pins one exact `desired_version` or none.
+- Removed `tool:mode` and `tool:mode:set`. Tool versions, including the agent's, live only in the Gateway database, and `tool:update` changes them.
+- The agent is a core Tool on every node. Its version is set here instead of through a fleet rollout.
+- Replaced Swamp and SSH steps with one whole-action `tool.update` order over NATS JetStream; an agent swap is confirmed by the node's heartbeat.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Tool has this ID. |
+| `409` | `tool.state_invalid` | Orbit does not own an installed package for this Tool. |
+| `409` | `tool.repository_not_ready` | The named repository is not `ready`. |
+| `409` | `node.busy` | Another Operation holds the node. |
+| `422` | `validation_failed` | `tool` is not a positive integer, or the body is invalid or has an unknown field. |
+| `422` | `tool.package_invalid` | An apt `desired_version` is invalid, or an apt Tool has a `release`. |
+| `422` | `tool.release_invalid` | A `release` or `agent` Tool lacks a valid `desired_version` or `release`, or the agent's pin has a `unit`. |
+| `422` | `tool.repository_invalid` | A `repository` is named for a non-apt Tool. |
+| `422` | `tool.repository_missing` | The node has no repository with this name. |
+| `500` | `internal` | Internal database error. |
+
+The Operation fails with the codes of [`tool:install`](/api/tool/install#error-codes), and for the agent Tool:
+
+| Code | Meaning |
+| --- | --- |
+| `tool.agent_swap_unconfirmed` | No heartbeat reported the swap within 80 seconds. Check the node. |
+| `tool.agent_health_check_failed` | The new agent did not come up; the previous version runs again. |
+| `tool.agent_rollback_failed` | The previous version did not come back either. The node needs a person. |
+| `tool.agent_runtime_drift` | The swap reported `installed`, but the agent runs another version. |
+| `tool.agent_version_conflict` | The desired version already runs with another digest. Pin a new version. |
+| `tool.agent_runtime_read_only` | The runtime folder is a read-only mount; update the host that owns it. |
+| `tool.agent_update_busy` | A swap already runs on this node. |

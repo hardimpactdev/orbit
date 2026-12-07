@@ -1,0 +1,29 @@
+sequenceDiagram
+  %% command: tool:apt-repository-list
+  %% kind: tool.apt_repository_list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: List apt repositories<br/>GET /api/v1/apt-repositories?node={node}
+  %%> Request:
+  %%> - `GET /api/v1/apt-repositories` with query parameter `node`
+  %%> - MCP: `tools/call tool-apt-repository-list`
+  Note over G: Check bearer token and query<br/>token · node
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - `node` is required and no other parameter is allowed (`422 validation_failed`)
+  alt allowed
+    G->>D: Read the records<br/>apt_repositories · tools
+    %%> What it does:
+    %%> - checks the node exists (`404 not_found`) and reads its repositories ordered by ID, each with the number of Tools that use it
+    %%> - leaves out the repository login
+    %%> Not included:
+    %%> - no node contact, no Operation, no NATS order
+    G-->>C: 200 repositories<br/>data[]
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+  end

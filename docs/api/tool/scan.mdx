@@ -1,0 +1,55 @@
+---
+title: "tool:scan"
+sidebarTitle: "tool:scan"
+openapi: "/openapi.json GET /api/v1/tool-inventory"
+description: "List every package each Tool Manager has installed on a node, without registering anything."
+---
+
+Use `tool:scan` to see what is installed on a node before you install or [adopt](/api/tool/adopt) a Tool. The Gateway asks the node's agent directly and answers with what it reports. A scan registers nothing and starts no Operation, so its packages do not become Tools.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/tool-inventory?node=web-1"
+```
+
+## Query parameters
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `node` | yes | The node name. Any other parameter is refused (`422 validation_failed`). |
+
+## Response
+
+`data.node` is the node name. `data.managers` holds one entry per Tool Manager, in the order `apt`, `composer`, `vp`, `brew`:
+
+| Field | Description |
+| --- | --- |
+| `manager` | The Tool Manager. |
+| `scan_state` | `complete`, or `not_observed` when the manager's folder is not on the node. A `not_observed` entry has no other fields. |
+| `scope` | The folder the agent read, such as `/opt/<prefix>/composer`. |
+| `packages` | The installed packages with their versions. |
+| `sources`, `keys` | apt only: the configured sources and keyrings. |
+| `roots` | Composer only: the packages required directly. |
+| `formulae`, `casks` | Homebrew only, in place of `packages`. |
+
+The agent reads each manager's own state files: dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, and Homebrew's Cellar and Caskroom. It never runs a package manager. Release Tools and the agent are not in the scan; [`node:show`](/api/node/show) reports them in its drift record.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/scan"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
+- The Gateway asks the agent directly on each call, so the answer is current and the node must be online.
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `422` | `validation_failed` | `node` is missing, or the query has another parameter. |
+| `502` | `tool.scan_failed` | The agent answered with an error, or did not answer in time. |
+| `503` | `node.unavailable` | The node is offline. |
+| `500` | `internal` | Internal database error. |

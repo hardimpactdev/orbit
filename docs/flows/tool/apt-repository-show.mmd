@@ -1,0 +1,29 @@
+sequenceDiagram
+  %% command: tool:apt-repository-show
+  %% kind: tool.apt_repository_show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Show an apt repository<br/>GET /api/v1/apt-repositories/{repository}
+  %%> Request:
+  %%> - `GET /api/v1/apt-repositories/{repository}` with the numeric repository ID
+  %%> - MCP: `tools/call tool-apt-repository-show`
+  Note over G: Check bearer token and ID<br/>token · positive integer
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - `repository` must be a positive integer (`422 validation_failed`)
+  alt allowed
+    G->>D: Read the records<br/>apt_repositories · tools
+    %%> What it does:
+    %%> - reads the repository (`404 not_found`) and the number of Tools that use it
+    %%> - leaves out the repository login
+    %%> Not included:
+    %%> - no node contact, no Operation, no NATS order
+    G-->>C: 200 repository<br/>definition · status · tool_count
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 422 · 500
+  end

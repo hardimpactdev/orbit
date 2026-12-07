@@ -1,0 +1,40 @@
+---
+title: "tool:show"
+sidebarTitle: "tool:show"
+openapi: "/openapi.json GET /api/v1/tools/{tool}"
+description: "Show one Tool and the Processes that run it."
+---
+
+Use `tool:show` to read one [Tool](/concepts/tools) by its numeric ID, with the Processes that run its program. It reads only the Gateway's records and contacts no node.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/tools/7
+```
+
+## Response
+
+`data` holds the Tool's fields, described in [`tool:list`](/api/tool/list#response), and:
+
+| Field | Description |
+| --- | --- |
+| `processes` | The IDs of the [Processes](/concepts/processes) that name this Tool as the program they run. While this list is not empty, [`tool:remove`](/api/tool/remove) refuses the Tool (`tool.in_use`). |
+
+## Flow
+
+<div className="flow-at" data-chart="tool/show"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit showed the Tool with its `node_id`. Orbit Omega shows the node name.
+- Added `processes`, the Processes that run the Tool.
+- Removed `version_constraint`.
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Tool has this ID. |
+| `422` | `validation_failed` | `tool` is not a positive integer. |
+| `500` | `internal` | Internal database error. |

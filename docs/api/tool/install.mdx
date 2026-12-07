@@ -1,0 +1,104 @@
+---
+title: "tool:install"
+sidebarTitle: "tool:install"
+openapi: "/openapi.json POST /api/v1/tools"
+description: "Install an apt package or a release binary on a node as a Tool Orbit owns."
+---
+
+Use `tool:install` to put a package on a node and have Orbit keep it there: an apt package, optionally from a signed [apt repository](/api/tool/apt-repository-add), or a binary from a checksummed release tarball such as the Conn Server. The Gateway records the [Tool](/concepts/tools), holds the node, and sends one `tool.install` action to the node's agent.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"node":"web-1","manager":"apt","package":"jq"}' \
+  https://gateway.example/api/v1/tools
+```
+
+A release Tool needs an exact version and its tarball:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"node":"web-1","manager":"release","package":"conn-server","desired_version":"1.2.0",
+       "release":{"url":"https://example.com/conn-server-1.2.0.tar.gz",
+                  "sha256":"<64 lowercase hex>","source":"bin/conn-server",
+                  "unit":"conn-server.service"}}' \
+  https://gateway.example/api/v1/tools
+```
+
+## Request body
+
+The body is a JSON object. Unknown fields are refused (`422 validation_failed`).
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `node` | yes | The node name. |
+| `manager` | yes | `apt` or `release`. `agent` is refused with `tool.core`: every node already has the agent Tool, and [`tool:update`](/api/tool/update) sets its version. |
+| `package` | yes | 2 to 128 characters: lowercase letters, digits, `+`, `.`, or `-`, starting with a letter or digit and holding at least one letter. |
+| `desired_version` | apt: no; release: yes | apt: an exact version (printable, no spaces, at most 255 characters), or left out for the candidate apt picks. Release: 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit, and not `current`. It names the version folder on the node. |
+| `repository` | no | apt only. The name of a `ready` apt repository on the same node. |
+| `release` | release: yes | The release pin, described below. Refused for apt (`tool.package_invalid`). |
+
+### Release pin
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `url` | yes | An `https` URL of at most 2048 characters, without a login, query, fragment, or spaces. |
+| `sha256` | yes | The tarball's SHA-256: 64 lowercase hex characters. The agent checks it before it unpacks anything. |
+| `source` | yes | The binary's relative path inside the tarball, at most 255 characters, without `..`. |
+| `unit` | no | A systemd `.service` name (at most 128 characters) that the agent cycles after it moves the link. Left out for the agent Tool. |
+
+## What happens
+
+1. The Gateway validates the body, checks the node and any named repository, and holds the node.
+2. It records the Tool as `installing`. When the node already has a Tool with this manager and package, it stores the new intent on that record instead; an `installed` Tool becomes `updating`.
+3. It records a `tool.install` Operation and answers `202 Accepted`. The Operation input holds `tool_id`, `manager`, `package`, `desired_version`, and `repository`.
+4. The Gateway checks that the node is online and publishes a `tool.install` order on NATS JetStream (`orbit.agent.{node}.orders`). The order carries the Tool, its repository with the login, and the repository's owned packages.
+5. The agent installs the package as described in [apt Tools](/concepts/tools#apt-tools) or [Release Tools](/concepts/tools#release-tools) and answers with a receipt on `orbit.agent.{node}.receipts`.
+6. On success the Tool becomes `installed` with its `installed_version`, and Orbit owns the package. On failure it becomes `failed` with `failed_operation: "install"` and the `error_code`. Run `tool:install` again to retry.
+
+The agent never takes over a package Orbit does not own: a package that is already present fails with `tool.package_already_installed`. Use [`tool:adopt`](/api/tool/adopt) for it instead.
+
+Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `failed`. On success, `result` is the agent's answer: `package`, `manager`, `status`, `outcome` (`applied` or `unchanged`), `installed_version`, and the manager's details, such as `source` for apt or `binary_sha256` for a release.
+
+## Flow
+
+<div className="flow-at" data-chart="tool/install"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit took `node_id`. Orbit Omega takes the node name in `node`.
+- Removed `version_constraint`; a Tool pins one exact `desired_version` or none.
+- Removed Orbit's checks for role-owned and host-protected packages.
+- Replaced Swamp and SSH steps with one whole-action `tool.install` order over NATS JetStream and a journaled receipt.
+- The agent Tool is not installed through this endpoint: every node has it, and `manager: "agent"` answers `409 tool.core`.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `tool.core` | `manager` is `agent`. |
+| `409` | `tool.repository_not_ready` | The named repository is not `ready`. |
+| `409` | `tool.state_invalid` | The Tool's removal failed; run [`tool:remove`](/api/tool/remove) again first. |
+| `409` | `node.busy` | Another Operation holds the node. |
+| `422` | `validation_failed` | The body is not a JSON object, or has a missing or unknown field. |
+| `422` | `tool.manager_unsupported` | `manager` is not `apt` or `release`. |
+| `422` | `tool.package_invalid` | `package` or an apt `desired_version` is invalid, or an apt Tool has a `release`. |
+| `422` | `tool.release_invalid` | A release Tool lacks a valid `desired_version` or `release`. |
+| `422` | `tool.repository_invalid` | A `repository` is named for a non-apt Tool. |
+| `422` | `tool.repository_missing` | The node has no repository with this name. |
+| `500` | `internal` | Internal database error. |
+
+The Operation fails with `error` set to `"<code>: <detail>"`. The code is stored on the Tool. Common codes:
+
+| Code | Meaning |
+| --- | --- |
+| `tool.node_offline` | The node had no heartbeat in the last 15 seconds. |
+| `tool.package_already_installed` | The package is present and Orbit does not own it. |
+| `tool.package_held` | The package is held at another version. |
+| `tool.desired_version_unavailable` | apt does not list the desired version. |
+| `tool.transaction_unsafe` | The install would upgrade or remove another package. |
+| `tool.release_checksum_mismatch` | The tarball is not the pinned digest. Nothing changed. |
+| `tool.release_layout_mismatch` | The tarball has no executable `source`. Nothing changed. |
+| `tool.release_destination_unmanaged` | The link exists and Orbit did not make it. |
+| `tool.manager_failed` | The order timed out or failed without a Tool code. |

@@ -1,0 +1,52 @@
+---
+title: "tool:apt-repository-list"
+sidebarTitle: "tool:apt-repository-list"
+openapi: "/openapi.json GET /api/v1/apt-repositories"
+description: "List the signed apt repositories recorded for a node."
+---
+
+Use `tool:apt-repository-list` to see the signed [apt repositories](/concepts/tools#apt-repositories) Orbit manages on one node, with their status and how many Tools use each. It reads only the Gateway's records. A repository's login is never shown.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/apt-repositories?node=web-1"
+```
+
+## Query parameters
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `node` | yes | The node name. Any other parameter is refused (`422 validation_failed`). |
+
+## Response
+
+`data` holds the node's repositories ordered by ID, without pagination. Each has:
+
+| Field | Description |
+| --- | --- |
+| `id` | Numeric repository ID. |
+| `node` | The node the repository is published on. |
+| `name` | The repository name, unique per node. |
+| `definition` | `uris`, `suites`, `components`, `architectures` (when set), and `signing_key` (`url`, `fingerprint`). The `auth` login is left out. |
+| `status` | `adding`, `ready`, `removing`, or `failed`. |
+| `error_code` | The code of the last failure, such as `tool.repository_key_mismatch`, or `null`. |
+| `tool_count` | How many Tools name this repository. |
+| `created_at`, `updated_at` | Timestamps for the repository record. |
+
+## Flow
+
+<div className="flow-at" data-chart="tool/apt-repository-list"></div>
+
+<Accordion title="Changes from Orbit">
+- Orbit filtered by `node_id`. Orbit Omega takes the node name in `node`.
+- A repository may hold an `auth` login. It is stored encrypted and never shown.
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No node has this name. |
+| `422` | `validation_failed` | `node` is missing, or the query has another parameter. |
+| `500` | `internal` | Internal database error. |
