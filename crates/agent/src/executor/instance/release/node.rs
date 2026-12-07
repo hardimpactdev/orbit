@@ -1,13 +1,13 @@
-//! The node's release containers and files as [`Releases`]: Incus through `orbit-incus` and, where it has no primitive
-//! (volumes, snapshots of a running container, device overrides, deletes), the `incus` client, as Orbit's
-//! `release-container.py` did. Ported from that script (`candidate`, `wake`, `rest`, `resume`, `retire`, `address`) and
-//! from `instance-release-guest.py` (`checkout`, `links`, `digest`).
+//! The node's release containers and files as [`Releases`]: every Incus operation goes through `orbit-incus` over its
+//! Unix socket (`instance_create`, `instance_ensure`, `instance_read`, `config_ensure`, `device_ensure`,
+//! `snapshot_ensure`, `volume_ensure`, `acl_ensure`, `Local::query`, `Inner::exec_as`), and HTTP probes, file writes
+//! and locks go through `orbit-host` (`probe`, `probe_status`, `file_publish`, `lock_exclusive`). Ported from Orbit's
+//! `release-container.py` (`candidate`, `wake`, `rest`, `resume`, `retire`, `address`) and `instance-release-guest.py`
+//! (`checkout`, `links`, `digest`).
 
-use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
-use std::os::unix::io::AsRawFd;
+use std::fs::{self, File};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -122,46 +122,226 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     atomic(path, text.as_bytes(), 0o600)
 }
 
-/// An exclusive `flock` held until the guard drops.
-pub struct Lock(File);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor belongs to the open file this guard owns.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
+/// An exclusive `flock` held until the guard drops ([`orbit_host::FileLock`]).
+pub type Lock = orbit_host::FileLock;
 
 fn lock(path: &Path) -> Result<Lock, String> {
-    let f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    // SAFETY: flock on a descriptor this function owns; LOCK_NB never blocks.
-    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        if Instant::now() >= deadline {
-            return Err("deployment.resource_busy: another release holds the Instance".into());
-        }
-        std::thread::sleep(Duration::from_millis(200));
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("lock path {} is not UTF-8", path.display()))?;
+    orbit_host::lock_exclusive(
+        &orbit_host::NodeSystem::new(),
+        path_str,
+        Duration::from_secs(60),
+    )
+    .map_err(|f| match f.code {
+        "host.lock_busy" => "deployment.resource_busy: another release holds the Instance".into(),
+        _ => format!("lock {path_str}: {f}"),
+    })
+}
+
+fn with_socket(mut order: Value, socket: Option<&str>) -> Value {
+    if let Some(socket) = socket {
+        order["socket"] = json!(socket);
     }
-    Ok(Lock(f))
+    order
 }
 
-/// Whether `incus config device list` output names `device`.
-fn has_device(listed: &str, device: &str) -> bool {
-    listed.lines().any(|l| l.trim() == device)
+fn local(socket: Option<&str>) -> orbit_incus::Local {
+    socket.map_or_else(orbit_incus::Local::default, orbit_incus::Local::at)
 }
 
-/// The `incus` client in the releases project.
-fn cli(s: &Settings, secs: u64, args: &[&str]) -> Result<String, String> {
-    let project = project(s);
-    let mut argv = vec!["incus", args[0], "--project", project.as_str()];
-    argv.extend_from_slice(&args[1..]);
-    incus::command(secs, &argv)
+/// Lists the container names in `project` through `GET /1.0/instances?project=<project>`.
+fn list_containers(socket: Option<&str>, project: &str) -> Result<Vec<String>, String> {
+    let url = format!("/1.0/instances?project={project}");
+    let listed = local(socket)
+        .query(&url, Instant::now() + Duration::from_secs(60))
+        .map_err(incus::incus_error)?;
+    let suffix = format!("?project={project}");
+    Ok(listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|entry| {
+            let rest = entry.strip_prefix("/1.0/instances/")?;
+            let name = if project == "default" {
+                rest
+            } else {
+                rest.strip_suffix(suffix.as_str()).unwrap_or(rest)
+            };
+            (!name.is_empty() && !name.contains(['/', '?'])).then(|| name.to_owned())
+        })
+        .collect())
+}
+
+/// Reads storage pool space resources through `GET /1.0/storage-pools/<pool>/resources`.
+fn pool_resources(socket: Option<&str>, pool: &str) -> Result<Value, String> {
+    local(socket)
+        .query(
+            &format!("/1.0/storage-pools/{pool}/resources"),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .map_err(|f| format!("deployment.node_capacity: {}", incus::incus_error(f)))
+}
+
+/// Ensures the given configuration keys on `name` through [`orbit_incus::config_ensure`].
+fn config_ensure_pairs(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    pairs: &[(&str, &str)],
+) -> Result<(), String> {
+    let config: serde_json::Map<String, Value> = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), json!(v)))
+        .collect();
+    let order = with_socket(
+        json!({
+            "project": project,
+            "instance": name,
+            "config": config,
+            "timeout_ms": 60_000,
+        }),
+        socket,
+    );
+    orbit_incus::config_ensure(&order)
+        .map(drop)
+        .map_err(incus::incus_error)
+}
+
+/// Attaches the Instance's shared custom volume at `/srv/shared` through [`orbit_incus::device_ensure`].
+fn attach_shared(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    pool: &str,
+    volume: &str,
+) -> Result<(), String> {
+    let order = with_socket(
+        json!({
+            "project": project,
+            "instance": name,
+            "device": "shared",
+            "state": "present",
+            "timeout_ms": 60_000,
+            "config": {
+                "type": "disk",
+                "pool": pool,
+                "source": volume,
+                "path": SHARED,
+            },
+        }),
+        socket,
+    );
+    orbit_incus::device_ensure(&order)
+        .map(drop)
+        .map_err(incus::incus_error)
+}
+
+/// Reserves `ip` on `eth0` through [`orbit_incus::device_ensure`] (`merge: true`), preserving the NIC's ACLs and
+/// network whether `eth0` is the container's own device or inherited from its profile. Refuses if a different IP is
+/// already pinned.
+fn pin_address(socket: Option<&str>, project: &str, name: &str, ip: &str) -> Result<(), String> {
+    let read = orbit_incus::instance_read(&with_socket(
+        json!({"project": project, "name": name, "timeout_seconds": 30, "devices": true}),
+        socket,
+    ))
+    .map_err(incus::incus_error)?;
+    let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
+    if read["state"] != "present" {
+        return Err("the candidate is gone".into());
+    }
+    match read["expanded_devices"]["eth0"]["ipv4.address"].as_str() {
+        Some(pinned) if pinned == ip => Ok(()),
+        Some(_) => Err("release.container_address_changed".into()),
+        None => {
+            let order = with_socket(
+                json!({
+                    "project": project,
+                    "instance": name,
+                    "device": "eth0",
+                    "state": "present",
+                    "merge": true,
+                    "timeout_ms": 60_000,
+                    "config": {"type": "nic", "ipv4.address": ip},
+                }),
+                socket,
+            );
+            orbit_incus::device_ensure(&order)
+                .map(drop)
+                .map_err(incus::incus_error)
+        }
+    }
+}
+
+/// Gracefully stops `name`, falling back to a forced stop if the guest ignores shutdown, and verifies it reads back
+/// stopped ([`orbit_incus::instance_ensure`]).
+fn stop_release(socket: Option<&str>, project: &str, name: &str) -> Result<(), String> {
+    let order = with_socket(
+        json!({
+            "project": project,
+            "name": name,
+            "state": "stopped",
+            "timeout_seconds": 180,
+        }),
+        socket,
+    );
+    orbit_incus::instance_ensure(&order)
+        .map(drop)
+        .map_err(|f| match f.code {
+            "incus.readback_mismatch" => "release.container_not_stopped".to_owned(),
+            _ => incus::incus_error(f),
+        })
+}
+
+/// Deletes a release container through `orbit-incus`: stops it if running, detaches its `shared` volume device
+/// (`orbit-incus` refuses to delete an instance while a custom volume is attached), then deletes it.
+fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(), String> {
+    let read = orbit_incus::instance_read(&with_socket(
+        json!({"project": project, "name": name, "timeout_seconds": 30}),
+        socket,
+    ))
+    .map_err(incus::incus_error)?;
+    let orbit_incus::InstanceRead::Present { status, .. } = read else {
+        return Ok(());
+    };
+    if status != "Stopped" {
+        orbit_incus::instance_ensure(&with_socket(
+            json!({
+                "project": project,
+                "name": name,
+                "state": "stopped",
+                "force": true,
+                "timeout_seconds": 180,
+            }),
+            socket,
+        ))
+        .map_err(incus::incus_error)?;
+    }
+    orbit_incus::device_ensure(&with_socket(
+        json!({
+            "project": project,
+            "instance": name,
+            "device": "shared",
+            "state": "absent",
+            "timeout_ms": 60_000,
+        }),
+        socket,
+    ))
+    .map_err(incus::incus_error)?;
+    orbit_incus::instance_ensure(&with_socket(
+        json!({
+            "project": project,
+            "name": name,
+            "state": "absent",
+            "force": true,
+            "timeout_seconds": 300,
+        }),
+        socket,
+    ))
+    .map(drop)
+    .map_err(incus::incus_error)
 }
 
 /// Makes the Instance's custom volume on the releases pool, once. Answers its name.
@@ -177,24 +357,17 @@ pub fn ensure_volume(s: &Settings, id: u64) -> Result<String, String> {
 
 /// Every release container, the Instance's own ACL, the volume, the mirror and the node's files of the Instance.
 pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
-    let listed = cli(s, 60, &["list", "--format", "json"])?;
-    let all: Value = serde_json::from_str(&listed).map_err(|e| format!("incus list: {e}"))?;
+    let project = project(s);
     let release = format!("instance-{id}-");
     let mut removed = Vec::new();
-    for name in all
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["name"].as_str())
-    {
+    for name in list_containers(None, &project)? {
         let mine = name == prep_name(id)
             || name.strip_prefix(&release).is_some_and(|rest| {
                 rest.len() == 12 && rest.bytes().all(|b| b.is_ascii_hexdigit())
             });
         if mine {
-            // The client: `orbit-incus` keeps an instance that attaches a custom volume.
-            cli(s, 300, &["delete", name, "--force"])?;
-            removed.push(name.to_owned());
+            delete_container(None, &project, &name)?;
+            removed.push(name);
         }
     }
     // Every container that named the Instance's own ACL is gone, so it goes too.
@@ -206,7 +379,7 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
     let volume = volume_name(id);
     // Its data goes with the Instance; no snapshot or backup of it is ever taken.
     orbit_incus::volume_ensure(&json!({
-        "project": project(s), "pool": pool, "name": volume, "state": "absent", "timeout_ms": 300_000,
+        "project": project, "pool": pool, "name": volume, "state": "absent", "timeout_ms": 300_000,
     }))
     .map_err(incus::incus_error)?;
     let paths = Paths::new(s, id);
@@ -244,15 +417,7 @@ pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
     };
     let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
     let pool = instances::pool(s, FLAVOR);
-    let resources: Value = serde_json::from_str(&incus::command(
-        30,
-        &[
-            "incus",
-            "query",
-            &format!("/1.0/storage-pools/{pool}/resources"),
-        ],
-    )?)
-    .map_err(|e| format!("deployment.node_capacity: {e}"))?;
+    let resources = pool_resources(None, &pool)?;
     let inventory: Inventory =
         read_json(&Paths::new(s, id).private.join("inventory.json"))?.unwrap_or_default();
     let project = project(s);
@@ -456,10 +621,7 @@ impl<'a> Node<'a> {
     }
 
     fn config_set(&self, name: &str, pairs: &[(&str, &str)]) -> Result<(), String> {
-        let kv: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        let mut args = vec!["config", "set", name];
-        args.extend(kv.iter().map(String::as_str));
-        cli(self.s(), 60, &args).map(drop)
+        config_ensure_pairs(None, &self.project, name, pairs)
     }
 
     fn status(&self, name: &str) -> Result<Option<String>, String> {
@@ -631,53 +793,25 @@ fi"#;
     }
 
     /// Probes the release at `address` with each Route's `Host` until three rounds in a row answer an exact 200, within
-    /// 60 seconds and 5 seconds per request (Orbit's readiness probe).
+    /// 60 seconds and 5 seconds per request (Orbit's readiness probe, through [`orbit_host::probe`]).
     fn probe(&self, address: &str) -> Result<(), String> {
         let p = self.plan()?;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let url = format!("http://{address}:{}{}", render::WEB_PORT, p.health_path);
-        let mut streak = 0;
-        let mut last = String::new();
-        while Instant::now() < deadline {
-            let mut round = true;
-            for r in &p.routes {
-                let host = format!("Host: {}", r.domain);
-                let code = curl(&["-H", &host, "-H", "X-Forwarded-Proto: https", &url]);
-                if code != "200" {
-                    last = format!("{} answered {code}", r.domain);
-                    round = false;
-                    break;
-                }
-            }
-            streak = if round { streak + 1 } else { 0 };
-            if streak >= 3 {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(if round { 200 } else { 1000 }));
-        }
-        Err(format!(
-            "deployment.not_ready: the candidate gave no three exact 200s within 60s ({last})"
-        ))
+        probe_ready(
+            &orbit_host::NodeSystem::new(),
+            address,
+            &p.health_path,
+            &p.routes,
+            Duration::from_secs(60),
+        )
     }
 
-    /// Each Route's answer through the node's Caddy, as a visitor gets it.
-    fn public(&self, r: &super::RouteSpec) -> String {
-        let p = self.plan.map(|p| p.health_path.as_str()).unwrap_or("/");
-        let s = self.s();
-        let port = s.effective().https_port;
-        let resolve = format!("{}:{port}:127.0.0.1", r.domain);
-        let url = format!("https://{}:{port}{p}", r.domain);
-        // The serving Caddy's local authority signs private Routes. When its Caddyfile cannot be read, the Route has no
-        // answer: `000`, as when curl gets none.
-        let Ok(root) = crate::executor::roles::caddy::server(s).authority_root() else {
-            return "000".into();
-        };
-        let mut args = vec!["--resolve", resolve.as_str()];
-        if r.publication == "private" {
-            args.extend(["--cacert", root.as_str()]);
+    fn authority_root(&self, routes: &[super::RouteSpec]) -> Option<String> {
+        if !routes.iter().any(|r| r.publication == "private") {
+            return None;
         }
-        args.push(&url);
-        curl(&args)
+        crate::executor::roles::caddy::server(self.s())
+            .authority_root()
+            .ok()
     }
 
     fn unit_names(units: &[Unit]) -> Vec<String> {
@@ -685,26 +819,165 @@ fi"#;
     }
 }
 
-/// `curl` from the node, without a proxy; answers the HTTP status, or `000` when there was none.
-fn curl(args: &[&str]) -> String {
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "5",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-        ])
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_else(|_| "000".into())
+fn readiness_probe_order(address: &str, health_path: &str, domain: &str, budget_ms: u64) -> Value {
+    json!({
+        "url": format!("http://{address}:{}{health_path}", render::WEB_PORT),
+        "status": 200,
+        "budget_ms": budget_ms,
+        "headers": [
+            {"name": "Host", "value": domain},
+            {"name": "X-Forwarded-Proto", "value": "https"},
+        ],
+    })
+}
+
+fn public_probe_order(
+    domain: &str,
+    port: u16,
+    health_path: &str,
+    ca: Option<&str>,
+    status: Value,
+    budget_ms: u64,
+) -> Value {
+    let mut order = json!({
+        "url": format!("https://{domain}:{port}{health_path}"),
+        "status": status,
+        "budget_ms": budget_ms,
+        "resolve": format!("{domain}:{port}:127.0.0.1"),
+    });
+    if let Some(ca) = ca {
+        order["ca"] = json!(ca);
+    }
+    order
+}
+
+/// Runs Orbit's readiness probe against `address` through [`orbit_host::probe`]: three consecutive rounds where every
+/// Route answers an exact HTTP 200 within `window`, at most 5 seconds per request.
+fn probe_ready(
+    system: &impl orbit_host::System,
+    address: &str,
+    health_path: &str,
+    routes: &[super::RouteSpec],
+    window: Duration,
+) -> Result<(), String> {
+    let deadline = system.now() + window;
+    let mut streak = 0;
+    let mut last = String::new();
+    while system.now() < deadline {
+        let mut round = true;
+        for r in routes {
+            let left_ms =
+                u64::try_from(deadline.saturating_duration_since(system.now()).as_millis())
+                    .unwrap_or(u64::MAX);
+            if left_ms == 0 {
+                round = false;
+                break;
+            }
+            let order = readiness_probe_order(address, health_path, &r.domain, left_ms.min(5_000));
+            if let Err(failure) = orbit_host::probe(system, &order) {
+                last = format!("{} ({})", r.domain, failure.detail);
+                round = false;
+                break;
+            }
+        }
+        streak = if round { streak + 1 } else { 0 };
+        if streak >= 3 {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(system.now());
+        if left.is_zero() {
+            break;
+        }
+        system.sleep(Duration::from_millis(if round { 200 } else { 1000 }).min(left));
+    }
+    Err(format!(
+        "deployment.not_ready: the candidate gave no three exact 200s within 60s ({last})"
+    ))
+}
+
+/// Probes each Route through the node's Caddy for HTTP 200 within `window` via [`orbit_host::probe`].
+fn probe_public(
+    system: &impl orbit_host::System,
+    routes: &[super::RouteSpec],
+    port: u16,
+    health_path: &str,
+    ca: Option<&str>,
+    window: Duration,
+) -> Result<(), String> {
+    let deadline = system.now() + window;
+    for r in routes {
+        let route_ca = if r.publication == "private" {
+            let Some(root) = ca else {
+                return Err(format!(
+                    "deployment.not_ready: {} answered 000 through Caddy",
+                    r.domain
+                ));
+            };
+            Some(root)
+        } else {
+            None
+        };
+        let mut last = String::new();
+        loop {
+            let left_ms =
+                u64::try_from(deadline.saturating_duration_since(system.now()).as_millis())
+                    .unwrap_or(u64::MAX);
+            if left_ms == 0 {
+                return Err(format!(
+                    "deployment.not_ready: {} did not answer 200 through Caddy ({last})",
+                    r.domain
+                ));
+            }
+            let order = public_probe_order(
+                &r.domain,
+                port,
+                health_path,
+                route_ca,
+                json!(200),
+                left_ms.min(5_000),
+            );
+            match orbit_host::probe(system, &order) {
+                Ok(_) => break,
+                Err(failure) => last = failure.detail,
+            }
+            let left = deadline.saturating_duration_since(system.now());
+            if left.is_zero() {
+                return Err(format!(
+                    "deployment.not_ready: {} did not answer 200 through Caddy ({last})",
+                    r.domain
+                ));
+            }
+            system.sleep(Duration::from_secs(1).min(left));
+        }
+    }
+    Ok(())
+}
+
+/// Reads each Route's current HTTP status through Caddy via [`orbit_host::probe_status`].
+fn observe_public_statuses(
+    system: &impl orbit_host::System,
+    routes: &[super::RouteSpec],
+    port: u16,
+    health_path: &str,
+    ca: Option<&str>,
+) -> Result<Vec<u16>, String> {
+    routes
+        .iter()
+        .map(|r| {
+            let route_ca = if r.publication == "private" {
+                let Some(root) = ca else {
+                    return Err(format!("deployment.not_ready: cannot observe {}", r.domain));
+                };
+                Some(root)
+            } else {
+                None
+            };
+            let order =
+                public_probe_order(&r.domain, port, health_path, route_ca, json!("any"), 5_000);
+            orbit_host::probe_status(system, &order)
+                .map_err(|_| format!("deployment.not_ready: cannot observe {}", r.domain))
+        })
+        .collect()
 }
 
 impl Releases for Node<'_> {
@@ -767,32 +1040,26 @@ impl Releases for Node<'_> {
     fn wake_preparation(&mut self) -> Result<(), String> {
         let prep = self.prep();
         let op = self.operation()?;
+        let target = format!("instance-{}", self.id);
         if self.status(&prep)?.is_none() {
-            let target = format!("instance-{}", self.id);
             create_from_image(self.s(), FLAVOR, &prep, &json!({}))?;
-            // `orbit-incus` sets no `user.*` key; the client does.
-            self.config_set(
-                &prep,
-                &[
-                    ("boot.autostart", "false"),
-                    (&format!("{KEY}target"), &target),
-                    (&format!("{KEY}role"), "prepare"),
-                ],
-            )?;
-            let pool = instances::pool(self.s(), FLAVOR);
-            let source = format!("source={}", volume_name(self.id));
-            let pool_arg = format!("pool={pool}");
-            let path_arg = format!("path={SHARED}");
-            cli(
-                self.s(),
-                60,
-                &[
-                    "config", "device", "add", &prep, "shared", "disk", &pool_arg, &source,
-                    &path_arg,
-                ],
-            )?;
         }
-        self.config_set(&prep, &[(&format!("{KEY}operation"), op)])?;
+        self.config_set(
+            &prep,
+            &[
+                ("boot.autostart", "false"),
+                (&format!("{KEY}target"), &target),
+                (&format!("{KEY}role"), "prepare"),
+                (&format!("{KEY}operation"), op),
+            ],
+        )?;
+        attach_shared(
+            None,
+            &self.project,
+            &prep,
+            &instances::pool(self.s(), FLAVOR),
+            &volume_name(self.id),
+        )?;
         start_container(&self.project, &prep, None)
     }
 
@@ -1034,27 +1301,7 @@ impl Releases for Node<'_> {
         })?;
         let ip = address(&self.project, &name)?;
         // Caddy and the upstream file name this address: the bridge keeps it across reboots (Orbit's reservation).
-        let devices = incus::read(&self.project, &name)?.ok_or("the candidate is gone")?;
-        match devices["expanded_devices"]["eth0"]["ipv4.address"].as_str() {
-            Some(pinned) if pinned == ip => {}
-            Some(_) => return Err("release.container_address_changed".into()),
-            None => {
-                // The read answers expanded devices only; the container's own list says whether `eth0` is its own (the
-                // attachments' NIC with their ACL) or the profile's.
-                let own = cli(self.s(), 60, &["config", "device", "list", &name])?;
-                let verb = if has_device(&own, "eth0") {
-                    "set"
-                } else {
-                    "override"
-                };
-                let pin = format!("ipv4.address={ip}");
-                cli(
-                    self.s(),
-                    60,
-                    &["config", "device", verb, &name, "eth0", &pin],
-                )?;
-            }
-        }
+        pin_address(None, &self.project, &name, &ip)?;
         self.probe(&ip)?;
         Ok(ip)
     }
@@ -1097,16 +1344,15 @@ impl Releases for Node<'_> {
 
     fn public_statuses(&mut self) -> Result<Vec<u16>, String> {
         let p = self.plan()?;
-        p.routes
-            .iter()
-            .map(|r| {
-                let code = self.public(r);
-                code.parse::<u16>()
-                    .ok()
-                    .filter(|c| (100..600).contains(c))
-                    .ok_or_else(|| format!("deployment.not_ready: cannot observe {}", r.domain))
-            })
-            .collect()
+        let port = self.s().effective().https_port;
+        let ca = self.authority_root(&p.routes);
+        observe_public_statuses(
+            &orbit_host::NodeSystem::new(),
+            &p.routes,
+            port,
+            &p.health_path,
+            ca.as_deref(),
+        )
     }
 
     fn route_switch(&mut self, upstream: &str, live: Option<&str>) -> Result<(), String> {
@@ -1252,23 +1498,16 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
 
     fn public_probe(&mut self) -> Result<(), String> {
         let p = self.plan()?;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        for r in &p.routes {
-            loop {
-                let code = self.public(r);
-                if code == "200" {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "deployment.not_ready: {} answered {code} through Caddy",
-                        r.domain
-                    ));
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
-        Ok(())
+        let port = self.s().effective().https_port;
+        let ca = self.authority_root(&p.routes);
+        probe_public(
+            &orbit_host::NodeSystem::new(),
+            &p.routes,
+            port,
+            &p.health_path,
+            ca.as_deref(),
+            Duration::from_secs(60),
+        )
     }
 
     fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
@@ -1333,16 +1572,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
     fn retire(&mut self, sha: &str) -> Result<(), String> {
         let name = self.name(sha);
         self.set_autostart(sha, false)?;
-        if self.status(&name)?.as_deref() != Some("Stopped") {
-            // The handover already drained it; a guest that ignores the shutdown must not hold the release open.
-            if cli(self.s(), 180, &["stop", &name, "--timeout", "120"]).is_err() {
-                cli(self.s(), 180, &["stop", &name, "--force"])?;
-            }
-        }
-        if self.status(&name)?.as_deref() != Some("Stopped") {
-            return Err("release.container_not_stopped".into());
-        }
-        Ok(())
+        stop_release(None, &self.project, &name)
     }
 
     fn discard(&mut self, sha: &str) -> Result<(), String> {
@@ -1353,8 +1583,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
                     "deployment.selection_invalid: refusing to remove an autostart release".into(),
                 );
             }
-            // The client: `orbit-incus` keeps an instance that attaches a custom volume.
-            cli(self.s(), 300, &["delete", &name, "--force"])?;
+            delete_container(None, &self.project, &name)?;
         }
         match fs::remove_file(self.record_path(sha)) {
             Ok(()) => Ok(()),
@@ -1412,6 +1641,309 @@ fn stable_service_units(web_unit: &str, units: &[Unit]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    use std::collections::{BTreeMap, VecDeque};
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    use super::super::RouteSpec;
+
+    #[derive(Debug, Clone)]
+    struct RecordedCall {
+        method: String,
+        target: String,
+        body: Value,
+        if_match: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct FakeIncusState {
+        docs: BTreeMap<String, (Value, u64)>,
+        profile_devices: BTreeMap<String, Value>,
+        queries: BTreeMap<String, Value>,
+        calls: Vec<RecordedCall>,
+        refuse_graceful_stop: bool,
+    }
+
+    struct FakeIncus {
+        socket: PathBuf,
+        state: Arc<Mutex<FakeIncusState>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl FakeIncus {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let socket = dir.path().join("incus.socket");
+            let listener = UnixListener::bind(&socket).expect("unix socket");
+            let state = Arc::new(Mutex::new(FakeIncusState::default()));
+            let shared = Arc::clone(&state);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    let mut raw = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    let mut content_len = None;
+                    let mut header_end = None;
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            content_len = head.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            });
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len.unwrap_or(0)
+                        {
+                            break;
+                        }
+                    }
+                    let Some(end) = header_end else { continue };
+                    let head = String::from_utf8_lossy(&raw[..end - 4]);
+                    let mut lines = head.lines();
+                    let first = lines.next().unwrap_or_default();
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let target = parts.next().unwrap_or_default().to_owned();
+                    let if_match = lines.find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("if-match")
+                            .then(|| v.trim().to_owned())
+                    });
+                    let body_bytes = &raw[end..];
+                    let body: Value = if body_bytes.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(body_bytes).unwrap_or(Value::Null)
+                    };
+                    let (status, envelope, etag) = {
+                        let mut guard = shared.lock().expect("state");
+                        guard.calls.push(RecordedCall {
+                            method: method.clone(),
+                            target: target.clone(),
+                            body: body.clone(),
+                            if_match: if_match.clone(),
+                        });
+                        handle_incus(&mut guard, &method, &target, &body, if_match.as_deref())
+                    };
+                    let payload = envelope.to_string();
+                    let etag_hdr = etag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
+                    let response = format!(
+                        "HTTP/1.0 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{etag_hdr}\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            Self {
+                socket,
+                state,
+                _dir: dir,
+            }
+        }
+
+        fn socket(&self) -> String {
+            self.socket.to_str().expect("utf-8 socket").to_owned()
+        }
+
+        fn insert_instance(&self, project: &str, name: &str, doc: Value) {
+            let key = format!("/1.0/instances/{name}?project={project}");
+            self.state.lock().expect("state").docs.insert(key, (doc, 1));
+        }
+
+        fn set_profile_devices(&self, project: &str, name: &str, devices: Value) {
+            let key = format!("/1.0/instances/{name}?project={project}");
+            self.state
+                .lock()
+                .expect("state")
+                .profile_devices
+                .insert(key, devices);
+        }
+
+        fn insert_query(&self, path: &str, metadata: Value) {
+            self.state
+                .lock()
+                .expect("state")
+                .queries
+                .insert(path.to_owned(), metadata);
+        }
+
+        fn doc(&self, project: &str, name: &str) -> Option<Value> {
+            let key = format!("/1.0/instances/{name}?project={project}");
+            self.state
+                .lock()
+                .expect("state")
+                .docs
+                .get(&key)
+                .map(|(v, _)| v.clone())
+        }
+
+        fn calls(&self) -> Vec<RecordedCall> {
+            self.state.lock().expect("state").calls.clone()
+        }
+    }
+
+    fn handle_incus(
+        state: &mut FakeIncusState,
+        method: &str,
+        target: &str,
+        body: &Value,
+        if_match: Option<&str>,
+    ) -> (u16, Value, Option<String>) {
+        let sync = |meta: Value| json!({"type": "sync", "status": "Success", "status_code": 200, "metadata": meta});
+        let err = |code: u16, msg: &str| {
+            (
+                code,
+                json!({"type": "error", "error": msg, "error_code": code}),
+                None,
+            )
+        };
+        if method == "GET" {
+            if let Some(meta) = state.queries.get(target) {
+                return (200, sync(meta.clone()), None);
+            }
+            if target.contains("/snapshots?") {
+                return (200, sync(json!([])), None);
+            }
+            if let Some((doc, ver)) = state.docs.get(target) {
+                return (200, sync(doc.clone()), Some(format!("\"t{ver}\"")));
+            }
+            return err(404, "not found");
+        }
+        if method == "PATCH" {
+            let Some((doc, ver)) = state.docs.get_mut(target) else {
+                return err(404, "not found");
+            };
+            if if_match != Some(format!("\"t{ver}\"").as_str()) {
+                return err(412, "etag mismatch");
+            }
+            if let Some(patch) = body["config"].as_object() {
+                let cfg = doc["config"].as_object_mut().expect("config object");
+                for (k, v) in patch {
+                    cfg.insert(k.clone(), v.clone());
+                }
+            }
+            *ver += 1;
+            return (200, sync(doc.clone()), Some(format!("\"t{ver}\"")));
+        }
+        if method == "PUT" {
+            if target.contains("/state?") {
+                let base = target.replace("/state?", "?");
+                let Some((doc, ver)) = state.docs.get_mut(&base) else {
+                    return err(404, "not found");
+                };
+                if body["action"] == "stop" {
+                    if body["force"] == false && state.refuse_graceful_stop {
+                        return err(500, "graceful stop timed out");
+                    }
+                    doc["status"] = json!("Stopped");
+                    *ver += 1;
+                    return (200, sync(json!({})), None);
+                }
+                return err(400, "unsupported action");
+            }
+            let profile = state.profile_devices.get(target).cloned();
+            let Some((doc, ver)) = state.docs.get_mut(target) else {
+                return err(404, "not found");
+            };
+            if if_match != Some(format!("\"t{ver}\"").as_str()) {
+                return err(412, "etag mismatch");
+            }
+            if let Some(devices) = body.get("devices") {
+                doc["devices"] = devices.clone();
+                let mut expanded = profile
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(own) = devices.as_object() {
+                    expanded.extend(own.clone());
+                }
+                doc["expanded_devices"] = Value::Object(expanded);
+            }
+            *ver += 1;
+            return (200, sync(doc.clone()), Some(format!("\"t{ver}\"")));
+        }
+        if method == "DELETE" {
+            return match state.docs.remove(target) {
+                Some(_) => (200, sync(Value::Null), None),
+                None => err(404, "not found"),
+            };
+        }
+        err(400, "unsupported method")
+    }
+
+    struct FakeProbeSystem {
+        replies: Mutex<VecDeque<(Option<i32>, Vec<u8>)>>,
+        curls: Mutex<Vec<Vec<String>>>,
+        now: Mutex<Instant>,
+    }
+
+    impl FakeProbeSystem {
+        fn new(replies: Vec<(Option<i32>, Vec<u8>)>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                curls: Mutex::new(Vec::new()),
+                now: Mutex::new(Instant::now()),
+            }
+        }
+
+        fn curls(&self) -> Vec<Vec<String>> {
+            self.curls.lock().expect("curls").clone()
+        }
+    }
+
+    impl orbit_host::System for FakeProbeSystem {
+        fn status_input(
+            &self,
+            _seconds: u32,
+            argv: &[String],
+            _stdin: Option<&[u8]>,
+        ) -> Result<(Option<i32>, Vec<u8>), String> {
+            self.curls.lock().expect("curls").push(argv.to_vec());
+            let next = self
+                .replies
+                .lock()
+                .expect("replies")
+                .pop_front()
+                .unwrap_or((Some(0), b"000".to_vec()));
+            Ok(next)
+        }
+
+        fn change(&self, _seconds: u32, _argv: &[String]) -> Result<String, String> {
+            Err("unexpected change".into())
+        }
+
+        fn run_clean(&self, _limit: Duration, _argv: &[String]) -> Result<String, String> {
+            Err("unexpected run_clean".into())
+        }
+
+        fn now(&self) -> Instant {
+            *self.now.lock().expect("now")
+        }
+
+        fn sleep(&self, duration: Duration) {
+            *self.now.lock().expect("now") += duration;
+        }
+    }
+
+    fn route(domain: &str, publication: &str) -> RouteSpec {
+        RouteSpec {
+            domain: domain.into(),
+            publication: publication.into(),
+        }
+    }
+
     #[test]
     fn stable_service_units_keeps_web_and_running_services_only() {
         let units = vec![
@@ -1435,10 +1967,437 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_sets_an_own_nic_and_overrides_the_profiles() {
-        assert!(has_device("eth0\nshared\n", "eth0"));
-        assert!(!has_device("shared\n", "eth0"));
-        assert!(!has_device("eth0-old\n", "eth0"));
+    fn config_ensure_sets_release_keys_over_incus_socket() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        fake.insert_instance(
+            "orbit-releases",
+            "prepare-instance-4",
+            json!({
+                "name": "prepare-instance-4",
+                "status": "Stopped",
+                "config": {"volatile.uuid": "keep"},
+                "devices": {},
+                "expanded_config": {},
+                "expanded_devices": {},
+            }),
+        );
+        let sha = "a".repeat(40);
+        let artifact = format!("sha256:{}", "b".repeat(64));
+        config_ensure_pairs(
+            Some(&socket),
+            "orbit-releases",
+            "prepare-instance-4",
+            &[
+                ("boot.autostart", "false"),
+                (&format!("{KEY}target"), "instance-4"),
+                (&format!("{KEY}role"), "prepare"),
+                (&format!("{KEY}operation"), "op-1"),
+                (&format!("{KEY}commit"), &sha),
+                (&format!("{KEY}artifact"), &artifact),
+            ],
+        )
+        .expect("patch release config");
+        let patches: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == "PATCH")
+            .collect();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].if_match.as_deref(), Some("\"t1\""));
+        let doc = fake.doc("orbit-releases", "prepare-instance-4").unwrap();
+        assert_eq!(doc["config"]["boot.autostart"], "false");
+        assert_eq!(doc["config"]["user.orbit.release.role"], "prepare");
+        assert_eq!(doc["config"]["volatile.uuid"], "keep");
+
+        // Repeating the same values performs no write.
+        config_ensure_pairs(
+            Some(&socket),
+            "orbit-releases",
+            "prepare-instance-4",
+            &[("boot.autostart", "false")],
+        )
+        .expect("idempotent");
+        assert_eq!(
+            fake.calls().iter().filter(|c| c.method == "PATCH").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn attach_shared_uses_device_ensure_over_incus_socket() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        fake.insert_instance(
+            "orbit-releases",
+            "prepare-instance-4",
+            json!({
+                "name": "prepare-instance-4",
+                "status": "Stopped",
+                "config": {},
+                "devices": {},
+                "expanded_config": {},
+                "expanded_devices": {},
+            }),
+        );
+        attach_shared(
+            Some(&socket),
+            "orbit-releases",
+            "prepare-instance-4",
+            "orbit-releases",
+            "instance-4-shared",
+        )
+        .expect("attach shared");
+        let doc = fake.doc("orbit-releases", "prepare-instance-4").unwrap();
+        assert_eq!(
+            doc["devices"]["shared"],
+            json!({"type": "disk", "pool": "orbit-releases", "source": "instance-4-shared", "path": "/srv/shared"})
+        );
+        // Repeating changes nothing.
+        attach_shared(
+            Some(&socket),
+            "orbit-releases",
+            "prepare-instance-4",
+            "orbit-releases",
+            "instance-4-shared",
+        )
+        .expect("repeat");
+        assert_eq!(fake.calls().iter().filter(|c| c.method == "PUT").count(), 1);
+    }
+
+    #[test]
+    fn pin_address_merges_own_and_inherited_eth0_over_incus_socket() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        let profile_eth0 = json!({
+            "type": "nic",
+            "name": "eth0",
+            "network": "orbitinst0",
+            "security.acls": "orbit-instances",
+        });
+        // Case 1: eth0 inherited from profile only -> promoted and merged with ipv4.address.
+        fake.set_profile_devices(
+            "orbit-releases",
+            "instance-4-aaaaaaaaaaaa",
+            json!({"eth0": profile_eth0}),
+        );
+        fake.insert_instance(
+            "orbit-releases",
+            "instance-4-aaaaaaaaaaaa",
+            json!({
+                "name": "instance-4-aaaaaaaaaaaa",
+                "status": "Running",
+                "config": {},
+                "devices": {},
+                "expanded_config": {},
+                "expanded_devices": {"eth0": profile_eth0},
+            }),
+        );
+        pin_address(
+            Some(&socket),
+            "orbit-releases",
+            "instance-4-aaaaaaaaaaaa",
+            "10.253.0.41",
+        )
+        .expect("pin inherited eth0");
+        let doc = fake
+            .doc("orbit-releases", "instance-4-aaaaaaaaaaaa")
+            .unwrap();
+        assert_eq!(doc["devices"]["eth0"]["ipv4.address"], "10.253.0.41");
+        assert_eq!(doc["devices"]["eth0"]["security.acls"], "orbit-instances");
+        assert_eq!(doc["devices"]["eth0"]["network"], "orbitinst0");
+
+        // Case 2: same IP is a no-op; different IP fails with release.container_address_changed.
+        let puts_before = fake.calls().iter().filter(|c| c.method == "PUT").count();
+        pin_address(
+            Some(&socket),
+            "orbit-releases",
+            "instance-4-aaaaaaaaaaaa",
+            "10.253.0.41",
+        )
+        .expect("same ip");
+        assert_eq!(
+            fake.calls().iter().filter(|c| c.method == "PUT").count(),
+            puts_before
+        );
+        assert_eq!(
+            pin_address(
+                Some(&socket),
+                "orbit-releases",
+                "instance-4-aaaaaaaaaaaa",
+                "10.253.0.99",
+            )
+            .unwrap_err(),
+            "release.container_address_changed"
+        );
+
+        // Case 3: eth0 already owned with Instance ACL -> merged without losing ACL.
+        let own_eth0 = json!({
+            "type": "nic",
+            "name": "eth0",
+            "network": "orbitinst0",
+            "security.acls": "orbit-instances,orbit-instance-4",
+        });
+        fake.insert_instance(
+            "orbit-releases",
+            "instance-4-bbbbbbbbbbbb",
+            json!({
+                "name": "instance-4-bbbbbbbbbbbb",
+                "status": "Running",
+                "config": {},
+                "devices": {"eth0": own_eth0},
+                "expanded_config": {},
+                "expanded_devices": {"eth0": own_eth0},
+            }),
+        );
+        pin_address(
+            Some(&socket),
+            "orbit-releases",
+            "instance-4-bbbbbbbbbbbb",
+            "10.253.0.42",
+        )
+        .expect("pin own eth0");
+        let doc = fake
+            .doc("orbit-releases", "instance-4-bbbbbbbbbbbb")
+            .unwrap();
+        assert_eq!(doc["devices"]["eth0"]["ipv4.address"], "10.253.0.42");
+        assert_eq!(
+            doc["devices"]["eth0"]["security.acls"],
+            "orbit-instances,orbit-instance-4"
+        );
+    }
+
+    #[test]
+    fn stop_release_uses_graceful_then_force_over_incus_socket() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        fake.insert_instance(
+            "orbit-releases",
+            "instance-4-aaaaaaaaaaaa",
+            json!({
+                "name": "instance-4-aaaaaaaaaaaa",
+                "status": "Running",
+                "ephemeral": false,
+                "config": {},
+                "devices": {},
+                "expanded_devices": {},
+            }),
+        );
+        // Graceful stop fails -> orbit-incus falls back to force stop automatically.
+        fake.state.lock().expect("state").refuse_graceful_stop = true;
+        stop_release(Some(&socket), "orbit-releases", "instance-4-aaaaaaaaaaaa")
+            .expect("graceful fallback to force");
+        let state_puts: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == "PUT" && c.target.contains("/state?"))
+            .collect();
+        assert_eq!(state_puts.len(), 2);
+        assert_eq!(state_puts[0].body["action"], "stop");
+        assert_eq!(state_puts[0].body["force"], false);
+        assert_eq!(state_puts[1].body["action"], "stop");
+        assert_eq!(state_puts[1].body["force"], true);
+        assert_eq!(
+            fake.doc("orbit-releases", "instance-4-aaaaaaaaaaaa")
+                .unwrap()["status"],
+            "Stopped"
+        );
+
+        // Already stopped performs no PUT.
+        stop_release(Some(&socket), "orbit-releases", "instance-4-aaaaaaaaaaaa")
+            .expect("already stopped");
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|c| c.method == "PUT" && c.target.contains("/state?"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn delete_container_stops_detaches_shared_and_deletes_over_incus_socket() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        let shared = json!({
+            "type": "disk",
+            "pool": "orbit-releases",
+            "source": "instance-4-shared",
+            "path": "/srv/shared",
+        });
+        fake.insert_instance(
+            "orbit-releases",
+            "instance-4-aaaaaaaaaaaa",
+            json!({
+                "name": "instance-4-aaaaaaaaaaaa",
+                "status": "Running",
+                "ephemeral": false,
+                "config": {},
+                "devices": {"shared": shared},
+                "expanded_devices": {"shared": shared},
+            }),
+        );
+        delete_container(Some(&socket), "orbit-releases", "instance-4-aaaaaaaaaaaa")
+            .expect("delete release");
+        assert!(
+            fake.doc("orbit-releases", "instance-4-aaaaaaaaaaaa")
+                .is_none()
+        );
+        let methods: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.method != "GET")
+            .map(|c| (c.method, c.target))
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                (
+                    "PUT".into(),
+                    "/1.0/instances/instance-4-aaaaaaaaaaaa/state?project=orbit-releases".into(),
+                ),
+                (
+                    "PUT".into(),
+                    "/1.0/instances/instance-4-aaaaaaaaaaaa?project=orbit-releases".into(),
+                ),
+                (
+                    "DELETE".into(),
+                    "/1.0/instances/instance-4-aaaaaaaaaaaa?project=orbit-releases".into(),
+                ),
+            ]
+        );
+        // Deleting an already absent container succeeds with no writes.
+        delete_container(Some(&socket), "orbit-releases", "instance-4-aaaaaaaaaaaa")
+            .expect("absent");
+    }
+
+    #[test]
+    fn list_containers_and_pool_resources_query_incus_socket() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        fake.insert_query(
+            "/1.0/instances?project=orbit-releases",
+            json!([
+                "/1.0/instances/prepare-instance-4?project=orbit-releases",
+                "/1.0/instances/instance-4-aaaaaaaaaaaa?project=orbit-releases",
+            ]),
+        );
+        fake.insert_query(
+            "/1.0/storage-pools/orbit-releases/resources",
+            json!({"space": {"total": 1000, "used": 250}}),
+        );
+        assert_eq!(
+            list_containers(Some(&socket), "orbit-releases").expect("list"),
+            vec!["prepare-instance-4", "instance-4-aaaaaaaaaaaa"]
+        );
+        let res = pool_resources(Some(&socket), "orbit-releases").expect("pool resources");
+        assert_eq!(res["space"]["total"], 1000);
+        assert_eq!(res["space"]["used"], 250);
+    }
+
+    #[test]
+    fn probe_ready_uses_host_probe_for_three_consecutive_200_rounds() {
+        // First route gets 500 across its 5s probe window, resetting streak; then 3 clean rounds of 200 across 2 routes.
+        let mut replies = vec![(Some(0), b"500".to_vec()); 25];
+        replies.extend(std::iter::repeat_n((Some(0), b"ok200".to_vec()), 6));
+        let system = FakeProbeSystem::new(replies);
+        let routes = vec![route("a.orbit", "private"), route("b.orbit", "public")];
+        probe_ready(
+            &system,
+            "10.253.0.41",
+            "/up",
+            &routes,
+            Duration::from_secs(60),
+        )
+        .expect("3 rounds of 200");
+        let curls = system.curls();
+        assert!(!curls.is_empty());
+        for argv in &curls {
+            assert_eq!(argv[0], "/usr/bin/curl");
+            assert_eq!(argv[1], "-q");
+            assert!(argv.windows(2).any(|p| p == ["--proto", "=http,https"]));
+            assert!(argv.windows(2).any(|p| p == ["--max-redirs", "0"]));
+            assert!(
+                argv.windows(2)
+                    .any(|p| p == ["--header", "X-Forwarded-Proto: https"])
+            );
+            assert_eq!(
+                argv.last().map(String::as_str),
+                Some("http://10.253.0.41:8080/up")
+            );
+        }
+        // A 302 redirect never satisfies exact 200.
+        let redirect = FakeProbeSystem::new(vec![(Some(0), b"302".to_vec()); 100]);
+        let err = probe_ready(
+            &redirect,
+            "10.253.0.41",
+            "/up",
+            &[route("a.orbit", "private")],
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("deployment.not_ready:"), "{err}");
+        assert!(!redirect.curls().is_empty());
+    }
+
+    #[test]
+    fn probe_public_and_observe_statuses_use_host_probe_with_resolve_and_ca() {
+        let routes = vec![
+            route("priv.orbit", "private"),
+            route("pub.example.com", "public"),
+        ];
+        let system = FakeProbeSystem::new(vec![
+            (Some(0), b"ok200".to_vec()),
+            (Some(0), b"ok200".to_vec()),
+        ]);
+        probe_public(
+            &system,
+            &routes,
+            443,
+            "/up",
+            Some("/var/lib/caddy/root.crt"),
+            Duration::from_secs(10),
+        )
+        .expect("public probe");
+        let curls = system.curls();
+        assert_eq!(curls.len(), 2);
+        assert!(
+            curls[0]
+                .windows(2)
+                .any(|p| p == ["--resolve", "priv.orbit:443:127.0.0.1"])
+        );
+        assert!(
+            curls[0]
+                .windows(2)
+                .any(|p| p == ["--cacert", "/var/lib/caddy/root.crt"])
+        );
+        assert!(
+            curls[1]
+                .windows(2)
+                .any(|p| p == ["--resolve", "pub.example.com:443:127.0.0.1"])
+        );
+        assert!(!curls[1].iter().any(|p| p == "--cacert"));
+
+        // observe_public_statuses reads any 100..=599 status (e.g. 503 before first release) via status: "any".
+        let obs =
+            FakeProbeSystem::new(vec![(Some(0), b"503".to_vec()), (Some(0), b"200".to_vec())]);
+        let codes =
+            observe_public_statuses(&obs, &routes, 8443, "/up", Some("/var/lib/caddy/root.crt"))
+                .expect("statuses");
+        assert_eq!(codes, vec![503, 200]);
+        assert!(
+            obs.curls()[0]
+                .windows(2)
+                .any(|p| p == ["--output", "/dev/null"])
+        );
+        // Private route without a readable CA fails before calling curl.
+        let no_ca = FakeProbeSystem::new(vec![]);
+        assert!(
+            observe_public_statuses(&no_ca, &[route("priv.orbit", "private")], 443, "/up", None)
+                .unwrap_err()
+                .starts_with("deployment.not_ready:")
+        );
+        assert!(no_ca.curls().is_empty());
     }
 
     #[test]
