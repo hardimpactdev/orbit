@@ -10,7 +10,7 @@ Rules for every slice orchestrator and every agent it starts. AGENTS.md applies 
 
 ## Agents
 
-- One agent per workstream. Start a workstream as soon as its `needs` are done. Implementation agents use Gemini 4 Neon high. In the Beast environment that is `providerInstanceId: codex`, `model: gemini-4-neon`, options `{reasoningEffort: "high"}`; on Nick's Mac it is `antigravity`, `gemini-4-neon`, `{thought_level: "high"}`. Other reviews (a PR, a fix check) use Claude Opus 5.5 medium.
+- One agent per workstream. Start a workstream as soon as its `needs` are done. Implementation agents use Gemini 4 Neon high. On Beast and on Nick's Mac that is `providerInstanceId: antigravity`, `model: gemini-4-neon`, options `{thought_level: "high"}` (through the AI router). Other reviews (a PR, a fix check) use Claude Opus 5.5 medium.
 - Start agents with `delegate_task` in the Beast environment (`6822c6d8-bdd6-4a68-83dc-f0346a28dfc6`). Each agent gets its own clone. Make the clone with `conn_project_clone` under `/fast/apps/orbit-omega-<slice>-<n>` and register it with `conn_project_create` in the same environment. Reuse a clone when its agent is finished.
 - Every brief names AGENTS.md and this file. It says which old Orbit files to port (path on branch `feat/gateway-rust-migration`), the done-when, and "do not ask questions".
 - Each agent pushes to origin main: commit, `git pull --rebase`, run the tests, push. Small commits; rebase often, because many agents push to main.
