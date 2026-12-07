@@ -1,0 +1,85 @@
+---
+title: "Processes"
+description: "How Orbit separates Project-level process templates (Project processes) from running service units on an Instance (Processes), and how they are installed and controlled."
+---
+
+Applications need long-running services alongside their code—web servers, queue workers, and development servers. Orbit models these at two levels:
+
+- **Project processes** (`project:process:*`): Reusable process templates stored on a [Project](/concepts/projects-and-instances#projects).
+- **Processes** (`process:*`): Concrete running service units installed on a specific [Instance](/concepts/projects-and-instances#instances).
+
+Separating templates from running units lets every new Instance start with the exact services the Project needs, while keeping each Instance's running units independent.
+
+## Project processes
+
+**Project processes** live on the Project at `/api/v1/projects/{project}/processes`. Each template describes one named service that Orbit should install on matching Instances.
+
+| Field | Description |
+| --- | --- |
+| `id` | Unique template UUID. |
+| `project_id` | Owning Project ID. |
+| `name` | Unique template slug within the Project: 1 to 63 lowercase letters, digits, or inner hyphens (for example `web`, `queue`, or `vite`). |
+| `environments` | Where the template applies: `["development"]`, `["production"]`, or both. |
+| `spec` | Runtime specification: runtime type, command argument list (1 to 64 strings), optional working directory, optional environment map, and optional development presets such as `vite`. |
+
+### Secrets in template environments
+
+Values inside `spec.environment` are treated as secrets:
+
+- API read responses replace every value with `[REDACTED]`.
+- Updating a template with `[REDACTED]` for an existing key preserves the stored secret without exposing it.
+- Sending `[REDACTED]` outside `spec.environment` is refused by validation.
+
+### Project process endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| [`project:process:list`](/api/project-process/list) | List a Project's process templates ordered by name (`GET /api/v1/projects/{project}/processes`). Commands are omitted from list views. |
+| [`project:process:create`](/api/project-process/create) | Add a new process template to a Project (`POST /api/v1/projects/{project}/processes`). |
+| [`project:process:update`](/api/project-process/update) | Update a template's name, environments, or spec (`PUT /api/v1/projects/{project}/processes/{process}`). |
+| [`project:process:destroy`](/api/project-process/destroy) | Remove a process template from a Project (`DELETE /api/v1/projects/{project}/processes/{process}`). |
+
+Editing or deleting a Project process updates the template for future Instances without unexpectedly mutating Processes already running on existing Instances. Deleting a Project deletes all of its Project processes automatically.
+
+## How Project processes are installed on Instances
+
+<Note>
+  **Being built:** Installing Project processes onto Instances and controlling individual Processes (`process:*`) are under active development.
+</Note>
+
+When Orbit creates an Instance on an `app-dev` or `app-prod` node, it reads the Project's process templates and filters them to match the Instance's environment:
+
+1. **Match environment.** Development Instances on `app-dev` receive templates that include `development`; production Instances on `app-prod` receive templates that include `production`.
+2. **Install units.** The Gateway sends `process.install_instance_definitions` to `orbit-agent`, which renders and installs one managed service unit per matching template inside the Instance container.
+3. **Wire environment.** Each unit runs inside the Instance with access to the Instance's `.env` configuration (including attached database and websocket keys).
+4. **Track independently.** Every installed unit becomes a Process record owned by that Instance. You can inspect its logs, stop it, or start it individually, and [`instance:destroy`](/api/instance/destroy) removes it when the Instance is deleted.
+
+## Operating a Process
+
+Each running Process on an Instance is managed through the `process:*` endpoints under `/api/v1/processes`. State-changing calls return HTTP `202 Accepted` with an [Operation](/concepts/operations) that you follow to completion.
+
+| Endpoint | Operation kind | Purpose |
+| --- | --- | --- |
+| [`process:list`](/api/process/list) | — | List Processes (filterable by Instance) with desired state and live status. |
+| [`process:create`](/api/process/create) | `process.create` | Create an individual Process directly on an Instance. |
+| [`process:start`](/api/process/start) | `process.start` | Start a stopped Process and set its desired state to `running`. |
+| [`process:stop`](/api/process/stop) | `process.stop` | Stop a running Process and set its desired state to `stopped`. |
+| [`process:logs`](/api/process/logs) | — | Read recent log lines from a Process without needing SSH access. |
+| [`process:destroy`](/api/process/destroy) | `process.destroy` | Stop the unit, remove it from the Instance, and delete the Process record. |
+
+To pick up new configuration or code changes in a running worker, stop the Process and start it again, or reload it during [`instance:deploy`](/api/instance/deploy).
+
+### Desired state and live status
+
+Orbit tracks two separate facts for every Process:
+
+- **Desired state** (`running` or `stopped`): What Orbit intends for the Process, stored in the Gateway.
+- **Live status**: What `orbit-agent` currently observes inside the Instance (for example active, inactive, or failed).
+
+Keeping intent separate from observation makes it clear to both humans and coding agents when a Process crashed versus when it was intentionally stopped.
+
+## Next steps
+
+- Learn how web traffic reaches your running web Processes in [Routes](/concepts/routes).
+- See how Instances are created and deployed in [Projects and instances](/concepts/projects-and-instances).
+- Track Process start, stop, and install jobs in [Operations](/concepts/operations).

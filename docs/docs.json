@@ -64,6 +64,18 @@
               "tech-stack",
               "decisions"
             ]
+          },
+          {
+            "group": "Concepts",
+            "pages": [
+              "concepts/nodes-and-roles",
+              "concepts/projects-and-instances",
+              "concepts/processes",
+              "concepts/routes",
+              "concepts/databases",
+              "concepts/websockets",
+              "concepts/operations"
+            ]
           }
         ]
       },

@@ -1,64 +1,39 @@
 ---
 title: "Concepts"
-description: "Core ideas behind Orbit: your fleet, Gateway, nodes, roles, instances, and Operations."
+description: "Core ideas behind Orbit: fleet, nodes, roles, Projects, Instances, Processes, Routes, Databases, Websockets, and Operations."
 ---
 
-These are the core ideas shared across Orbit's API, MCP server, and documentation. Read [Mission](/mission) for why Orbit exists and [Architecture](/architecture) for how the components connect under the hood.
+Orbit manages your own hardware and software through one agent-first control plane—the **Gateway** (`orbit-gateway`)—exposed over an HTTP API (`/api/v1`) and an MCP server. Every concept below uses the same name across the API, MCP tools, and documentation.
 
-## Fleet
+<CardGroup cols={2}>
+  <Card title="Nodes and roles" icon="server" href="/concepts/nodes-and-roles">
+    Enrolling Linux machines into your fleet, the node agent, the five roles, role status, and node converge.
+  </Card>
+  <Card title="Projects and instances" icon="boxes" href="/concepts/projects-and-instances">
+    Shared repository configuration (Projects), isolated dev and prod copies (Instances), setup steps, deploys, and attachments.
+  </Card>
+  <Card title="Processes" icon="cpu" href="/concepts/processes">
+    Project process templates, running Instance Processes, lifecycle controls, and logs.
+  </Card>
+  <Card title="Routes" icon="globe" href="/concepts/routes">
+    Mapping `.orbit` domains to targets such as Instances and keeping each node's web proxy in step.
+  </Card>
+  <Card title="Databases" icon="database" href="/concepts/databases">
+    Managed database servers on `database` nodes, databases, scoped users, and attaching databases to Instances.
+  </Card>
+  <Card title="Websockets" icon="radio" href="/concepts/websockets">
+    Isolated realtime websocket apps on `websocket` nodes and attaching them to Instances.
+  </Card>
+  <Card title="Operations" icon="activity" href="/concepts/operations">
+    Durable records for asynchronous fleet changes, HTTP `202` admission, and polling until completion.
+  </Card>
+</CardGroup>
 
-Your **fleet** is the set of machines you own and manage through Orbit. Every server joins your fleet explicitly, takes on clear responsibilities, and is operated through one control plane.
+## How the pieces fit together
 
-## Gateway
+- **Nodes:** Linux machines enrolled in your fleet, each running `orbit-agent` to report liveness and carry out actions from the Gateway. See [Nodes and roles](/concepts/nodes-and-roles).
+- **Roles:** Five named responsibilities (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`) assigned to nodes and converged so machines match expected state. See [Nodes and roles](/concepts/nodes-and-roles#roles).
+- **Applications and services:** You register a repository as a **Project**, run copies as **Instances** on `app-dev` or `app-prod` nodes, install **Processes** from Project templates, expose them through `.orbit` **Routes**, and attach managed **Databases** and **Websockets**.
+- **Operations:** Every change that touches a node starts an asynchronous **Operation** returning `202 Accepted` so humans and coding agents can follow work to completion. See [Operations](/concepts/operations).
 
-The **Gateway** is the control plane for your fleet. It is the single source of truth for what nodes exist, what roles they hold, and what work is in progress.
-
-- **One interface for humans and agents.** Exposes a versioned HTTP API under `/api/v1` and an MCP server backed by the same handlers. There is no CLI.
-- **Explicit authorization.** Requires a bearer token in the `Authorization` header for every `/api/v1` request.
-- **Coordinated changes.** Validates requests, records every change as an [Operation](#operations), dispatches work to the right node, and stores the result.
-
-## Nodes
-
-A **node** is a Linux machine enrolled in your fleet. Each node has a unique name (1 to 63 letters, digits, `-`, or `_`), a host address, assigned [roles](#roles), agent version, and live online status.
-
-A node joins the fleet only when you register it with [`node:add`](/api/node/add) and its agent checks in. A node counts as online while its last heartbeat arrived within the liveness window. Check-ins from unregistered node names are ignored.
-
-## Node agent
-
-Every managed node runs a **node agent** that connects the machine to the Gateway. It splits its work into two parts:
-
-- **Observer.** Watches local liveness and health and sends periodic heartbeats back to the Gateway.
-- **Executor.** Carries out whole, self-contained actions requested by the Gateway, such as applying a role or creating an instance, and reports the result.
-
-The Gateway decides what should happen across the fleet; each node agent owns how to carry out that work on its own machine.
-
-## Roles
-
-A **role** is a named responsibility assigned to a node during [`node:add`](/api/node/add) or changed later with [`node:role:add`](/api/node/role-add) and [`node:role:remove`](/api/node/role-remove). Orbit defines five roles:
-
-| Role | Responsibility |
-| --- | --- |
-| `gateway` | Runs the Orbit control plane for the fleet. |
-| `app-dev` | Hosts isolated development instances. |
-| `app-prod` | Hosts production instances. |
-| `database` | Runs managed database services. |
-| `websocket` | Runs realtime websocket services. |
-
-Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`.
-
-## Projects and instances
-
-Orbit models your running software around two concepts:
-
-- **Project.** A repository and its shared runtime configuration.
-- **Instance.** One running copy of a project on a node, either an isolated development environment on an `app-dev` node or a production deployment on an `app-prod` node.
-
-## Operations
-
-An **Operation** is a durable record of asynchronous fleet work, such as `node.add`, `node.remove`, `node.role_add`, or `node.role_remove`.
-
-- **Admission (`202 Accepted`).** Starting an Operation records it as `running` immediately and returns the Operation record with `poll_after_seconds`.
-- **Lifecycle.** An Operation starts in `running` and ends in `succeeded` or `failed`. Once finished, `finished_at` is set and `poll_after_seconds` is `null`.
-- **Inspection.** List Operations with [`operation:list`](/api/operation/list) and read one with [`operation:show`](/api/operation/show).
-
-Next, read [Architecture](/architecture) to see how the Gateway, node agents, NATS, and Swamp bootstrap connect.
+Next, read [Nodes and roles](/concepts/nodes-and-roles) to start with your fleet, or jump to [Architecture](/architecture) for how the components connect under the hood.

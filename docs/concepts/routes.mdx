@@ -1,0 +1,62 @@
+---
+title: "Routes"
+description: "How Orbit maps .orbit domains to targets such as Instances and keeps the web proxy on each node in step."
+---
+
+<Note>
+  **Being built:** The Route API family and web proxy convergence are under active development.
+</Note>
+
+A **Route** maps a `.orbit` domain to a target such as a running [Instance](/concepts/projects-and-instances#instances). Instead of tracking raw IP addresses or container ports, humans, browsers, and coding agents reach every application by a stable domain name.
+
+## Domains and targets
+
+Every Route owns one unique domain in your fleet (such as `fixture-dev.orbit` for a development Instance or `fixture.orbit` for a production Instance) and points it at a **Route target**—an Instance and the port its web service listens on.
+
+| Concept | Role |
+| --- | --- |
+| **Domain** | Fleet-unique hostname (such as `<name>.orbit`). Immutable on a Route so URLs stay predictable. |
+| **Target** | The destination serving requests for that domain, such as an Instance and port on an `app-dev` or `app-prod` node. |
+| **Web proxy** | The node-level HTTP and HTTPS proxy that terminates TLS and forwards requests to the target. |
+
+Separating the Route from the underlying container means a domain stays stable across container updates and production deploys.
+
+### Changing a Route target
+
+Use [`route:target:set`](/api/route/target-set) (`route.target_set` Operation) to point an existing Route at a different target without removing or recreating the domain.
+
+- During [`instance:deploy`](/api/instance/deploy), Orbit builds the new release in its own container, starts its [Processes](/concepts/processes), and updates the Route target to cut traffic over cleanly.
+- If a target is not ready or fails validation, the existing Route stays intact so live traffic is not disrupted.
+
+## Keeping the web proxy in step
+
+The Gateway is the single source of truth for every Route on a node. Orbit does not patch individual proxy files by hand or rely on incremental edits that can drift over time.
+
+Whenever a Route is created, retargeted, or removed, Orbit runs a full web proxy convergence (`route.caddy_converge`) on the serving node:
+
+1. **Record desired state.** The Gateway validates the Route change and commits the updated Route set.
+2. **Send full state to the agent.** The Gateway sends the node's complete set of Routes to `orbit-agent`.
+3. **Render and validate.** The agent's executor renders the entire proxy configuration from Gateway state and validates the generated configuration before touching the live proxy.
+4. **Swap and reload.** Once validation passes, the agent atomically swaps the configuration in place and reloads the web proxy.
+
+If rendering or validation fails, the live proxy keeps serving its previous valid configuration and the [Operation](/concepts/operations) reports the error. Running convergence again produces the exact same configuration.
+
+## Route endpoints
+
+All mutating Route endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations).
+
+| Endpoint | Operation kind | Purpose |
+| --- | --- | --- |
+| [`route:list`](/api/route/list) | — | List Routes across the fleet with their domains and targets. |
+| [`route:show`](/api/route/show) | — | Inspect one Route's domain, target, and status. |
+| [`route:create`](/api/route/create) | `route.create` | Reserve a `.orbit` domain, point it at a target, and converge the node's web proxy. |
+| [`route:target:set`](/api/route/target-set) | `route.target_set` | Change the target behind an existing Route and converge the web proxy. |
+| [`route:destroy`](/api/route/destroy) | `route.destroy` | Remove a Route and withdraw it from the node's web proxy. |
+
+When an Instance is created on `app-dev` or `app-prod`, Orbit creates its Route automatically; [`instance:destroy`](/api/instance/destroy) withdraws the Route as part of Instance cleanup.
+
+## Next steps
+
+- Learn how Instances are placed on `app-dev` and `app-prod` nodes in [Projects and instances](/concepts/projects-and-instances).
+- See how the web services behind a Route are run in [Processes](/concepts/processes).
+- Track Route creation and proxy convergence in [Operations](/concepts/operations).

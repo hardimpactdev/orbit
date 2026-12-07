@@ -1,0 +1,113 @@
+---
+title: "Nodes and roles"
+description: "How Orbit enrolls Linux machines into a fleet, runs the node agent, assigns the five roles, and converges a node to match expected state."
+---
+
+Orbit manages the Linux machines you own as one **fleet** through a single control plane, the **Gateway**. Humans steer and review; coding agents operate the fleet directly through Orbit's HTTP API and MCP server.
+
+## Fleet and Gateway
+
+Your **fleet** is the set of machines enrolled in Orbit. A machine joins only when you register it explicitly, and the Gateway tracks every machine's identity, roles, live liveness, and work history.
+
+The **Gateway** (`orbit-gateway`) is the control plane and single source of truth for the fleet. It exposes `/api/v1` and an MCP server backed by the same handlers, enforces bearer authentication, records every fleet change as an [Operation](/concepts/operations), and dispatches work to node agents.
+
+## Nodes
+
+A **node** is a Linux machine enrolled in your fleet. Each node record stores:
+
+| Field | Description |
+| --- | --- |
+| `name` | Unique identifier across the fleet: 1 to 63 ASCII letters, digits, `-`, or `_`. |
+| `host` | Hostname or IP address of the machine (up to 255 characters, no whitespace). |
+| `roles` | Assigned roles on this node, each with its own status and timestamp. |
+| `online` | Whether the node's last heartbeat arrived within the 15-second liveness window. |
+| `last_seen` | Timestamp of the last heartbeat recorded using the Gateway's clock, or `null` before first check-in. |
+| `version` | Version reported by `orbit-agent`, or `null` before first check-in. |
+| `created_at` | When the node was registered. |
+
+### Enrollment and liveness
+
+Enrolling a machine takes two steps: registering it in the Gateway and bringing its node agent online.
+
+1. Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, and optional initial `roles`.
+2. The Gateway records the node with each requested role set to `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted`.
+3. Once `orbit-agent` is installed and connected, it sends its first heartbeat. The Gateway detects the check-in, applies each pending role on the node, and marks the Operation `succeeded`.
+
+If no heartbeat arrives within the enrollment timeout (600 seconds by default), the `node.add` Operation ends as `failed`. Heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
+
+A node counts as `online` while its last heartbeat is less than 15 seconds old. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online.
+
+### Inspecting and removing nodes
+
+- List nodes with [`node:list`](/api/node/list) (`GET /api/v1/nodes`, cursor-paginated and sorted by name).
+- Inspect one node with [`node:show`](/api/node/show) (`GET /api/v1/nodes/{node}`).
+- Remove a node with [`node:remove`](/api/node/remove) (`DELETE /api/v1/nodes/{node}`), which starts a `node.remove` Operation:
+  - If the node is online, the Gateway sends a `node.remove` action so `orbit-agent` stops and disables its own service, then deletes the node and its roles from the Gateway.
+  - If the node is offline, the Gateway deletes the node and its roles directly without contacting the machine.
+
+## The node agent
+
+Every managed Linux node runs one daemon, `orbit-agent`. It connects the machine to the Gateway over `orbit.>` messaging subjects and splits its responsibilities into two modules:
+
+- **Observer.** Watches node liveness and publishes a heartbeat every 5 seconds containing the node name, agent version, agent start time, and send timestamp. The Gateway checks that the payload node name matches the subject before updating `last_seen`.
+- **Executor.** Listens for action requests from the Gateway and runs whole, self-contained actions locally on the machine, replying with a structured result (`ok`, `output`, `error`). Actions time out after 30 seconds if the node does not reply.
+
+This boundary keeps control clean: the Gateway decides **what** should happen across the fleet, and each node agent owns **how** to carry out that work on its own machine.
+
+## Roles
+
+A **role** is a named responsibility assigned to a node. A single machine can hold one role or combine several roles depending on your hardware layout. Orbit defines five roles:
+
+| Role | Responsibility |
+| --- | --- |
+| `gateway` | Runs the Orbit Gateway control plane and stores fleet state. |
+| `app-dev` | Hosts isolated development [Instances](/concepts/projects-and-instances) and their web proxy. |
+| `app-prod` | Hosts production [Instances](/concepts/projects-and-instances) and serves production traffic. |
+| `database` | Runs managed [database servers](/concepts/databases). |
+| `websocket` | Runs the realtime [websocket](/concepts/websockets) server. |
+
+Manage roles on an existing node with:
+
+- [`node:role:list`](/api/node/role-list) (`GET /api/v1/nodes/{node}/roles`) — list every role assigned to the node and its status.
+- [`node:role:add`](/api/node/role-add) (`POST /api/v1/nodes/{node}/roles`) — add a role (`node.role_add` Operation).
+- [`node:role:remove`](/api/node/role-remove) (`DELETE /api/v1/nodes/{node}/roles/{role}`) — remove a role (`node.role_remove` Operation).
+
+### Role status
+
+Each role assignment on a node tracks its own lifecycle status:
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | The role was recorded and is waiting for the node agent to finish applying it. |
+| `active` | The node agent applied the role successfully. |
+| `removing` | A `node.role_remove` Operation is in progress on the node. |
+| `failed` | The last attempt to apply the role failed on the node (for example, the node was offline or the action returned an error). |
+
+Guard rules keep role state consistent:
+
+- Adding a role that is already `active` returns `409` (`role.exists`).
+- Adding or removing a role that is `pending` or `removing` returns `409` (`role.busy`).
+- Retrying [`node:role:add`](/api/node/role-add) on a `failed` role transitions it back to `pending` and tries again.
+- If [`node:role:remove`](/api/node/role-remove) fails on the node, the role returns to the status it had before removal started.
+
+## Node converge
+
+<Note>
+  **Being built:** Role software installation and `node:converge` are under active development. Today `node:role:add` and `node:role:remove` record and acknowledge roles through the node agent; full per-role provisioning is being built.
+</Note>
+
+**Node converge** re-applies a node's base setup and assigned roles so the machine matches what Orbit expects. Start it with [`node:converge`](/api/node/converge) (`POST /api/v1/nodes/{node}/converge`), which returns HTTP `202` with a `node.converge` Operation.
+
+During convergence, the node agent checks and installs what each active role requires (`node.role_converge`):
+
+- `app-dev` and `app-prod` — container runtime, stock Instance image, and web proxy for `.orbit` domains.
+- `database` — container runtime for managed database servers.
+- `websocket` — realtime websocket server runtime.
+
+Convergence is **idempotent**: running [`node:converge`](/api/node/converge) a second time on a node that already matches expected state changes nothing. In the target contract, you can converge the whole node, limit convergence to base files (`base: true`) or specific active roles (`roles: [...]`), or pass `full: true` to run every phase even when inputs have not changed.
+
+## Next steps
+
+- Learn how repositories run on `app-dev` and `app-prod` nodes in [Projects and instances](/concepts/projects-and-instances).
+- Understand how asynchronous node changes are tracked in [Operations](/concepts/operations).
+- Read [Architecture](/architecture) for the transport, storage, and bootstrap details under the hood.

@@ -1,0 +1,108 @@
+---
+title: "Projects and instances"
+description: "How Orbit separates shared repository configuration (Projects) from running copies on your nodes (Instances), including setup steps, deploys, and service attachments."
+---
+
+Orbit separates **what your software is** from **where it runs** using two concepts:
+
+- A **Project** is a repository and its shared runtime configuration stored in the Gateway.
+- An **Instance** is one running copy of a Project on a node—either a development environment on an `app-dev` node or a production copy on an `app-prod` node.
+
+One Project can have many development Instances for branches or coding-agent tasks, alongside production Instances serving live traffic.
+
+## Projects
+
+A Project holds the shared identity and defaults that every Instance of a repository inherits. Managing Projects is synchronous in the Gateway—creating, updating, or removing a Project makes no node contact and starts no [Operation](/concepts/operations).
+
+| Field | Description |
+| --- | --- |
+| `name` | Human-readable display name (1 to 255 characters; defaults to `slug`). |
+| `slug` | Unique URL-safe identifier (1 to 63 ASCII letters, digits, `-`, or `_`). |
+| `code` | Unique three-uppercase-letter code (such as `ORB`). Auto-suggested from `slug` when omitted. |
+| `type` | `monorepo`, `laravel-app`, `symfony-app`, `laravel-package`, `node-package`, or `generic`. |
+| `repository_url` | HTTPS or SSH Git origin for repository projects. Normalized internally so the same repository cannot be registered twice under different spellings. |
+| `source_access` | How Orbit accesses the repository: `github_app` (default) or `gh_cli` (requires a `github.com` URL). |
+| `default_branch` | Default Git branch (such as `main`). |
+| `root` | Normalized relative web root (such as `public` or `apps/web/public`, or `.` for package types). |
+| `node` | Optional node name for a `generic` project (at most one generic project per node). |
+
+A `generic` Project holds no repository, branch, or web root—it groups work tied to a machine rather than a Git repo. All other types require a repository URL and relative root.
+
+### Project endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| [`project:create`](/api/project/create) | Register a Project (`POST /api/v1/projects`). Retrying with identical fields returns the existing record. |
+| [`project:list`](/api/project/list) | List Projects ordered by name, with cursor pagination and optional `node` filter (`GET /api/v1/projects`). |
+| [`project:show`](/api/project/show) | Show one Project by slug (`GET /api/v1/projects/{project}`). |
+| [`project:update`](/api/project/update) | Update Project metadata or source settings (`PATCH /api/v1/projects/{project}`). Changing `code` runs in its own request separate from source settings. |
+| [`project:destroy`](/api/project/destroy) | Remove a Project and its process templates (`DELETE /api/v1/projects/{project}`). Refused while the Project still has Instances (`project.has_instances`). |
+
+A Project also owns shared [Project processes](/concepts/processes#project-processes) and Instance setup steps that apply across its Instances.
+
+## Instances
+
+<Note>
+  **Being built:** The Instance API family, container provisioning, setup steps, deploys, and service attachments are under active development.
+</Note>
+
+An **Instance** is one running copy of a repository Project on a managed node. Each Instance has its own isolated runtime container, `.env` configuration, [Route](/concepts/routes), [Processes](/concepts/processes), and attached services.
+
+### Development vs. production Instances
+
+Orbit places Instances on nodes by role so development experiments stay isolated from live workloads:
+
+| Placement | Node role | Purpose |
+| --- | --- | --- |
+| Development Instance | `app-dev` | Isolated container for a branch, feature, or coding-agent task. |
+| Production Instance | `app-prod` | Dedicated runtime copy serving live traffic and updated through deploys. |
+
+On an `app-dev` node, the first Instance created for a Project becomes its **seed**: Orbit creates a container from the stock image, clones the repository, and runs the Project's setup steps. Each additional development Instance clones from that seed container in seconds, checks out its target branch, writes its `.env`, starts its container, and gets its own `.orbit` [Route](/concepts/routes) and [Processes](/concepts/processes).
+
+### Instance endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| [`instance:create`](/api/instance/create) | Create a development or production Instance on a node (`instance.create` Operation). |
+| [`instance:list`](/api/instance/list) | List Instances across the fleet or filtered by Project or node. |
+| [`instance:show`](/api/instance/show) | Inspect one Instance's state, branch, node, Route, and attachments. |
+| [`instance:destroy`](/api/instance/destroy) | Remove an Instance along with its container, Route, Processes, and service attachments (`instance.destroy` Operation). |
+
+## Instance setup steps
+
+A Project stores an ordered list of named **setup steps** that prepare a checkout before the Instance starts serving—such as installing packages, compiling assets, or initializing application state.
+
+Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order during `instance.run_steps` when preparing a Project's seed container.
+
+| Endpoint | Purpose |
+| --- | --- |
+| [`instance:setup-step:list`](/api/instance/setup-step-list) | List a Project's setup steps in execution order. |
+| [`instance:setup-step:create`](/api/instance/setup-step-create) | Add a named setup command and timeout to a Project. |
+| [`instance:setup-step:update`](/api/instance/setup-step-update) | Edit a step's command, timeout, or position in the list. |
+| [`instance:setup-step:destroy`](/api/instance/setup-step-destroy) | Delete a setup step from the Project. |
+
+## Deploys
+
+Production Instances on `app-prod` nodes update through [`instance:deploy`](/api/instance/deploy), which starts an `instance.deploy` Operation:
+
+1. Fetches the target commit and builds the release in an isolated release container.
+2. Runs release preparation tasks (such as dependency checks and database schema updates).
+3. Starts the Instance's production [Processes](/concepts/processes).
+4. Points the Instance's [Route](/concepts/routes) at the new release.
+
+Keeping builds and preparation inside the release container means traffic moves over only once the new release is ready.
+
+## Attached databases and websocket apps
+
+Instances connect to managed data and realtime services through explicit Gateway attachments rather than hand-copied credentials:
+
+- **Databases:** Attach a managed database with [`instance:database:add`](/api/instance/database-add) to write its `DB_*` keys into the Instance's `.env`, and detach it with [`instance:database:remove`](/api/instance/database-remove). See [Databases](/concepts/databases).
+- **Websocket apps:** Attach a realtime app with [`instance:websocket:add`](/api/instance/websocket-add) to write its `REVERB_*` keys into `.env`, and detach it with [`instance:websocket:remove`](/api/instance/websocket-remove). See [Websockets](/concepts/websockets).
+
+Because the Gateway owns these attachments, Orbit blocks deleting a database or websocket app while an Instance still depends on it.
+
+## Next steps
+
+- See how background and web services are defined and run in [Processes](/concepts/processes).
+- Learn how `.orbit` domains reach your Instances in [Routes](/concepts/routes).
+- Explore [Databases](/concepts/databases) and [Websockets](/concepts/websockets) for managed service attachments.

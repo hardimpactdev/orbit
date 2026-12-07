@@ -1,0 +1,61 @@
+---
+title: "Databases"
+description: "How Orbit runs managed database servers on database nodes, creates databases and scoped users, and attaches them to Instances."
+---
+
+<Note>
+  **Being built:** The Database API family and Instance database attachments are under active development.
+</Note>
+
+Orbit manages your application databases on your own hardware without putting admin credentials into scripts, chat logs, or repositories. It splits database management into four parts: **database servers**, **databases**, **database users**, and **Instance attachments**.
+
+## Database servers
+
+A **database server** is a managed database engine—such as PostgreSQL—running in an isolated container on a node with the `database` [role](/concepts/nodes-and-roles#roles).
+
+- **Private by default.** Managed database servers bind only to private fleet addresses so they are never exposed to the public internet.
+- **Gateway-held admin credentials.** When you create a server, the Gateway generates and stores the admin password privately. Admin passwords never appear in API responses, error messages, or Operation logs.
+- **One server, many databases.** A single database server on a `database` node can host separate logical databases for multiple Projects and Instances.
+
+| Endpoint | Operation kind | Purpose |
+| --- | --- | --- |
+| [`database:server:create`](/api/database/server-create) | `database_server.create` | Provision a managed database server on a `database` node. |
+| [`database:server:list`](/api/database/server-list) | — | List registered database servers and their status. |
+| [`database:server:show`](/api/database/server-show) | — | Show one database server, its node, port, and hosted databases. |
+
+## Databases
+
+A **database** is an individual logical database hosted on a managed database server. Each database gets its own scoped owner role—without superuser privileges—so one application cannot read or modify another application's data.
+
+- Creating a database provisions the database and its owner credentials on the target server and records the connection in the Gateway.
+- Development Instances and production Instances get separate databases so experiments and automated test runs never touch live data.
+- Destroying a database drops it from the server and deletes its record. Orbit refuses [`database:destroy`](/api/database/destroy) while any Instance still has that database attached.
+
+| Endpoint | Operation kind | Purpose |
+| --- | --- | --- |
+| [`database:create`](/api/database/create) | `database.create` | Create a logical database and scoped owner on a database server. |
+| [`database:list`](/api/database/list) | — | List managed databases across your fleet. |
+| [`database:show`](/api/database/show) | — | Inspect one database's server, host, port, and attachment metadata without exposing passwords. |
+| [`database:destroy`](/api/database/destroy) | `database.destroy` | Drop a managed database once no Instance attaches it. |
+
+## Database users
+
+Beyond the default owner created with each database, you can create additional scoped logins with [`database:user:create`](/api/database/user-create) (`database_user.create` Operation).
+
+- Use extra users to grant read-only access for reporting or isolate credentials between separate services sharing one database.
+- Orbit enforces least-privilege grants scoped strictly to that database and never returns passwords after creation.
+
+## Attaching a database to an Instance
+
+Rather than copying connection strings by hand, you link a database to an [Instance](/concepts/projects-and-instances#instances) through an explicit attachment:
+
+- **Attach:** Call [`instance:database:add`](/api/instance/database-add) to associate a database with an Instance. The Gateway records the attachment and writes the connection's `DB_*` environment variables (connection driver, host, port, database name, username, and password) into the Instance's `.env` file.
+- **Detach:** Call [`instance:database:remove`](/api/instance/database-remove) to remove the attachment and clear those managed `DB_*` keys from `.env` without dropping the underlying database.
+
+Tracking attachments in the Gateway gives coding agents a safe workflow: an agent can provision a database and wire it into an Instance through API calls without ever reading or pasting raw database passwords.
+
+## Next steps
+
+- See how Instances receive their `.env` and run setup steps in [Projects and instances](/concepts/projects-and-instances).
+- Learn how realtime credentials follow the same attachment model in [Websockets](/concepts/websockets).
+- Check how asynchronous database provisioning is tracked in [Operations](/concepts/operations).
