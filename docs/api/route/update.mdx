@@ -30,6 +30,13 @@ The Route's node must run Caddy, be online, and have no other Route change runni
 
 <div className="flow-at" data-chart="route/update"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Refuses concurrent Route changes on a held node (`409 route.publication_held`) instead of queueing waiting Operations, accepts only `web_root: null` (FrankenPHP serves the Instance's own root), and updates the Route row in place (and its Instance's own `domain`) instead of recording a separate `pending` replacement Route row, restoring the previous values if converge fails.
+- Replaced Swamp, Ansible, `cfgmgmt`, per-site CSR signing (`operation:direct:certificate-sign`), and separate old-site withdrawal with a single `route.caddy_converge` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`) that atomically validates, swaps, and prunes the old domain's site file.
+- Kept Orbit's `200 OK` no-op shortcut (`route.update_unchanged`), `route.kind_unsupported` / `route.domain_immutable` / `route.reconciliation_required` / `app-dev.projection_busy` guards, Laravel `APP_URL` `.env` update, TLS SNI probe, edge `ufw` 80/443 toggle, private DNS move with 31-second grace wait, and NATS authentication in the chart as not built yet.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

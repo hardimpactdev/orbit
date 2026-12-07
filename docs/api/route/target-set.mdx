@@ -23,8 +23,9 @@ description: "Point an existing Instance Route at another active Instance of the
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp, Ansible, CSR signing, LAN firewall rules, production pool dispositions, and the private DNS lane with a single web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
-- Refuses held nodes (`409 route.publication_held`) instead of queueing, and added the admission refusal branch (`401`, `404`, `409`, `422`).
+- Replaced Swamp, Ansible, `cfgmgmt`, and CSR signing with a single web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), and completes immediately (`changed: false`) when the target already matches `instance_id`.
+- Refuses held nodes (`409 route.publication_held`) instead of queueing waiting Operations, and added the admission refusal branch (`401`, `404`, `409`, `422`).
+- Kept multi-target production pool staging, per-target TLS SNI probing, Router pool switching, detached target retirement, private DNS moves on a VPN node, and NATS authentication in the chart as not built yet.
 </Accordion>
 
 ## Error codes

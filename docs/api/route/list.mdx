@@ -21,8 +21,9 @@ description: "List Routes across the fleet newest first with cursor pagination."
 <div className="flow-at" data-chart="route/list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Removed the failed-call Activity row write, PHP and Rust contrast, and separate custom-proxy/analytics selects; matched the SQLite `id DESC` query with cursor pagination (`limit`, `cursor`) and `targets` array in `orbit-gateway`.
+- Replaced WireGuard peer and node access checks (`403`) and Rust/PHP phase-2 notes with bearer token authentication (`401 unauthorized`) in `orbit-gateway`.
+- Replaced separate custom-proxy and analytics batched selects with a single SQLite `id DESC` query supporting optional `node`, `instance`, `limit`, and `cursor` parameters (`meta.next_cursor` instead of `meta.request_id`) and a `targets` array.
+- Kept failed-call Activity row recording (`error_code`, `request_id`) in the chart as not built yet.
 </Accordion>
 
 ## Error codes

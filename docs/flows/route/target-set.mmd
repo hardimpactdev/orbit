@@ -1,3 +1,4 @@
+%% source: hardimpactdev/orbit:main:docs/cli/route/target-set.mmd
 sequenceDiagram
   %% command: route:target:set
   %% kind: route.target_set
@@ -6,6 +7,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard node-access checks
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
@@ -14,6 +16,7 @@ sequenceDiagram
   %%> Request:
   %%> - `PUT /api/v1/routes/{route}/target` with required `instance_id`
   %%> - MCP: `tools/call route-target-set`
+  %% deviation: refuses held nodes (409 route.publication_held) instead of queueing waiting Operations; supports single Instance target on the Route's serving node
   Note over GW: Guard, check hold and target<br/>targets unchanged
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `instance_id` with no unknown fields (`422 validation_failed`), and Route, Instance, and serving node exist (`404 not_found`)
@@ -34,18 +37,24 @@ sequenceDiagram
       %%> Result:
       %%> - completes `route.target_set` immediately as `succeeded` with no web proxy converge
     else target changes
+      %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, and CSR signing
+      %% not built yet: NATS authentication for agent orders
       GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a JetStream order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080
+      %%> - publishes a JetStream order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080 (or its production `upstream.caddy`)
       A->>N: Stage, validate, swap, reload<br/>cut over traffic
       %%> What it does:
       %%> - renders the site for the new Instance, validates the full node configuration, swaps it in, and reloads the web proxy without removing the domain
+      opt production pool and private DNS move (not built yet)
+        %% not built yet: multi-target production pool staging, per-target TLS SNI probe, Router pool switch, detached target retirement, and private DNS move on VPN node for domains outside the Gateway suffix
+        A->>N: Stage pool · probe TLS · switch Router · move private DNS<br/>not built yet
+      end
       alt every step succeeds
         N-->>A: Traffic cut over
         A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · ok
         Note over GW: Save new target<br/>status: succeeded
         %%> Result:
-        %%> - updates the Route's `instance_id` in SQLite and marks `route.target_set` as `succeeded` with `changed: true`
+        %%> - updates the Route's `instance_id` in SQLite and marks `route.target_set` as `succeeded` with `changed: true` (or fails `route.target_not_ready` if the new target's `upstream.caddy` was missing)
       else a step fails
         N--xA: Converge failed
         A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts

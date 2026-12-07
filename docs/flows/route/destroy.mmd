@@ -1,3 +1,4 @@
+%% source: hardimpactdev/orbit:main:docs/cli/route/destroy.mmd
 sequenceDiagram
   %% command: route:destroy
   %% kind: route.destroy
@@ -6,6 +7,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard node-access checks
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
@@ -14,6 +16,7 @@ sequenceDiagram
   %%> Request:
   %%> - `DELETE /api/v1/routes/{route}` with optional `force` boolean (default `false`)
   %%> - MCP: `tools/call route-destroy`
+  %% deviation: renamed --offline to force and refuses held nodes (409 route.publication_held) instead of queueing waiting Operations
   Note over GW: Guard, check hold and node<br/>Route: removing
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid JSON body with no unknown fields (`422 validation_failed`), and Route and serving node exist (`404 not_found`)
@@ -31,12 +34,22 @@ sequenceDiagram
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     alt serving node online
+      opt domain outside suffix (not built yet)
+        %% not built yet: private DNS record and catalog removal on VPN node plus 31 s DNS grace wait
+        GW->>N: Remove private DNS and wait 31 s<br/>not built yet
+      end
+      %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, and PHP-FPM pool convergence (FrankenPHP runs inside each Instance container)
+      %% not built yet: NATS authentication for agent orders
       GW->>A: Order route.caddy_converge<br/>orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a JetStream order (`route.caddy_converge`, 30 s timeout) omitting `removing` Routes so the domain is withdrawn
       A->>N: Validate, remove site, reload<br/>withdraw domain
       %%> What it does:
       %%> - validates the remaining Route set, removes this Route's site file, and reloads the web proxy
+      opt Cluster-scoped or public (not built yet)
+        %% not built yet: removing unused LAN firewall rules for cluster or public Routes
+        A->>N: Remove unused LAN firewall rules<br/>not built yet
+      end
       alt every step succeeds
         N-->>A: Domain withdrawn
         A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · ok
@@ -53,6 +66,7 @@ sequenceDiagram
         %%> - run `route:destroy` again after fixing the cause
       end
     else force is true and node unavailable
+      %% deviation: force deletes the Route record immediately without recording per-node residue for node:converge
       Note over GW: Delete Route without contact<br/>status: succeeded
       %%> What it does:
       %%> - skips node contact and deletes the Route record immediately (`contacted: false`); the node drops the site on its next web proxy converge

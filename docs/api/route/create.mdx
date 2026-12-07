@@ -32,8 +32,9 @@ description: "Create a Route and publish it through the node's web proxy."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp, Ansible, CSR signing (`operation:direct:certificate-sign`), LAN firewall rules, TLS probing, and the private DNS lane with a single web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
-- Refuses concurrent Route changes on a held node (`409 route.publication_held`) instead of queueing waiting Operations, and added the admission refusal branch (`401`, `404`, `409`, `422`).
+- Replaced Swamp, Ansible, `cfgmgmt`, and per-site CSR signing (`operation:direct:certificate-sign`) on default sites with a single web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- Refuses concurrent Route changes on a held node (`409 route.publication_held`) instead of queueing waiting Operations, refuses `web_root` (FrankenPHP serves the Instance's own root), and added the admission refusal branch (`401`, `404`, `409`, `422`).
+- Kept `process_id` and `ingress_node_id` targets, TLS SNI probing, LAN/edge firewall rules, private DNS publication on a VPN node, and NATS authentication in the chart as not built yet.
 </Accordion>
 
 ## Error codes

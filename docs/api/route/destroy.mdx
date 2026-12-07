@@ -23,8 +23,9 @@ description: "Withdraw a Route from the web proxy and delete it."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp, Ansible, `cfgmgmt`, PHP-FPM pool convergence, LAN firewall cleanup, and the private DNS lane with a web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
-- Renamed `--offline` to `force` (skipping node contact on an unavailable node and deleting the record immediately), refuses held nodes (`409 route.publication_held`) instead of queueing, and added the admission refusal branch.
+- Replaced Swamp, Ansible, `cfgmgmt`, and PHP-FPM pool convergence (FrankenPHP runs inside each Instance container) with a web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- Renamed `--offline` to `force` (skipping node contact on an unavailable node and deleting the record immediately without recording per-node residue), refuses held nodes (`409 route.publication_held`) instead of queueing, and added the admission refusal branch.
+- Kept private DNS removal with the 31-second DNS grace wait, unused LAN firewall rule removal, and NATS authentication in the chart as not built yet.
 </Accordion>
 
 ## Error codes

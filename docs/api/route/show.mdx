@@ -16,8 +16,9 @@ description: "Show one Route with its domain, target, and status."
 <div className="flow-at" data-chart="route/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Removed the failed-call Activity row write, PHP and Rust contrast, and separate custom-proxy/analytics joins; matched the single SQLite lookup by numeric `id` in `orbit-gateway`.
+- Replaced WireGuard peer and node access checks (`403`) and Rust/PHP phase-2 notes with bearer token authentication (`401 unauthorized`) in `orbit-gateway`.
+- Replaced separate custom-proxy and analytics batched selects with a single SQLite lookup by numeric `id` returning `{ data }` without `meta.request_id`.
+- Kept failed-call Activity row recording (`error_code`, `request_id`) in the chart as not built yet.
 </Accordion>
 
 ## Error codes
