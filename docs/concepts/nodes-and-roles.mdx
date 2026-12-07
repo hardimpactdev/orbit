@@ -36,9 +36,9 @@ A **node** is a Linux machine enrolled in your fleet. Each node record reports:
 
 Enrolling a new machine registers it, runs one pinned SSH bootstrap session from the Gateway to bring `orbit-agent` online with issued NATS credentials, runs `node.setup`, and applies the initial roles. After check-in, the agent owns all ongoing management:
 
-1. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, `ssh_host_fingerprint`, and optional SSH options, `instance_proxy`, and initial `roles`. The Gateway records each requested role as `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted` immediately.
-2. **Bootstrap over pinned SSH.** Inside `node.add`, the Gateway issues a NATS nkey (storing only its public half), connects over key-only SSH after verifying `ssh_host_fingerprint`, creates or reuses `login_user` (`orbit` by default) with passwordless sudo and the Gateway's public key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` when it is not there, installs the nkey seed as `/etc/orbit/nats.nkey` (root, mode `0600`) and writes `/etc/orbit/agent.env`, and starts `orbit-agent.service`.
-3. **First check-in and `node.setup`.** Once `orbit-agent` connects with its nkey and sends its first heartbeat, the Gateway records the node's `seal_key`, sends `node.setup` (installing `gnupg` and, when `harden_ssh` is `true`, closing root SSH login after verifying `login_user` key access), applies each pending role in order, and marks `node.add` `succeeded`.
+1. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, `ssh_host_fingerprint`, and optional SSH options, `instance_proxy`, and initial `roles`. The Gateway checks role compatibility and singleton rules, records each requested role as `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted` immediately.
+2. **Bootstrap over pinned SSH.** Inside `node.add`, the Gateway issues a NATS nkey (storing only its public half once bootstrap succeeds) and connects over key-only SSH after verifying `ssh_host_fingerprint`. Before changing anything on the machine, the bootstrap verifies `/etc/os-release` names **Ubuntu 26.04 (`resolute`)** only. It creates or reuses `login_user` (`orbit` by default), refusing an account with `uid 0` or home `/`, and never writes through a symlink. It installs the Gateway's public key and passwordless sudo rule (validated with `visudo -cf` when `sudo` is installed), copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` when absent, installs the nkey seed at `/etc/orbit/nats.nkey` (`root`, mode `0600`), writes `/etc/orbit/agent.env` (including `ORBIT_INSTANCE_PROXY` when `instance_proxy` is set), and starts `orbit-agent.service`.
+3. **First check-in and `node.setup`.** Once `orbit-agent` connects with its nkey and sends its first heartbeat, the Gateway records the node's `seal_key` and sends a sealed `node.setup` order (up to **30 minutes** on a new machine). The agent re-checks Ubuntu 26.04 (`resolute`) and account/sudoers path safety (no `uid 0`, home not `/`, no symlinks), installs Orbit's base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `ufw`, `wireguard`), ensures `login_user`'s SSH access and sudoers rule, and when `harden_ssh` is `true` (default), closes root SSH login afterwards after verifying `login_user` key access. The Gateway then applies each pending role in sorted order and marks `node.add` `succeeded`. See [`node:add`](/api/node/add) for the `node.bootstrap_*` error codes (`node.bootstrap_os_unsupported`, `node.bootstrap_unsafe`, `node.bootstrap_failed`, `node.bootstrap_invalid`, `node.bootstrap_dns_refused`, `node.bootstrap_dns_recovery_failed`).
 
 If `node.add` fails at any step—SSH bootstrap error, no heartbeat within the enrollment timeout (600 seconds by default), `node.setup` error, or a role that fails to apply—roles already installed stay `active` and **every role it did not apply becomes `failed`**, never left stuck in `pending`. Retry any failed role with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
@@ -58,8 +58,9 @@ When the Gateway cannot trust its own heartbeat view, it reports `agent.state: "
 - List nodes with [`node:list`](/api/node/list) (`GET /api/v1/nodes`, cursor-paginated and sorted by name, including each node's `health`).
 - Inspect one node with [`node:show`](/api/node/show) (`GET /api/v1/nodes/{node}`), including its per-item `drift` record.
 - Remove a node with [`node:remove`](/api/node/remove) (`DELETE /api/v1/nodes/{node}`), which starts a `node.remove` Operation:
-  - If the node is online, the Gateway sends a `node.remove` order so `orbit-agent` stops and disables its own service, then deletes the node and its roles from the Gateway.
-  - If the node is offline, the Gateway deletes the node and its roles directly without contacting the machine.
+  - **Refusals before removal.** `node:remove` refuses while the node still owns Instances (`node.has_instances`), database servers (`node.has_database_servers`), Routes (`node.has_routes`), firewall rules (`node.has_firewall_rules`), or Processes (`node.has_processes`, online removal only; offline removal deletes the node's own Processes with it). Nodes holding the `gateway` (`node.gateway_removal_forbidden`) or `vpn` (`node.vpn_removal_forbidden`) role cannot be removed. A node with assigned roles requires `force: true` (`422 node.confirmation_required`). An offline node (`409 node.unreachable`) or a non-Linux node (`409 node.executor_unavailable`) requires both `offline: true` and `force: true` (`offline: true` without `force: true` returns `422 validation.failed`). The Operation re-checks these guards and claims the node in one transaction so no new record can be placed on it while removal runs.
+  - **Online removal.** The Gateway sends a `node.remove` order so `orbit-agent` journals the result, stores its receipt, stops its own systemd unit from a transient removal unit, and deletes its unit file (`/etc/systemd/system/orbit-agent.service`), environment file (`/etc/orbit/agent.env`), NATS key (`/etc/orbit/nats.nkey`), and state folder (`/var/lib/orbit/agent`, holding `seal.key` and `journal/`), plus empty `/etc/orbit` and `/var/lib/orbit` parent folders. The agent binary folder (`/opt/orbit-agent`), the `login_user` account, its sudoers rule, and SSH hardening stay on the machine. The Gateway then deletes the node and its roles.
+  - **Offline removal.** With `{"offline": true, "force": true}`, the Gateway deletes the node, its roles, and its own Processes directly without contacting the machine.
 
 ## The node agent
 
@@ -87,7 +88,7 @@ A **role** is a named responsibility assigned to a node. A single machine can ho
 | Role | What it provides |
 | --- | --- |
 | `gateway` | Marks the node running the Orbit Gateway control plane. Installs no extra node software. |
-| `app-dev` | Hosts isolated development [Instances](/concepts/projects-and-instances). Prepares the container host (storage pool, bridge, restricted project, profile, stock image), the web proxy, and the shared development runtime (FrankenPHP, static PHP, and Composer). |
+| `app-dev` | Hosts isolated development [Instances](/concepts/projects-and-instances). Prepares the container host (Incus storage pool, bridge, restricted project, profile, stock image), Caddy web proxy, Mailpit, and the shared development runtime (FrankenPHP, static PHP, and Composer). Creates the Instance pool folder (`/var/lib/orbit/instance-pool`) and, on nested nodes (a node that is itself a container), creates its own btrfs Incus pool (`orbit-instances`); non-nested nodes require an operator-created ZFS pool. On a node inside a container, Incus runs without AppArmor (`INCUS_SECURITY_APPARMOR=false`). Removing `app-dev` deletes only the pool it created (never an operator's pool) and cleans up its pool folder (unless it is a mount). |
 | `app-prod` | Hosts production [Instances](/concepts/production-instances). Prepares the release container host (using the operator-created `orbit-releases` ZFS pool on non-nested nodes), the web proxy, and the shared production PHP runtime. |
 | `database` | Runs managed [database servers](/concepts/databases) on the node. |
 | `websocket` | Runs the realtime [websocket](/concepts/websockets) server (one Reverb server per `websocket` node) and the web proxy. |
@@ -101,9 +102,31 @@ Manage roles on an existing node with:
 - [`node:role:remove`](/api/node/role-remove) (`DELETE /api/v1/nodes/{node}/roles/{role}`) — stop and remove an `active` role's software, or clear a `failed` role (`node.role_remove` Operation).
 - [`node:role:relocate`](/api/node/role-relocate) (`POST /api/v1/nodes/{node}/roles/{role}/relocate`) — move `gateway`, `websocket`, or `ingress` to another Linux node with one active holder throughout. For adopting an existing Caddy and moving `ingress` with a public DNS watch, see [Adopting a node's Caddy and relocating ingress](/concepts/routes#adopting-a-nodes-caddy-and-relocating-ingress).
 
-Role installation and removal run as idempotent steps on the node and wait up to 30 minutes. If a step fails, the run stops at that error with no automatic rollback, and you can safely repeat the Operation to skip completed steps.
+Role installation and removal run as idempotent steps on the node and wait up to 30 minutes. Every download a role makes (release binaries, APT signing keys, Git fetches, and role scripts) goes through the node's egress proxy when configured; pass `instance_proxy` on [`node:add`](/api/node/add) to configure the proxy for Instance containers as well. If a step fails, the run stops at that error with no automatic rollback, and you can safely repeat the Operation to skip completed steps.
 
-Removing a role keeps shared software (such as the web proxy or a shared runtime) while another installed role still uses it, and **keeps role data by default** (such as database volumes). To also delete role data during removal, send `{"purge_data": true, "force": true}`—`purge_data` requires `force: true` as explicit consent.
+Removing a role keeps shared software (such as the web proxy or a shared runtime) while another installed role still uses it, and **keeps role data by default** (such as database volumes). To also delete role data during removal, send `{"purge_data": true, "force": true}`—`purge_data` requires `force: true` as explicit consent. Removing `app-dev` deletes only the Incus pool the role created (tagged with its owner key), leaving any operator-created pool untouched, and removes the pool's inner folder (and the pool folder itself unless it is a mount) even on a retry after a partial run.
+
+### Role compatibility and admission
+
+Conflicting roles cannot share a node. Every recorded role status (`active`, `pending`, `removing`, or `failed`) counts when checking assigned roles (`422 validation.failed` on `node:role:add`; `422 node.role_conflict` on `node:add` and `node:role:relocate`):
+
+| Role | Never shares a node with |
+| --- | --- |
+| `gateway` | `app-dev`, `app-prod`, `database`, `ingress` |
+| `ingress` | `gateway`, `app-dev`, `database` |
+| `vpn` | `database` |
+| `app-dev` | `gateway`, `ingress`, `app-prod` |
+| `app-prod` | `gateway`, `app-dev` |
+| `database` | `gateway`, `vpn`, `ingress` |
+
+`websocket` may share a node with any role.
+
+Additional admission rules protect fleet-wide invariants and serialize changes per node:
+
+- **Singleton roles.** `gateway`, `vpn`, and `websocket` are singleton roles held by at most one node in the fleet at a time (in any status). Requesting one already held by another node returns `422 validation.failed` on [`node:role:add`](/api/node/role-add) or `422 node.role_conflict` on [`node:add`](/api/node/add).
+- **Protected roles.** `vpn` is protected after enrollment: it is given at [`node:add`](/api/node/add) and can never be added, removed, or relocated later through [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), or [`node:role:relocate`](/api/node/role-relocate) (`422 validation.failed`, `"Role [vpn] is protected from generic mutation."`).
+- **One role or converge Operation per node.** Only one role or converge Operation (`node.role_add`, `node.role_remove`, `node.role_relocate`, or `node.converge`) runs per node at a time. A competing role request returns `409 operation.target_busy` (and [`node:converge`](/api/node/converge) returns `409 node.busy`).
+- **Relocation requirements.** [`node:role:relocate`](/api/node/role-relocate) holds both the source and target nodes (`409 operation.target_busy` if either is held) and requires the source node's role to be `active` (`422 validation.failed` otherwise).
 
 ### Role status and failed roles
 
@@ -121,7 +144,7 @@ How failed roles arise:
 - **During [`node:add`](/api/node/add).** Roles are applied in sorted order. If SSH bootstrap fails, no heartbeat arrives before the deadline, `node.setup` fails, or one `role.add` fails, any roles already applied stay `active` and **every remaining unapplied role** (both the failing role and every role still `pending`) is marked `failed`. For example, if `node:add` requests `app-dev`, `database`, and `websocket`, and `database` fails, the node ends with `app-dev` `active` and both `database` and `websocket` `failed`.
 - **During [`node:role:add`](/api/node/role-add).** If the node is offline, the `role.add` order returns an error, or the 30-minute timeout expires, that role becomes `failed`.
 
-Because guard rules refuse both adding and removing a `pending` role (`409 role.busy`), marking every unapplied role `failed` ensures no role is left stranded when `node:add` stops early. You have two clean ways to resolve any `failed` role:
+Because guard rules refuse both adding and removing a `pending` role (`409 node_role.claim_busy`), marking every unapplied role `failed` ensures no role is left stranded when `node:add` stops early. You have two clean ways to resolve any `failed` role:
 
 - **Retry it with [`node:role:add`](/api/node/role-add).** Transitions the `failed` role back to `pending` and runs the idempotent `role.add` order again, skipping steps that already succeeded on the node.
 - **Clear it with [`node:role:remove`](/api/node/role-remove).** Transitions the `failed` role to `removing`, cleans up any partially installed software for that role on the node, and deletes the role assignment. If removal itself fails, the role returns to `failed`.
@@ -129,8 +152,8 @@ Because guard rules refuse both adding and removing a `pending` role (`409 role.
 Guard rules keep role state consistent:
 
 - Adding a role that is already `active` returns `409` (`role.exists`).
-- Adding or removing a role that is `pending` or `removing` returns `409` (`role.busy`).
-- Starting a role change or converge while another converge or role change holds the node returns `409` (`node.busy`).
+- Adding or removing a role that is `pending` or `removing` returns `409` (`node_role.claim_busy`).
+- Starting a role change while another converge or role change holds the node returns `409` (`operation.target_busy`), and starting [`node:converge`](/api/node/converge) while a node is held returns `409` (`node.busy`).
 - If [`node:role:remove`](/api/node/role-remove) fails on the node, the role returns to the status it had before removal started (`active` or `failed`).
 
 ## Node converge and drift
