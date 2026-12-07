@@ -29,28 +29,22 @@ pub const SPEC_KEYS: &[&str] = &[
 pub const RUNNING: &str = "running";
 pub const STOPPED: &str = "stopped";
 
-fn load(state: &AppState, id: i64) -> Result<Process, String> {
-    pdb::get_process(&state.db.lock().unwrap(), id)
+async fn load(id: i64) -> Result<Process, String> {
+    pdb::get_process(id)
+        .await
         .map_err(db_err)?
         .ok_or_else(|| format!("process {id} not found"))
 }
 
-fn set_state(
-    state: &AppState,
+async fn set_state(
     id: i64,
     status: &str,
     desired: Option<&str>,
     observed: Option<&str>,
 ) -> Result<(), String> {
-    pdb::set_state(
-        &state.db.lock().unwrap(),
-        id,
-        status,
-        desired,
-        observed,
-        Utc::now(),
-    )
-    .map_err(db_err)
+    pdb::set_state(id, status, desired, observed, Utc::now())
+        .await
+        .map_err(db_err)
 }
 
 /// The agent's `process.create` params. They hold environment values: never log them.
@@ -74,12 +68,12 @@ fn target(p: &Process) -> Value {
 /// process.create: the agent installs the unit and starts it when `start` is set. The Process
 /// becomes `active`, or `failed` (a later process:destroy cleans up what was installed).
 pub async fn create(state: AppState, id: i64, start: bool) -> JobResult {
-    let p = load(&state, id)?;
+    let p = load(id).await?;
     install(&state, &p, start).await
 }
 
 async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
-    let res = match require_online(state, &p.node) {
+    let res = match require_online(&p.node).await {
         Ok(()) => {
             send_action(
                 state,
@@ -93,8 +87,8 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
     };
     let desired = if start { RUNNING } else { STOPPED };
     match &res {
-        Ok(out) => set_state(state, p.id, "active", Some(desired), out["state"].as_str())?,
-        Err(_) => set_state(state, p.id, "failed", None, None)?,
+        Ok(out) => set_state(p.id, "active", Some(desired), out["state"].as_str()).await?,
+        Err(_) => set_state(p.id, "failed", None, None).await?,
     }
     res.map_err(|e| format!("process {}: {e}", p.name))
 }
@@ -102,24 +96,24 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
 /// process.start, process.stop and process.restart: the agent changes the unit; the desired
 /// state follows on success.
 pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult {
-    let p = load(&state, id)?;
-    require_online(&state, &p.node)?;
+    let p = load(id).await?;
+    require_online(&p.node).await?;
     let out = send_action(&state, &p.node, kind, target(&p)).await?;
     let desired = if kind == action::PROCESS_STOP {
         STOPPED
     } else {
         RUNNING
     };
-    set_state(&state, id, &p.status, Some(desired), out["state"].as_str())?;
+    set_state(id, &p.status, Some(desired), out["state"].as_str()).await?;
     Ok(out)
 }
 
 /// process.destroy: the agent removes the unit; then the record goes.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
-    let p = load(&state, id)?;
-    require_online(&state, &p.node)?;
+    let p = load(id).await?;
+    require_online(&p.node).await?;
     let out = send_action(&state, &p.node, action::PROCESS_DESTROY, target(&p)).await?;
-    pdb::delete_process(&state.db.lock().unwrap(), id).map_err(db_err)?;
+    pdb::delete_process(id).await.map_err(db_err)?;
     Ok(out)
 }
 
@@ -185,14 +179,14 @@ pub fn plan(definitions: &[ProjectProcess], environment: &str) -> Result<Vec<Pla
         reason = "instance.create calls it once process.* runs inside containers"
     )
 )]
-pub fn start_install_instance_definitions(
+pub async fn start_install_instance_definitions(
     state: &AppState,
     target: InstanceTarget,
-) -> rusqlite::Result<db::Operation> {
+) -> crate::db::Result<db::Operation> {
+    // The environment values are secrets: the job gets them, the stored input never holds them.
     let input = json!({
         "instance_id": target.instance_id,
         "project_id": target.project_id,
-        "environment": target.environment,
     });
     let node = target.node.clone();
     super::start(
@@ -202,6 +196,7 @@ pub fn start_install_instance_definitions(
         input,
         move |s| install_instance_definitions(s, target),
     )
+    .await
 }
 
 /// process.install_instance_definitions: records one Process per matching Project process and
@@ -209,9 +204,9 @@ pub fn start_install_instance_definitions(
 /// earlier run left again; the agent's create repeats without change.
 pub async fn install_instance_definitions(state: AppState, target: InstanceTarget) -> JobResult {
     let planned = {
-        let conn = state.db.lock().unwrap();
         let definitions =
-            db::projects::list_project_processes(&conn, target.project_id, None, usize::MAX >> 1)
+            db::projects::list_project_processes(target.project_id, None, usize::MAX >> 1)
+                .await
                 .map_err(db_err)?;
         plan(&definitions, &target.environment)?
     };
@@ -219,8 +214,10 @@ pub async fn install_instance_definitions(state: AppState, target: InstanceTarge
     let mut installed = Vec::new();
     for item in planned {
         let p = {
-            let conn = state.db.lock().unwrap();
-            match pdb::find_by_name(&conn, &owner, &item.name).map_err(db_err)? {
+            match pdb::find_by_name(&owner, &item.name)
+                .await
+                .map_err(db_err)?
+            {
                 Some(p) if p.project_process_id.as_deref() == Some(&item.project_process_id) => p,
                 Some(_) => {
                     return Err(format!(
@@ -229,7 +226,6 @@ pub async fn install_instance_definitions(state: AppState, target: InstanceTarge
                     ));
                 }
                 None => pdb::insert_process(
-                    &conn,
                     &NewProcess {
                         node: target.node.clone(),
                         instance_id: Some(target.instance_id),
@@ -241,6 +237,7 @@ pub async fn install_instance_definitions(state: AppState, target: InstanceTarge
                     },
                     Utc::now(),
                 )
+                .await
                 .map_err(db_err)?,
             }
         };
@@ -255,6 +252,7 @@ pub async fn install_instance_definitions(state: AppState, target: InstanceTarge
 mod tests {
     use super::*;
     use crate::api::tests::state;
+    use laravel::Application;
 
     fn definition(name: &str, envs: &[&str], spec: Value) -> ProjectProcess {
         ProjectProcess {
@@ -319,21 +317,22 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn install_records_the_processes_and_fails_them_on_an_offline_node() {
-        let s = state().await;
+    #[laravel::test(app = crate::app::testing)]
+    async fn install_records_the_processes_and_fails_them_on_an_offline_node(app: Application) {
+        let s = state(&app).await;
         let project_id = {
-            let conn = s.db.lock().unwrap();
-            db::insert_node(&conn, "n1", "h", &[], Utc::now()).unwrap();
-            conn.execute_batch(
+            db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+            crate::db::sql(
                 "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
                  VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
-                 INSERT INTO instances (id, project_id, node, name, status, environment, created_at, updated_at)
-                 VALUES (9, 1, 'n1', 'default', 'active', '{}', 't', 't');",
+                 INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+                 VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
             )
+            .unwrap()
+            .unprepared()
+            .await
             .unwrap();
             db::projects::save_project_process(
-                &conn,
                 &definition(
                     "web",
                     &["development"],
@@ -341,6 +340,7 @@ mod tests {
                 ),
                 Utc::now(),
             )
+            .await
             .unwrap();
             1
         };
@@ -350,13 +350,13 @@ mod tests {
             project_id,
             environment: "development".into(),
         };
-        let op = start_install_instance_definitions(&s, target).unwrap();
+        let op = start_install_instance_definitions(&s, target)
+            .await
+            .unwrap();
         assert_eq!(op.kind, "process.install_instance_definitions");
         let mut finished = None;
         for _ in 0..100 {
-            let got = db::get_operation(&s.db.lock().unwrap(), op.id)
-                .unwrap()
-                .unwrap();
+            let got = db::get_operation(op.id).await.unwrap().unwrap();
             if got.status != db::Status::Running {
                 finished = Some(got);
                 break;
@@ -365,8 +365,8 @@ mod tests {
         }
         let finished = finished.expect("operation finished");
         assert!(finished.error.unwrap().contains("offline"));
-        let conn = s.db.lock().unwrap();
-        let p = pdb::find_by_name(&conn, &Owner::Instance(9), "web")
+        let p = pdb::find_by_name(&Owner::Instance(9), "web")
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(p.status, "failed");

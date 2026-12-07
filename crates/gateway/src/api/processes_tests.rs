@@ -1,6 +1,8 @@
 //! Process handler tests against an in-memory database. NATS is not running, so agent contact
 //! is tested through the offline paths; the local run covers the agent paths.
 
+use laravel::Application;
+
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -14,9 +16,9 @@ fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
 }
 
-async fn with_node() -> TestState {
-    let s = state().await;
-    db::insert_node(&s.db.lock().unwrap(), "n1", "h", &[], Utc::now()).unwrap();
+async fn with_node(app: &Application) -> TestState {
+    let s = state(app).await;
+    db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
     s
 }
 
@@ -39,9 +41,9 @@ async fn wait(s: &TestState, id: &str) -> Value {
     panic!("operation {id} did not finish");
 }
 
-#[tokio::test]
-async fn create_records_the_process_without_secrets_in_the_operation() {
-    let s = with_node().await;
+#[laravel::test(app = crate::app::testing)]
+async fn create_records_the_process_without_secrets_in_the_operation(app: Application) {
+    let s = with_node(&app).await;
     let (status, b) = call(&s, Method::POST, P, Some(body())).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{b}");
     let op = &b["data"];
@@ -79,9 +81,9 @@ async fn create_records_the_process_without_secrets_in_the_operation() {
     assert_eq!(code(&b), "process.name_taken");
 }
 
-#[tokio::test]
-async fn create_validates_the_body_and_target() {
-    let s = with_node().await;
+#[laravel::test(app = crate::app::testing)]
+async fn create_validates_the_body_and_target(app: Application) {
+    let s = with_node(&app).await;
     let mut unstarted = body();
     unstarted.as_object_mut().unwrap().remove("start");
     unstarted["name"] = json!("default-start");
@@ -147,9 +149,9 @@ async fn create_validates_the_body_and_target() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
-#[tokio::test]
-async fn controls_refuse_a_busy_process_and_follow_the_outcome() {
-    let s = with_node().await;
+#[laravel::test(app = crate::app::testing)]
+async fn controls_refuse_a_busy_process_and_follow_the_outcome(app: Application) {
+    let s = with_node(&app).await;
     let (_, b) = call(&s, Method::POST, P, Some(body())).await;
     let id = b["data"]["input"]["process"].as_i64().unwrap();
     // While process.create runs, the Process is busy.
@@ -166,9 +168,7 @@ async fn controls_refuse_a_busy_process_and_follow_the_outcome() {
         assert_eq!(done["status"], "failed", "{verb}");
     }
     // A failed stop leaves the desired state as it was.
-    let p = db::processes::get_process(&s.db.lock().unwrap(), id)
-        .unwrap()
-        .unwrap();
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
     assert_eq!(p.desired_state, "running");
 
     assert_eq!(
@@ -185,9 +185,9 @@ async fn controls_refuse_a_busy_process_and_follow_the_outcome() {
     );
 }
 
-#[tokio::test]
-async fn destroy_checks_the_owner_and_keeps_the_record_when_the_agent_fails() {
-    let s = with_node().await;
+#[laravel::test(app = crate::app::testing)]
+async fn destroy_checks_the_owner_and_keeps_the_record_when_the_agent_fails(app: Application) {
+    let s = with_node(&app).await;
     let (_, b) = call(&s, Method::POST, P, Some(body())).await;
     let id = b["data"]["input"]["process"].as_i64().unwrap();
     wait(&s, b["data"]["id"].as_str().unwrap()).await;
@@ -205,24 +205,20 @@ async fn destroy_checks_the_owner_and_keeps_the_record_when_the_agent_fails() {
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "failed");
-    assert!(
-        db::processes::get_process(&s.db.lock().unwrap(), id)
-            .unwrap()
-            .is_some()
-    );
+    assert!(db::processes::get_process(id).await.unwrap().is_some());
 
     // An Instance's Process needs its instance_id.
-    s.db.lock()
-        .unwrap()
-        .execute_batch(
-            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+    crate::db::sql(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
              VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
-             INSERT INTO instances (id, project_id, node, name, status, environment, created_at, updated_at)
-             VALUES (5, 1, 'n1', 'default', 'active', '{}', 't', 't');",
-        )
-        .unwrap();
+             INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (5, 1, 'n1', 'default', 'active', 't', 't');",
+    )
+    .unwrap()
+    .unprepared()
+    .await
+    .unwrap();
     let p = db::processes::insert_process(
-        &s.db.lock().unwrap(),
         &db::processes::NewProcess {
             node: "n1".into(),
             instance_id: Some(5),
@@ -234,6 +230,7 @@ async fn destroy_checks_the_owner_and_keeps_the_record_when_the_agent_fails() {
         },
         Utc::now(),
     )
+    .await
     .unwrap();
     let (status, _) = call(&s, Method::DELETE, &format!("{P}/{}", p.id), None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -255,9 +252,9 @@ async fn destroy_checks_the_owner_and_keeps_the_record_when_the_agent_fails() {
     assert_eq!(status, StatusCode::ACCEPTED);
 }
 
-#[tokio::test]
-async fn logs_check_lines_and_need_an_online_node() {
-    let s = with_node().await;
+#[laravel::test(app = crate::app::testing)]
+async fn logs_check_lines_and_need_an_online_node(app: Application) {
+    let s = with_node(&app).await;
     let (_, b) = call(&s, Method::POST, P, Some(body())).await;
     let id = b["data"]["input"]["process"].as_i64().unwrap();
     for lines in [0, 1001] {

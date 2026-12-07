@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::routing::Router;
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, SeqAccess, Visitor},
@@ -24,7 +24,6 @@ use uuid::Uuid;
 
 use super::{find_project, rules::Errors};
 use crate::{
-    AppState,
     api::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit},
     db::projects::{self as pdb, ProjectProcess},
 };
@@ -95,8 +94,9 @@ fn view(d: ProjectProcess, with_command: bool) -> Value {
     })
 }
 
-fn find_process(state: &AppState, project_id: i64, name: &str) -> ApiResult<ProjectProcess> {
-    pdb::get_project_process(&state.db.lock().unwrap(), project_id, name)?
+async fn find_process(project_id: i64, name: &str) -> ApiResult<ProjectProcess> {
+    pdb::get_project_process(project_id, name)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("project process {name} not found")))
 }
 
@@ -717,16 +717,14 @@ struct ListQuery {
 
 /// Project processes ordered by name, without their commands.
 async fn list(
-    state: Inject<AppState>,
     Path(project): Path<String>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
-    let p = find_project(&state, &project)?;
-    let mut processes =
-        pdb::list_project_processes(&state.db.lock().unwrap(), p.id, after.as_deref(), limit + 1)?;
+    let p = find_project(&project).await?;
+    let mut processes = pdb::list_project_processes(p.id, after.as_deref(), limit + 1).await?;
     let next = if processes.len() > limit {
         processes.truncate(limit);
         processes.last().map(|d| encode_cursor(&d.name))
@@ -737,12 +735,9 @@ async fn list(
     Ok(page(items, next))
 }
 
-async fn show(
-    state: Inject<AppState>,
-    Path((project, process)): Path<(String, String)>,
-) -> ApiResult {
-    let p = find_project(&state, &project)?;
-    Ok(data(view(find_process(&state, p.id, &process)?, true)))
+async fn show(Path((project, process)): Path<(String, String)>) -> ApiResult {
+    let p = find_project(&project).await?;
+    Ok(data(view(find_process(p.id, &process).await?, true)))
 }
 
 fn name_taken() -> ApiError {
@@ -753,101 +748,101 @@ fn name_taken() -> ApiError {
 }
 
 async fn create(
-    state: Inject<AppState>,
     Path(project): Path<String>,
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let Json(StrictValue(body)) = body?;
-    let p = find_project(&state, &project)?;
-    let body = parse_body(body)?;
-    let mut spec = body.spec.as_ref().map(|s| merge_spec(&Map::new(), s));
-    let (name, environments) = validate(
-        &body.name,
-        &body.environments,
-        spec.as_ref(),
-        None,
-        body.spec.as_ref(),
-    )?;
-    let mut spec = spec.take().expect("validated");
-    normalize_volumes(&mut spec);
-    let conn = state.db.lock().unwrap();
-    if pdb::get_project_process(&conn, p.id, &name)?.is_some() {
-        return Err(name_taken());
-    }
-    let d = ProjectProcess {
-        id: Uuid::new_v4().to_string(),
-        project_id: p.id,
-        name,
-        environments,
-        spec,
-    };
-    pdb::save_project_process(&conn, &d, Utc::now())?;
-    Ok((StatusCode::CREATED, data(view(d, true))).into_response())
+    crate::api::transaction(async move || {
+        let Json(StrictValue(body)) = body?;
+        let p = find_project(&project).await?;
+        let body = parse_body(body)?;
+        let mut spec = body.spec.as_ref().map(|s| merge_spec(&Map::new(), s));
+        let (name, environments) = validate(
+            &body.name,
+            &body.environments,
+            spec.as_ref(),
+            None,
+            body.spec.as_ref(),
+        )?;
+        let mut spec = spec.take().expect("validated");
+        normalize_volumes(&mut spec);
+        if pdb::get_project_process(p.id, &name).await?.is_some() {
+            return Err(name_taken());
+        }
+        let d = ProjectProcess {
+            id: Uuid::new_v4().to_string(),
+            project_id: p.id,
+            name,
+            environments,
+            spec,
+        };
+        pdb::save_project_process(&d, Utc::now()).await?;
+        Ok((StatusCode::CREATED, data(view(d, true))).into_response())
+    })
+    .await
 }
 
 /// Replaces the name and environments and applies the sent spec members to the stored spec.
 async fn update(
-    state: Inject<AppState>,
     Path((project, process)): Path<(String, String)>,
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult {
-    let Json(StrictValue(body)) = body?;
-    let p = find_project(&state, &project)?;
-    if let Some(spec) = body.get("spec") {
-        refuse_redacted(spec, "spec")?;
-    }
-    let body = parse_body(body)?;
-    let conn = state.db.lock().unwrap();
-    let stored = pdb::get_project_process(&conn, p.id, &process)?
-        .ok_or_else(|| ApiError::not_found(format!("project process {process} not found")))?;
-    let spec = body.spec.as_ref().map(|s| merge_spec(&stored.spec, s));
-    let (name, environments) = validate(
-        &body.name,
-        &body.environments,
-        spec.as_ref(),
-        Some(&stored.spec),
-        body.spec.as_ref(),
-    )?;
-    let mut spec = spec.expect("validated");
-    // A redacted value keeps the stored value of the same key.
-    if let Some(Value::Object(env)) = spec.get_mut("environment") {
-        let old = stored.spec.get("environment").and_then(Value::as_object);
-        for (k, v) in env.iter_mut() {
-            if v.as_str() != Some(REDACTED) {
-                continue;
-            }
-            match old.and_then(|o| o.get(k)).filter(|o| o.is_string()) {
-                Some(o) => *v = o.clone(),
-                None => {
-                    return Err(ApiError::validation(
-                        "spec.environment: a redacted value must name an existing environment key",
-                    ));
+    crate::api::transaction(async move || {
+        let Json(StrictValue(body)) = body?;
+        let p = find_project(&project).await?;
+        if let Some(spec) = body.get("spec") {
+            refuse_redacted(spec, "spec")?;
+        }
+        let body = parse_body(body)?;
+        let stored = pdb::get_project_process(p.id, &process)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("project process {process} not found")))?;
+        let spec = body.spec.as_ref().map(|s| merge_spec(&stored.spec, s));
+        let (name, environments) = validate(
+            &body.name,
+            &body.environments,
+            spec.as_ref(),
+            Some(&stored.spec),
+            body.spec.as_ref(),
+        )?;
+        let mut spec = spec.expect("validated");
+        // A redacted value keeps the stored value of the same key.
+        if let Some(Value::Object(env)) = spec.get_mut("environment") {
+            let old = stored.spec.get("environment").and_then(Value::as_object);
+            for (k, v) in env.iter_mut() {
+                if v.as_str() != Some(REDACTED) {
+                    continue;
+                }
+                match old.and_then(|o| o.get(k)).filter(|o| o.is_string()) {
+                    Some(o) => *v = o.clone(),
+                    None => {
+                        return Err(ApiError::validation(
+                            "spec.environment: a redacted value must name an existing environment key",
+                        ));
+                    }
                 }
             }
         }
-    }
-    normalize_volumes(&mut spec);
-    if name != stored.name && pdb::get_project_process(&conn, p.id, &name)?.is_some() {
-        return Err(name_taken());
-    }
-    let d = ProjectProcess {
-        id: stored.id,
-        project_id: p.id,
-        name,
-        environments,
-        spec,
-    };
-    pdb::save_project_process(&conn, &d, Utc::now())?;
-    Ok(data(view(d, true)))
+        normalize_volumes(&mut spec);
+        if name != stored.name && pdb::get_project_process(p.id, &name).await?.is_some() {
+            return Err(name_taken());
+        }
+        let d = ProjectProcess {
+            id: stored.id,
+            project_id: p.id,
+            name,
+            environments,
+            spec,
+        };
+        pdb::save_project_process(&d, Utc::now()).await?;
+        Ok(data(view(d, true)))
+    })
+    .await
 }
 
-async fn destroy(
-    state: Inject<AppState>,
-    Path((project, process)): Path<(String, String)>,
-) -> ApiResult {
-    let p = find_project(&state, &project)?;
-    let d = find_process(&state, p.id, &process)?;
-    pdb::delete_project_process(&state.db.lock().unwrap(), &d.id)?;
+async fn destroy(Path((project, process)): Path<(String, String)>) -> ApiResult {
+    let p = find_project(&project).await?;
+    let d = find_process(p.id, &process).await?;
+    pdb::delete_project_process(&d.id).await?;
     Ok(data(view(d, true)))
 }
 

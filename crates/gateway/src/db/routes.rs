@@ -1,7 +1,9 @@
 //! Routes: a domain a node's Caddy serves, with what it forwards to.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use laravel::db::AnyRow;
+
+use super::{Result, sql, time, ts};
 use serde::Serialize;
 
 /// A Route as the Gateway stores it.
@@ -25,21 +27,18 @@ pub struct Route {
     pub updated_at: DateTime<Utc>,
 }
 
-const COLUMNS: &str = "id, domain, publication, node, instance_id, web_root, upstream, status, \
-     created_at, updated_at";
-
-fn row(r: &rusqlite::Row) -> rusqlite::Result<Route> {
+fn row(r: &AnyRow) -> Result<Route> {
     Ok(Route {
-        id: r.get(0)?,
-        domain: r.get(1)?,
-        publication: r.get(2)?,
-        node: r.get(3)?,
-        instance_id: r.get(4)?,
-        web_root: r.get(5)?,
-        upstream: r.get(6)?,
-        status: r.get(7)?,
-        created_at: r.get(8)?,
-        updated_at: r.get(9)?,
+        id: r.try_get(0)?,
+        domain: r.try_get(1)?,
+        publication: r.try_get(2)?,
+        node: r.try_get(3)?,
+        instance_id: r.try_get(4)?,
+        web_root: r.try_get(5)?,
+        upstream: r.try_get(6)?,
+        status: r.try_get(7)?,
+        created_at: time(r, 8)?,
+        updated_at: time(r, 9)?,
     })
 }
 
@@ -55,69 +54,43 @@ pub struct NewRoute {
 }
 
 /// Inserts a pending Route. Returns None when the domain is taken.
-pub fn insert(
-    conn: &Connection,
-    r: &NewRoute,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<Option<i64>> {
-    let n = conn.execute(
-        "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7) ON CONFLICT (domain) DO NOTHING",
-        params![r.domain, r.publication, r.node, r.instance_id, r.web_root, r.upstream, now],
-    )?;
-    Ok((n > 0).then(|| conn.last_insert_rowid()))
+pub async fn insert(r: &NewRoute, now: DateTime<Utc>) -> Result<Option<i64>> {
+    sql("INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7) ON CONFLICT (domain) DO NOTHING RETURNING id")?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).insert_returning_id().await
 }
 
-pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<Route>> {
-    conn.query_row(
-        &format!("SELECT {COLUMNS} FROM routes WHERE id = ?1"),
-        [id],
-        row,
-    )
-    .optional()
+pub async fn get(id: i64) -> Result<Option<Route>> {
+    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
 }
 
 /// Newest first, starting below `before`.
-pub fn list(conn: &Connection, before: Option<i64>, limit: usize) -> rusqlite::Result<Vec<Route>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM routes WHERE ?1 IS NULL OR id < ?1 ORDER BY id DESC LIMIT ?2"
-    ))?;
-    stmt.query_map(params![before, limit as i64], row)?
-        .collect()
+pub async fn list(before: Option<i64>, limit: usize) -> Result<Vec<Route>> {
+    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE ?1 IS NULL OR id < ?1 ORDER BY id DESC LIMIT ?2")?.bind(before).bind(limit as i64).select().await?.iter().map(row).collect()
 }
 
 /// The Routes a node's Caddy serves: every Route on the node that is not being removed and
 /// did not fail, by domain.
-pub fn served_on(conn: &Connection, node: &str) -> rusqlite::Result<Vec<Route>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM routes WHERE node = ?1 AND status IN ('pending', 'active') ORDER BY domain"
-    ))?;
-    stmt.query_map([node], row)?.collect()
+pub async fn served_on(node: &str) -> Result<Vec<Route>> {
+    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE node = ?1 AND status IN ('pending', 'active') ORDER BY domain")?.bind(node).select().await?.iter().map(row).collect()
 }
 
-pub fn set_status(
-    conn: &Connection,
-    id: i64,
-    status: &str,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE routes SET status = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, status, now],
-    )?;
+pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE routes SET status = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(status)
+        .bind(ts(now))
+        .update()
+        .await?;
     Ok(())
 }
 
-pub fn set_instance(
-    conn: &Connection,
-    id: i64,
-    instance_id: i64,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE routes SET instance_id = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, instance_id, now],
-    )?;
+pub async fn set_instance(id: i64, instance_id: i64, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE routes SET instance_id = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(instance_id)
+        .bind(ts(now))
+        .update()
+        .await?;
     Ok(())
 }
 
@@ -140,38 +113,48 @@ pub struct InstanceTarget {
 pub const WEB_PORT: u16 = 8080;
 
 /// The Instance an app Route would serve, from the instances table.
-pub fn instance_target(conn: &Connection, id: i64) -> rusqlite::Result<Option<InstanceTarget>> {
-    conn.query_row(
+pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
+    sql(
         "SELECT i.id, i.project_id, i.node, i.status, i.address, i.domain, p.type
          FROM instances i JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
-        [id],
-        |r| {
-            let status: String = r.get(3)?;
-            let kind: String = r.get(6)?;
-            Ok(InstanceTarget {
-                id: r.get(0)?,
-                project_id: r.get(1)?,
-                node: r.get(2)?,
-                active: status == crate::db::instances::status::ACTIVE,
-                address: r.get(4)?,
-                domain: r.get(5)?,
-                web_port: crate::operations::instances::serves_web_kind(&kind).then_some(WEB_PORT),
-            })
-        },
-    )
-    .optional()
+    )?
+    .bind(id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(|r| {
+        let status: String = r.try_get(3)?;
+        let kind: String = r.try_get(6)?;
+        Ok(InstanceTarget {
+            id: r.try_get(0)?,
+            project_id: r.try_get(1)?,
+            node: r.try_get(2)?,
+            active: status == crate::db::instances::status::ACTIVE,
+            address: r.try_get(4)?,
+            domain: r.try_get(5)?,
+            web_port: crate::operations::instances::serves_web_kind(&kind).then_some(WEB_PORT),
+        })
+    })
+    .transpose()
 }
 
 /// Every Route that serves the Instance.
-pub fn for_instance(conn: &Connection, instance_id: i64) -> rusqlite::Result<Vec<Route>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM routes WHERE instance_id = ?1 ORDER BY id"
-    ))?;
-    stmt.query_map([instance_id], row)?.collect()
+pub async fn for_instance(instance_id: i64) -> Result<Vec<Route>> {
+    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at
+         FROM routes WHERE instance_id = ?1 ORDER BY id")?
+    .bind(instance_id)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
 }
 
-pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM routes WHERE id = ?1", [id])?;
+pub async fn delete(id: i64) -> Result<()> {
+    sql("DELETE FROM routes WHERE id = ?1")?
+        .bind(id)
+        .update()
+        .await?;
     Ok(())
 }
 
@@ -180,11 +163,10 @@ mod tests {
     use super::*;
     use crate::db;
 
-    #[test]
-    fn domains_are_unique_and_served_routes_skip_failed_and_removing() {
-        let conn = db::open(":memory:").unwrap();
+    #[laravel::test(app = crate::app::testing)]
+    async fn domains_are_unique_and_served_routes_skip_failed_and_removing() {
         let now = Utc::now();
-        db::insert_node(&conn, "n1", "h", &[], now).unwrap();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
         let new = |domain: &str| NewRoute {
             domain: domain.into(),
             publication: "private".into(),
@@ -193,22 +175,23 @@ mod tests {
             web_root: None,
             upstream: Some("http://127.0.0.1:9000".into()),
         };
-        let a = insert(&conn, &new("b.orbit"), now).unwrap().unwrap();
-        assert!(insert(&conn, &new("b.orbit"), now).unwrap().is_none());
-        let b = insert(&conn, &new("a.orbit"), now).unwrap().unwrap();
-        let c = insert(&conn, &new("c.orbit"), now).unwrap().unwrap();
-        set_status(&conn, c, "failed", now).unwrap();
-        set_status(&conn, a, "active", now).unwrap();
-        let served: Vec<_> = served_on(&conn, "n1")
+        let a = insert(&new("b.orbit"), now).await.unwrap().unwrap();
+        assert!(insert(&new("b.orbit"), now).await.unwrap().is_none());
+        let b = insert(&new("a.orbit"), now).await.unwrap().unwrap();
+        let c = insert(&new("c.orbit"), now).await.unwrap().unwrap();
+        set_status(c, "failed", now).await.unwrap();
+        set_status(a, "active", now).await.unwrap();
+        let served: Vec<_> = served_on("n1")
+            .await
             .unwrap()
             .into_iter()
             .map(|r| r.domain)
             .collect();
         assert_eq!(served, ["a.orbit", "b.orbit"]);
-        assert_eq!(list(&conn, None, 10).unwrap()[0].id, c);
-        assert_eq!(list(&conn, Some(c), 10).unwrap()[0].id, b);
+        assert_eq!(list(None, 10).await.unwrap()[0].id, c);
+        assert_eq!(list(Some(c), 10).await.unwrap()[0].id, b);
         // A removed node takes its Routes along.
-        db::delete_node(&conn, "n1").unwrap();
-        assert!(get(&conn, a).unwrap().is_none());
+        db::delete_node("n1").await.unwrap();
+        assert!(get(a).await.unwrap().is_none());
     }
 }

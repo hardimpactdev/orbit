@@ -133,20 +133,22 @@ fn reserved_error(name: &str) -> ApiError {
 
 // ---- servers ----
 
-fn server_view(conn: &rusqlite::Connection, s: Server) -> rusqlite::Result<Value> {
+async fn server_view(s: Server) -> crate::db::Result<Value> {
     let mut v = json!(s);
-    v["databases_count"] = json!(ddb::count_databases(conn, s.id)?);
+    v["databases_count"] = json!(ddb::count_databases(s.id).await?);
     Ok(v)
 }
 
-fn find_server(state: &AppState, slug: &str) -> ApiResult<Server> {
-    ddb::get_server(&state.db.lock().unwrap(), slug)?
+async fn find_server(slug: &str) -> ApiResult<Server> {
+    ddb::get_server(slug)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("database server {slug} not found")))
 }
 
 /// The node exists, holds an active database role and is online.
-fn database_node(state: &AppState, node: &str) -> ApiResult<()> {
-    let n = db::get_node(&state.db.lock().unwrap(), node)?
+async fn database_node(node: &str) -> ApiResult<()> {
+    let n = db::get_node(node)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
     if !n
         .roles
@@ -205,17 +207,17 @@ async fn server_create(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     validate_server(&body)?;
-    database_node(&state, &body.node)?;
+    database_node(&body.node).await?;
     let port = i64::from(body.port.unwrap_or(5432));
     let id = ddb::upsert_server(
-        &state.db.lock().unwrap(),
         &body.slug,
         "pgsql",
         &body.node,
         POSTGRES_TAG,
         port,
         Utc::now(),
-    )?
+    )
+    .await?
     .map_err(|taken| match taken {
         ServerTaken::Slug => ApiError::conflict(
             "database.server_slug_conflict",
@@ -231,17 +233,17 @@ async fn server_create(
     let op = operations::start(&state, &body.node, kind::SERVER_CREATE, input, {
         let node = body.node.clone();
         move |s| server_create_job(s, node, id, params)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
 async fn server_create_job(state: AppState, node: String, id: i64, params: Value) -> JobResult {
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_CREATE, params).await;
-    let conn = state.db.lock().unwrap();
     let now = Utc::now();
     match &res {
-        Ok(out) => ddb::set_server_status(&conn, id, "active", out["port"].as_i64(), now),
-        Err(_) => ddb::set_server_status(&conn, id, "failed", None, now),
+        Ok(out) => ddb::set_server_status(id, "active", out["port"].as_i64(), now).await,
+        Err(_) => ddb::set_server_status(id, "failed", None, now).await,
     }
     .map_err(db_err)?;
     res
@@ -253,42 +255,38 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-async fn server_list(
-    state: Inject<AppState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
-) -> ApiResult {
+async fn server_list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
-    let conn = state.db.lock().unwrap();
-    let mut servers = ddb::list_servers(&conn, after.as_deref(), limit + 1)?;
+    let mut servers = ddb::list_servers(after.as_deref(), limit + 1).await?;
     let next = if servers.len() > limit {
         servers.truncate(limit);
         servers.last().map(|s| encode_cursor(&s.slug))
     } else {
         None
     };
-    let items = servers
-        .into_iter()
-        .map(|s| server_view(&conn, s))
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut views = Vec::with_capacity(servers.len());
+    for s in servers {
+        views.push(server_view(s).await?);
+    }
+    let items = views;
     Ok(page(items, next))
 }
 
-async fn server_show(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult {
-    let server = find_server(&state, &slug)?;
-    let conn = state.db.lock().unwrap();
-    let databases = ddb::list_databases(&conn, Some(server.id), None, 10_000)?;
-    let mut v = server_view(&conn, server)?;
+async fn server_show(Path(slug): Path<String>) -> ApiResult {
+    let server = find_server(&slug).await?;
+    let databases = ddb::list_databases(Some(server.id), None, 10_000).await?;
+    let mut v = server_view(server).await?;
     v["databases"] = json!(databases);
     Ok(data(v))
 }
 
 // ---- databases ----
 
-fn view(conn: &rusqlite::Connection, d: Database) -> rusqlite::Result<Value> {
-    let server = ddb::get_server_by_id(conn, d.server_id)?;
-    let users = ddb::list_users(conn, d.id)?;
+async fn view(d: Database) -> crate::db::Result<Value> {
+    let server = ddb::get_server_by_id(d.server_id).await?;
+    let users = ddb::list_users(d.id).await?;
     let mut v = json!(d);
     v["server"] = json!(server.as_ref().map(|s| &s.slug));
     v["node"] = json!(server.as_ref().map(|s| &s.node));
@@ -299,8 +297,9 @@ fn view(conn: &rusqlite::Connection, d: Database) -> rusqlite::Result<Value> {
     Ok(v)
 }
 
-fn find(state: &AppState, slug: &str) -> ApiResult<Database> {
-    ddb::get_database(&state.db.lock().unwrap(), slug)?
+async fn find(slug: &str) -> ApiResult<Database> {
+    ddb::get_database(slug)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))
 }
 
@@ -338,7 +337,7 @@ async fn create(
         // An Instance's database and its test pool come with the instance family.
         return Err(ApiError::not_found(format!("instance {id} not found")));
     }
-    let server = ddb::get_server(&state.db.lock().unwrap(), &body.server)?.ok_or_else(|| {
+    let server = ddb::get_server(&body.server).await?.ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
             "database.server_missing",
@@ -351,7 +350,7 @@ async fn create(
             format!("database server {} is {}", server.slug, server.status),
         ));
     }
-    database_node(&state, &server.node)?;
+    database_node(&server.node).await?;
     let database = limited_name(&body.slug, DATABASE_MAX_LENGTH);
     let username = limited_name(&body.slug, USER_MAX_LENGTH);
     if system_database(&database) {
@@ -373,7 +372,6 @@ async fn create(
         )
     })?;
     let id = ddb::insert_database(
-        &state.db.lock().unwrap(),
         &NewDatabase {
             slug: &body.slug,
             driver: "pgsql",
@@ -384,7 +382,8 @@ async fn create(
             password: &password,
         },
         Utc::now(),
-    )?
+    )
+    .await?
     .map_err(|taken| match taken {
         DatabaseTaken::Slug => ApiError::conflict(
             "database.slug_conflict",
@@ -403,14 +402,17 @@ async fn create(
     let op = operations::start(&state, &server.node, kind::CREATE, input, {
         let node = server.node.clone();
         move |s| create_job(s, node, id, params)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
 async fn create_job(state: AppState, node: String, id: i64, params: Value) -> JobResult {
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
     let status = if res.is_ok() { "active" } else { "failed" };
-    ddb::set_database_status(&state.db.lock().unwrap(), id, status, Utc::now()).map_err(db_err)?;
+    ddb::set_database_status(id, status, Utc::now())
+        .await
+        .map_err(db_err)?;
     res
 }
 
@@ -421,73 +423,72 @@ struct DatabaseListQuery {
     cursor: Option<String>,
 }
 
-async fn list(
-    state: Inject<AppState>,
-    query: Result<Query<DatabaseListQuery>, QueryRejection>,
-) -> ApiResult {
+async fn list(query: Result<Query<DatabaseListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
     let server_id = match &q.server {
-        Some(slug) => Some(find_server(&state, slug)?.id),
+        Some(slug) => Some(find_server(slug).await?.id),
         None => None,
     };
-    let conn = state.db.lock().unwrap();
-    let mut items = ddb::list_databases(&conn, server_id, after.as_deref(), limit + 1)?;
+    let mut items = ddb::list_databases(server_id, after.as_deref(), limit + 1).await?;
     let next = if items.len() > limit {
         items.truncate(limit);
         items.last().map(|d| encode_cursor(&d.slug))
     } else {
         None
     };
-    let items = items
-        .into_iter()
-        .map(|d| view(&conn, d))
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut views = Vec::with_capacity(items.len());
+    for d in items {
+        views.push(view(d).await?);
+    }
+    let items = views;
     Ok(page(items, next))
 }
 
-async fn show(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult {
-    let d = find(&state, &slug)?;
-    Ok(data(view(&state.db.lock().unwrap(), d)?))
+async fn show(Path(slug): Path<String>) -> ApiResult {
+    let d = find(&slug).await?;
+    Ok(data(view(d).await?))
 }
 
 /// The server and node of a database that is not changing.
-fn settled(state: &AppState, d: &Database) -> ApiResult<Server> {
+async fn settled(_state: &AppState, d: &Database) -> ApiResult<Server> {
     if matches!(d.status.as_str(), "pending" | "removing") {
         return Err(ApiError::conflict(
             "operation.target_busy",
             format!("database {} is {}", d.slug, d.status),
         ));
     }
-    let server = ddb::get_server_by_id(&state.db.lock().unwrap(), d.server_id)?
+    let server = ddb::get_server_by_id(d.server_id)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
-    database_node(state, &server.node)?;
+    database_node(&server.node).await?;
     Ok(server)
 }
 
 async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
-    let d = find(&state, &slug)?;
-    let attached = ddb::instance_attachments(&state.db.lock().unwrap(), d.id)?;
+    let d = find(&slug).await?;
+    let attached = ddb::instance_attachments(d.id).await?;
     if attached > 0 || d.owner_instance_id.is_some() {
         return Err(ApiError::conflict(
             "database.connection_attached",
             format!("database {slug} is attached to an Instance; detach it first"),
         ));
     }
-    let server = settled(&state, &d)?;
-    let users = ddb::list_users(&state.db.lock().unwrap(), d.id)?;
+    let server = settled(&state, &d).await?;
+    let users = ddb::list_users(d.id).await?;
     let mut logins: Vec<String> = users.into_iter().map(|u| u.username).collect();
     logins.push(d.username.clone());
     let previous = d.status.clone();
-    ddb::set_database_status(&state.db.lock().unwrap(), d.id, "removing", Utc::now())?;
+    ddb::set_database_status(d.id, "removing", Utc::now()).await?;
     let input =
         json!({"slug": d.slug, "server": server.slug, "database": d.database, "users": logins});
     let params = json!({"database": d.database, "users": logins});
     let op = operations::start(&state, &server.node, kind::DESTROY, input, {
         let node = server.node.clone();
         move |s| destroy_job(s, node, d.id, previous, params)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -499,10 +500,9 @@ async fn destroy_job(
     params: Value,
 ) -> JobResult {
     let res = operations::send_action(&state, &node, action::DATABASE_DESTROY, params).await;
-    let conn = state.db.lock().unwrap();
     match &res {
-        Ok(_) => ddb::delete_database(&conn, id),
-        Err(_) => ddb::set_database_status(&conn, id, &previous, Utc::now()),
+        Ok(_) => ddb::delete_database(id).await,
+        Err(_) => ddb::set_database_status(id, &previous, Utc::now()).await,
     }
     .map_err(db_err)?;
     res
@@ -545,15 +545,15 @@ async fn user_create(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     validate_user(&body)?;
-    let d = find(&state, &slug)?;
+    let d = find(&slug).await?;
     if d.status != "active" {
         return Err(ApiError::conflict(
             "operation.target_busy",
             format!("database {slug} is {}", d.status),
         ));
     }
-    let server = settled(&state, &d)?;
-    if ddb::username_elsewhere(&state.db.lock().unwrap(), server.id, d.id, &body.username)? {
+    let server = settled(&state, &d).await?;
+    if ddb::username_elsewhere(server.id, d.id, &body.username).await? {
         return Err(ApiError::conflict(
             "database.name_conflict",
             format!(
@@ -562,7 +562,8 @@ async fn user_create(
             ),
         ));
     }
-    let known = ddb::list_users(&state.db.lock().unwrap(), d.id)?
+    let known = ddb::list_users(d.id)
+        .await?
         .iter()
         .any(|u| u.username == body.username);
     let input = json!({"database": slug, "username": body.username, "read_only": body.read_only, "replication": body.replication});
@@ -581,7 +582,8 @@ async fn user_create(
     let op = operations::start(&state, &server.node, kind::USER_CREATE, input, {
         let node = server.node.clone();
         move |s| user_create_job(s, node, d.id, user, params)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -593,11 +595,11 @@ async fn user_create_job(
     params: Value,
 ) -> JobResult {
     let out = operations::send_action(&state, &node, action::DATABASE_USER_CREATE, params).await?;
-    ddb::upsert_user(&state.db.lock().unwrap(), id, &user).map_err(db_err)?;
+    ddb::upsert_user(id, &user).await.map_err(db_err)?;
     Ok(out)
 }
 
-fn db_err(err: rusqlite::Error) -> String {
+fn db_err(err: laravel::Error) -> String {
     tracing::error!(%err, "database error in database operation");
     "database error".into()
 }
@@ -605,6 +607,7 @@ fn db_err(err: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
+    use laravel::Application;
 
     use super::*;
     use crate::api::tests::{TestState, call, state};
@@ -631,18 +634,23 @@ mod tests {
         assert!(!system_database("shop"));
     }
 
-    fn database_node_record(s: &TestState, online: bool) {
-        let conn = s.db.lock().unwrap();
-        db::insert_node(&conn, "db", "h", &["database".into()], Utc::now()).unwrap();
-        db::set_role(&conn, "db", "database", "active", Utc::now()).unwrap();
+    async fn database_node_record(online: bool) {
+        db::insert_node("db", "h", &["database".into()], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("db", "database", "active", Utc::now())
+            .await
+            .unwrap();
         if online {
-            db::record_heartbeat(&conn, "db", "0.1.0", Utc::now()).unwrap();
+            db::record_heartbeat("db", "0.1.0", Utc::now())
+                .await
+                .unwrap();
         }
     }
 
-    #[tokio::test]
-    async fn server_create_validates_and_needs_a_database_node() {
-        let s = state().await;
+    #[laravel::test(app = crate::app::testing)]
+    async fn server_create_validates_and_needs_a_database_node(app: Application) {
+        let s = state(&app).await;
         for body in [
             json!({"slug": "Pg", "node": "db"}),
             json!({"slug": "pg", "node": "db", "driver": "mysql"}),
@@ -668,7 +676,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        database_node_record(&s, false);
+        database_node_record(false).await;
         let (_, res) = call(
             &s,
             Method::POST,
@@ -677,7 +685,9 @@ mod tests {
         )
         .await;
         assert_eq!(res["error"]["code"], "database.node_offline");
-        db::record_heartbeat(&s.db.lock().unwrap(), "db", "0.1.0", Utc::now()).unwrap();
+        db::record_heartbeat("db", "0.1.0", Utc::now())
+            .await
+            .unwrap();
         let (status, res) = call(
             &s,
             Method::POST,
@@ -697,19 +707,21 @@ mod tests {
     }
 
     /// An active server `pg` on online node `db`.
-    fn active_server(s: &TestState) -> i64 {
-        database_node_record(s, true);
-        let conn = s.db.lock().unwrap();
-        let id = ddb::upsert_server(&conn, "pg", "pgsql", "db", "18", 5432, Utc::now())
+    async fn active_server(_s: &TestState) -> i64 {
+        database_node_record(true).await;
+        let id = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())
+            .await
             .unwrap()
             .unwrap();
-        ddb::set_server_status(&conn, id, "active", None, Utc::now()).unwrap();
+        ddb::set_server_status(id, "active", None, Utc::now())
+            .await
+            .unwrap();
         id
     }
 
-    #[tokio::test]
-    async fn create_derives_names_and_hides_the_password() {
-        let s = state().await;
+    #[laravel::test(app = crate::app::testing)]
+    async fn create_derives_names_and_hides_the_password(app: Application) {
+        let s = state(&app).await;
         let (status, res) = call(
             &s,
             Method::POST,
@@ -719,7 +731,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(res["error"]["code"], "database.server_missing");
-        active_server(&s);
+        active_server(&s).await;
         let (status, res) = call(
             &s,
             Method::POST,
@@ -774,7 +786,8 @@ mod tests {
         assert_eq!(d["has_password"], true);
         assert_eq!(d["users_count"], 0);
         assert!(d.get("password").is_none());
-        let password = ddb::get_database(&s.db.lock().unwrap(), "shop-dev")
+        let password = ddb::get_database("shop-dev")
+            .await
             .unwrap()
             .unwrap()
             .password;
@@ -801,12 +814,11 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
     }
 
-    #[tokio::test]
-    async fn users_are_validated_and_never_the_owner_or_a_system_role() {
-        let s = state().await;
-        let server = active_server(&s);
+    #[laravel::test(app = crate::app::testing)]
+    async fn users_are_validated_and_never_the_owner_or_a_system_role(app: Application) {
+        let s = state(&app).await;
+        let server = active_server(&s).await;
         let id = ddb::insert_database(
-            &s.db.lock().unwrap(),
             &NewDatabase {
                 slug: "shop",
                 driver: "pgsql",
@@ -818,9 +830,12 @@ mod tests {
             },
             Utc::now(),
         )
+        .await
         .unwrap()
         .unwrap();
-        ddb::set_database_status(&s.db.lock().unwrap(), id, "active", Utc::now()).unwrap();
+        ddb::set_database_status(id, "active", Utc::now())
+            .await
+            .unwrap();
         let uri = "/api/v1/database-connections/shop/users";
         for (body, code) in [
             (

@@ -4,7 +4,9 @@
 //! no view serializes them.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use laravel::db::AnyRow;
+
+use super::{Result, sql, time, ts};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -21,19 +23,17 @@ pub struct Server {
     pub updated_at: DateTime<Utc>,
 }
 
-const SERVER_COLUMNS: &str = "id, slug, driver, node, tag, port, status, created_at, updated_at";
-
-fn server_row(r: &rusqlite::Row) -> rusqlite::Result<Server> {
+fn server_row(r: &AnyRow) -> Result<Server> {
     Ok(Server {
-        id: r.get(0)?,
-        slug: r.get(1)?,
-        driver: r.get(2)?,
-        node: r.get(3)?,
-        tag: r.get(4)?,
-        port: r.get(5)?,
-        status: r.get(6)?,
-        created_at: r.get(7)?,
-        updated_at: r.get(8)?,
+        id: r.try_get(0)?,
+        slug: r.try_get(1)?,
+        driver: r.try_get(2)?,
+        node: r.try_get(3)?,
+        tag: r.try_get(4)?,
+        port: r.try_get(5)?,
+        status: r.try_get(6)?,
+        created_at: time(r, 7)?,
+        updated_at: time(r, 8)?,
     })
 }
 
@@ -45,87 +45,53 @@ pub enum ServerTaken {
 }
 
 /// Records a pending server, or resets a failed one with the same slug and node for a retry.
-pub fn upsert_server(
-    conn: &Connection,
+pub async fn upsert_server(
     slug: &str,
     driver: &str,
     node: &str,
     tag: &str,
     port: i64,
     now: DateTime<Utc>,
-) -> rusqlite::Result<Result<i64, ServerTaken>> {
-    let tx = conn.unchecked_transaction()?;
-    if let Some(s) = get_server(&tx, slug)? {
-        if s.status != "failed" || s.node != node {
-            return Ok(Err(ServerTaken::Slug));
+) -> Result<std::result::Result<i64, ServerTaken>> {
+    laravel::db::transaction(async |_| {
+        if let Some(s) = get_server(slug).await? {
+            if s.status != "failed" || s.node != node {
+                return Ok(Err(ServerTaken::Slug));
+            }
+            sql("UPDATE database_servers SET driver = ?2, tag = ?3, port = ?4, status = 'pending', updated_at = ?5 WHERE id = ?1")?.bind(s.id).bind(driver).bind(tag).bind(port).bind(ts(now)).update().await?;
+            return Ok(Ok(s.id));
         }
-        tx.execute(
-            "UPDATE database_servers SET driver = ?2, tag = ?3, port = ?4, status = 'pending', updated_at = ?5 WHERE id = ?1",
-            params![s.id, driver, tag, port, now],
-        )?;
-        tx.commit()?;
-        return Ok(Ok(s.id));
-    }
-    let taken: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = ?1)",
-        [node],
-        |r| r.get(0),
-    )?;
-    if taken {
-        return Ok(Err(ServerTaken::Node));
-    }
-    tx.execute(
-        "INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6)",
-        params![slug, driver, node, tag, port, now],
-    )?;
-    let id = tx.last_insert_rowid();
-    tx.commit()?;
-    Ok(Ok(id))
+        let taken: bool = sql("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = ?1)")?.bind(node).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+        if taken {
+            return Ok(Err(ServerTaken::Node));
+        }
+        let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6) RETURNING id")?.bind(slug).bind(driver).bind(node).bind(tag).bind(port).bind(ts(now)).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+        Ok(Ok(id))
+    })
+    .await
 }
 
-pub fn get_server(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Server>> {
-    conn.query_row(
-        &format!("SELECT {SERVER_COLUMNS} FROM database_servers WHERE slug = ?1"),
-        [slug],
-        server_row,
-    )
-    .optional()
+pub async fn get_server(slug: &str) -> Result<Option<Server>> {
+    sql("SELECT id, slug, driver, node, tag, port, status, created_at, updated_at FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
 }
 
-pub fn get_server_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Server>> {
-    conn.query_row(
-        &format!("SELECT {SERVER_COLUMNS} FROM database_servers WHERE id = ?1"),
-        [id],
-        server_row,
-    )
-    .optional()
+pub async fn get_server_by_id(id: i64) -> Result<Option<Server>> {
+    sql("SELECT id, slug, driver, node, tag, port, status, created_at, updated_at FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 /// Servers by slug, after `after`.
-pub fn list_servers(
-    conn: &Connection,
-    after: Option<&str>,
-    limit: usize,
-) -> rusqlite::Result<Vec<Server>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {SERVER_COLUMNS} FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2"
-    ))?;
-    stmt.query_map(params![after, limit as i64], server_row)?
-        .collect()
+pub async fn list_servers(after: Option<&str>, limit: usize) -> Result<Vec<Server>> {
+    sql("SELECT id, slug, driver, node, tag, port, status, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
 }
 
-pub fn set_server_status(
-    conn: &Connection,
+pub async fn set_server_status(
     id: i64,
     status: &str,
     port: Option<i64>,
     now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE database_servers SET status = ?2, port = COALESCE(?3, port), updated_at = ?4 WHERE id = ?1",
-        params![id, status, port, now],
-    )?;
+) -> Result<()> {
+    sql("UPDATE database_servers SET status = ?2, port = COALESCE(?3, port), updated_at = ?4 WHERE id = ?1")?.bind(id).bind(status).bind(port).bind(ts(now)).update().await?;
     Ok(())
 }
 
@@ -150,23 +116,20 @@ pub struct Database {
     pub updated_at: DateTime<Utc>,
 }
 
-const DATABASE_COLUMNS: &str = "id, slug, driver, server_id, owner_instance_id, database, locale, \
-     username, password, status, created_at, updated_at";
-
-fn database_row(r: &rusqlite::Row) -> rusqlite::Result<Database> {
+fn database_row(r: &AnyRow) -> Result<Database> {
     Ok(Database {
-        id: r.get(0)?,
-        slug: r.get(1)?,
-        driver: r.get(2)?,
-        server_id: r.get(3)?,
-        owner_instance_id: r.get(4)?,
-        database: r.get(5)?,
-        locale: r.get(6)?,
-        username: r.get(7)?,
-        password: r.get(8)?,
-        status: r.get(9)?,
-        created_at: r.get(10)?,
-        updated_at: r.get(11)?,
+        id: r.try_get(0)?,
+        slug: r.try_get(1)?,
+        driver: r.try_get(2)?,
+        server_id: r.try_get(3)?,
+        owner_instance_id: r.try_get(4)?,
+        database: r.try_get(5)?,
+        locale: r.try_get(6)?,
+        username: r.try_get(7)?,
+        password: r.try_get(8)?,
+        status: r.try_get(9)?,
+        created_at: time(r, 10)?,
+        updated_at: time(r, 11)?,
     })
 }
 
@@ -188,86 +151,65 @@ pub enum DatabaseTaken {
     Name,
 }
 
-pub fn insert_database(
-    conn: &Connection,
-    d: &NewDatabase,
+pub async fn insert_database(
+    d: &NewDatabase<'_>,
     now: DateTime<Utc>,
-) -> rusqlite::Result<Result<i64, DatabaseTaken>> {
-    let tx = conn.unchecked_transaction()?;
-    if get_database(&tx, d.slug)?.is_some() {
-        return Ok(Err(DatabaseTaken::Slug));
-    }
-    let name_taken: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND (database = ?2 OR username = ?3))
-             OR EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
-                        WHERE c.server_id = ?1 AND u.username = ?3)",
-        params![d.server_id, d.database, d.username],
-        |r| r.get(0),
-    )?;
-    if name_taken {
-        return Ok(Err(DatabaseTaken::Name));
-    }
-    tx.execute(
-        "INSERT INTO database_connections (slug, driver, server_id, database, locale, username, password, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8)",
-        params![d.slug, d.driver, d.server_id, d.database, d.locale, d.username, d.password, now],
-    )?;
-    let id = tx.last_insert_rowid();
-    tx.commit()?;
-    Ok(Ok(id))
+) -> Result<std::result::Result<i64, DatabaseTaken>> {
+    laravel::db::transaction(async |_| {
+        if get_database(d.slug).await?.is_some() {
+            return Ok(Err(DatabaseTaken::Slug));
+        }
+        let name_taken: bool = sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND (database = ?2 OR username = ?3))
+                 OR EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
+                            WHERE c.server_id = ?1 AND u.username = ?3)")?.bind(d.server_id).bind(d.database).bind(d.username).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+        if name_taken {
+            return Ok(Err(DatabaseTaken::Name));
+        }
+        let id = sql("INSERT INTO database_connections (slug, driver, server_id, database, locale, username, password, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8) RETURNING id")?.bind(d.slug).bind(d.driver).bind(d.server_id).bind(d.database).bind(d.locale).bind(d.username).bind(d.password).bind(ts(now)).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+        Ok(Ok(id))
+    })
+    .await
 }
 
-pub fn get_database(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Database>> {
-    conn.query_row(
-        &format!("SELECT {DATABASE_COLUMNS} FROM database_connections WHERE slug = ?1"),
-        [slug],
-        database_row,
-    )
-    .optional()
+pub async fn get_database(slug: &str) -> Result<Option<Database>> {
+    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at FROM database_connections WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(database_row).transpose()
 }
 
-pub fn list_databases(
-    conn: &Connection,
+pub async fn list_databases(
     server_id: Option<i64>,
     after: Option<&str>,
     limit: usize,
-) -> rusqlite::Result<Vec<Database>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {DATABASE_COLUMNS} FROM database_connections
-         WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3"
-    ))?;
-    stmt.query_map(params![server_id, after, limit as i64], database_row)?
-        .collect()
+) -> Result<Vec<Database>> {
+    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at FROM database_connections
+         WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3")?.bind(server_id).bind(after).bind(limit as i64).select().await?.iter().map(database_row).collect()
 }
 
-pub fn count_databases(conn: &Connection, server_id: i64) -> rusqlite::Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM database_connections WHERE server_id = ?1",
-        [server_id],
-        |r| r.get(0),
-    )
+pub async fn count_databases(server_id: i64) -> Result<i64> {
+    sql("SELECT COUNT(*) FROM database_connections WHERE server_id = ?1")?
+        .bind(server_id)
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
-pub fn set_database_status(
-    conn: &Connection,
-    id: i64,
-    status: &str,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE database_connections SET status = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, status, now],
-    )?;
+pub async fn set_database_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE database_connections SET status = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(status)
+        .bind(ts(now))
+        .update()
+        .await?;
     Ok(())
 }
 
 /// How many Instance attachments (`instance:database:add`) name the database.
-pub fn instance_attachments(conn: &Connection, connection_id: i64) -> rusqlite::Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM database_connection_targets WHERE database_connection_id = ?1",
-        [connection_id],
-        |r| r.get(0),
-    )
+pub async fn instance_attachments(connection_id: i64) -> Result<i64> {
+    sql("SELECT COUNT(*) FROM database_connection_targets WHERE database_connection_id = ?1")?
+        .bind(connection_id)
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("COUNT returned no row"))
 }
 
 // ---- Instance attachments (Orbit's database_connection_targets) ----
@@ -280,63 +222,64 @@ pub struct Target {
 }
 
 /// The Instance's attachments by prefix.
-pub fn targets(conn: &Connection, instance_id: i64) -> rusqlite::Result<Vec<Target>> {
-    let columns = DATABASE_COLUMNS
-        .split(", ")
-        .map(|c| format!("c.{c}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     // The prefix comes last, so the database's columns keep the indices `database_row` reads.
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {columns}, t.prefix FROM database_connection_targets t
+    sql("SELECT c.id, c.slug, c.driver, c.server_id, c.owner_instance_id, c.database, c.locale, c.username,
+                c.password, c.status, c.created_at, c.updated_at, t.prefix
+         FROM database_connection_targets t
          JOIN database_connections c ON c.id = t.database_connection_id
-         WHERE t.instance_id = ?1 ORDER BY t.prefix"
-    ))?;
-    stmt.query_map([instance_id], |r| {
+         WHERE t.instance_id = ?1 ORDER BY t.prefix")?
+    .bind(instance_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
         Ok(Target {
-            prefix: r.get(12)?,
+            prefix: r.try_get(12)?,
             database: database_row(r)?,
         })
-    })?
+    })
     .collect()
 }
 
 /// Records the attachment under `prefix`, replacing whatever the prefix named.
-pub fn set_target(
-    conn: &Connection,
+pub async fn set_target(
     instance_id: i64,
     prefix: &str,
     connection_id: i64,
     now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO database_connection_targets (instance_id, prefix, database_connection_id, created_at, updated_at)
+) -> Result<()> {
+    sql("INSERT INTO database_connection_targets (instance_id, prefix, database_connection_id, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?4)
          ON CONFLICT (instance_id, prefix) DO UPDATE SET
-             database_connection_id = excluded.database_connection_id, updated_at = excluded.updated_at",
-        params![instance_id, prefix, connection_id, now],
-    )?;
+             database_connection_id = excluded.database_connection_id, updated_at = excluded.updated_at")?
+    .bind(instance_id)
+    .bind(prefix)
+    .bind(connection_id)
+    .bind(ts(now))
+    .statement()
+    .await?;
     Ok(())
 }
 
 /// Removes the attachment of `connection_id` under `prefix`. Returns false when there was none.
-pub fn delete_target(
-    conn: &Connection,
-    instance_id: i64,
-    prefix: &str,
-    connection_id: i64,
-) -> rusqlite::Result<bool> {
-    let n = conn.execute(
-        "DELETE FROM database_connection_targets
-         WHERE instance_id = ?1 AND prefix = ?2 AND database_connection_id = ?3",
-        params![instance_id, prefix, connection_id],
-    )?;
+pub async fn delete_target(instance_id: i64, prefix: &str, connection_id: i64) -> Result<bool> {
+    let n = sql("DELETE FROM database_connection_targets
+         WHERE instance_id = ?1 AND prefix = ?2 AND database_connection_id = ?3")?
+    .bind(instance_id)
+    .bind(prefix)
+    .bind(connection_id)
+    .delete()
+    .await?;
     Ok(n > 0)
 }
 
 /// Deletes a database and (by cascade) its users.
-pub fn delete_database(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM database_connections WHERE id = ?1", [id])?;
+pub async fn delete_database(id: i64) -> Result<()> {
+    sql("DELETE FROM database_connections WHERE id = ?1")?
+        .bind(id)
+        .update()
+        .await?;
     Ok(())
 }
 
@@ -352,55 +295,44 @@ pub struct User {
     pub created_at: DateTime<Utc>,
 }
 
-pub fn list_users(conn: &Connection, connection_id: i64) -> rusqlite::Result<Vec<User>> {
-    let mut stmt = conn.prepare(
+pub async fn list_users(connection_id: i64) -> Result<Vec<User>> {
+    sql(
         "SELECT username, password, read_only, replication, created_at FROM database_users
          WHERE connection_id = ?1 ORDER BY username",
-    )?;
-    stmt.query_map([connection_id], |r| {
+    )?
+    .bind(connection_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
         Ok(User {
-            username: r.get(0)?,
-            password: r.get(1)?,
-            read_only: r.get(2)?,
-            replication: r.get(3)?,
-            created_at: r.get(4)?,
+            username: r.try_get(0)?,
+            password: r.try_get(1)?,
+            read_only: r.try_get(2)?,
+            replication: r.try_get(3)?,
+            created_at: time(r, 4)?,
         })
-    })?
+    })
     .collect()
 }
 
 /// Whether `username` is a login another database on the same server owns or uses.
-pub fn username_elsewhere(
-    conn: &Connection,
+pub async fn username_elsewhere(
     server_id: i64,
     connection_id: i64,
     username: &str,
-) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND username = ?3)
+) -> Result<bool> {
+    sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND username = ?3)
              OR EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
-                        WHERE c.server_id = ?1 AND c.id <> ?2 AND u.username = ?3)",
-        params![server_id, connection_id, username],
-        |r| r.get(0),
-    )
+                        WHERE c.server_id = ?1 AND c.id <> ?2 AND u.username = ?3)")?.bind(server_id).bind(connection_id).bind(username).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
 /// Records a user, or updates its password and privileges.
-pub fn upsert_user(conn: &Connection, connection_id: i64, user: &User) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO database_users (connection_id, username, password, read_only, replication, created_at)
+pub async fn upsert_user(connection_id: i64, user: &User) -> Result<()> {
+    sql("INSERT INTO database_users (connection_id, username, password, read_only, replication, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (connection_id, username) DO UPDATE SET password = excluded.password,
-             read_only = excluded.read_only, replication = excluded.replication",
-        params![
-            connection_id,
-            user.username,
-            user.password,
-            user.read_only,
-            user.replication,
-            user.created_at
-        ],
-    )?;
+             read_only = excluded.read_only, replication = excluded.replication")?.bind(connection_id).bind(&user.username).bind(&user.password).bind(user.read_only).bind(user.replication).bind(ts(user.created_at)).update().await?;
     Ok(())
 }
 
@@ -409,36 +341,42 @@ mod tests {
     use super::*;
     use crate::db;
 
-    #[test]
-    fn one_server_per_node_and_failed_servers_retry() {
-        let conn = db::open(":memory:").unwrap();
+    #[laravel::test(app = crate::app::testing)]
+    async fn one_server_per_node_and_failed_servers_retry() {
         let now = Utc::now();
-        db::insert_node(&conn, "n1", "h", &[], now).unwrap();
-        let id = upsert_server(&conn, "pg", "pgsql", "n1", "18", 5432, now)
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let id = upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            upsert_server(&conn, "pg", "pgsql", "n1", "18", 5432, now).unwrap(),
+            upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+                .await
+                .unwrap(),
             Err(ServerTaken::Slug)
         );
         assert_eq!(
-            upsert_server(&conn, "pg2", "pgsql", "n1", "18", 5432, now).unwrap(),
+            upsert_server("pg2", "pgsql", "n1", "18", 5432, now)
+                .await
+                .unwrap(),
             Err(ServerTaken::Node)
         );
-        set_server_status(&conn, id, "failed", None, now).unwrap();
+        set_server_status(id, "failed", None, now).await.unwrap();
         assert_eq!(
-            upsert_server(&conn, "pg", "pgsql", "n1", "18", 5432, now).unwrap(),
+            upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+                .await
+                .unwrap(),
             Ok(id)
         );
-        assert_eq!(get_server(&conn, "pg").unwrap().unwrap().status, "pending");
+        assert_eq!(get_server("pg").await.unwrap().unwrap().status, "pending");
     }
 
-    #[test]
-    fn database_names_and_logins_are_unique_per_server() {
-        let conn = db::open(":memory:").unwrap();
+    #[laravel::test(app = crate::app::testing)]
+    async fn database_names_and_logins_are_unique_per_server() {
         let now = Utc::now();
-        db::insert_node(&conn, "n1", "h", &[], now).unwrap();
-        let server = upsert_server(&conn, "pg", "pgsql", "n1", "18", 5432, now)
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let server = upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+            .await
             .unwrap()
             .unwrap();
         let new = |slug, database, username| NewDatabase {
@@ -450,15 +388,18 @@ mod tests {
             username,
             password: "secret",
         };
-        let id = insert_database(&conn, &new("app", "app", "app"), now)
+        let id = insert_database(&new("app", "app", "app"), now)
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            insert_database(&conn, &new("app", "x", "x"), now).unwrap(),
+            insert_database(&new("app", "x", "x"), now).await.unwrap(),
             Err(DatabaseTaken::Slug)
         );
         assert_eq!(
-            insert_database(&conn, &new("other", "app", "x"), now).unwrap(),
+            insert_database(&new("other", "app", "x"), now)
+                .await
+                .unwrap(),
             Err(DatabaseTaken::Name)
         );
         let user = User {
@@ -468,30 +409,32 @@ mod tests {
             replication: false,
             created_at: now,
         };
-        upsert_user(&conn, id, &user).unwrap();
+        upsert_user(id, &user).await.unwrap();
         upsert_user(
-            &conn,
             id,
             &User {
                 read_only: false,
                 ..user
             },
         )
+        .await
         .unwrap();
-        let users = list_users(&conn, id).unwrap();
+        let users = list_users(id).await.unwrap();
         assert_eq!(users.len(), 1);
         assert!(!users[0].read_only);
         assert_eq!(
-            insert_database(&conn, &new("other", "other", "reader"), now).unwrap(),
+            insert_database(&new("other", "other", "reader"), now)
+                .await
+                .unwrap(),
             Err(DatabaseTaken::Name)
         );
-        assert!(username_elsewhere(&conn, server, 999, "reader").unwrap());
-        assert!(!username_elsewhere(&conn, server, id, "reader").unwrap());
-        assert!(username_elsewhere(&conn, server, id, "app").unwrap());
+        assert!(username_elsewhere(server, 999, "reader").await.unwrap());
+        assert!(!username_elsewhere(server, id, "reader").await.unwrap());
+        assert!(username_elsewhere(server, id, "app").await.unwrap());
         // The secrets never reach a view.
-        let json = serde_json::to_string(&get_database(&conn, "app").unwrap()).unwrap();
+        let json = serde_json::to_string(&get_database("app").await.unwrap()).unwrap();
         assert!(!json.contains("secret"));
-        delete_database(&conn, id).unwrap();
-        assert!(list_users(&conn, id).unwrap().is_empty());
+        delete_database(id).await.unwrap();
+        assert!(list_users(id).await.unwrap().is_empty());
     }
 }

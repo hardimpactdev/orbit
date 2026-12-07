@@ -2,9 +2,11 @@
 //! serves with.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use laravel::Application;
-use laravel::config::Env;
+use laravel::config::{Env, database::ConnectionConfig};
+use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::middleware::{
     ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
@@ -16,6 +18,9 @@ use crate::{AppState, Config, api, heartbeats, operations};
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
 /// values, so everything else is configured here from `ORBIT_*`.
 const PASSED_THROUGH: [&str; 3] = ["APP_KEY", "APP_CIPHER", "APP_PREVIOUS_KEYS"];
+
+/// The name of the Gateway's SQLite connection, the default one.
+const CONNECTION: &str = "gateway";
 
 /// Splits `ORBIT_LISTEN` (`host:port`) into the server's host and port.
 pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
@@ -30,9 +35,27 @@ pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
     Ok((host.to_owned(), port))
 }
 
-/// The application without services: configuration, middleware and routes. `listen` is
+/// `ORBIT_DB` in WAL mode. One connection: the Gateway's writes stay serial, as they were behind
+/// one rusqlite connection, and a transaction never waits on another writer.
+fn sqlite(path: &str) -> ConnectionConfig {
+    ConnectionConfig::sqlite(
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5)),
+    )
+    .max_connections(1)
+}
+
+fn migrations() -> laravel::db::Migrations {
+    laravel::db::migrations!("database/migrations")
+}
+
+/// The application without services: configuration, database, middleware and routes. `listen` is
 /// `ORBIT_LISTEN`, already checked by [`listen_address`].
-pub fn configure(listen: &str, env: Env) -> ApplicationBuilder {
+pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
     let (host, port) = listen_address(listen).expect("ORBIT_LISTEN is checked at startup");
     let url = format!("http://{listen}");
     let level = std::env::var("RUST_LOG").ok();
@@ -45,7 +68,10 @@ pub fn configure(listen: &str, env: Env) -> ApplicationBuilder {
             if let Some(level) = level.and_then(|l| l.parse().ok()) {
                 config.logging.level = level;
             }
+            config.database.add_connection(CONNECTION, database);
+            config.database.default = CONNECTION.into();
         })
+        .with_migrations(migrations())
         .with_middleware(|middleware, _| {
             // The API answers any Host it is reached on, takes JSON as sent, and has no browser clients.
             middleware
@@ -69,8 +95,21 @@ pub fn configure(listen: &str, env: Env) -> ApplicationBuilder {
         })
 }
 
-/// The serving Gateway: the application, the state it shares, resumed Operations and the
-/// heartbeat listener.
+/// Runs the migrations the database has not seen, as the Gateway does when it starts.
+async fn migrate() -> laravel::Result<()> {
+    let migrations = migrations();
+    let migrator = laravel_database::db::migrations::Migrator {
+        connection: laravel::db::default_connection()?,
+        migrations: &migrations,
+    };
+    migrator
+        .migrate(|name| tracing::info!(migration = name, "applying migration"))
+        .await?;
+    Ok(())
+}
+
+/// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
+/// the heartbeat listener.
 pub fn serve(config: Config) -> ApplicationBuilder {
     let env = Env::from_iter(
         PASSED_THROUGH
@@ -78,8 +117,9 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     );
     let listen = config.listen.clone();
+    let database = sqlite(&config.db_path);
     let config = Arc::new(config);
-    configure(&listen, env)
+    configure(&listen, env, database)
         .with_services(move |services| {
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
@@ -91,11 +131,11 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             });
         })
         .booted(async |app| {
+            migrate().await?;
             let state = app.resolve::<AppState>().await?;
-            operations::resume(&state)
-                .map_err(|err| laravel::Error::msg(format!("resume operations: {err:#}")))?;
+            operations::resume(&state).await?;
             let heartbeats = (*state).clone();
-            tokio::spawn(async move {
+            laravel::task::spawn(async move {
                 // The Gateway cannot work without heartbeats; systemd restarts it.
                 if let Err(err) = heartbeats::run(heartbeats).await {
                     tracing::error!(%err, "heartbeat listener ended");
@@ -105,4 +145,73 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         })
+}
+
+/// A test application: an in-memory database that each test migrates and rolls back, a fresh
+/// `APP_KEY`, and a NATS client that never reaches a server.
+#[cfg(test)]
+pub fn testing() -> Application {
+    testing_with(|_| {})
+}
+
+/// [`testing`] after `change` adjusts the Gateway's settings.
+#[cfg(test)]
+pub fn testing_with(change: fn(&mut AppState)) -> Application {
+    use laravel::crypt::{Cipher, Encrypter};
+
+    let env = Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
+    ]);
+    configure(
+        "127.0.0.1:8080",
+        env,
+        ConnectionConfig::new("sqlite::memory:"),
+    )
+    .refresh_database()
+    .with_services(move |services| {
+        services.singleton(move |_| async move {
+            let mut state = AppState::offline().await;
+            change(&mut state);
+            Ok(state)
+        });
+    })
+    .create()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gateway_database_is_wal_and_migrates_once() {
+        let dir = std::env::temp_dir().join(format!("orbit-gateway-wal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([(
+                "APP_KEY",
+                laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+            )]),
+            sqlite(path.to_str().unwrap()),
+        )
+        .create();
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            migrate().await.unwrap();
+            let ran: i64 = crate::db::sql("SELECT COUNT(*) FROM migrations")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ran, 1);
+            crate::db::ping().await.unwrap();
+        }));
+        // SQLite header bytes 18 and 19 are 2 in WAL mode.
+        let header = std::fs::read(&path).unwrap();
+        assert_eq!(&header[18..20], &[2, 2]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

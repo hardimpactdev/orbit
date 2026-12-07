@@ -4,14 +4,12 @@ mod api;
 mod app;
 mod db;
 mod heartbeats;
-#[cfg(test)]
-mod laravel_base;
 mod operations;
 mod redact;
 mod secret;
 
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Context;
 
@@ -62,7 +60,6 @@ impl Config {
 /// Shared state for HTTP handlers and background loops.
 #[derive(Clone)]
 pub struct AppState {
-    pub db: Arc<Mutex<rusqlite::Connection>>,
     pub nats: async_nats::Client,
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
@@ -75,15 +72,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Opens the database and connects to NATS.
+    /// Connects to NATS.
     pub async fn connect(config: &Config) -> anyhow::Result<Self> {
-        let conn = db::open(&config.db_path)
-            .with_context(|| format!("open database {}", config.db_path))?;
         let nats = async_nats::connect(&config.nats_url)
             .await
             .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
         Ok(Self {
-            db: Arc::new(Mutex::new(conn)),
             nats,
             subject_prefix: config.subject_prefix.as_str().into(),
             token: config.token.as_str().into(),
@@ -91,6 +85,27 @@ impl AppState {
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
             domain_suffix: config.domain_suffix.as_str().into(),
         })
+    }
+}
+
+#[cfg(test)]
+impl AppState {
+    /// Test settings and a NATS client that never reaches a server; it keeps retrying in the
+    /// background, so node contact fails as it does for an offline node.
+    pub async fn offline() -> Self {
+        let nats = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .expect("a retrying client connects lazily");
+        Self {
+            nats,
+            subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
+            token: "t".into(),
+            started_at: chrono::Utc::now(),
+            node_add_timeout: chrono::TimeDelta::seconds(600),
+            domain_suffix: "orbit".into(),
+        }
     }
 }
 

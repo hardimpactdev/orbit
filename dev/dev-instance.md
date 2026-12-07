@@ -138,6 +138,10 @@ keeps the 3 newest versions. A release build takes about 1 minute cold.
 - `/etc/orbit/gateway.env` (root, mode 0600): `ORBIT_TOKEN` (random 32 bytes, hex), `ORBIT_DB=/var/lib/orbit/gateway.db`,
   `ORBIT_LISTEN=0.0.0.0:8080`, `ORBIT_NATS_URL=nats://127.0.0.1:4222`, `ORBIT_SUBJECT_PREFIX=orbit`.
 - SQLite at `/var/lib/orbit/gateway.db`, WAL mode (header bytes 18-19 are 2, `-wal` and `-shm` files present).
+- One-time step for the laravel-rust Gateway (`dev/laravel-rust-move.md`, step 2): its schema comes from one baseline
+  migration recorded in a `migrations` table, not `PRAGMA user_version`. A database the rusqlite Gateway made has no
+  `migrations` table, so the new Gateway fails on `CREATE TABLE nodes`. Its rows are test data, so stop
+  `orbit-gateway`, move `gateway.db`, `-wal` and `-shm` aside, and start it again: it builds a fresh database.
 - Agents on the app nodes use `ORBIT_NATS_URL=nats://10.232.2.11:4222`, `ORBIT_SUBJECT_PREFIX=orbit`.
 - Both units are enabled and came back after `incus restart gateway`.
 

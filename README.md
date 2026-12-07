@@ -78,6 +78,16 @@ Tools are optional host packages (`apt`) and binary releases such as the Conn Se
 
 To add an agent action, write one function in `crates/agent/src/executor/` and add one arm to `executor::dispatch`. Role installs go in `crates/agent/src/executor/role.rs`.
 
+## Gateway database
+
+The Gateway keeps its state in the SQLite file `ORBIT_DB`, in WAL mode, through laravel-rust. Its schema lives in
+`crates/gateway/database/migrations`; the Gateway runs the migrations the file has not seen each time it starts and
+records them in the `migrations` table.
+
+Migrations only add: new tables, new columns, new indexes. A migration never drops or renames a table or column in place.
+Then a rollback to the previous Gateway binary still runs on the current database file. The baseline migration replaced
+the earlier rusqlite migrations once, before any real data existed.
+
 ## Running next to the current Orbit
 
 On nodes shared with the running Orbit, this Orbit uses these config values so no name clashes:

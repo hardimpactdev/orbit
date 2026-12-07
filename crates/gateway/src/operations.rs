@@ -75,29 +75,24 @@ pub type JobResult = Result<Value, String>;
 pub mod processes;
 
 /// Records a running Operation and spawns `job` for it.
-pub fn start<Fut>(
+pub async fn start<Fut>(
     state: &AppState,
     node: &str,
     kind: &str,
     input: Value,
     job: impl FnOnce(AppState) -> Fut,
-) -> rusqlite::Result<Operation>
+) -> crate::db::Result<Operation>
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    let op = record(&state.db.lock().unwrap(), node, kind, input)?;
+    let op = record(node, kind, input).await?;
     run(state, op.clone(), job);
     Ok(op)
 }
 
-/// Records a running Operation on `conn`, so a caller can check and record under one lock.
-/// [`run`] then starts its job.
-pub fn record(
-    conn: &rusqlite::Connection,
-    node: &str,
-    kind: &str,
-    input: Value,
-) -> rusqlite::Result<Operation> {
+/// Records a running Operation, so a caller can check and record in one transaction. [`run`]
+/// then starts its job, after the transaction commits.
+pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<Operation> {
     let op = Operation {
         id: Uuid::new_v4(),
         node: node.into(),
@@ -109,7 +104,7 @@ pub fn record(
         created_at: Utc::now(),
         finished_at: None,
     };
-    db::insert_operation(conn, &op)?;
+    db::insert_operation(&op).await?;
     Ok(op)
 }
 
@@ -118,16 +113,12 @@ pub fn run<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> F
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    spawn(state, op, job(state.clone()));
+    spawn(op, job(state.clone()));
 }
 
-fn spawn(
-    state: &AppState,
-    mut op: Operation,
-    job: impl Future<Output = JobResult> + Send + 'static,
-) {
-    let state = state.clone();
-    tokio::spawn(async move {
+fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'static) {
+    // laravel's task carries the application context, so the job's queries reach the database.
+    laravel::task::spawn(async move {
         let outcome = job.await;
         match outcome {
             Ok(result) => {
@@ -141,31 +132,30 @@ fn spawn(
         }
         op.finished_at = Some(Utc::now());
         tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, status = op.status.as_str(), error = ?op.error, "operation finished");
-        if let Err(err) = db::finish_operation(&state.db.lock().unwrap(), &op) {
+        if let Err(err) = db::finish_operation(&op).await {
             tracing::error!(%err, id = %op.id, "store operation outcome");
         }
     });
 }
 
 /// After a Gateway restart: resume node.add waits, fail every other running Operation.
-pub fn resume(state: &AppState) -> rusqlite::Result<()> {
-    let running = db::running_operations(&state.db.lock().unwrap())?;
+pub async fn resume(state: &AppState) -> crate::db::Result<()> {
+    let running = db::running_operations().await?;
     for mut op in running {
         if op.kind == kind::NODE_ADD {
             let deadline = op.created_at + state.node_add_timeout;
             tracing::info!(id = %op.id, node = %op.node, "resuming node.add");
             let job = node_add(state.clone(), op.node.clone(), deadline);
-            spawn(state, op, job);
+            spawn(op, job);
         } else {
             op.status = Status::Failed;
             op.error = Some("interrupted: the Gateway restarted".into());
             op.finished_at = Some(Utc::now());
-            let conn = state.db.lock().unwrap();
-            db::finish_operation(&conn, &op)?;
-            instances::interrupted(&conn, &op)?;
+            db::finish_operation(&op).await?;
+            instances::interrupted(&op).await?;
         }
     }
-    db::processes::fail_unfinished(&state.db.lock().unwrap(), Utc::now())?;
+    db::processes::fail_unfinished(Utc::now()).await?;
     Ok(())
 }
 
@@ -173,19 +163,19 @@ pub fn is_online(last_seen: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     last_seen.is_some_and(|seen| (now - seen).num_seconds() < ONLINE_WINDOW_SECS)
 }
 
-pub(crate) fn db_err(err: rusqlite::Error) -> String {
+pub(crate) fn db_err(err: laravel::Error) -> String {
     tracing::error!(%err, "database error in operation");
     "database error".into()
 }
 
-fn load_node(state: &AppState, name: &str) -> Result<Option<db::Node>, String> {
-    db::get_node(&state.db.lock().unwrap(), name).map_err(db_err)
+async fn load_node(name: &str) -> Result<Option<db::Node>, String> {
+    db::get_node(name).await.map_err(db_err)
 }
 
 /// node.add: waits for the node's first heartbeat, then sends `role.add` for each pending role.
 pub async fn node_add(state: AppState, name: String, deadline: DateTime<Utc>) -> JobResult {
     let node = loop {
-        match load_node(&state, &name)? {
+        match load_node(&name).await? {
             None => return Err(format!("node {name} was removed")),
             Some(n) if n.last_seen.is_some() => break n,
             Some(_) => {}
@@ -212,12 +202,14 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
 }
 
 async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
-    let res = match require_online(state, node) {
+    let res = match require_online(node).await {
         Ok(()) => send_action(state, node, action::ROLE_ADD, json!({"role": role})).await,
         Err(e) => Err(e),
     };
     let status = if res.is_ok() { "active" } else { "failed" };
-    db::set_role(&state.db.lock().unwrap(), node, role, status, Utc::now()).map_err(db_err)?;
+    db::set_role(node, role, status, Utc::now())
+        .await
+        .map_err(db_err)?;
     res.map_err(|e| format!("role {role}: {e}"))
 }
 
@@ -229,14 +221,15 @@ pub async fn role_remove(
     role: String,
     previous: String,
 ) -> JobResult {
-    let res = match require_online(&state, &node) {
+    let res = match require_online(&node).await {
         Ok(()) => send_action(&state, &node, action::ROLE_REMOVE, json!({"role": role})).await,
         Err(e) => Err(e),
     };
-    let conn = state.db.lock().unwrap();
     match &res {
-        Ok(_) => db::delete_role(&conn, &node, &role).map_err(db_err)?,
-        Err(_) => db::set_role(&conn, &node, &role, &previous, Utc::now()).map_err(db_err)?,
+        Ok(_) => db::delete_role(&node, &role).await.map_err(db_err)?,
+        Err(_) => db::set_role(&node, &role, &previous, Utc::now())
+            .await
+            .map_err(db_err)?,
     }
     res
 }
@@ -244,7 +237,7 @@ pub async fn role_remove(
 /// node.remove: an online node gets `node.remove` (its agent stops itself); then the
 /// node and its roles are deleted. An offline node is deleted without contact.
 pub async fn node_remove(state: AppState, node: String) -> JobResult {
-    let Some(n) = load_node(&state, &node)? else {
+    let Some(n) = load_node(&node).await? else {
         return Err(format!("node {node} not found"));
     };
     let agent = if is_online(n.last_seen, Utc::now()) {
@@ -252,7 +245,7 @@ pub async fn node_remove(state: AppState, node: String) -> JobResult {
     } else {
         None
     };
-    db::delete_node(&state.db.lock().unwrap(), &node).map_err(db_err)?;
+    db::delete_node(&node).await.map_err(db_err)?;
     Ok(json!({"contacted": agent.is_some(), "agent": agent}))
 }
 
@@ -261,8 +254,8 @@ pub async fn node_action(state: AppState, node: String, kind: String, params: Va
     send_action(&state, &node, &kind, params).await
 }
 
-pub(crate) fn require_online(state: &AppState, node: &str) -> Result<(), String> {
-    match load_node(state, node)? {
+pub(crate) async fn require_online(node: &str) -> Result<(), String> {
+    match load_node(node).await? {
         None => Err(format!("node {node} not found")),
         Some(n) if !is_online(n.last_seen, Utc::now()) => Err(format!("node {node} is offline")),
         Some(_) => Ok(()),

@@ -16,9 +16,8 @@ async fn status(state: Inject<AppState>) -> ApiResult {
     let now = Utc::now();
     let online_since = now - TimeDelta::seconds(ONLINE_WINDOW_SECS);
     let (database_ok, nodes) = {
-        let conn = state.db.lock().unwrap();
-        let counts = db::node_counts(&conn, online_since);
-        (db::ping(&conn).is_ok() && counts.is_ok(), counts.ok())
+        let counts = db::node_counts(online_since).await;
+        (db::ping().await.is_ok() && counts.is_ok(), counts.ok())
     };
     let nats_connected = state.nats.connection_state() == async_nats::connection::State::Connected;
     Ok(data(json!({

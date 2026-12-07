@@ -101,8 +101,9 @@ fn process_id(raw: &str) -> ApiResult<i64> {
         .ok_or_else(|| ApiError::validation("process: must be a positive integer"))
 }
 
-fn find(conn: &rusqlite::Connection, id: i64) -> ApiResult<Process> {
-    pdb::get_process(conn, id)?
+async fn find(id: i64) -> ApiResult<Process> {
+    pdb::get_process(id)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("process {id} not found")))
 }
 
@@ -114,12 +115,14 @@ fn busy() -> ApiError {
 }
 
 /// Resolves an owner to its node; an unknown owner is 404.
-fn owner_node(conn: &rusqlite::Connection, owner: &Owner) -> ApiResult<String> {
+async fn owner_node(owner: &Owner) -> ApiResult<String> {
     match owner {
-        Owner::Node(n) => db::get_node(conn, n)?
+        Owner::Node(n) => db::get_node(n)
+            .await?
             .map(|n| n.name)
             .ok_or_else(|| ApiError::not_found(format!("node {n} not found"))),
-        Owner::Instance(i) => pdb::instance_node(conn, *i)?
+        Owner::Instance(i) => pdb::instance_node(*i)
+            .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {i} not found"))),
     }
 }
@@ -162,10 +165,7 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-async fn list(
-    state: Inject<AppState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
-) -> ApiResult {
+async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let mut e = Errors::default();
@@ -188,9 +188,8 @@ async fn list(
                 .map_err(|_| ApiError::validation("invalid cursor"))?,
         ),
     };
-    let conn = state.db.lock().unwrap();
-    owner_node(&conn, &owner)?;
-    let mut rows = pdb::list_processes(&conn, &owner, after, limit + 1)?;
+    owner_node(&owner).await?;
+    let mut rows = pdb::list_processes(&owner, after, limit + 1).await?;
     let next = if rows.len() > limit {
         rows.truncate(limit);
         rows.last().map(|p| encode_cursor(&p.id.to_string()))
@@ -367,10 +366,11 @@ async fn create(
 ) -> ApiResult<Response> {
     let Json(StrictValue(body)) = body?;
     let body = validate_create(body)?;
-    let (p, op) = {
-        let conn = state.db.lock().unwrap();
-        let node = owner_node(&conn, &body.owner)?;
-        if pdb::find_by_name(&conn, &body.owner, &body.name)?.is_some() {
+    let start = body.start;
+    // The name check, the Process and its Operation are one transaction.
+    let (p, op) = super::transaction(async move || {
+        let node = owner_node(&body.owner).await?;
+        if pdb::find_by_name(&body.owner, &body.name).await?.is_some() {
             return Err(ApiError::conflict(
                 "process.name_taken",
                 "another Process of this owner already uses this name",
@@ -380,9 +380,7 @@ async fn create(
             Owner::Node(n) => ("node", json!(n), None),
             Owner::Instance(i) => ("instance", json!(i), Some(*i)),
         };
-        let tx = conn.unchecked_transaction()?;
         let p = pdb::insert_process(
-            &tx,
             &NewProcess {
                 node: node.clone(),
                 instance_id,
@@ -398,16 +396,16 @@ async fn create(
                 .into(),
             },
             Utc::now(),
-        )?;
+        )
+        .await?;
         let input = json!({
             "process": p.id, "name": p.name, "target_type": target_type,
             "target_id": target_id, "start": body.start,
         });
-        let op = operations::record(&tx, &node, kind::PROCESS_CREATE, input)?;
-        tx.commit()?;
-        (p, op)
-    };
-    let start = body.start;
+        let op = operations::record(&node, kind::PROCESS_CREATE, input).await?;
+        Ok((p, op))
+    })
+    .await?;
     operations::run(&state, op.clone(), move |s| jobs::create(s, p.id, start));
     Ok(accepted(op))
 }
@@ -415,26 +413,23 @@ async fn create(
 // ---- start, stop, restart, destroy ----
 
 /// Checks the Process is free and records its Operation under one lock.
-fn begin(
-    state: &AppState,
+async fn begin(
     raw: &str,
     kind: &str,
     check: impl FnOnce(&Process) -> ApiResult<()>,
 ) -> ApiResult<(Process, db::Operation)> {
-    let id = process_id(raw)?;
-    let conn = state.db.lock().unwrap();
-    let p = find(&conn, id)?;
-    check(&p)?;
-    if pdb::process_busy(&conn, id)? {
-        return Err(busy());
-    }
-    let op = operations::record(
-        &conn,
-        &p.node,
-        kind,
-        json!({"process": p.id, "name": p.name}),
-    )?;
-    Ok((p, op))
+    crate::api::transaction(async move || {
+        let id = process_id(raw)?;
+        let p = find(id).await?;
+        check(&p)?;
+        if pdb::process_busy(id).await? {
+            return Err(busy());
+        }
+        let op =
+            operations::record(&p.node, kind, json!({"process": p.id, "name": p.name})).await?;
+        Ok((p, op))
+    })
+    .await
 }
 
 async fn control(
@@ -443,7 +438,7 @@ async fn control(
     kind: &'static str,
     agent: &'static str,
 ) -> ApiResult<Response> {
-    let (p, op) = begin(&state, &raw, kind, |_| Ok(()))?;
+    let (p, op) = begin(&raw, kind, |_| Ok(())).await?;
     operations::run(&state, op.clone(), move |s| jobs::control(s, p.id, agent));
     Ok(accepted(op))
 }
@@ -486,7 +481,7 @@ async fn destroy(
                 })?),
             }
         };
-    let (p, op) = begin(&state, &raw, kind::PROCESS_DESTROY, |p| {
+    let (p, op) = begin(&raw, kind::PROCESS_DESTROY, |p| {
         match (p.instance_id, confirm) {
             (Some(_), None) => Err(ApiError::validation(
                 "instance_id: is required to destroy an Instance's Process",
@@ -501,7 +496,8 @@ async fn destroy(
             )),
             _ => Ok(()),
         }
-    })?;
+    })
+    .await?;
     operations::run(&state, op.clone(), move |s| jobs::destroy(s, p.id));
     Ok(accepted(op))
 }
@@ -526,10 +522,12 @@ async fn logs(
         return Err(ApiError::validation("lines: must be between 1 and 1000"));
     }
     let id = process_id(&raw)?;
-    let p = find(&state.db.lock().unwrap(), id)?;
+    let p = find(id).await?;
     let unavailable =
         |m: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", m);
-    operations::require_online(&state, &p.node).map_err(unavailable)?;
+    operations::require_online(&p.node)
+        .await
+        .map_err(unavailable)?;
     let out = operations::send_action(
         &state,
         &p.node,

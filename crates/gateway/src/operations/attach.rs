@@ -8,10 +8,10 @@
 //! the stored keys. A failed run records nothing, so the same call can run again.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use chrono::Utc;
 use orbit_proto::action;
-use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -185,14 +185,18 @@ impl Change {
 
 /// Runs the change on the node, then records it with `record` and stores the keys in one transaction. Answers the node's
 /// report (key names only) under `node` and `summary` beside it.
-pub async fn run(
+pub async fn run<R>(
     state: AppState,
     change: Change,
     summary: Value,
-    record: impl FnOnce(&Connection) -> rusqlite::Result<()> + Send + 'static,
-) -> JobResult {
-    require_online(&state, &change.node)?;
-    let current = idb::get(&state.db.lock().unwrap(), change.instance_id)
+    record: impl FnOnce() -> R + Send + 'static,
+) -> JobResult
+where
+    R: Future<Output = crate::db::Result<()>> + Send,
+{
+    require_online(&change.node).await?;
+    let current = idb::get(change.instance_id)
+        .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", change.instance_id))?;
     let out = send_action(
@@ -202,19 +206,23 @@ pub async fn run(
         change.params(&current.environment),
     )
     .await?;
-    let conn = state.db.lock().unwrap();
-    let tx = conn.unchecked_transaction().map_err(db_err)?;
-    let mut env = idb::get(&tx, change.instance_id)
-        .map_err(db_err)?
-        .ok_or_else(|| format!("instance {} was removed", change.instance_id))?
-        .environment;
-    for key in &change.forget {
-        env.remove(key);
-    }
-    env.extend(change.set);
-    record(&tx).map_err(db_err)?;
-    idb::set_environment(&tx, change.instance_id, &env, Utc::now()).map_err(db_err)?;
-    tx.commit().map_err(db_err)?;
+    let env = laravel::db::transaction(async |_| {
+        let mut env = idb::get(change.instance_id)
+            .await?
+            .ok_or_else(|| {
+                laravel::Error::msg(format!("instance {} was removed", change.instance_id))
+            })?
+            .environment;
+        for key in &change.forget {
+            env.remove(key);
+        }
+        env.extend(change.set);
+        record().await?;
+        idb::set_environment(change.instance_id, &env, Utc::now()).await?;
+        Ok(env)
+    })
+    .await
+    .map_err(db_err)?;
     let mut result = summary;
     result["key_count"] = json!(env.len());
     result["changed"] = json!(
@@ -226,13 +234,10 @@ pub async fn run(
 }
 
 /// The prefixes of an Instance's database attachments, by server port: the container paths they need.
-pub fn ports_in_use(
-    conn: &Connection,
-    instance_id: i64,
-) -> rusqlite::Result<BTreeMap<String, i64>> {
+pub async fn ports_in_use(instance_id: i64) -> crate::db::Result<BTreeMap<String, i64>> {
     let mut out = BTreeMap::new();
-    for t in crate::db::databases::targets(conn, instance_id)? {
-        if let Some(server) = crate::db::databases::get_server_by_id(conn, t.database.server_id)? {
+    for t in crate::db::databases::targets(instance_id).await? {
+        if let Some(server) = crate::db::databases::get_server_by_id(t.database.server_id).await? {
             out.insert(t.prefix, server.port);
         }
     }

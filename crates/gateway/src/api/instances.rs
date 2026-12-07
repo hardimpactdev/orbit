@@ -78,19 +78,16 @@ fn view(i: Instance, p: &Project) -> Value {
     })
 }
 
-fn project_of(conn: &rusqlite::Connection, i: &Instance) -> ApiResult<Project> {
-    let slug: String = conn.query_row(
-        "SELECT slug FROM projects WHERE id = ?1",
-        [i.project_id],
-        |r| r.get(0),
-    )?;
-    Ok(pdb::get_project(conn, &slug)?.expect("an Instance's Project exists"))
+async fn project_of(i: &Instance) -> ApiResult<Project> {
+    Ok(pdb::get_project_by_id(i.project_id)
+        .await?
+        .expect("an Instance's Project exists"))
 }
 
-fn find(conn: &rusqlite::Connection, id: &str) -> ApiResult<Instance> {
+async fn find(id: &str) -> ApiResult<Instance> {
     let not_found = || ApiError::not_found(format!("instance {id} not found"));
     let id: i64 = id.parse().map_err(|_| not_found())?;
-    idb::get(conn, id)?.ok_or_else(not_found)
+    idb::get(id).await?.ok_or_else(not_found)
 }
 
 // ---- create ----
@@ -252,9 +249,8 @@ async fn create(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     let c = validate_create(&body)?;
-    let instance = {
-        let conn = state.db.lock().unwrap();
-        let p = pdb::get_project(&conn, &c.project)?.ok_or_else(|| {
+    let instance = crate::api::transaction(async || {
+        let p = pdb::get_project(&c.project).await?.ok_or_else(|| {
             ApiError::validation(format!("project: project {} not found", c.project))
         })?;
         let kind: ProjectType = p.kind.parse().expect("stored type is valid");
@@ -272,7 +268,8 @@ async fn create(
             rules::check_root(&mut e, r, kind);
             e.finish()?;
         }
-        let node = db::get_node(&conn, &c.node)?
+        let node = db::get_node(&c.node)
+            .await?
             .ok_or_else(|| ApiError::validation(format!("node: node {} not found", c.node)))?;
         if !node
             .roles
@@ -285,7 +282,7 @@ async fn create(
             ));
         }
         let name = resolve_name(&p, &c.name);
-        if idb::by_name(&conn, p.id, &name)?.is_some() {
+        if idb::by_name(p.id, &name).await?.is_some() {
             return Err(ApiError::conflict(
                 "instance.exists",
                 format!("project {} already has an Instance {name}", p.slug),
@@ -294,7 +291,7 @@ async fn create(
         let default = if name == DEFAULT {
             None
         } else {
-            let d = idb::by_name(&conn, p.id, DEFAULT)?.ok_or_else(|| {
+            let d = idb::by_name(p.id, DEFAULT).await?.ok_or_else(|| {
                 ApiError::conflict(
                     "instance.default_missing",
                     format!(
@@ -317,7 +314,7 @@ async fn create(
             }
             Some(d)
         };
-        let all = pdb::list_project_processes(&conn, p.id, None, 10_000)?;
+        let all = pdb::list_project_processes(p.id, None, 10_000).await?;
         if let Some(d) = all.iter().find(|d| {
             d.environments.iter().any(|e| e == DEVELOPMENT)
                 && d.spec.get("runtime").and_then(Value::as_str) != Some("systemd")
@@ -348,8 +345,7 @@ async fn create(
         };
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
-        let tx = conn.unchecked_transaction()?;
-        let instance = idb::insert(&tx, &new, Utc::now())?;
+        let instance = idb::insert(&new, Utc::now()).await?;
         if let Some(domain) = &c.domain {
             let suffix = format!(".{}", state.domain_suffix);
             let route = NewRoute {
@@ -371,21 +367,22 @@ async fn create(
                     p.slug
                 )));
             }
-            if rdb::insert(&tx, &route, Utc::now())?.is_none() {
+            if rdb::insert(&route, Utc::now()).await?.is_none() {
                 return Err(ApiError::conflict(
                     "route.target_conflict",
                     format!("another Route already serves {domain}"),
                 ));
             }
         }
-        tx.commit()?;
-        instance
-    };
+        Ok(instance)
+    })
+    .await?;
     let id = instance.id;
     let input = json!({"instance_id": id, "project": c.project, "name": instance.name});
     let op = operations::start(&state, &instance.node, ops::CREATE, input, move |s| {
         ops::create(s, id)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -400,10 +397,7 @@ struct ListQuery {
 }
 
 /// Instances in id order. The cursor holds the last id.
-async fn list(
-    state: Inject<AppState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
-) -> ApiResult {
+async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q
@@ -415,11 +409,11 @@ async fn list(
                 .map_err(|_| ApiError::validation("invalid cursor"))
         })
         .transpose()?;
-    let conn = state.db.lock().unwrap();
     let project = match &q.project {
         None => None,
         Some(slug) => Some(
-            pdb::get_project(&conn, slug)?
+            pdb::get_project(slug)
+                .await?
                 .ok_or_else(|| ApiError::not_found(format!("project {slug} not found")))?,
         ),
     };
@@ -428,7 +422,7 @@ async fn list(
         node: q.node.as_deref(),
         after,
     };
-    let mut rows = idb::list(&conn, &filter, limit + 1)?;
+    let mut rows = idb::list(&filter, limit + 1).await?;
     let next = if rows.len() > limit {
         rows.truncate(limit);
         rows.last().map(|i| encode_cursor(&i.id.to_string()))
@@ -437,16 +431,15 @@ async fn list(
     };
     let mut items = Vec::with_capacity(rows.len());
     for i in rows {
-        let p = project_of(&conn, &i)?;
+        let p = project_of(&i).await?;
         items.push(view(i, &p));
     }
     Ok(page(items, next))
 }
 
-async fn show(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
-    let i = find(&conn, &id)?;
-    let p = project_of(&conn, &i)?;
+async fn show(Path(id): Path<String>) -> ApiResult {
+    let i = find(&id).await?;
+    let p = project_of(&i).await?;
     Ok(data(view(i, &p)))
 }
 
@@ -455,34 +448,34 @@ async fn show(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
 /// Starts instance.destroy. Refuses while another Operation runs on the Instance, and for a default that still has
 /// copies (Orbit's `instance.default_has_copies`).
 async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let i = {
-        let conn = state.db.lock().unwrap();
-        let i = find(&conn, &id)?;
+    let i = crate::api::transaction(async || {
+        let i = find(&id).await?;
         if i.status == status::CREATING
             || i.status == status::DESTROYING
             || idb::busy(
-                &conn,
                 i.id,
                 &[ops::CREATE, ops::DESTROY]
                     .into_iter()
                     .chain(attach::kind::ALL)
                     .collect::<Vec<_>>(),
-            )?
+            )
+            .await?
         {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("instance {} is {}", i.id, i.status),
             ));
         }
-        if i.is_default() && idb::copies(&conn, i.id)? > 0 {
+        if i.is_default() && idb::copies(i.id).await? > 0 {
             return Err(ApiError::conflict(
                 "instance.default_has_copies",
                 "destroy the Instances copied from this default first",
             ));
         }
-        idb::set_status(&conn, i.id, status::DESTROYING, Utc::now())?;
-        i
-    };
+        idb::set_status(i.id, status::DESTROYING, Utc::now()).await?;
+        Ok(i)
+    })
+    .await?;
     let id = i.id;
     let op = operations::start(
         &state,
@@ -490,7 +483,8 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         ops::DESTROY,
         json!({"instance_id": id}),
         move |s| ops::destroy(s, id),
-    )?;
+    )
+    .await?;
     Ok(accepted(op))
 }
 

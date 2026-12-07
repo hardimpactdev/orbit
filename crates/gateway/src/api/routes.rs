@@ -56,10 +56,10 @@ fn view(r: Route) -> Value {
     v
 }
 
-fn find(state: &AppState, id: &str) -> ApiResult<Route> {
+async fn find(id: &str) -> ApiResult<Route> {
     let not_found = || ApiError::not_found(format!("route {id} not found"));
     let id: i64 = id.parse().map_err(|_| not_found())?;
-    rdb::get(&state.db.lock().unwrap(), id)?.ok_or_else(not_found)
+    rdb::get(id).await?.ok_or_else(not_found)
 }
 
 // ---- validation ----
@@ -130,8 +130,9 @@ fn domain_conflict(domain: &str) -> ApiError {
 }
 
 /// The node must hold a Caddy role and be online, and no other Route change may be running on it.
-fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
-    let n = db::get_node(&state.db.lock().unwrap(), node)?
+async fn serving_node(_state: &AppState, node: &str) -> ApiResult<db::Node> {
+    let n = db::get_node(node)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
     if !n
         .roles
@@ -151,15 +152,13 @@ fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
             format!("node {node} is offline"),
         ));
     }
-    refuse_held(state, node)?;
+    refuse_held(node).await?;
     Ok(n)
 }
 
-fn refuse_held(state: &AppState, node: &str) -> ApiResult<()> {
-    let conn = state.db.lock().unwrap();
+async fn refuse_held(node: &str) -> ApiResult<()> {
     for k in kind::ALL {
         let running = db::list_operations(
-            &conn,
             &OperationFilter {
                 node: Some(node),
                 kind: Some(k),
@@ -167,7 +166,8 @@ fn refuse_held(state: &AppState, node: &str) -> ApiResult<()> {
                 before: None,
             },
             1,
-        )?;
+        )
+        .await?;
         if !running.is_empty() {
             return Err(ApiError::conflict(
                 "route.publication_held",
@@ -270,29 +270,33 @@ async fn create(
     let Json(body) = body?;
     let mut new = validate_create(&body, &state.domain_suffix)?;
     if let Some(id) = new.instance_id {
-        let target = rdb::instance_target(&state.db.lock().unwrap(), id)?
+        let target = rdb::instance_target(id)
+            .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {id} not found")))?;
         servable(&target)?;
         new.node = target.node;
     }
-    serving_node(&state, &new.node)?;
-    let id = rdb::insert(&state.db.lock().unwrap(), &new, Utc::now())?
+    serving_node(&state, &new.node).await?;
+    let id = rdb::insert(&new, Utc::now())
+        .await?
         .ok_or_else(|| domain_conflict(&new.domain))?;
     let input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
         "instance_id": new.instance_id, "web_root": new.web_root, "upstream": new.upstream});
     let node = new.node.clone();
     let op = operations::start(&state, &new.node, kind::CREATE, input, move |s| {
         create_job(s, node, id)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
 async fn create_job(state: AppState, node: String, id: i64) -> JobResult {
     let res = converge(&state, &node, None).await;
     let status = if res.is_ok() { "active" } else { "failed" };
-    let conn = state.db.lock().unwrap();
-    rdb::set_status(&conn, id, status, Utc::now()).map_err(db_err)?;
-    let route = rdb::get(&conn, id).map_err(db_err)?.map(view);
+    rdb::set_status(id, status, Utc::now())
+        .await
+        .map_err(db_err)?;
+    let route = rdb::get(id).await.map_err(db_err)?.map(view);
     res.map(|caddy| json!({"route": route, "caddy": caddy}))
 }
 
@@ -304,10 +308,7 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-async fn list(
-    state: Inject<AppState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
-) -> ApiResult {
+async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let before = q
@@ -319,7 +320,7 @@ async fn list(
                 .map_err(|_| ApiError::validation("invalid cursor"))
         })
         .transpose()?;
-    let mut routes = rdb::list(&state.db.lock().unwrap(), before, limit + 1)?;
+    let mut routes = rdb::list(before, limit + 1).await?;
     let next = if routes.len() > limit {
         routes.truncate(limit);
         routes.last().map(|r| encode_cursor(&r.id.to_string()))
@@ -329,8 +330,8 @@ async fn list(
     Ok(page(routes.into_iter().map(view).collect::<Vec<_>>(), next))
 }
 
-async fn show(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
-    Ok(data(view(find(&state, &id)?)))
+async fn show(Path(id): Path<String>) -> ApiResult {
+    Ok(data(view(find(&id).await?)))
 }
 
 // ---- destroy ----
@@ -348,7 +349,7 @@ async fn destroy(
     body: Option<Json<DestroyBody>>,
 ) -> ApiResult<Response> {
     let force = body.is_some_and(|Json(b)| b.force);
-    let route = find(&state, &id)?;
+    let route = find(&id).await?;
     if route.status == "removing" {
         return Err(ApiError::conflict(
             "route.publication_held",
@@ -356,18 +357,19 @@ async fn destroy(
         ));
     }
     // Forced on an unavailable node: the record goes now; the node's next converge drops the site.
-    let contact = match serving_node(&state, &route.node) {
+    let contact = match serving_node(&state, &route.node).await {
         Ok(_) => true,
         Err(e) if force && e.code == "route.executor_unavailable" => false,
         Err(e) => return Err(e),
     };
     let previous = route.status.clone();
-    rdb::set_status(&state.db.lock().unwrap(), route.id, "removing", Utc::now())?;
+    rdb::set_status(route.id, "removing", Utc::now()).await?;
     let input = json!({"route_id": route.id, "domain": route.domain, "force": force});
     let node = route.node.clone();
     let op = operations::start(&state, &route.node, kind::DESTROY, input, move |s| {
         destroy_job(s, node, route.id, previous, contact)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -383,10 +385,11 @@ async fn destroy_job(
     } else {
         Ok(json!({"contacted": false}))
     };
-    let conn = state.db.lock().unwrap();
     match &res {
-        Ok(_) => rdb::delete(&conn, id).map_err(db_err)?,
-        Err(_) => rdb::set_status(&conn, id, &previous, Utc::now()).map_err(db_err)?,
+        Ok(_) => rdb::delete(id).await.map_err(db_err)?,
+        Err(_) => rdb::set_status(id, &previous, Utc::now())
+            .await
+            .map_err(db_err)?,
     }
     res.map(|caddy| json!({"route_id": id, "caddy": caddy}))
 }
@@ -405,17 +408,19 @@ async fn target_set(
     body: Result<Json<TargetBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    let route = find(&state, &id)?;
-    let target = rdb::instance_target(&state.db.lock().unwrap(), body.instance_id)?
+    let route = find(&id).await?;
+    let target = rdb::instance_target(body.instance_id)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", body.instance_id)))?;
-    check_target(&state, &route, &target)?;
-    serving_node(&state, &route.node)?;
+    check_target(&route, &target).await?;
+    serving_node(&state, &route.node).await?;
     let input = json!({"route_id": route.id, "instance_id": target.id});
     let node = route.node.clone();
     let unchanged = route.instance_id == Some(target.id);
     let op = operations::start(&state, &route.node, kind::TARGET_SET, input, move |s| {
         target_job(s, node, route.id, target.id, unchanged)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -437,14 +442,14 @@ fn servable(target: &rdb::InstanceTarget) -> ApiResult<()> {
 }
 
 /// The target must be an active Instance of the Route's Project on the Route's node.
-fn check_target(state: &AppState, route: &Route, target: &rdb::InstanceTarget) -> ApiResult<()> {
+async fn check_target(route: &Route, target: &rdb::InstanceTarget) -> ApiResult<()> {
     let Some(current) = route.instance_id else {
         return Err(ApiError::conflict(
             "route.target_conflict",
             "a custom proxy Route has no Instance target",
         ));
     };
-    let current = rdb::instance_target(&state.db.lock().unwrap(), current)?;
+    let current = rdb::instance_target(current).await?;
     if current.is_some_and(|c| c.project_id != target.project_id) {
         return Err(ApiError::conflict(
             "route.target_app_conflict",
@@ -472,7 +477,9 @@ async fn target_job(
         return Ok(json!({"route_id": id, "changed": false}));
     }
     let caddy = converge(&state, &node, Some((id, instance_id))).await?;
-    rdb::set_instance(&state.db.lock().unwrap(), id, instance_id, Utc::now()).map_err(db_err)?;
+    rdb::set_instance(id, instance_id, Utc::now())
+        .await
+        .map_err(db_err)?;
     Ok(json!({"route_id": id, "changed": true, "caddy": caddy}))
 }
 
@@ -490,7 +497,7 @@ async fn converge_node(
     body: Result<Json<ConvergeBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    serving_node(&state, &body.node)?;
+    serving_node(&state, &body.node).await?;
     let node = body.node.clone();
     let op = operations::start(
         &state,
@@ -498,7 +505,8 @@ async fn converge_node(
         kind::CADDY_CONVERGE,
         json!({"node": body.node}),
         move |s| async move { converge(&s, &node, None).await },
-    )?;
+    )
+    .await?;
     Ok(accepted(op))
 }
 
@@ -532,8 +540,7 @@ pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Va
 /// Sends the node every Route it serves; `retarget` points one Route at another Instance.
 pub async fn converge(state: &AppState, node: &str, retarget: Option<(i64, i64)>) -> JobResult {
     let sites = {
-        let conn = state.db.lock().unwrap();
-        let mut routes = rdb::served_on(&conn, node).map_err(db_err)?;
+        let mut routes = rdb::served_on(node).await.map_err(db_err)?;
         if let Some((id, instance)) = retarget {
             for r in routes.iter_mut().filter(|r| r.id == id) {
                 r.instance_id = Some(instance);
@@ -542,7 +549,7 @@ pub async fn converge(state: &AppState, node: &str, retarget: Option<(i64, i64)>
         let mut sites = Vec::with_capacity(routes.len());
         for r in &routes {
             let target = match r.instance_id {
-                Some(id) => rdb::instance_target(&conn, id).map_err(db_err)?,
+                Some(id) => rdb::instance_target(id).await.map_err(db_err)?,
                 None => None,
             };
             sites.extend(site(r, target.as_ref())?);
@@ -558,7 +565,7 @@ pub async fn converge(state: &AppState, node: &str, retarget: Option<(i64, i64)>
     .await
 }
 
-fn db_err(err: rusqlite::Error) -> String {
+fn db_err(err: laravel::Error) -> String {
     tracing::error!(%err, "database error in route operation");
     "database error".into()
 }
@@ -566,6 +573,7 @@ fn db_err(err: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
+    use laravel::Application;
 
     use super::*;
     use crate::api::tests::{TestState, call, state};
@@ -620,12 +628,17 @@ mod tests {
         json!({"domain": domain, "node": "web", "upstream": "http://127.0.0.1:9000"})
     }
 
-    fn web_node(s: &TestState, role: &str, online: bool) {
-        let conn = s.db.lock().unwrap();
-        db::insert_node(&conn, "web", "h", &[role.into()], Utc::now()).unwrap();
-        db::set_role(&conn, "web", role, "active", Utc::now()).unwrap();
+    async fn web_node(role: &str, online: bool) {
+        db::insert_node("web", "h", &[role.into()], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("web", role, "active", Utc::now())
+            .await
+            .unwrap();
         if online {
-            db::record_heartbeat(&conn, "web", "0.1.0", Utc::now()).unwrap();
+            db::record_heartbeat("web", "0.1.0", Utc::now())
+                .await
+                .unwrap();
         }
     }
 
@@ -633,9 +646,9 @@ mod tests {
         call(s, Method::POST, "/api/v1/routes", Some(body)).await
     }
 
-    #[tokio::test]
-    async fn create_validates_the_body() {
-        let s = state().await;
+    #[laravel::test(app = crate::app::testing)]
+    async fn create_validates_the_body(app: Application) {
+        let s = state(&app).await;
         let x = "http://x";
         for (body, code) in [
             (
@@ -692,24 +705,27 @@ mod tests {
         assert_eq!(res["error"]["message"], "instance 7 not found");
     }
 
-    #[tokio::test]
-    async fn create_needs_an_online_node_with_caddy() {
-        let s = state().await;
-        web_node(&s, "database", true);
+    #[laravel::test(app = crate::app::testing)]
+    async fn create_needs_an_online_node_with_caddy(app: Application) {
+        let s = state(&app).await;
+        web_node("database", true).await;
         let (status, res) = post_route(&s, proxy("a.orbit")).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(res["error"]["code"], "route.executor_unavailable");
+    }
 
-        let s = state().await;
-        web_node(&s, "app-dev", false);
+    #[laravel::test(app = crate::app::testing)]
+    async fn create_needs_the_node_online(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", false).await;
         let (_, res) = post_route(&s, proxy("a.orbit")).await;
         assert_eq!(res["error"]["message"], "node web is offline");
     }
 
-    #[tokio::test]
-    async fn create_records_a_pending_route_and_refuses_a_taken_domain() {
-        let s = state().await;
-        web_node(&s, "app-dev", true);
+    #[laravel::test(app = crate::app::testing)]
+    async fn create_records_a_pending_route_and_refuses_a_taken_domain(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
         let (status, res) = post_route(&s, proxy("A.Orbit")).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "route.create");
@@ -725,11 +741,17 @@ mod tests {
         assert_eq!(r["data"]["targets"], json!([]));
         assert_eq!(r["data"]["upstream"], "http://127.0.0.1:9000");
 
-        // Without the running change, a taken domain is refused.
-        let s2 = state().await;
-        web_node(&s2, "app-dev", true);
+        let (_, list) = call(&s, Method::GET, "/api/v1/routes", None).await;
+        assert_eq!(list["data"][0]["domain"], "a.orbit");
+        let (status, _) = call(&s, Method::GET, "/api/v1/routes/nope", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn create_refuses_a_domain_another_route_serves(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
         rdb::insert(
-            &s2.db.lock().unwrap(),
             &NewRoute {
                 domain: "a.orbit".into(),
                 publication: "private".into(),
@@ -740,23 +762,18 @@ mod tests {
             },
             Utc::now(),
         )
+        .await
         .unwrap();
-        let (status, res) = post_route(&s2, proxy("a.orbit")).await;
+        let (status, res) = post_route(&s, proxy("a.orbit")).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(res["error"]["code"], "route.target_conflict");
-
-        let (_, list) = call(&s, Method::GET, "/api/v1/routes", None).await;
-        assert_eq!(list["data"][0]["domain"], "a.orbit");
-        let (status, _) = call(&s, Method::GET, "/api/v1/routes/nope", None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
-    #[tokio::test]
-    async fn destroy_with_force_deletes_a_route_on_an_offline_node() {
-        let s = state().await;
-        web_node(&s, "app-dev", false);
+    #[laravel::test(app = crate::app::testing)]
+    async fn destroy_with_force_deletes_a_route_on_an_offline_node(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", false).await;
         let id = rdb::insert(
-            &s.db.lock().unwrap(),
             &NewRoute {
                 domain: "a.orbit".into(),
                 publication: "private".into(),
@@ -767,6 +784,7 @@ mod tests {
             },
             Utc::now(),
         )
+        .await
         .unwrap()
         .unwrap();
         let uri = format!("/api/v1/routes/{id}");
@@ -776,7 +794,7 @@ mod tests {
         let (status, _) = call(&s, Method::DELETE, &uri, Some(json!({"force": true}))).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         for _ in 0..100 {
-            if rdb::get(&s.db.lock().unwrap(), id).unwrap().is_none() {
+            if rdb::get(id).await.unwrap().is_none() {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -784,9 +802,9 @@ mod tests {
         panic!("route was not deleted");
     }
 
-    #[tokio::test]
-    async fn target_set_needs_an_instance() {
-        let s = state().await;
+    #[laravel::test(app = crate::app::testing)]
+    async fn target_set_needs_an_instance(app: Application) {
+        let s = state(&app).await;
         let (status, _) = call(
             &s,
             Method::PUT,
@@ -842,26 +860,23 @@ mod tests {
         assert!(site(&r, Some(&t)).is_err());
     }
 
-    #[tokio::test]
-    async fn app_routes_need_an_active_instance_that_serves_web() {
-        let s = state().await;
-        web_node(&s, "app-dev", true);
+    #[laravel::test(app = crate::app::testing)]
+    async fn app_routes_need_an_active_instance_that_serves_web(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
         let id =
-            crate::api::instances::tests::instance_on(&s, "web", "shop", "laravel-app", "creating");
+            crate::api::instances::tests::instance_on("web", "shop", "laravel-app", "creating")
+                .await;
         let (status, res) = post_route(&s, json!({"domain": "a.orbit", "instance_id": id})).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(res["error"]["code"], "route.target_inactive");
-        let id = crate::api::instances::tests::instance_on(
-            &s,
-            "web",
-            "pkg",
-            "laravel-package",
-            "active",
-        );
+        let id =
+            crate::api::instances::tests::instance_on("web", "pkg", "laravel-package", "active")
+                .await;
         let (_, res) = post_route(&s, json!({"domain": "b.orbit", "instance_id": id})).await;
         assert_eq!(res["error"]["code"], "route.target_conflict");
         let id =
-            crate::api::instances::tests::instance_on(&s, "web", "app", "laravel-app", "active");
+            crate::api::instances::tests::instance_on("web", "app", "laravel-app", "active").await;
         let (status, res) = post_route(
             &s,
             json!({"domain": "c.orbit", "instance_id": id, "web_root": "docs"}),

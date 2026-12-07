@@ -52,16 +52,16 @@ pub fn routes(route: &mut Router) {
 
 /// The Instance must be active on an online node, with no other lifecycle or attach Operation running (Orbit's
 /// `env.owner_unavailable` and `instance.lifecycle_busy`).
-fn settled_instance(state: &AppState, id: &str) -> ApiResult<(Instance, String)> {
-    let conn = state.db.lock().unwrap();
-    let i = find(&conn, id)?;
+async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> {
+    let i = find(id).await?;
     if i.status != status::ACTIVE {
         return Err(ApiError::conflict(
             "env.owner_unavailable",
             format!("instance {} is {}, not active", i.id, i.status),
         ));
     }
-    let online = crate::db::get_node(&conn, &i.node)?
+    let online = crate::db::get_node(&i.node)
+        .await?
         .is_some_and(|n| operations::is_online(n.last_seen, Utc::now()));
     if !online {
         return Err(ApiError::conflict(
@@ -71,13 +71,13 @@ fn settled_instance(state: &AppState, id: &str) -> ApiResult<(Instance, String)>
     }
     let mut kinds = vec![ops::CREATE, ops::DESTROY];
     kinds.extend(kind::ALL);
-    if idb::busy(&conn, i.id, &kinds)? {
+    if idb::busy(i.id, &kinds).await? {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             format!("another change of instance {} is running", i.id),
         ));
     }
-    let p = super::project_of(&conn, &i)?;
+    let p = super::project_of(&i).await?;
     let app = application(&i, &p);
     Ok((i, app))
 }
@@ -117,9 +117,9 @@ fn prefix(p: Option<&str>) -> ApiResult<String> {
 
 /// The database and its server. The database must be active, and its server on the Instance's node: Omega's PostgreSQL
 /// listens on its node's loopback only (deviation from Orbit, which reaches the server over WireGuard).
-fn attachable(state: &AppState, i: &Instance, slug: &str) -> ApiResult<(Database, Server)> {
-    let conn = state.db.lock().unwrap();
-    let d = ddb::get_database(&conn, slug)?
+async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server)> {
+    let d = ddb::get_database(slug)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
     if d.status != "active" {
         return Err(ApiError::conflict(
@@ -127,7 +127,8 @@ fn attachable(state: &AppState, i: &Instance, slug: &str) -> ApiResult<(Database
             format!("database {slug} is {}", d.status),
         ));
     }
-    let server = ddb::get_server_by_id(&conn, d.server_id)?
+    let server = ddb::get_server_by_id(d.server_id)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("database {slug} has no server")))?;
     if server.node != i.node {
         return Err(ApiError::new(
@@ -149,10 +150,11 @@ async fn database_add(
 ) -> ApiResult<Response> {
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let prefix = prefix(body.prefix.as_deref())?;
-    let (i, application) = settled_instance(&state, &id)?;
-    let (d, server) = attachable(&state, &i, &slug)?;
+    let (i, application) = settled_instance(&id).await?;
+    let (d, server) = attachable(&i, &slug).await?;
     let values = attach::database_values(&prefix, &d, &server);
-    let recorded = ddb::targets(&state.db.lock().unwrap(), i.id)?
+    let recorded = ddb::targets(i.id)
+        .await?
         .into_iter()
         .find(|t| t.prefix == prefix);
     let summary = json!({
@@ -187,10 +189,11 @@ async fn database_add(
     let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
     let (instance_id, connection_id) = (i.id, d.id);
     let op = operations::start(&state, &i.node, kind::DATABASE_ADD, input, move |s| {
-        attach::run(s, change, summary, move |conn| {
-            ddb::set_target(conn, instance_id, &prefix, connection_id, Utc::now())
+        attach::run(s, change, summary, move || async move {
+            ddb::set_target(instance_id, &prefix, connection_id, Utc::now()).await
         })
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -201,15 +204,16 @@ async fn database_remove(
 ) -> ApiResult<Response> {
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let prefix = prefix(body.prefix.as_deref())?;
-    let (i, application) = settled_instance(&state, &id)?;
+    let (i, application) = settled_instance(&id).await?;
     let (d, attached, ports) = {
-        let conn = state.db.lock().unwrap();
-        let d = ddb::get_database(&conn, &slug)?
+        let d = ddb::get_database(&slug)
+            .await?
             .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
-        let attached = ddb::targets(&conn, i.id)?
+        let attached = ddb::targets(i.id)
+            .await?
             .iter()
             .any(|t| t.prefix == prefix && t.database.id == d.id);
-        (d, attached, attach::ports_in_use(&conn, i.id)?)
+        (d, attached, attach::ports_in_use(i.id).await?)
     };
     let Some(port) = ports.get(&prefix).copied().filter(|_| attached) else {
         return Err(ApiError::new(
@@ -241,17 +245,21 @@ async fn database_remove(
     let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
     let (instance_id, connection_id) = (i.id, d.id);
     let op = operations::start(&state, &i.node, kind::DATABASE_REMOVE, input, move |s| {
-        attach::run(s, change, summary, move |conn| {
-            ddb::delete_target(conn, instance_id, &prefix, connection_id).map(|_| ())
+        attach::run(s, change, summary, move || async move {
+            ddb::delete_target(instance_id, &prefix, connection_id)
+                .await
+                .map(|_| ())
         })
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
 // ---- websocket apps ----
 
-fn app(state: &AppState, name: &str) -> ApiResult<wdb::App> {
-    wdb::get(&state.db.lock().unwrap(), name)?
+async fn app(name: &str) -> ApiResult<wdb::App> {
+    wdb::get(name)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))
 }
 
@@ -259,16 +267,16 @@ async fn websocket_add(
     state: Inject<AppState>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    let a = app(&state, &name)?;
+    let a = app(&name).await?;
     if a.name == GATEWAY_APP {
         return Err(ApiError::conflict(
             "websocket.app_reserved",
             format!("websocket app {name} belongs to the Gateway; create an app for the Instance"),
         ));
     }
-    let (i, application) = settled_instance(&state, &id)?;
+    let (i, application) = settled_instance(&id).await?;
     let values = attach::reverb_values(&a, &state.domain_suffix);
-    let held = wdb::target(&state.db.lock().unwrap(), i.id)?;
+    let held = wdb::target(i.id).await?;
     let summary = json!({
         "instance_id": i.id, "name": a.name, "keys": attach::REVERB_KEYS, "operation": "attach",
     });
@@ -288,10 +296,11 @@ async fn websocket_add(
     let input = json!({"instance_id": i.id, "name": a.name});
     let (instance_id, app_id) = (i.id, a.id);
     let op = operations::start(&state, &i.node, kind::WEBSOCKET_ADD, input, move |s| {
-        attach::run(s, change, summary, move |conn| {
-            wdb::set_target(conn, instance_id, app_id, Utc::now())
+        attach::run(s, change, summary, move || async move {
+            wdb::set_target(instance_id, app_id, Utc::now()).await
         })
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -299,9 +308,9 @@ async fn websocket_remove(
     state: Inject<AppState>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    let a = app(&state, &name)?;
-    let (i, application) = settled_instance(&state, &id)?;
-    let held = wdb::target(&state.db.lock().unwrap(), i.id)?;
+    let a = app(&name).await?;
+    let (i, application) = settled_instance(&id).await?;
+    let held = wdb::target(i.id).await?;
     if !held.is_some_and(|h| h.id == a.id) {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -323,10 +332,11 @@ async fn websocket_remove(
     let input = json!({"instance_id": i.id, "name": a.name});
     let (instance_id, app_id) = (i.id, a.id);
     let op = operations::start(&state, &i.node, kind::WEBSOCKET_REMOVE, input, move |s| {
-        attach::run(s, change, summary, move |conn| {
-            wdb::delete_target(conn, instance_id, app_id).map(|_| ())
+        attach::run(s, change, summary, move || async move {
+            wdb::delete_target(instance_id, app_id).await.map(|_| ())
         })
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -338,28 +348,36 @@ mod tests {
     use crate::api::instances::tests::instance_on;
     use crate::api::tests::{call, state};
     use crate::db::{self, databases::NewDatabase};
+    use laravel::Application;
 
     /// Node `dev` (app-dev, database, online) with an active server `pg` on port 5433 and an active database
     /// `shop-dev`; node `far` with server `far-pg` and database `far-db`; an active Instance on `dev`.
-    fn fleet(s: &AppState) -> i64 {
+    async fn fleet() -> i64 {
         {
-            let conn = s.db.lock().unwrap();
             for node in ["dev", "far"] {
-                db::insert_node(&conn, node, "h", &["database".into()], Utc::now()).unwrap();
-                db::set_role(&conn, node, "database", "active", Utc::now()).unwrap();
-                db::record_heartbeat(&conn, node, "0.1.0", Utc::now()).unwrap();
+                db::insert_node(node, "h", &["database".into()], Utc::now())
+                    .await
+                    .unwrap();
+                db::set_role(node, "database", "active", Utc::now())
+                    .await
+                    .unwrap();
+                db::record_heartbeat(node, "0.1.0", Utc::now())
+                    .await
+                    .unwrap();
             }
             for (server, node, port, slug) in [
                 ("pg", "dev", 5433, "shop-dev"),
                 ("far-pg", "far", 5432, "far-db"),
             ] {
-                let sid = ddb::upsert_server(&conn, server, "pgsql", node, "18", port, Utc::now())
+                let sid = ddb::upsert_server(server, "pgsql", node, "18", port, Utc::now())
+                    .await
                     .unwrap()
                     .unwrap();
-                ddb::set_server_status(&conn, sid, "active", None, Utc::now()).unwrap();
+                ddb::set_server_status(sid, "active", None, Utc::now())
+                    .await
+                    .unwrap();
                 let name = slug.replace('-', "_");
                 let id = ddb::insert_database(
-                    &conn,
                     &NewDatabase {
                         slug,
                         driver: "pgsql",
@@ -371,12 +389,15 @@ mod tests {
                     },
                     Utc::now(),
                 )
+                .await
                 .unwrap()
                 .unwrap();
-                ddb::set_database_status(&conn, id, "active", Utc::now()).unwrap();
+                ddb::set_database_status(id, "active", Utc::now())
+                    .await
+                    .unwrap();
             }
         }
-        instance_on(s, "dev", "shop", "laravel-app", status::ACTIVE)
+        instance_on("dev", "shop", "laravel-app", status::ACTIVE).await
     }
 
     fn uri(id: i64, rest: &str) -> String {
@@ -387,10 +408,10 @@ mod tests {
         v["error"]["code"].as_str().unwrap_or_default()
     }
 
-    #[tokio::test]
-    async fn database_add_refuses_what_orbit_refuses() {
-        let s = state().await;
-        let id = fleet(&s);
+    #[laravel::test(app = crate::app::testing)]
+    async fn database_add_refuses_what_orbit_refuses(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
         let path = uri(id, "database-connections/shop-dev");
         let (status, res) =
             call(&s, Method::PUT, &uri(id, "database-connections/nope"), None).await;
@@ -416,7 +437,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let creating = instance_on(&s, "dev", "blog", "laravel-app", status::CREATING);
+        let creating = instance_on("dev", "blog", "laravel-app", status::CREATING).await;
         let (status, res) = call(
             &s,
             Method::PUT,
@@ -428,10 +449,10 @@ mod tests {
         assert_eq!(code(&res), "env.owner_unavailable");
     }
 
-    #[tokio::test]
-    async fn database_add_records_nothing_until_the_node_wrote_env() {
-        let s = state().await;
-        let id = fleet(&s);
+    #[laravel::test(app = crate::app::testing)]
+    async fn database_add_records_nothing_until_the_node_wrote_env(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
         let (status, res) = call(
             &s,
             Method::PUT,
@@ -448,16 +469,16 @@ mod tests {
         assert!(!res.to_string().contains("pw-secret"));
         // NATS is down here, so the node never answers: until it wrote `.env`, nothing is recorded.
         {
-            let conn = s.db.lock().unwrap();
-            assert!(ddb::targets(&conn, id).unwrap().is_empty());
+            assert!(ddb::targets(id).await.unwrap().is_empty());
             assert!(
-                !idb::get(&conn, id)
+                !idb::get(id)
+                    .await
                     .unwrap()
                     .unwrap()
                     .environment
                     .contains_key("DB_HOST")
             );
-            assert_eq!(ddb::instance_attachments(&conn, 1).unwrap(), 0);
+            assert_eq!(ddb::instance_attachments(1).await.unwrap(), 0);
         }
         // A second change waits for the first.
         let (status, busy) = call(
@@ -471,17 +492,13 @@ mod tests {
         assert_eq!(code(&busy), "instance.lifecycle_busy");
     }
 
-    #[tokio::test]
-    async fn an_offline_node_refuses_the_change() {
-        let s = state().await;
-        let id = fleet(&s);
-        db::record_heartbeat(
-            &s.db.lock().unwrap(),
-            "dev",
-            "0.1.0",
-            Utc::now() - chrono::Duration::minutes(5),
-        )
-        .unwrap();
+    #[laravel::test(app = crate::app::testing)]
+    async fn an_offline_node_refuses_the_change(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
+        db::record_heartbeat("dev", "0.1.0", Utc::now() - chrono::Duration::minutes(5))
+            .await
+            .unwrap();
         let (status, res) = call(
             &s,
             Method::PUT,
@@ -494,21 +511,22 @@ mod tests {
     }
 
     /// Records `shop-dev` under `DB` as a finished add leaves it.
-    fn attached(s: &AppState, id: i64) {
-        let conn = s.db.lock().unwrap();
-        let d = ddb::get_database(&conn, "shop-dev").unwrap().unwrap();
-        let server = ddb::get_server_by_id(&conn, d.server_id).unwrap().unwrap();
-        ddb::set_target(&conn, id, "DB", d.id, Utc::now()).unwrap();
-        let mut env = idb::get(&conn, id).unwrap().unwrap().environment;
+    async fn attached(id: i64) {
+        let d = ddb::get_database("shop-dev").await.unwrap().unwrap();
+        let server = ddb::get_server_by_id(d.server_id).await.unwrap().unwrap();
+        ddb::set_target(id, "DB", d.id, Utc::now()).await.unwrap();
+        let mut env = idb::get(id).await.unwrap().unwrap().environment;
         env.extend(attach::database_values("DB", &d, &server));
-        idb::set_environment(&conn, id, &env, Utc::now()).unwrap();
+        idb::set_environment(id, &env, Utc::now()).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn a_repeat_is_skipped_a_change_needs_replace_and_attached_databases_stay() {
-        let s = state().await;
-        let id = fleet(&s);
-        attached(&s, id);
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_repeat_is_skipped_a_change_needs_replace_and_attached_databases_stay(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let id = fleet().await;
+        attached(id).await;
         let (status, res) = call(
             &s,
             Method::PUT,
@@ -524,10 +542,8 @@ mod tests {
 
         // Another database under DB would change the stored keys.
         {
-            let conn = s.db.lock().unwrap();
-            let sid = ddb::get_server(&conn, "pg").unwrap().unwrap().id;
+            let sid = ddb::get_server("pg").await.unwrap().unwrap().id;
             let other = ddb::insert_database(
-                &conn,
                 &NewDatabase {
                     slug: "shop-two",
                     driver: "pgsql",
@@ -539,9 +555,12 @@ mod tests {
                 },
                 Utc::now(),
             )
+            .await
             .unwrap()
             .unwrap();
-            ddb::set_database_status(&conn, other, "active", Utc::now()).unwrap();
+            ddb::set_database_status(other, "active", Utc::now())
+                .await
+                .unwrap();
         }
         let (status, res) = call(
             &s,
@@ -567,7 +586,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         // Another prefix holds no stored keys, so it needs no replace; on another Instance it runs at once.
-        let other = instance_on(&s, "dev", "blog", "laravel-app", status::ACTIVE);
+        let other = instance_on("dev", "blog", "laravel-app", status::ACTIVE).await;
         let (status, res) = call(
             &s,
             Method::PUT,
@@ -589,10 +608,10 @@ mod tests {
         assert_eq!(code(&res), "database.connection_attached");
     }
 
-    #[tokio::test]
-    async fn database_remove_needs_the_attachment() {
-        let s = state().await;
-        let id = fleet(&s);
+    #[laravel::test(app = crate::app::testing)]
+    async fn database_remove_needs_the_attachment(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
         let (status, res) = call(
             &s,
             Method::DELETE,
@@ -602,7 +621,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(code(&res), "database.attachment_missing");
-        attached(&s, id);
+        attached(id).await;
         let (status, res) = call(
             &s,
             Method::DELETE,
@@ -626,25 +645,23 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{busy}");
         assert_eq!(code(&busy), "operation.target_busy");
         // The node has not answered: the attachment stays.
-        assert_eq!(
-            ddb::instance_attachments(&s.db.lock().unwrap(), 1).unwrap(),
-            1
-        );
+        assert_eq!(ddb::instance_attachments(1).await.unwrap(), 1);
     }
 
-    #[tokio::test]
-    async fn websocket_add_and_remove_follow_orbit() {
-        let s = state().await;
-        let id = fleet(&s);
+    #[laravel::test(app = crate::app::testing)]
+    async fn websocket_add_and_remove_follow_orbit(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
         let app = {
-            let conn = s.db.lock().unwrap();
-            wdb::create(&conn, "gateway", "gid", "gkey", "gsec", Utc::now())
+            wdb::create("gateway", "gid", "gkey", "gsec", Utc::now())
+                .await
                 .unwrap()
                 .unwrap();
-            wdb::create(&conn, "shop", "sid", "skey", "ssec", Utc::now())
+            wdb::create("shop", "sid", "skey", "ssec", Utc::now())
+                .await
                 .unwrap()
                 .unwrap();
-            wdb::get(&conn, "shop").unwrap().unwrap()
+            wdb::get("shop").await.unwrap().unwrap()
         };
         let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/gateway"), None).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -656,16 +673,15 @@ mod tests {
         let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/shop"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "instance.websocket_add");
-        assert!(wdb::target(&s.db.lock().unwrap(), id).unwrap().is_none());
+        assert!(wdb::target(id).await.unwrap().is_none());
 
         // As a finished add leaves another Instance: a repeat is skipped, and the app cannot go.
-        let id = instance_on(&s, "dev", "blog", "laravel-app", status::ACTIVE);
+        let id = instance_on("dev", "blog", "laravel-app", status::ACTIVE).await;
         {
-            let conn = s.db.lock().unwrap();
-            wdb::set_target(&conn, id, app.id, Utc::now()).unwrap();
-            let mut env = idb::get(&conn, id).unwrap().unwrap().environment;
+            wdb::set_target(id, app.id, Utc::now()).await.unwrap();
+            let mut env = idb::get(id).await.unwrap().unwrap().environment;
             env.extend(attach::reverb_values(&app, "orbit"));
-            idb::set_environment(&conn, id, &env, Utc::now()).unwrap();
+            idb::set_environment(id, &env, Utc::now()).await.unwrap();
         }
         let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/shop"), None).await;
         assert_eq!(status, StatusCode::OK, "{res}");
@@ -681,13 +697,11 @@ mod tests {
         assert_eq!(res["data"]["kind"], "instance.websocket_remove");
     }
 
-    #[test]
-    fn attachments_go_with_their_instance_and_node() {
-        let conn = db::open(":memory:").unwrap();
-        db::insert_node(&conn, "dev", "h", &[], Utc::now()).unwrap();
-        let pid = crate::db::instances::tests::project(&conn, "shop");
+    #[laravel::test(app = crate::app::testing)]
+    async fn attachments_go_with_their_instance_and_node() {
+        db::insert_node("dev", "h", &[], Utc::now()).await.unwrap();
+        let pid = crate::db::instances::tests::project("shop").await;
         let i = idb::insert(
-            &conn,
             &idb::NewInstance {
                 project_id: pid,
                 node: "dev".into(),
@@ -700,12 +714,13 @@ mod tests {
             },
             Utc::now(),
         )
+        .await
         .unwrap();
-        let sid = ddb::upsert_server(&conn, "pg", "pgsql", "dev", "18", 5432, Utc::now())
+        let sid = ddb::upsert_server("pg", "pgsql", "dev", "18", 5432, Utc::now())
+            .await
             .unwrap()
             .unwrap();
         let did = ddb::insert_database(
-            &conn,
             &NewDatabase {
                 slug: "shop-dev",
                 driver: "pgsql",
@@ -717,26 +732,24 @@ mod tests {
             },
             Utc::now(),
         )
+        .await
         .unwrap()
         .unwrap();
-        ddb::set_target(&conn, i.id, "DB", did, Utc::now()).unwrap();
-        wdb::create(&conn, "shop", "sid", "skey", "ssec", Utc::now())
+        ddb::set_target(i.id, "DB", did, Utc::now()).await.unwrap();
+        wdb::create("shop", "sid", "skey", "ssec", Utc::now())
+            .await
             .unwrap()
             .unwrap();
-        let app = wdb::get(&conn, "shop").unwrap().unwrap();
-        wdb::set_target(&conn, i.id, app.id, Utc::now()).unwrap();
-        assert_eq!(ddb::instance_attachments(&conn, did).unwrap(), 1);
-        assert_eq!(wdb::attached_instance_ids(&conn, app.id).unwrap(), [i.id]);
+        let app = wdb::get("shop").await.unwrap().unwrap();
+        wdb::set_target(i.id, app.id, Utc::now()).await.unwrap();
+        assert_eq!(ddb::instance_attachments(did).await.unwrap(), 1);
+        assert_eq!(wdb::attached_instance_ids(app.id).await.unwrap(), [i.id]);
         // An attached database or app cannot be deleted under the Instance.
-        assert!(ddb::delete_database(&conn, did).is_err());
-        assert!(wdb::delete(&conn, "shop").is_err());
+        assert!(ddb::delete_database(did).await.is_err());
+        assert!(wdb::delete("shop").await.is_err());
         // Removing the node takes the Instance, the server and the attachments along.
-        assert!(db::delete_node(&conn, "dev").unwrap());
-        assert!(
-            wdb::attached_instance_ids(&conn, app.id)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(wdb::delete(&conn, "shop").unwrap().is_some());
+        assert!(db::delete_node("dev").await.unwrap());
+        assert!(wdb::attached_instance_ids(app.id).await.unwrap().is_empty());
+        assert!(wdb::delete("shop").await.unwrap().is_some());
     }
 }

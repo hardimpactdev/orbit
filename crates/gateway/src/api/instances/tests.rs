@@ -1,6 +1,8 @@
 //! Instance and setup step handler tests against an in-memory database. NATS is not running, so the create and
 //! destroy Operations fail at the node; the local run covers the agent paths.
 
+use laravel::Application;
+
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -28,11 +30,16 @@ async fn project(s: &TestState, slug: &str, kind: &str) {
 }
 
 /// A node with an active app-dev role (and one without).
-fn nodes(s: &TestState) {
-    let conn = s.db.lock().unwrap();
-    db::insert_node(&conn, "dev", "h", &["app-dev".into()], Utc::now()).unwrap();
-    db::set_role(&conn, "dev", "app-dev", "active", Utc::now()).unwrap();
-    db::insert_node(&conn, "db", "h", &["database".into()], Utc::now()).unwrap();
+async fn nodes() {
+    db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("dev", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    db::insert_node("db", "h", &["database".into()], Utc::now())
+        .await
+        .unwrap();
 }
 
 async fn create(s: &TestState, body: Value) -> (StatusCode, Value) {
@@ -41,14 +48,7 @@ async fn create(s: &TestState, body: Value) -> (StatusCode, Value) {
 
 /// Records Project `slug` of `kind` with an Instance on `node` in `status`, as a finished create leaves it, with the
 /// container address 10.253.0.20. Answers its id.
-pub(crate) fn instance_on(
-    s: &crate::AppState,
-    node: &str,
-    slug: &str,
-    kind: &str,
-    status: &str,
-) -> i64 {
-    let conn = s.db.lock().unwrap();
+pub(crate) async fn instance_on(node: &str, slug: &str, kind: &str, status: &str) -> i64 {
     let f = crate::db::projects::ProjectFields {
         name: slug.into(),
         slug: slug.into(),
@@ -61,9 +61,10 @@ pub(crate) fn instance_on(
         root: Some("public".into()),
         node: None,
     };
-    let p = crate::db::projects::insert_project(&conn, &f, Utc::now()).unwrap();
+    let p = crate::db::projects::insert_project(&f, Utc::now())
+        .await
+        .unwrap();
     let i = idb::insert(
-        &conn,
         &idb::NewInstance {
             project_id: p.id,
             node: node.into(),
@@ -76,9 +77,9 @@ pub(crate) fn instance_on(
         },
         Utc::now(),
     )
+    .await
     .unwrap();
     idb::set_container(
-        &conn,
         i.id,
         "instance-1",
         "10.253.0.20",
@@ -86,8 +87,9 @@ pub(crate) fn instance_on(
         "abc1234",
         Utc::now(),
     )
+    .await
     .unwrap();
-    idb::set_status(&conn, i.id, status, Utc::now()).unwrap();
+    idb::set_status(i.id, status, Utc::now()).await.unwrap();
     i.id
 }
 
@@ -104,10 +106,10 @@ pub(crate) async fn settle(s: &TestState, op: &Value) {
     panic!("operation {id} did not end");
 }
 
-#[tokio::test]
-async fn create_admits_the_default_and_keeps_its_env_secret() {
-    let s = state().await;
-    nodes(&s);
+#[laravel::test(app = crate::app::testing)]
+async fn create_admits_the_default_and_keeps_its_env_secret(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
     project(&s, "shop", "laravel-app").await;
     // The Project's default branch name names the default.
     let (status, body) = create(
@@ -121,7 +123,7 @@ async fn create_admits_the_default_and_keeps_its_env_secret() {
     let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
     settle(&s, &body["data"]).await;
 
-    let i = idb::get(&s.db.lock().unwrap(), id).unwrap().unwrap();
+    let i = idb::get(id).await.unwrap().unwrap();
     assert_eq!(i.name, "default");
     assert_eq!(i.branch.as_deref(), Some("main"));
     assert_eq!(i.environment["APP_URL"], "https://shop.orbit");
@@ -154,10 +156,10 @@ async fn create_admits_the_default_and_keeps_its_env_secret() {
     assert_eq!(code(&again), "instance.exists");
 }
 
-#[tokio::test]
-async fn create_refuses_what_orbit_refuses() {
-    let s = state().await;
-    nodes(&s);
+#[laravel::test(app = crate::app::testing)]
+async fn create_refuses_what_orbit_refuses(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
     project(&s, "shop", "laravel-app").await;
     project(&s, "notes", "generic").await;
 
@@ -199,12 +201,12 @@ async fn create_refuses_what_orbit_refuses() {
     assert_eq!(code(&body), "instance.default_missing");
 
     // A default whose create has not seeded yet cannot be copied.
-    let pid = crate::db::projects::get_project(&s.db.lock().unwrap(), "shop")
+    let pid = crate::db::projects::get_project("shop")
+        .await
         .unwrap()
         .unwrap()
         .id;
     let d = idb::insert(
-        &s.db.lock().unwrap(),
         &idb::NewInstance {
             project_id: pid,
             node: "dev".into(),
@@ -217,6 +219,7 @@ async fn create_refuses_what_orbit_refuses() {
         },
         Utc::now(),
     )
+    .await
     .unwrap();
     let (_, body) = create(
         &s,
@@ -226,11 +229,18 @@ async fn create_refuses_what_orbit_refuses() {
     assert_eq!(code(&body), "instance.default_seed_in_flight");
 
     {
-        let conn = s.db.lock().unwrap();
-        idb::set_seed(&conn, d.id, "seed-abc1234", "abc1234", Utc::now()).unwrap();
-        idb::set_status(&conn, d.id, status::ACTIVE, Utc::now()).unwrap();
-        db::insert_node(&conn, "dev2", "h", &["app-dev".into()], Utc::now()).unwrap();
-        db::set_role(&conn, "dev2", "app-dev", "active", Utc::now()).unwrap();
+        idb::set_seed(d.id, "seed-abc1234", "abc1234", Utc::now())
+            .await
+            .unwrap();
+        idb::set_status(d.id, status::ACTIVE, Utc::now())
+            .await
+            .unwrap();
+        db::insert_node("dev2", "h", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("dev2", "app-dev", "active", Utc::now())
+            .await
+            .unwrap();
     }
     let (_, body) = create(
         &s,
@@ -247,7 +257,7 @@ async fn create_refuses_what_orbit_refuses() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
-    let c = idb::get(&s.db.lock().unwrap(), id).unwrap().unwrap();
+    let c = idb::get(id).await.unwrap().unwrap();
     assert_eq!(c.environment["APP_KEY"], "base64:seed");
     assert_eq!(c.branch.as_deref(), Some("feature"));
     assert_eq!(c.source_instance_id, Some(d.id));
@@ -255,9 +265,22 @@ async fn create_refuses_what_orbit_refuses() {
     // The default keeps its copies' seed: it cannot go first, and the busy copy cannot go either.
     let (_, body) = call(&s, Method::DELETE, &format!("{I}/{}", d.id), None).await;
     assert_eq!(code(&body), "instance.default_has_copies");
+    // The copy's create may already have failed on the offline node, so a running Operation of
+    // the copy holds it here.
+    let held = crate::db::Operation {
+        id: uuid::Uuid::new_v4(),
+        node: "dev".into(),
+        kind: "instance.create".into(),
+        input: json!({"instance_id": id}),
+        status: crate::db::Status::Running,
+        result: None,
+        error: None,
+        created_at: chrono::Utc::now(),
+        finished_at: None,
+    };
+    crate::db::insert_operation(&held).await.unwrap();
     let (_, body) = call(&s, Method::DELETE, &format!("{I}/{id}"), None).await;
     assert_eq!(code(&body), "operation.target_busy");
-    settle(&s, &json!({"id": op_of(&s, id).await})).await;
 
     // A Project with Instances cannot be destroyed.
     let (status, body) = call(&s, Method::DELETE, "/api/v1/projects/shop", None).await;
@@ -265,29 +288,10 @@ async fn create_refuses_what_orbit_refuses() {
     assert_eq!(code(&body), "project.has_instances");
 }
 
-async fn op_of(s: &TestState, instance: i64) -> String {
-    let (_, ops) = call(
-        s,
-        Method::GET,
-        "/api/v1/operations?kind=instance.create",
-        None,
-    )
-    .await;
-    ops["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|o| o["input"]["instance_id"] == instance)
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
-#[tokio::test]
-async fn destroy_of_a_failed_instance_starts_and_unknown_ids_are_404() {
-    let s = state().await;
-    nodes(&s);
+#[laravel::test(app = crate::app::testing)]
+async fn destroy_of_a_failed_instance_starts_and_unknown_ids_are_404(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
     project(&s, "shop", "laravel-app").await;
     let (_, body) = create(
         &s,
@@ -301,10 +305,7 @@ async fn destroy_of_a_failed_instance_starts_and_unknown_ids_are_404() {
     assert_eq!(body["data"]["kind"], "instance.destroy");
     settle(&s, &body["data"]).await;
     // The node is offline, so the record stays, failed.
-    assert_eq!(
-        idb::get(&s.db.lock().unwrap(), id).unwrap().unwrap().status,
-        status::FAILED
-    );
+    assert_eq!(idb::get(id).await.unwrap().unwrap().status, status::FAILED);
     assert_eq!(
         call(&s, Method::DELETE, &format!("{I}/999"), None).await.0,
         StatusCode::NOT_FOUND
@@ -315,9 +316,9 @@ async fn destroy_of_a_failed_instance_starts_and_unknown_ids_are_404() {
     );
 }
 
-#[tokio::test]
-async fn setup_steps_are_ordered_named_and_bounded() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn setup_steps_are_ordered_named_and_bounded(app: Application) {
+    let s = state(&app).await;
     project(&s, "shop", "laravel-app").await;
     let url = "/api/v1/projects/shop/setup-steps";
     let (status, body) = call(
@@ -434,10 +435,10 @@ fn default_names_resolve() {
     assert_eq!(resolve_name(&p, "x"), "x");
 }
 
-#[tokio::test]
-async fn create_reserves_the_instance_route_with_its_domain() {
-    let s = state().await;
-    nodes(&s);
+#[laravel::test(app = crate::app::testing)]
+async fn create_reserves_the_instance_route_with_its_domain(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
     project(&s, "shop", "laravel-app").await;
     project(&s, "pkg", "laravel-package").await;
     let (status, body) = create(
@@ -448,7 +449,7 @@ async fn create_reserves_the_instance_route_with_its_domain() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
     settle(&s, &body["data"]).await;
-    let routes = crate::db::routes::for_instance(&s.db.lock().unwrap(), id).unwrap();
+    let routes = crate::db::routes::for_instance(id).await.unwrap();
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].domain, "shop.orbit");
     assert_eq!(routes[0].publication, "private");
@@ -481,14 +482,11 @@ async fn create_reserves_the_instance_route_with_its_domain() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(code(&body), "route.target_conflict");
-    let blog = crate::db::projects::get_project(&s.db.lock().unwrap(), "blog")
+    let blog = crate::db::projects::get_project("blog")
+        .await
         .unwrap()
         .unwrap();
-    assert!(
-        idb::by_name(&s.db.lock().unwrap(), blog.id, "default")
-            .unwrap()
-            .is_none()
-    );
+    assert!(idb::by_name(blog.id, "default").await.unwrap().is_none());
 
     // A package serves no pages, so it gets no Route.
     let (status, body) = create(

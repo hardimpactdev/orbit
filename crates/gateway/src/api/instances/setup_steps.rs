@@ -9,12 +9,11 @@ use axum::{
     extract::{Path, rejection::JsonRejection},
     http::StatusCode,
 };
-use laravel::{container::Inject, routing::Router};
+use laravel::routing::Router;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    AppState,
     api::{ApiError, ApiResult, data, projects::find_project},
     db::instances::{self as idb, SetupStep},
 };
@@ -167,115 +166,116 @@ fn not_found(name: &str) -> ApiError {
     )
 }
 
-async fn list(state: Inject<AppState>, Path(project): Path<String>) -> ApiResult {
-    let p = find_project(&state, &project)?;
-    Ok(data(idb::setup_steps(&state.db.lock().unwrap(), p.id)?))
+async fn list(Path(project): Path<String>) -> ApiResult {
+    let p = find_project(&project).await?;
+    Ok(data(idb::setup_steps(p.id).await?))
 }
 
 async fn create(
-    state: Inject<AppState>,
     Path(project): Path<String>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult {
-    let p = find_project(&state, &project)?;
-    let Json(b) = body?;
-    if !valid_name(&b.name) {
-        return Err(ApiError::validation(
-            "name: must be 1 to 63 lowercase letters, digits or inner hyphens",
-        ));
-    }
-    check_command(&b.command)?;
-    let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
-    check_timeout(timeout)?;
-    let step = SetupStep {
-        name: b.name.clone(),
-        command: b.command,
-        timeout_seconds: timeout,
-    };
-    let conn = state.db.lock().unwrap();
-    let previous = idb::setup_steps(&conn, p.id)?;
-    let mut steps = previous.clone();
-    place(
-        &mut steps,
-        step.clone(),
-        b.before.as_deref(),
-        b.after.as_deref(),
-    )?;
-    rebalance(&mut steps, &b.name, &b.rebalance)?;
-    check_list(&steps, &previous)?;
-    idb::save_setup_steps(&conn, p.id, &steps)?;
-    Ok(data(step))
-}
-
-async fn update(
-    state: Inject<AppState>,
-    Path((project, name)): Path<(String, String)>,
-    body: Result<Json<UpdateBody>, JsonRejection>,
-) -> ApiResult {
-    let p = find_project(&state, &project)?;
-    let Json(b) = body?;
-    if b.command.is_none()
-        && b.timeout_seconds.is_none()
-        && b.before.is_none()
-        && b.after.is_none()
-        && b.rebalance.is_empty()
-    {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "setup_step.update_required",
-            "provide at least one change",
-        ));
-    }
-    if let Some(c) = &b.command {
-        check_command(c)?;
-    }
-    if let Some(t) = b.timeout_seconds {
-        check_timeout(t)?;
-    }
-    let conn = state.db.lock().unwrap();
-    let previous = idb::setup_steps(&conn, p.id)?;
-    let mut steps = previous.clone();
-    let at = steps
-        .iter()
-        .position(|s| s.name == name)
-        .ok_or_else(|| not_found(&name))?;
-    let mut step = steps.remove(at);
-    if let Some(c) = b.command {
-        step.command = c;
-    }
-    if let Some(t) = b.timeout_seconds {
-        step.timeout_seconds = t;
-    }
-    if b.before.is_none() && b.after.is_none() {
-        steps.insert(at, step.clone());
-    } else {
+    crate::api::transaction(async move || {
+        let p = find_project(&project).await?;
+        let Json(b) = body?;
+        if !valid_name(&b.name) {
+            return Err(ApiError::validation(
+                "name: must be 1 to 63 lowercase letters, digits or inner hyphens",
+            ));
+        }
+        check_command(&b.command)?;
+        let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
+        check_timeout(timeout)?;
+        let step = SetupStep {
+            name: b.name.clone(),
+            command: b.command,
+            timeout_seconds: timeout,
+        };
+        let previous = idb::setup_steps(p.id).await?;
+        let mut steps = previous.clone();
         place(
             &mut steps,
             step.clone(),
             b.before.as_deref(),
             b.after.as_deref(),
         )?;
-    }
-    rebalance(&mut steps, &name, &b.rebalance)?;
-    check_list(&steps, &previous)?;
-    idb::save_setup_steps(&conn, p.id, &steps)?;
-    Ok(data(step))
+        rebalance(&mut steps, &b.name, &b.rebalance)?;
+        check_list(&steps, &previous)?;
+        idb::save_setup_steps(p.id, &steps).await?;
+        Ok(data(step))
+    })
+    .await
 }
 
-async fn destroy(
-    state: Inject<AppState>,
+async fn update(
     Path((project, name)): Path<(String, String)>,
+    body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
-    let p = find_project(&state, &project)?;
-    let conn = state.db.lock().unwrap();
-    let mut steps = idb::setup_steps(&conn, p.id)?;
-    let at = steps
-        .iter()
-        .position(|s| s.name == name)
-        .ok_or_else(|| not_found(&name))?;
-    let removed = steps.remove(at);
-    idb::save_setup_steps(&conn, p.id, &steps)?;
-    Ok(data(json!(removed)))
+    crate::api::transaction(async move || {
+        let p = find_project(&project).await?;
+        let Json(b) = body?;
+        if b.command.is_none()
+            && b.timeout_seconds.is_none()
+            && b.before.is_none()
+            && b.after.is_none()
+            && b.rebalance.is_empty()
+        {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "setup_step.update_required",
+                "provide at least one change",
+            ));
+        }
+        if let Some(c) = &b.command {
+            check_command(c)?;
+        }
+        if let Some(t) = b.timeout_seconds {
+            check_timeout(t)?;
+        }
+        let previous = idb::setup_steps(p.id).await?;
+        let mut steps = previous.clone();
+        let at = steps
+            .iter()
+            .position(|s| s.name == name)
+            .ok_or_else(|| not_found(&name))?;
+        let mut step = steps.remove(at);
+        if let Some(c) = b.command {
+            step.command = c;
+        }
+        if let Some(t) = b.timeout_seconds {
+            step.timeout_seconds = t;
+        }
+        if b.before.is_none() && b.after.is_none() {
+            steps.insert(at, step.clone());
+        } else {
+            place(
+                &mut steps,
+                step.clone(),
+                b.before.as_deref(),
+                b.after.as_deref(),
+            )?;
+        }
+        rebalance(&mut steps, &name, &b.rebalance)?;
+        check_list(&steps, &previous)?;
+        idb::save_setup_steps(p.id, &steps).await?;
+        Ok(data(step))
+    })
+    .await
+}
+
+async fn destroy(Path((project, name)): Path<(String, String)>) -> ApiResult {
+    crate::api::transaction(async move || {
+        let p = find_project(&project).await?;
+        let mut steps = idb::setup_steps(p.id).await?;
+        let at = steps
+            .iter()
+            .position(|s| s.name == name)
+            .ok_or_else(|| not_found(&name))?;
+        let removed = steps.remove(at);
+        idb::save_setup_steps(p.id, &steps).await?;
+        Ok(data(json!(removed)))
+    })
+    .await
 }
 
 #[cfg(test)]

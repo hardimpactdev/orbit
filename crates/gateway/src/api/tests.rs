@@ -2,13 +2,11 @@
 //! is only tested through the offline paths; the local run covers the agent paths.
 
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
-use laravel::config::Env;
-use laravel::crypt::{Cipher, Encrypter};
+use laravel::container::Inject;
 use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
@@ -18,7 +16,7 @@ use crate::{AppState, db};
 #[derive(Clone)]
 pub(crate) struct TestState {
     pub app: Application,
-    state: AppState,
+    state: Inject<AppState>,
 }
 
 impl Deref for TestState {
@@ -29,38 +27,17 @@ impl Deref for TestState {
     }
 }
 
-pub(crate) async fn state() -> TestState {
-    state_with(|_| {}).await
+/// The test's application and the state it serves with.
+pub(crate) async fn state(app: &Application) -> TestState {
+    TestState {
+        app: app.clone(),
+        state: app.resolve::<AppState>().await,
+    }
 }
 
-/// A test state after `change` adjusts the Gateway's settings.
-pub(crate) async fn state_with(change: impl FnOnce(&mut AppState)) -> TestState {
-    // No server listens here; the client keeps retrying in the background.
-    let nats = async_nats::ConnectOptions::new()
-        .retry_on_initial_connect()
-        .connect("nats://127.0.0.1:1")
-        .await
-        .unwrap();
-    let mut state = AppState {
-        db: Arc::new(Mutex::new(db::open(":memory:").unwrap())),
-        nats,
-        subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
-        token: "t".into(),
-        started_at: Utc::now(),
-        node_add_timeout: TimeDelta::seconds(600),
-        domain_suffix: "orbit".into(),
-    };
-    change(&mut state);
-    let env = Env::from_iter([("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc))]);
-    let app = crate::app::configure("127.0.0.1:8080", env)
-        .with_services({
-            let state = state.clone();
-            move |services| {
-                services.instance(state);
-            }
-        })
-        .create();
-    TestState { app, state }
+/// A test application whose node.add gives up at once.
+fn zero_timeout() -> Application {
+    crate::app::testing_with(|s| s.node_add_timeout = TimeDelta::zero())
 }
 
 pub(crate) async fn call(
@@ -80,8 +57,10 @@ pub(crate) async fn call(
     )
 }
 
-fn heartbeat(state: &AppState, node: &str) {
-    db::record_heartbeat(&state.db.lock().unwrap(), node, "0.1.0", Utc::now()).unwrap();
+async fn heartbeat(node: &str) {
+    db::record_heartbeat(node, "0.1.0", Utc::now())
+        .await
+        .unwrap();
 }
 
 /// Polls operation:show until the Operation leaves `running`.
@@ -102,9 +81,9 @@ async fn finished(state: &TestState, id: &str) -> Value {
     panic!("operation {id} still running");
 }
 
-#[tokio::test]
-async fn unknown_paths_and_methods_answer_with_the_envelope() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn unknown_paths_and_methods_answer_with_the_envelope(app: Application) {
+    let state = state(&app).await;
     let (status, body) = call(&state, Method::GET, "/api/v1/nope", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "not_found");
@@ -113,16 +92,31 @@ async fn unknown_paths_and_methods_answer_with_the_envelope() {
     assert_eq!(body["error"]["code"], "method_not_allowed");
 }
 
-#[tokio::test]
-async fn requires_token() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn a_refused_transaction_rolls_its_writes_back() {
+    let refused = super::transaction(async || {
+        db::insert_node("n1", "h", &[], Utc::now()).await?;
+        Err::<(), _>(super::ApiError::conflict("x.refused", "refused"))
+    })
+    .await;
+    assert!(refused.is_err());
+    assert!(db::get_node("n1").await.unwrap().is_none());
+    super::transaction(async || Ok(db::insert_node("n1", "h", &[], Utc::now()).await?))
+        .await
+        .unwrap();
+    assert!(db::get_node("n1").await.unwrap().is_some());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn requires_token(app: Application) {
+    let state = state(&app).await;
     let res = state.app.get("/api/v1/gateway/status").await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
-async fn gateway_status_counts_nodes() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn gateway_status_counts_nodes(app: Application) {
+    let state = state(&app).await;
     call(
         &state,
         Method::POST,
@@ -137,7 +131,7 @@ async fn gateway_status_counts_nodes() {
         Some(json!({"name": "b", "host": "h"})),
     )
     .await;
-    heartbeat(&state, "a");
+    heartbeat("a").await;
     let (status, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
     assert_eq!(status, StatusCode::OK);
     let d = &body["data"];
@@ -148,9 +142,9 @@ async fn gateway_status_counts_nodes() {
     assert_eq!(d["nodes"], json!({"total": 2, "online": 1}));
 }
 
-#[tokio::test]
-async fn node_add_succeeds_on_first_heartbeat() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_succeeds_on_first_heartbeat(app: Application) {
+    let state = state(&app).await;
     let (status, body) = call(
         &state,
         Method::POST,
@@ -168,7 +162,7 @@ async fn node_add_succeeds_on_first_heartbeat() {
     assert_eq!(node["data"]["online"], false);
     assert_eq!(node["data"]["last_seen"], Value::Null);
 
-    heartbeat(&state, "local");
+    heartbeat("local").await;
     let done = finished(&state, op["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(done["poll_after_seconds"], Value::Null);
@@ -179,9 +173,9 @@ async fn node_add_succeeds_on_first_heartbeat() {
     assert_eq!(node["data"]["version"], "0.1.0");
 }
 
-#[tokio::test]
-async fn node_add_fails_after_timeout() {
-    let state = state_with(|s| s.node_add_timeout = TimeDelta::zero()).await;
+#[laravel::test(app = zero_timeout)]
+async fn node_add_fails_after_timeout(app: Application) {
+    let state = state(&app).await;
     let (_, body) = call(
         &state,
         Method::POST,
@@ -194,9 +188,9 @@ async fn node_add_fails_after_timeout() {
     assert_eq!(done["error"], "no heartbeat from node slow within 0s");
 }
 
-#[tokio::test]
-async fn node_add_validates_and_refuses_duplicates() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_validates_and_refuses_duplicates(app: Application) {
+    let state = state(&app).await;
     let bad = [
         json!({"name": "a.b", "host": "h"}),
         json!({"name": "a", "host": ""}),
@@ -226,9 +220,9 @@ async fn node_add_validates_and_refuses_duplicates() {
     assert_eq!(roles["data"][0]["status"], "pending");
 }
 
-#[tokio::test]
-async fn node_list_pages_with_cursor() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn node_list_pages_with_cursor(app: Application) {
+    let state = state(&app).await;
     for name in ["c", "a", "b"] {
         call(
             &state,
@@ -260,17 +254,17 @@ async fn node_list_pages_with_cursor() {
     assert_eq!(res["error"]["code"], "not_found");
 }
 
-#[tokio::test]
-async fn heartbeat_from_unknown_node_is_ignored() {
-    let state = state().await;
-    heartbeat(&state, "ghost");
+#[laravel::test(app = crate::app::testing)]
+async fn heartbeat_from_unknown_node_is_ignored(app: Application) {
+    let state = state(&app).await;
+    heartbeat("ghost").await;
     let (_, list) = call(&state, Method::GET, "/api/v1/nodes", None).await;
     assert_eq!(list["data"], json!([]));
 }
 
-#[tokio::test]
-async fn offline_node_remove_deletes_without_contact() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn offline_node_remove_deletes_without_contact(app: Application) {
+    let state = state(&app).await;
     call(
         &state,
         Method::POST,
@@ -286,16 +280,12 @@ async fn offline_node_remove_deletes_without_contact() {
     assert_eq!(done["result"]["contacted"], false);
     let (status, _) = call(&state, Method::GET, "/api/v1/nodes/gone", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(
-        db::list_roles(&state.db.lock().unwrap(), "gone")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(db::list_roles("gone").await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn role_add_on_offline_node_fails_and_marks_role_failed() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn role_add_on_offline_node_fails_and_marks_role_failed(app: Application) {
+    let state = state(&app).await;
     call(
         &state,
         Method::POST,
@@ -328,9 +318,9 @@ async fn role_add_on_offline_node_fails_and_marks_role_failed() {
     assert_eq!(roles["data"][0]["status"], "failed");
 }
 
-#[tokio::test]
-async fn role_add_and_remove_refuse_conflicts() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn role_add_and_remove_refuse_conflicts(app: Application) {
+    let state = state(&app).await;
     call(
         &state,
         Method::POST,
@@ -338,14 +328,9 @@ async fn role_add_and_remove_refuse_conflicts() {
         Some(json!({"name": "n", "host": "h"})),
     )
     .await;
-    db::set_role(
-        &state.db.lock().unwrap(),
-        "n",
-        "database",
-        "active",
-        Utc::now(),
-    )
-    .unwrap();
+    db::set_role("n", "database", "active", Utc::now())
+        .await
+        .unwrap();
     let (status, res) = call(
         &state,
         Method::POST,
@@ -377,15 +362,13 @@ async fn role_add_and_remove_refuse_conflicts() {
     assert_eq!(body["data"]["kind"], "node.role_remove");
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "failed");
-    let role = db::get_role(&state.db.lock().unwrap(), "n", "database")
-        .unwrap()
-        .unwrap();
+    let role = db::get_role("n", "database").await.unwrap().unwrap();
     assert_eq!(role.status, "active");
 }
 
-#[tokio::test]
-async fn debug_action_refuses_kinds_with_own_endpoint() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn debug_action_refuses_kinds_with_own_endpoint(app: Application) {
+    let state = state(&app).await;
     call(
         &state,
         Method::POST,
@@ -413,9 +396,9 @@ async fn debug_action_refuses_kinds_with_own_endpoint() {
     }
 }
 
-#[tokio::test]
-async fn operation_list_filters_and_pages() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn operation_list_filters_and_pages(app: Application) {
+    let state = state(&app).await;
     for name in ["a", "b", "c"] {
         call(
             &state,
@@ -467,9 +450,9 @@ async fn operation_list_filters_and_pages() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
-async fn restart_fails_interrupted_operations_and_resumes_node_add() {
-    let state = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Application) {
+    let state = state(&app).await;
     call(
         &state,
         Method::POST,
@@ -488,8 +471,8 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add() {
         created_at: Utc::now(),
         finished_at: None,
     };
-    db::insert_operation(&state.db.lock().unwrap(), &stale).unwrap();
-    crate::operations::resume(&state).unwrap();
+    db::insert_operation(&stale).await.unwrap();
+    crate::operations::resume(&state).await.unwrap();
     let done = finished(&state, &stale.id.to_string()).await;
     assert_eq!(done["error"], "interrupted: the Gateway restarted");
     let (_, adds) = call(

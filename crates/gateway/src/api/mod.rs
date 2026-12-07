@@ -77,6 +77,25 @@ pub fn valid_domain_suffix(suffix: &str) -> bool {
     !suffix.starts_with("*.") && routes::normalize_domain(suffix).as_deref() == Some(suffix)
 }
 
+/// Runs `work` in one database transaction, so a check and the writes it allows cannot interleave
+/// with another request. Any error, an [`ApiError`] included, rolls the writes back.
+pub async fn transaction<T>(work: impl AsyncFnOnce() -> ApiResult<T>) -> ApiResult<T> {
+    let mut refused = None;
+    let done = laravel::db::transaction(async |_| match work().await {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            refused = Some(err);
+            Err(laravel::Error::msg("rolled back"))
+        }
+    })
+    .await;
+    match (done, refused) {
+        (_, Some(err)) => Err(err),
+        (Ok(value), None) => Ok(value),
+        (Err(err), None) => Err(err.into()),
+    }
+}
+
 /// Wraps a response body as `{"data": ...}`.
 pub fn data<T: serde::Serialize>(value: T) -> Json<serde_json::Value> {
     Json(json!({ "data": value }))
@@ -185,8 +204,8 @@ impl From<QueryRejection> for ApiError {
     }
 }
 
-impl From<rusqlite::Error> for ApiError {
-    fn from(err: rusqlite::Error) -> Self {
+impl From<laravel::Error> for ApiError {
+    fn from(err: laravel::Error) -> Self {
         tracing::error!(%err, "database error");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

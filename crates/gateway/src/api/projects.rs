@@ -18,17 +18,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::routing::Router;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit};
-use crate::{
-    AppState,
-    db::{
-        self,
-        projects::{self as pdb, Project, ProjectFields, ProjectUnique},
-    },
+use crate::db::{
+    self,
+    projects::{self as pdb, Project, ProjectFields, ProjectUnique},
 };
 use rules::{Errors, ProjectType};
 
@@ -45,8 +42,9 @@ fn view(p: Project) -> Value {
     json!(p)
 }
 
-pub(super) fn find_project(state: &AppState, slug: &str) -> ApiResult<Project> {
-    pdb::get_project(&state.db.lock().unwrap(), slug)?
+pub(super) async fn find_project(slug: &str) -> ApiResult<Project> {
+    pdb::get_project(slug)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("project {slug} not found")))
 }
 
@@ -174,69 +172,76 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
 }
 
 /// Answers 201 with a new Project, or 200 when an identical one exists (a retry).
-async fn create(
-    state: Inject<AppState>,
-    body: Result<Json<CreateBody>, JsonRejection>,
-) -> ApiResult<Response> {
-    let Json(body) = body?;
-    let (mut fields, code_given) = validate_create(&body)?;
-    let conn = state.db.lock().unwrap();
+async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Response> {
+    crate::api::transaction(async move || {
+        let Json(body) = body?;
+        let (mut fields, code_given) = validate_create(&body)?;
 
-    if let Some(existing) = pdb::get_project(&conn, &fields.slug)? {
-        let mut same = ProjectFields::from(&existing);
-        if !code_given {
-            fields.code.clone_from(&same.code);
+        if let Some(existing) = pdb::get_project(&fields.slug).await? {
+            let mut same = ProjectFields::from(&existing);
+            if !code_given {
+                fields.code.clone_from(&same.code);
+            }
+            // An omitted default branch matches whatever is stored.
+            if fields.default_branch.is_none() {
+                same.default_branch = None;
+            }
+            if same != fields {
+                return Err(ApiError::conflict(
+                    "project.identity_conflict",
+                    format!(
+                        "project {} already exists with a different creation identity",
+                        existing.slug
+                    ),
+                ));
+            }
+            return Ok(data(view(existing)).into_response());
         }
-        // An omitted default branch matches whatever is stored.
-        if fields.default_branch.is_none() {
-            same.default_branch = None;
+
+        if let Some(node) = &fields.node {
+            if db::get_node(node).await?.is_none() {
+                return Err(ApiError::validation(format!("node: node {node} not found")));
+            }
+            if pdb::project_holding(ProjectUnique::Node, node, None)
+                .await?
+                .is_some()
+            {
+                return Err(ApiError::conflict(
+                    "project.node_conflict",
+                    "another Project is already about this node",
+                ));
+            }
         }
-        if same != fields {
+        if let Some(identity) = &fields.repository_identity
+            && pdb::project_holding(ProjectUnique::RepositoryIdentity, identity, None)
+                .await?
+                .is_some()
+        {
             return Err(ApiError::conflict(
-                "project.identity_conflict",
-                format!(
-                    "project {} already exists with a different creation identity",
-                    existing.slug
-                ),
+                "project.repository_identity_conflict",
+                "the repository is already owned by another Project",
             ));
         }
-        return Ok(data(view(existing)).into_response());
-    }
-
-    if let Some(node) = &fields.node {
-        if db::get_node(&conn, node)?.is_none() {
-            return Err(ApiError::validation(format!("node: node {node} not found")));
+        if code_given {
+            if pdb::project_holding(ProjectUnique::Code, &fields.code, None)
+                .await?
+                .is_some()
+            {
+                return Err(code_conflict());
+            }
+        } else {
+            fields.code = rules::suggest_code(&fields.slug, &pdb::project_codes().await?)
+                .ok_or_else(|| {
+                    ApiError::conflict(
+                        "project.codes_exhausted",
+                        "all three-letter Project codes are in use",
+                    )
+                })?;
         }
-        if pdb::project_holding(&conn, ProjectUnique::Node, node, None)?.is_some() {
-            return Err(ApiError::conflict(
-                "project.node_conflict",
-                "another Project is already about this node",
-            ));
-        }
-    }
-    if let Some(identity) = &fields.repository_identity
-        && pdb::project_holding(&conn, ProjectUnique::RepositoryIdentity, identity, None)?.is_some()
-    {
-        return Err(ApiError::conflict(
-            "project.repository_identity_conflict",
-            "the repository is already owned by another Project",
-        ));
-    }
-    if code_given {
-        if pdb::project_holding(&conn, ProjectUnique::Code, &fields.code, None)?.is_some() {
-            return Err(code_conflict());
-        }
-    } else {
-        fields.code =
-            rules::suggest_code(&fields.slug, &pdb::project_codes(&conn)?).ok_or_else(|| {
-                ApiError::conflict(
-                    "project.codes_exhausted",
-                    "all three-letter Project codes are in use",
-                )
-            })?;
-    }
-    let project = pdb::insert_project(&conn, &fields, Utc::now())?;
-    Ok((StatusCode::CREATED, data(view(project))).into_response())
+        let project = pdb::insert_project(&fields, Utc::now()).await?;
+        Ok((StatusCode::CREATED, data(view(project))).into_response())
+    })
+    .await
 }
 
 fn code_conflict() -> ApiError {
@@ -256,10 +261,7 @@ struct ListQuery {
 }
 
 /// Projects ordered by name, then id. The cursor holds the last `id:name`.
-async fn list(
-    state: Inject<AppState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
-) -> ApiResult {
+async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q
@@ -277,11 +279,11 @@ async fn list(
         })
         .transpose()?;
     let mut projects = pdb::list_projects(
-        &state.db.lock().unwrap(),
         q.node.as_deref(),
         after.as_ref().map(|(n, i)| (n.as_str(), *i)),
         limit + 1,
-    )?;
+    )
+    .await?;
     let next = if projects.len() > limit {
         projects.truncate(limit);
         projects
@@ -296,8 +298,8 @@ async fn list(
     ))
 }
 
-async fn show(state: Inject<AppState>, Path(project): Path<String>) -> ApiResult {
-    Ok(data(view(find_project(&state, &project)?)))
+async fn show(Path(project): Path<String>) -> ApiResult {
+    Ok(data(view(find_project(&project).await?)))
 }
 
 // ---- update ----
@@ -464,50 +466,47 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
 }
 
 async fn update(
-    state: Inject<AppState>,
     Path(project): Path<String>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
-    let Json(body) = body?;
-    let conn = state.db.lock().unwrap();
-    let p = pdb::get_project(&conn, &project)?
-        .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;
-    let f = validate_update(&p, &body)?;
-    if f.slug != p.slug
-        && pdb::project_holding(&conn, ProjectUnique::Slug, &f.slug, None)?.is_some()
-    {
-        return Err(ApiError::conflict(
-            "project.slug_conflict",
-            "another Project uses this slug",
-        ));
-    }
-    if f.code != p.code
-        && pdb::project_holding(&conn, ProjectUnique::Code, &f.code, Some(p.id))?.is_some()
-    {
-        return Err(code_conflict());
-    }
-    if let Some(identity) = &f.repository_identity
-        && pdb::project_holding(
-            &conn,
-            ProjectUnique::RepositoryIdentity,
-            identity,
-            Some(p.id),
-        )?
-        .is_some()
-    {
-        return Err(ApiError::conflict(
-            "project.repository_identity_conflict",
-            "the repository is already owned by another Project",
-        ));
-    }
-    // Check point: once Instances exist, a slug, repository, branch or root change must
-    // reconcile the Project's Instances (Orbit's identity update) before it is recorded.
-    Ok(data(view(pdb::update_project(
-        &conn,
-        p.id,
-        &f,
-        Utc::now(),
-    )?)))
+    crate::api::transaction(async move || {
+        let Json(body) = body?;
+        let p = pdb::get_project(&project)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;
+        let f = validate_update(&p, &body)?;
+        if f.slug != p.slug
+            && pdb::project_holding(ProjectUnique::Slug, &f.slug, None)
+                .await?
+                .is_some()
+        {
+            return Err(ApiError::conflict(
+                "project.slug_conflict",
+                "another Project uses this slug",
+            ));
+        }
+        if f.code != p.code
+            && pdb::project_holding(ProjectUnique::Code, &f.code, Some(p.id))
+                .await?
+                .is_some()
+        {
+            return Err(code_conflict());
+        }
+        if let Some(identity) = &f.repository_identity
+            && pdb::project_holding(ProjectUnique::RepositoryIdentity, identity, Some(p.id))
+                .await?
+                .is_some()
+        {
+            return Err(ApiError::conflict(
+                "project.repository_identity_conflict",
+                "the repository is already owned by another Project",
+            ));
+        }
+        // Check point: once Instances exist, a slug, repository, branch or root change must
+        // reconcile the Project's Instances (Orbit's identity update) before it is recorded.
+        Ok(data(view(pdb::update_project(p.id, &f, Utc::now()).await?)))
+    })
+    .await
 }
 
 // ---- destroy ----
@@ -524,11 +523,14 @@ fn refuse_with_instances(slug: &str, instances: i64) -> ApiResult<()> {
 }
 
 /// Deletes the Project and its project processes, and answers with the deleted record.
-async fn destroy(state: Inject<AppState>, Path(project): Path<String>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
-    let p = pdb::get_project(&conn, &project)?
-        .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;
-    refuse_with_instances(&p.slug, pdb::project_instance_count(&conn, p.id)?)?;
-    pdb::delete_project(&conn, p.id)?;
-    Ok(data(view(p)))
+async fn destroy(Path(project): Path<String>) -> ApiResult {
+    crate::api::transaction(async move || {
+        let p = pdb::get_project(&project)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;
+        refuse_with_instances(&p.slug, pdb::project_instance_count(p.id).await?)?;
+        pdb::delete_project(p.id).await?;
+        Ok(data(view(p)))
+    })
+    .await
 }

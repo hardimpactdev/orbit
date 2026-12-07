@@ -69,33 +69,25 @@ pub fn serves_web_kind(kind: &str) -> bool {
     !matches!(kind, "laravel-package" | "node-package")
 }
 
-fn load(state: &AppState, id: i64) -> Result<(Instance, Project), String> {
-    let conn = state.db.lock().unwrap();
-    let i = idb::get(&conn, id)
+async fn load(id: i64) -> Result<(Instance, Project), String> {
+    let i = idb::get(id)
+        .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {id} was removed"))?;
-    let p = project_by_id(&conn, i.project_id)?;
+    let p = project_by_id(i.project_id).await?;
     Ok((i, p))
 }
 
-fn project_by_id(conn: &rusqlite::Connection, id: i64) -> Result<Project, String> {
-    let slug: String = conn
-        .query_row("SELECT slug FROM projects WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
-        .map_err(db_err)?;
-    pdb::get_project(conn, &slug)
+async fn project_by_id(id: i64) -> Result<Project, String> {
+    pdb::get_project_by_id(id)
+        .await
         .map_err(db_err)?
         .ok_or_else(|| format!("project {id} was removed"))
 }
 
 /// The development Project processes as `instance.start` takes them. Environment values are secrets.
-pub fn processes(
-    conn: &rusqlite::Connection,
-    i: &Instance,
-    p: &Project,
-) -> rusqlite::Result<Vec<Value>> {
-    let all = pdb::list_project_processes(conn, p.id, None, 10_000)?;
+pub async fn processes(i: &Instance, p: &Project) -> crate::db::Result<Vec<Value>> {
+    let all = pdb::list_project_processes(p.id, None, 10_000).await?;
     Ok(all
         .into_iter()
         .filter(|d| d.environments.iter().any(|e| e == DEVELOPMENT))
@@ -150,14 +142,15 @@ pub struct SeedSource {
 }
 
 impl SeedSource {
-    pub fn read(conn: &rusqlite::Connection, default: &Instance) -> rusqlite::Result<Self> {
+    pub async fn read(default: &Instance) -> crate::db::Result<Self> {
         Ok(Self {
             domain: default.domain.clone(),
-            prefixes: crate::db::databases::targets(conn, default.id)?
+            prefixes: crate::db::databases::targets(default.id)
+                .await?
                 .into_iter()
                 .map(|t| t.prefix)
                 .collect(),
-            websocket: crate::db::websockets::target(conn, default.id)?.is_some(),
+            websocket: crate::db::websockets::target(default.id).await?.is_some(),
         })
     }
 
@@ -209,7 +202,9 @@ pub async fn create(state: AppState, id: i64) -> JobResult {
     } else {
         status::FAILED
     };
-    idb::set_status(&state.db.lock().unwrap(), id, next, Utc::now()).map_err(db_err)?;
+    idb::set_status(id, next, Utc::now())
+        .await
+        .map_err(db_err)?;
     match res {
         Ok(out) => Ok(out),
         // As Orbit: a failed create withdraws the Instance's Route; the record stays for the destroy.
@@ -223,8 +218,8 @@ pub async fn create(state: AppState, id: i64) -> JobResult {
 /// Marks the Instance's pending Routes active and renders the node's Caddy. Answers the Instance's own domain, if any.
 async fn publish_routes(state: &AppState, i: &Instance) -> Result<Option<String>, String> {
     let ids: Vec<i64> = {
-        let conn = state.db.lock().unwrap();
-        rdb::for_instance(&conn, i.id)
+        rdb::for_instance(i.id)
+            .await
             .map_err(db_err)?
             .into_iter()
             .filter(|r| r.status == "pending")
@@ -237,9 +232,10 @@ async fn publish_routes(state: &AppState, i: &Instance) -> Result<Option<String>
     crate::api::routes::converge(state, &i.node, None)
         .await
         .map_err(|e| format!("route: {e}"))?;
-    let conn = state.db.lock().unwrap();
     for id in ids {
-        rdb::set_status(&conn, id, "active", Utc::now()).map_err(db_err)?;
+        rdb::set_status(id, "active", Utc::now())
+            .await
+            .map_err(db_err)?;
     }
     Ok(i.domain.clone())
 }
@@ -248,29 +244,28 @@ async fn publish_routes(state: &AppState, i: &Instance) -> Result<Option<String>
 /// destroy, and deleted when the Instance goes. A failed converge leaves each Route as it was.
 async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), String> {
     let (node, routes) = {
-        let conn = state.db.lock().unwrap();
-        let Some(i) = idb::get(&conn, id).map_err(db_err)? else {
+        let Some(i) = idb::get(id).await.map_err(db_err)? else {
             return Ok(());
         };
-        (i.node, rdb::for_instance(&conn, id).map_err(db_err)?)
+        (i.node, rdb::for_instance(id).await.map_err(db_err)?)
     };
     if routes.is_empty() {
         return Ok(());
     }
-    require_online(state, &node)?;
+    require_online(&node).await?;
     {
-        let conn = state.db.lock().unwrap();
         for r in &routes {
-            rdb::set_status(&conn, r.id, "removing", Utc::now()).map_err(db_err)?;
+            rdb::set_status(r.id, "removing", Utc::now())
+                .await
+                .map_err(db_err)?;
         }
     }
     let res = crate::api::routes::converge(state, &node, None).await;
-    let conn = state.db.lock().unwrap();
     for r in &routes {
         match (&res, delete) {
-            (Ok(_), true) => rdb::delete(&conn, r.id),
-            (Ok(_), false) => rdb::set_status(&conn, r.id, "failed", Utc::now()),
-            (Err(_), _) => rdb::set_status(&conn, r.id, &r.status, Utc::now()),
+            (Ok(_), true) => rdb::delete(r.id).await,
+            (Ok(_), false) => rdb::set_status(r.id, "failed", Utc::now()).await,
+            (Err(_), _) => rdb::set_status(r.id, &r.status, Utc::now()).await,
         }
         .map_err(db_err)?;
     }
@@ -280,17 +275,17 @@ async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), 
 async fn create_phases(state: &AppState, id: i64) -> JobResult {
     let started = Instant::now();
     let mut phases = Map::new();
-    let (i, p) = load(state, id)?;
-    require_online(state, &i.node)?;
+    let (i, p) = load(id).await?;
+    require_online(&i.node).await?;
     let mut seed_source = None;
     let source = match i.source_instance_id {
         None => Value::Null,
         Some(src) => {
-            let conn = state.db.lock().unwrap();
-            let d = idb::get(&conn, src)
+            let d = idb::get(src)
+                .await
                 .map_err(db_err)?
                 .ok_or("the default Instance was removed")?;
-            seed_source = Some(SeedSource::read(&conn, &d).map_err(db_err)?);
+            seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
             let snapshot = d
                 .seed_snapshot
                 .ok_or("instance.default_seed_missing: the default has no seed")?;
@@ -323,22 +318,14 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         field("branch")?,
         field("commit")?,
     );
-    idb::set_container(
-        &state.db.lock().unwrap(),
-        id,
-        &container,
-        &address,
-        &branch,
-        &commit,
-        Utc::now(),
-    )
-    .map_err(db_err)?;
+    idb::set_container(id, &container, &address, &branch, &commit, Utc::now())
+        .await
+        .map_err(db_err)?;
 
     let (steps, processes) = {
-        let conn = state.db.lock().unwrap();
         (
-            idb::setup_steps(&conn, p.id).map_err(db_err)?,
-            processes(&conn, &i, &p).map_err(db_err)?,
+            idb::setup_steps(p.id).await.map_err(db_err)?,
+            processes(&i, &p).await.map_err(db_err)?,
         )
     };
     if !steps.is_empty() {
@@ -385,14 +372,9 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         )
         .await
         .map_err(|e| format!("seed: {e}"))?;
-        idb::set_seed(
-            &state.db.lock().unwrap(),
-            id,
-            &snapshot,
-            &commit,
-            Utc::now(),
-        )
-        .map_err(db_err)?;
+        idb::set_seed(id, &snapshot, &commit, Utc::now())
+            .await
+            .map_err(db_err)?;
         phases.insert("seed".into(), json!(secs(t)));
         seed = json!(snapshot);
     }
@@ -416,8 +398,8 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
 /// `failed`.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let res = async {
-        let (i, _) = load(&state, id)?;
-        require_online(&state, &i.node)?;
+        let (i, _) = load(id).await?;
+        require_online(&i.node).await?;
         // The Routes go first, so Caddy never proxies to a container that is gone. The attachments go with the record:
         // the container and its `.env` go too.
         withdraw_routes(&state, id, true).await?;
@@ -430,25 +412,26 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
         .await
     }
     .await;
-    let conn = state.db.lock().unwrap();
     match res {
         Ok(out) => {
-            idb::delete(&conn, id).map_err(db_err)?;
+            idb::delete(id).await.map_err(db_err)?;
             Ok(out)
         }
         Err(e) => {
-            idb::set_status(&conn, id, status::FAILED, Utc::now()).map_err(db_err)?;
+            idb::set_status(id, status::FAILED, Utc::now())
+                .await
+                .map_err(db_err)?;
             Err(e)
         }
     }
 }
 
 /// After a Gateway restart fails an interrupted Instance Operation, its Instance is `failed`.
-pub fn interrupted(conn: &rusqlite::Connection, op: &Operation) -> rusqlite::Result<()> {
+pub async fn interrupted(op: &Operation) -> crate::db::Result<()> {
     if (op.kind == CREATE || op.kind == DESTROY)
         && let Some(id) = op.input["instance_id"].as_i64()
     {
-        idb::set_status(conn, id, status::FAILED, Utc::now())?;
+        idb::set_status(id, status::FAILED, Utc::now()).await?;
     }
     Ok(())
 }
@@ -589,13 +572,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn interrupted_instance_operations_fail_their_instance() {
-        let conn = db::open(":memory:").unwrap();
-        db::insert_node(&conn, "n1", "h", &[], Utc::now()).unwrap();
-        let pid = crate::db::instances::tests::project(&conn, "shop");
+    #[laravel::test(app = crate::app::testing)]
+    async fn interrupted_instance_operations_fail_their_instance() {
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        let pid = crate::db::instances::tests::project("shop").await;
         let i = idb::insert(
-            &conn,
             &idb::NewInstance {
                 project_id: pid,
                 node: "n1".into(),
@@ -608,6 +589,7 @@ mod tests {
             },
             Utc::now(),
         )
+        .await
         .unwrap();
         let op = Operation {
             id: uuid::Uuid::new_v4(),
@@ -620,9 +602,9 @@ mod tests {
             created_at: Utc::now(),
             finished_at: None,
         };
-        interrupted(&conn, &op).unwrap();
+        interrupted(&op).await.unwrap();
         assert_eq!(
-            idb::get(&conn, i.id).unwrap().unwrap().status,
+            idb::get(i.id).await.unwrap().unwrap().status,
             status::FAILED
         );
     }

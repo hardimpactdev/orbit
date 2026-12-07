@@ -22,7 +22,7 @@ The workspace relies on a focused set of crates defined in the root `Cargo.toml`
 - **Async runtime:** `tokio` (multi-threaded runtime, timers, networking, and signals) and `futures`.
 - **Gateway framework:** `laravel-rust` 0.1.4 (on `axum`) for the application, routing, the bearer middleware, the service container and HTTP tests. The Gateway starts it from an environment with only `APP_KEY`, `APP_CIPHER` and `APP_PREVIOUS_KEYS`, and sets everything else from `ORBIT_*`. Errors, including a path no route matches, answer as `{"error": {"code", "message"}}`.
 - **Messaging:** `async-nats` for NATS publish/subscribe heartbeats and request/reply actions.
-- **Storage:** `rusqlite` with the `bundled` SQLite library.
+- **Storage:** SQLite through laravel-rust's database layer (sqlx), in WAL mode, with migrations in `crates/gateway/database/migrations` that the Gateway runs when it starts.
 - **Serialization and types:** `serde`, `serde_json`, `chrono`, and `uuid`.
 - **Observability and errors:** `tracing` (the Gateway logs through laravel-rust; the agent uses `tracing-subscriber`), and `anyhow` (plus `libc` in the agent for Linux host inspection).
 

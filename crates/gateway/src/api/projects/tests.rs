@@ -1,5 +1,7 @@
 //! Project and project process handler tests against an in-memory database.
 
+use laravel::Application;
+
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -27,9 +29,9 @@ fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
 }
 
-#[tokio::test]
-async fn create_records_the_project_and_retries_answer_200() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn create_records_the_project_and_retries_answer_200(app: Application) {
+    let s = state(&app).await;
     let (status, body) = create(&s, laravel("orbit")).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let p = &body["data"];
@@ -53,9 +55,9 @@ async fn create_records_the_project_and_retries_answer_200() {
     assert_eq!(code(&body), "project.identity_conflict");
 }
 
-#[tokio::test]
-async fn create_refuses_conflicts() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn create_refuses_conflicts(app: Application) {
+    let s = state(&app).await;
     assert_eq!(create(&s, laravel("orbit")).await.0, StatusCode::CREATED);
 
     let mut same_repo = laravel("other");
@@ -76,9 +78,9 @@ async fn create_refuses_conflicts() {
     assert_eq!(body["data"]["code"], "AAA");
 }
 
-#[tokio::test]
-async fn create_validates_fields() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn create_validates_fields(app: Application) {
+    let s = state(&app).await;
     let cases = [
         json!({"type": "laravel-app"}),
         json!({"slug": "a.b", "type": "generic"}),
@@ -108,13 +110,13 @@ async fn create_validates_fields() {
     assert_eq!(create(&s, package).await.0, StatusCode::CREATED);
 }
 
-#[tokio::test]
-async fn generic_project_names_one_known_node() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn generic_project_names_one_known_node(app: Application) {
+    let s = state(&app).await;
     let (status, body) = create(&s, json!({"slug": "box", "type": "generic", "node": "n1"})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-    db::insert_node(&s.db.lock().unwrap(), "n1", "h", &[], Utc::now()).unwrap();
+    db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
     let (status, body) = create(&s, json!({"slug": "box", "type": "generic", "node": "n1"})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["data"]["repository_url"], Value::Null);
@@ -128,9 +130,9 @@ async fn generic_project_names_one_known_node() {
     assert_eq!(body["data"].as_array().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn list_pages_by_name() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn list_pages_by_name(app: Application) {
+    let s = state(&app).await;
     for slug in ["c", "a", "b"] {
         create(&s, json!({"slug": slug, "type": "generic"})).await;
     }
@@ -158,9 +160,9 @@ async fn list_pages_by_name() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
-#[tokio::test]
-async fn show_finds_by_slug() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn show_finds_by_slug(app: Application) {
+    let s = state(&app).await;
     create(&s, laravel("orbit")).await;
     let (status, body) = call(&s, Method::GET, &format!("{P}/orbit"), None).await;
     assert_eq!(status, StatusCode::OK);
@@ -170,9 +172,9 @@ async fn show_finds_by_slug() {
     assert_eq!(code(&body), "not_found");
 }
 
-#[tokio::test]
-async fn update_changes_fields_and_keeps_rules() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn update_changes_fields_and_keeps_rules(app: Application) {
+    let s = state(&app).await;
     create(&s, laravel("orbit")).await;
     create(&s, laravel("other")).await;
     let patch = |body: Value| {
@@ -243,9 +245,9 @@ async fn update_changes_fields_and_keeps_rules() {
     );
 }
 
-#[tokio::test]
-async fn generic_update_takes_no_repository_fields() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn generic_update_takes_no_repository_fields(app: Application) {
+    let s = state(&app).await;
     create(&s, json!({"slug": "box", "type": "generic"})).await;
     let (status, _) = call(
         &s,
@@ -266,9 +268,9 @@ async fn generic_update_takes_no_repository_fields() {
     assert_eq!(body["data"]["code"], "BOX");
 }
 
-#[tokio::test]
-async fn destroy_removes_the_project_and_its_processes() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn destroy_removes_the_project_and_its_processes(app: Application) {
+    let s = state(&app).await;
     create(&s, laravel("orbit")).await;
     let queue = json!({"name": "queue", "environments": ["production"], "spec": {"runtime": "systemd", "command": ["/usr/bin/php", "artisan", "queue:work"]}});
     let (status, _) = call(
@@ -316,9 +318,9 @@ fn docker_process() -> Value {
     })
 }
 
-#[tokio::test]
-async fn project_processes_round_trip_with_redacted_environment() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn project_processes_round_trip_with_redacted_environment(app: Application) {
+    let s = state(&app).await;
     create(&s, laravel("orbit")).await;
     let base = format!("{P}/orbit/processes");
 
@@ -354,13 +356,11 @@ async fn project_processes_round_trip_with_redacted_environment() {
     assert_eq!(body["data"]["name"], "cache");
     assert_eq!(body["data"]["spec"]["image"], "redis:7");
     assert_eq!(body["data"]["spec"]["ports"], json!(["6380:6379"]));
-    let stored = db::projects::get_project_process(
-        &s.db.lock().unwrap(),
-        body["data"]["project_id"].as_i64().unwrap(),
-        "cache",
-    )
-    .unwrap()
-    .unwrap();
+    let stored =
+        db::projects::get_project_process(body["data"]["project_id"].as_i64().unwrap(), "cache")
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(stored.spec["environment"]["REDIS_PASSWORD"], "s3cret");
     assert_eq!(
         call(&s, Method::GET, &format!("{base}/redis"), None)
@@ -390,9 +390,9 @@ async fn project_processes_round_trip_with_redacted_environment() {
     );
 }
 
-#[tokio::test]
-async fn project_process_bodies_are_checked() {
-    let s = state().await;
+#[laravel::test(app = crate::app::testing)]
+async fn project_process_bodies_are_checked(app: Application) {
+    let s = state(&app).await;
     create(&s, laravel("orbit")).await;
     let base = format!("{P}/orbit/processes");
     let cases = [
@@ -419,10 +419,10 @@ async fn project_process_bodies_are_checked() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
-async fn duplicate_keys_are_refused() {
+#[laravel::test(app = crate::app::testing)]
+async fn duplicate_keys_are_refused(app: Application) {
     use laravel::testing::MakesHttpRequests;
-    let s = state().await;
+    let s = state(&app).await;
     create(&s, laravel("orbit")).await;
     let body = r#"{"name":"web","environments":["production"],"spec":{"runtime":"docker","image":"r","command":["x"],"environment":{"A":"1","A":"2"}}}"#;
     let res = s

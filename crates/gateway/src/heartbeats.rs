@@ -26,8 +26,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         }
         // last_seen uses the Gateway's clock so node clock skew cannot mark a node online.
         // Nodes join through node:add only; a heartbeat from an unknown name is ignored.
-        let res =
-            db::record_heartbeat(&state.db.lock().unwrap(), &hb.node, &hb.version, Utc::now());
+        let res = db::record_heartbeat(&hb.node, &hb.version, Utc::now()).await;
         match res {
             Ok(true) => {}
             Ok(false) => tracing::debug!(node = %hb.node, "heartbeat from unknown node ignored"),

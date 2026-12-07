@@ -43,8 +43,9 @@ fn view(n: db::Node) -> Value {
     })
 }
 
-fn find_node(state: &AppState, name: &str) -> ApiResult<db::Node> {
-    db::get_node(&state.db.lock().unwrap(), name)?
+async fn find_node(name: &str) -> ApiResult<db::Node> {
+    db::get_node(name)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))
 }
 
@@ -98,13 +99,7 @@ async fn add(
     body.roles.dedup();
 
     let now = Utc::now();
-    let added = db::insert_node(
-        &state.db.lock().unwrap(),
-        &body.name,
-        host,
-        &body.roles,
-        now,
-    )?;
+    let added = db::insert_node(&body.name, host, &body.roles, now).await?;
     if !added {
         return Err(ApiError::conflict(
             "node.exists",
@@ -116,7 +111,8 @@ async fn add(
     let name = body.name.clone();
     let op = operations::start(&state, &body.name, kind::NODE_ADD, input, move |s| {
         operations::node_add(s, name, deadline)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
@@ -126,14 +122,11 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-async fn list(
-    state: Inject<AppState>,
-    query: Result<Query<ListQuery>, QueryRejection>,
-) -> ApiResult {
+async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
     let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
-    let mut nodes = db::list_nodes(&state.db.lock().unwrap(), after.as_deref(), limit + 1)?;
+    let mut nodes = db::list_nodes(after.as_deref(), limit + 1).await?;
     let next = if nodes.len() > limit {
         nodes.truncate(limit);
         nodes.last().map(|n| encode_cursor(&n.name))
@@ -143,14 +136,13 @@ async fn list(
     Ok(page(nodes.into_iter().map(view).collect::<Vec<_>>(), next))
 }
 
-async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
-    Ok(data(view(find_node(&state, &node)?)))
+async fn show(Path(node): Path<String>) -> ApiResult {
+    Ok(data(view(find_node(&node).await?)))
 }
 
 async fn remove(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
-    find_node(&state, &node)?;
+    find_node(&node).await?;
     let busy = db::list_operations(
-        &state.db.lock().unwrap(),
         &OperationFilter {
             node: Some(&node),
             kind: Some(kind::NODE_REMOVE),
@@ -158,7 +150,8 @@ async fn remove(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<
             before: None,
         },
         1,
-    )?;
+    )
+    .await?;
     if !busy.is_empty() {
         return Err(ApiError::conflict(
             "node.busy",
@@ -168,12 +161,13 @@ async fn remove(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<
     let name = node.clone();
     let op = operations::start(&state, &node, kind::NODE_REMOVE, json!({}), move |s| {
         operations::node_remove(s, name)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }
 
-async fn role_list(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
-    Ok(data(find_node(&state, &node)?.roles))
+async fn role_list(Path(node): Path<String>) -> ApiResult {
+    Ok(data(find_node(&node).await?.roles))
 }
 
 #[derive(Deserialize)]
@@ -188,7 +182,7 @@ async fn role_add(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     check_role(&body.role)?;
-    let n = find_node(&state, &node)?;
+    let n = find_node(&node).await?;
     let role = body.role;
     match n
         .roles
@@ -210,13 +204,7 @@ async fn role_add(
         }
         _ => {}
     }
-    db::set_role(
-        &state.db.lock().unwrap(),
-        &node,
-        &role,
-        "pending",
-        Utc::now(),
-    )?;
+    db::set_role(&node, &role, "pending", Utc::now()).await?;
     let (n2, r2) = (node.clone(), role.clone());
     let op = operations::start(
         &state,
@@ -224,7 +212,8 @@ async fn role_add(
         kind::ROLE_ADD,
         json!({"role": role}),
         move |s| operations::role_add(s, n2, r2),
-    )?;
+    )
+    .await?;
     Ok(accepted(op))
 }
 
@@ -232,8 +221,9 @@ async fn role_remove(
     state: Inject<AppState>,
     Path((node, role)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    find_node(&state, &node)?;
-    let current = db::get_role(&state.db.lock().unwrap(), &node, &role)?
+    find_node(&node).await?;
+    let current = db::get_role(&node, &role)
+        .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} has no role {role}")))?;
     if matches!(current.status.as_str(), "pending" | "removing") {
         return Err(ApiError::conflict(
@@ -241,13 +231,7 @@ async fn role_remove(
             format!("role {role} on node {node} is changing"),
         ));
     }
-    db::set_role(
-        &state.db.lock().unwrap(),
-        &node,
-        &role,
-        "removing",
-        Utc::now(),
-    )?;
+    db::set_role(&node, &role, "removing", Utc::now()).await?;
     let (n2, r2) = (node.clone(), role.clone());
     let op = operations::start(
         &state,
@@ -255,7 +239,8 @@ async fn role_remove(
         kind::ROLE_REMOVE,
         json!({"role": role}),
         move |s| operations::role_remove(s, n2, r2, current.status),
-    )?;
+    )
+    .await?;
     Ok(accepted(op))
 }
 
@@ -283,11 +268,12 @@ async fn run_action(
             body.kind
         )));
     }
-    find_node(&state, &node)?;
+    find_node(&node).await?;
     let input = json!({"kind": body.kind, "params": body.params});
     let n2 = node.clone();
     let op = operations::start(&state, &node, kind::ACTION, input, move |s| {
         operations::node_action(s, n2, body.kind, body.params)
-    })?;
+    })
+    .await?;
     Ok(accepted(op))
 }

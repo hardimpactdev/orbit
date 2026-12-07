@@ -1,7 +1,9 @@
 //! Instances and their Projects' setup steps.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use laravel::db::AnyRow;
+
+use super::{Result, sql, time, ts};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -54,32 +56,63 @@ impl Instance {
     }
 }
 
-const COLUMNS: &str = "id, project_id, node, name, branch, root, domain, status, container, address, \
-     starting_commit, source_instance_id, seed_snapshot, seed_commit, environment, created_at, updated_at";
-
-fn row(r: &rusqlite::Row) -> rusqlite::Result<Instance> {
-    let env: String = r.get(14)?;
+/// An Instance row without its environment; [`load`] reads that from `instance_environment`.
+fn row(r: &AnyRow) -> Result<Instance> {
     Ok(Instance {
-        id: r.get(0)?,
-        project_id: r.get(1)?,
-        node: r.get(2)?,
-        name: r.get(3)?,
-        branch: r.get(4)?,
-        root: r.get(5)?,
-        domain: r.get(6)?,
-        status: r.get(7)?,
-        container: r.get(8)?,
-        address: r.get(9)?,
-        starting_commit: r.get(10)?,
-        source_instance_id: r.get(11)?,
-        seed_snapshot: r.get(12)?,
-        seed_commit: r.get(13)?,
-        environment: serde_json::from_str(&env).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Text, e.into())
-        })?,
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
+        id: r.try_get(0)?,
+        project_id: r.try_get(1)?,
+        node: r.try_get(2)?,
+        name: r.try_get(3)?,
+        branch: r.try_get(4)?,
+        root: r.try_get(5)?,
+        domain: r.try_get(6)?,
+        status: r.try_get(7)?,
+        container: r.try_get(8)?,
+        address: r.try_get(9)?,
+        starting_commit: r.try_get(10)?,
+        source_instance_id: r.try_get(11)?,
+        seed_snapshot: r.try_get(12)?,
+        seed_commit: r.try_get(13)?,
+        environment: Map::new(),
+        created_at: time(r, 14)?,
+        updated_at: time(r, 15)?,
     })
+}
+
+/// The Instance with its `.env` values.
+async fn load(r: &AnyRow) -> Result<Instance> {
+    let mut i = row(r)?;
+    i.environment = environment(i.id).await?;
+    Ok(i)
+}
+
+/// The Instance's `.env` values, one row per key.
+pub async fn environment(id: i64) -> Result<Map<String, Value>> {
+    let rows =
+        sql("SELECT key, value FROM instance_environment WHERE instance_id = ?1 ORDER BY key")?
+            .bind(id)
+            .select()
+            .await?;
+    rows.iter()
+        .map(|r| Ok((r.try_get::<String>(0)?, Value::String(r.try_get(1)?))))
+        .collect()
+}
+
+/// Stores one `.env` value. A value that is not a string is stored as its JSON text.
+async fn put_environment(id: i64, key: &str, value: &Value) -> Result<()> {
+    let value = value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned);
+    sql(
+        "INSERT INTO instance_environment (instance_id, key, value) VALUES (?1, ?2, ?3)
+         ON CONFLICT (instance_id, key) DO UPDATE SET value = excluded.value",
+    )?
+    .bind(id)
+    .bind(key)
+    .bind(value)
+    .statement()
+    .await?;
+    Ok(())
 }
 
 /// What a create records before its Operation starts.
@@ -95,51 +128,45 @@ pub struct NewInstance {
     pub environment: Map<String, Value>,
 }
 
-pub fn insert(
-    conn: &Connection,
-    n: &NewInstance,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<Instance> {
-    conn.execute(
-        "INSERT INTO instances (project_id, node, name, branch, root, domain, status, source_instance_id,
-             environment, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-        params![
-            n.project_id,
-            n.node,
-            n.name,
-            n.branch,
-            n.root,
-            n.domain,
-            status::CREATING,
-            n.source_instance_id,
-            Value::Object(n.environment.clone()).to_string(),
-            now
-        ],
-    )?;
-    Ok(get(conn, conn.last_insert_rowid())?.expect("inserted instance"))
+pub async fn insert(n: &NewInstance, now: DateTime<Utc>) -> Result<Instance> {
+    let now = ts(now);
+    let id = laravel::db::transaction(async |_| {
+        let id = sql("INSERT INTO instances (project_id, node, name, branch, root, domain, status, source_instance_id,
+                 created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) RETURNING id")?
+        .bind(n.project_id)
+        .bind(&n.node)
+        .bind(&n.name)
+        .bind(&n.branch)
+        .bind(&n.root)
+        .bind(&n.domain)
+        .bind(status::CREATING)
+        .bind(n.source_instance_id)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+        for (key, value) in &n.environment {
+            put_environment(id, key, value).await?;
+        }
+        Ok(id)
+    })
+    .await?;
+    Ok(get(id).await?.expect("inserted instance"))
 }
 
-pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<Instance>> {
-    conn.query_row(
-        &format!("SELECT {COLUMNS} FROM instances WHERE id = ?1"),
-        [id],
-        row,
-    )
-    .optional()
+pub async fn get(id: i64) -> Result<Option<Instance>> {
+    match sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at FROM instances WHERE id = ?1")?.bind(id).select_one().await? {
+        Some(r) => Ok(Some(load(&r).await?)),
+        None => Ok(None),
+    }
 }
 
-pub fn by_name(
-    conn: &Connection,
-    project_id: i64,
-    name: &str,
-) -> rusqlite::Result<Option<Instance>> {
-    conn.query_row(
-        &format!("SELECT {COLUMNS} FROM instances WHERE project_id = ?1 AND name = ?2"),
-        params![project_id, name],
-        row,
-    )
-    .optional()
+pub async fn by_name(project_id: i64, name: &str) -> Result<Option<Instance>> {
+    match sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at FROM instances WHERE project_id = ?1 AND name = ?2")?.bind(project_id).bind(name).select_one().await? {
+        Some(r) => Ok(Some(load(&r).await?)),
+        None => Ok(None),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -151,107 +178,109 @@ pub struct Filter<'a> {
 }
 
 /// Instances in id order.
-pub fn list(conn: &Connection, f: &Filter, limit: usize) -> rusqlite::Result<Vec<Instance>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM instances
+pub async fn list(f: &Filter<'_>, limit: usize) -> Result<Vec<Instance>> {
+    let rows = sql("SELECT id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, source_instance_id, seed_snapshot, seed_commit, created_at, updated_at FROM instances
          WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR node = ?2) AND (?3 IS NULL OR id > ?3)
-         ORDER BY id LIMIT ?4"
-    ))?;
-    stmt.query_map(params![f.project_id, f.node, f.after, limit as i64], row)?
-        .collect()
+         ORDER BY id LIMIT ?4")?.bind(f.project_id).bind(f.node).bind(f.after).bind(limit as i64).select().await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(load(r).await?);
+    }
+    Ok(out)
 }
 
-pub fn set_status(
-    conn: &Connection,
-    id: i64,
-    status: &str,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE instances SET status = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, status, now],
-    )?;
+pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE instances SET status = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(status)
+        .bind(ts(now))
+        .update()
+        .await?;
     Ok(())
 }
 
 /// Records what the create made: the container, its address, the branch and the commit.
-pub fn set_container(
-    conn: &Connection,
+pub async fn set_container(
     id: i64,
     container: &str,
     address: &str,
     branch: &str,
     commit: &str,
     now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE instances SET container = ?2, address = ?3, branch = ?4, starting_commit = ?5, updated_at = ?6
-         WHERE id = ?1",
-        params![id, container, address, branch, commit, now],
-    )?;
+) -> Result<()> {
+    sql("UPDATE instances SET container = ?2, address = ?3, branch = ?4, starting_commit = ?5, updated_at = ?6
+         WHERE id = ?1")?.bind(id).bind(container).bind(address).bind(branch).bind(commit).bind(ts(now)).update().await?;
     Ok(())
 }
 
-pub fn set_seed(
-    conn: &Connection,
-    id: i64,
-    snapshot: &str,
-    commit: &str,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
+pub async fn set_seed(id: i64, snapshot: &str, commit: &str, now: DateTime<Utc>) -> Result<()> {
+    sql(
         "UPDATE instances SET seed_snapshot = ?2, seed_commit = ?3, updated_at = ?4 WHERE id = ?1",
-        params![id, snapshot, commit, now],
-    )?;
+    )?
+    .bind(id)
+    .bind(snapshot)
+    .bind(commit)
+    .bind(ts(now))
+    .update()
+    .await?;
     Ok(())
 }
 
 /// Replaces the Instance's stored `.env` values.
-pub fn set_environment(
-    conn: &Connection,
+pub async fn set_environment(
     id: i64,
     environment: &Map<String, Value>,
     now: DateTime<Utc>,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE instances SET environment = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, Value::Object(environment.clone()).to_string(), now],
-    )?;
-    Ok(())
+) -> Result<()> {
+    laravel::db::transaction(async |_| {
+        sql("DELETE FROM instance_environment WHERE instance_id = ?1")?
+            .bind(id)
+            .delete()
+            .await?;
+        for (key, value) in environment {
+            put_environment(id, key, value).await?;
+        }
+        sql("UPDATE instances SET updated_at = ?2 WHERE id = ?1")?
+            .bind(id)
+            .bind(ts(now))
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
-pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM instances WHERE id = ?1", [id])?;
+pub async fn delete(id: i64) -> Result<()> {
+    sql("DELETE FROM instances WHERE id = ?1")?
+        .bind(id)
+        .update()
+        .await?;
     Ok(())
 }
 
 /// How many Instances were copied from the default `id`.
-pub fn copies(conn: &Connection, id: i64) -> rusqlite::Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM instances WHERE source_instance_id = ?1",
-        [id],
-        |r| r.get(0),
-    )
+pub async fn copies(id: i64) -> Result<i64> {
+    sql("SELECT COUNT(*) FROM instances WHERE source_instance_id = ?1")?
+        .bind(id)
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
 /// How many Instances the Project has.
-pub fn count_for_project(conn: &Connection, project_id: i64) -> rusqlite::Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM instances WHERE project_id = ?1",
-        [project_id],
-        |r| r.get(0),
-    )
+pub async fn count_for_project(project_id: i64) -> Result<i64> {
+    sql("SELECT COUNT(*) FROM instances WHERE project_id = ?1")?
+        .bind(project_id)
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
 /// Whether an Operation of `kinds` still runs for the Instance.
-pub fn busy(conn: &Connection, id: i64, kinds: &[&str]) -> rusqlite::Result<bool> {
+pub async fn busy(id: i64, kinds: &[&str]) -> Result<bool> {
     let kinds = Value::from(kinds.to_vec()).to_string();
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
-             AND kind IN (SELECT value FROM json_each(?2)) AND json_extract(params, '$.instance_id') = ?1)",
-        params![id, kinds],
-        |r| r.get(0),
-    )
+    sql("SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+             AND kind IN (SELECT value FROM json_each(?2)) AND json_extract(params, '$.instance_id') = ?1)")?.bind(id).bind(kinds).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
 // ---- setup steps ----
@@ -265,56 +294,38 @@ pub struct SetupStep {
 }
 
 /// The Project's setup steps in run order.
-pub fn setup_steps(conn: &Connection, project_id: i64) -> rusqlite::Result<Vec<SetupStep>> {
-    let mut stmt = conn.prepare(
-        "SELECT name, command, timeout_seconds FROM project_setup_steps WHERE project_id = ?1 ORDER BY position",
-    )?;
-    stmt.query_map([project_id], |r| {
+pub async fn setup_steps(project_id: i64) -> Result<Vec<SetupStep>> {
+    sql("SELECT name, command, timeout_seconds FROM project_setup_steps WHERE project_id = ?1 ORDER BY position")?.bind(project_id).select().await?.iter().map(|r| {
         Ok(SetupStep {
-            name: r.get(0)?,
-            command: r.get(1)?,
-            timeout_seconds: r.get(2)?,
+            name: r.try_get(0)?,
+            command: r.try_get(1)?,
+            timeout_seconds: r.try_get(2)?,
         })
-    })?
-    .collect()
+    }).collect()
 }
 
 /// Replaces the Project's setup steps with `steps`, in order.
-pub fn save_setup_steps(
-    conn: &Connection,
-    project_id: i64,
-    steps: &[SetupStep],
-) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "DELETE FROM project_setup_steps WHERE project_id = ?1",
-        [project_id],
-    )?;
-    for (position, s) in steps.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO project_setup_steps (project_id, position, name, command, timeout_seconds)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                project_id,
-                position as i64,
-                s.name,
-                s.command,
-                s.timeout_seconds
-            ],
-        )?;
-    }
-    tx.commit()
+pub async fn save_setup_steps(project_id: i64, steps: &[SetupStep]) -> Result<()> {
+    laravel::db::transaction(async |_| {
+        sql("DELETE FROM project_setup_steps WHERE project_id = ?1")?.bind(project_id).update().await?;
+        for (position, s) in steps.iter().enumerate() {
+            sql("INSERT INTO project_setup_steps (project_id, position, name, command, timeout_seconds)
+                 VALUES (?1, ?2, ?3, ?4, ?5)")?.bind(project_id).bind(position as i64).bind(&s.name).bind(&s.command).bind(s.timeout_seconds).update().await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::db::{
-        self, open,
+        self,
         projects::{ProjectFields, insert_project},
     };
 
-    pub(crate) fn project(conn: &Connection, slug: &str) -> i64 {
+    pub(crate) async fn project(slug: &str) -> i64 {
         let f = ProjectFields {
             name: slug.into(),
             slug: slug.into(),
@@ -327,7 +338,7 @@ pub(crate) mod tests {
             root: Some("public".into()),
             node: None,
         };
-        insert_project(conn, &f, Utc::now()).unwrap().id
+        insert_project(&f, Utc::now()).await.unwrap().id
     }
 
     fn new(project_id: i64, name: &str, source: Option<i64>) -> NewInstance {
@@ -343,47 +354,51 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn instances_count_for_their_project_and_default() {
-        let conn = open(":memory:").unwrap();
-        db::insert_node(&conn, "n1", "h", &[], Utc::now()).unwrap();
-        let p = project(&conn, "shop");
-        let d = insert(&conn, &new(p, DEFAULT, None), Utc::now()).unwrap();
+    #[laravel::test(app = crate::app::testing)]
+    async fn instances_count_for_their_project_and_default() {
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        let p = project("shop").await;
+        let d = insert(&new(p, DEFAULT, None), Utc::now()).await.unwrap();
         assert_eq!(d.status, status::CREATING);
         assert_eq!(d.environment["APP_KEY"], "k");
-        let c = insert(&conn, &new(p, "feature", Some(d.id)), Utc::now()).unwrap();
-        assert_eq!(count_for_project(&conn, p).unwrap(), 2);
+        let c = insert(&new(p, "feature", Some(d.id)), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(count_for_project(p).await.unwrap(), 2);
         assert_eq!(
-            crate::db::projects::project_instance_count(&conn, p).unwrap(),
+            crate::db::projects::project_instance_count(p)
+                .await
+                .unwrap(),
             2
         );
-        assert_eq!(copies(&conn, d.id).unwrap(), 1);
-        assert!(insert(&conn, &new(p, "feature", None), Utc::now()).is_err());
-        assert_eq!(by_name(&conn, p, "feature").unwrap().unwrap().id, c.id);
+        assert_eq!(copies(d.id).await.unwrap(), 1);
+        assert!(insert(&new(p, "feature", None), Utc::now()).await.is_err());
+        assert_eq!(by_name(p, "feature").await.unwrap().unwrap().id, c.id);
         let page = list(
-            &conn,
             &Filter {
                 after: Some(d.id),
                 ..Default::default()
             },
             10,
         )
+        .await
         .unwrap();
         assert_eq!(page.len(), 1);
         // A Project with Instances cannot be deleted.
-        assert!(crate::db::projects::delete_project(&conn, p).is_err());
-        delete(&conn, c.id).unwrap();
+        assert!(crate::db::projects::delete_project(p).await.is_err());
+        delete(c.id).await.unwrap();
         // A destroyed Instance's id never comes back.
-        let again = insert(&conn, &new(p, "feature", Some(d.id)), Utc::now()).unwrap();
+        let again = insert(&new(p, "feature", Some(d.id)), Utc::now())
+            .await
+            .unwrap();
         assert!(again.id > c.id);
-        delete(&conn, again.id).unwrap();
-        delete(&conn, d.id).unwrap();
-        assert_eq!(count_for_project(&conn, p).unwrap(), 0);
+        delete(again.id).await.unwrap();
+        delete(d.id).await.unwrap();
+        assert_eq!(count_for_project(p).await.unwrap(), 0);
     }
 
-    #[test]
-    fn busy_reads_running_operations_of_the_instance() {
-        let conn = open(":memory:").unwrap();
+    #[laravel::test(app = crate::app::testing)]
+    async fn busy_reads_running_operations_of_the_instance() {
         let op = db::Operation {
             id: uuid::Uuid::new_v4(),
             node: "n1".into(),
@@ -395,16 +410,19 @@ pub(crate) mod tests {
             created_at: Utc::now(),
             finished_at: None,
         };
-        db::insert_operation(&conn, &op).unwrap();
-        assert!(busy(&conn, 4, &["instance.create", "instance.destroy"]).unwrap());
-        assert!(!busy(&conn, 5, &["instance.create"]).unwrap());
-        assert!(!busy(&conn, 4, &["instance.destroy"]).unwrap());
+        db::insert_operation(&op).await.unwrap();
+        assert!(
+            busy(4, &["instance.create", "instance.destroy"])
+                .await
+                .unwrap()
+        );
+        assert!(!busy(5, &["instance.create"]).await.unwrap());
+        assert!(!busy(4, &["instance.destroy"]).await.unwrap());
     }
 
-    #[test]
-    fn setup_steps_keep_their_order() {
-        let conn = open(":memory:").unwrap();
-        let p = project(&conn, "shop");
+    #[laravel::test(app = crate::app::testing)]
+    async fn setup_steps_keep_their_order() {
+        let p = project("shop").await;
         let steps = vec![
             SetupStep {
                 name: "b".into(),
@@ -417,9 +435,9 @@ pub(crate) mod tests {
                 timeout_seconds: 20,
             },
         ];
-        save_setup_steps(&conn, p, &steps).unwrap();
-        assert_eq!(setup_steps(&conn, p).unwrap(), steps);
-        crate::db::projects::delete_project(&conn, p).unwrap();
-        assert!(setup_steps(&conn, p).unwrap().is_empty());
+        save_setup_steps(p, &steps).await.unwrap();
+        assert_eq!(setup_steps(p).await.unwrap(), steps);
+        crate::db::projects::delete_project(p).await.unwrap();
+        assert!(setup_steps(p).await.unwrap().is_empty());
     }
 }
