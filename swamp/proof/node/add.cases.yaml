@@ -21,6 +21,7 @@ cases:
           body:
             name: "bad name!"
             host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           expect: {status: 422, code: validation.failed, request: none}
       - api:
@@ -29,6 +30,7 @@ cases:
           body:
             name: test-bad-fp
             host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
             ssh_host_fingerprint: not-a-fingerprint
           expect: {status: 422, code: validation.failed, request: none}
       - api:
@@ -37,6 +39,7 @@ cases:
           body:
             name: test-root-login
             host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             login_user: root
           expect: {status: 422, code: validation.failed, request: none}
@@ -46,6 +49,7 @@ cases:
           body:
             name: test-bad-proxy
             host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             instance_proxy: "https://proxy.example/path"
           expect: {status: 422, code: validation.failed, request: none}
@@ -83,6 +87,7 @@ cases:
           body:
             name: unauth-node
             host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           expect: {status: 403, code: node_access.required, request: none}
     expect:
