@@ -61,7 +61,7 @@ cases:
     expect:
       - node_sh:
           on: app-dev
-          cmd: "incus exec ${inst.container} -- cat /srv/workspace/.proof-setup-marker"
+          cmd: "incus exec --project orbit-instances ${inst.container} -- cat /srv/workspace/.proof-setup-marker"
           contains: ["slice4-setup-ok"]
 
   - id: setup-failing-step-fails-operation
