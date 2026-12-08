@@ -3,9 +3,9 @@
 //! The values are the Instance's `environment`, one encrypted row per key (`APP_KEY`). Both commands run the same
 //! Operation kind, `instance.sync_environment`: the node writes the named keys' lines into `.env` and leaves every other
 //! line as it is ([`action::INSTANCE_SYNC_ENVIRONMENT`]). The Operation's input holds key names only. `env:sync` reads
-//! the values from the store when it runs; `env:update` keeps its new value in the Operation's secret ([`update`]) and
-//! stores it only once the node wrote it, so the store never holds a value the `.env` lacks. Both read their values
-//! again after a Gateway restart. The result names keys and never a value.
+//! the values from the store when it runs; `env:update` holds its new value in the running task ([`update`]) and
+//! stores it after the node confirms the write. A Gateway restart fails these short Operations. The result names
+//! keys and never a value.
 //!
 //! Admission checks the stored configuration as Orbit's `InstanceEnvironmentValidator` does: key names, value size, the
 //! number of keys and the size of the file they make. Omega stores each value as written, so a value holds no

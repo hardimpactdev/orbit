@@ -11,8 +11,9 @@
 //! it; a failed write stores nothing. `env:sync` writes every stored key. Both answer 202 with an
 //! `instance.sync_environment` Operation ([`environment`]). Every other line of `.env` stays, so a key added by hand
 //! survives; `env:sync` with `force: true` writes exactly the stored keys, as Orbit's `--force` replaces the file. A
-//! value never shows in a reply, an Operation or a log. A sleeping Instance is refused (Orbit's
+//! value never shows in a reply, an Operation, Activity or a log. A sleeping Instance is refused (Orbit's
 //! `process.target_inactive`): neither command wakes it.
+//! The Instance's application `.env` is separate from the dev runtime's Orbit-managed `instance.env`.
 
 use axum::{
     Json, extract::Path, extract::rejection::JsonRejection, http::StatusCode, response::Response,
@@ -161,7 +162,12 @@ async fn sync(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult<Response> {
-    let SyncBody { force } = crate::api::optional_json(&body)?;
+    let SyncBody { force } = crate::api::optional_json(&body).map_err(|_| {
+        ApiError::validation(
+            "body",
+            "the body must be empty or a JSON object with optional boolean `force`",
+        )
+    })?;
     let found = find(&id).await?;
     if found.is_production() {
         let (instance_id, op) = crate::api::transaction(async || {
@@ -246,8 +252,7 @@ mod tests {
                 .with_max_level(tracing::Level::TRACE)
                 .with_writer(move || sink.clone())
                 .finish();
-            // Another test may have set one first; then its lines are not seen here, and the check below still holds.
-            let _ = tracing::subscriber::set_global_default(subscriber);
+            tracing::subscriber::set_global_default(subscriber).expect("install env log capture");
             buffer
         })
         .clone()
@@ -444,6 +449,57 @@ mod tests {
         assert_eq!(runs(&s)[2].params["replace"], true);
     }
 
+    #[laravel::test(app = with_agent)]
+    async fn environment_changes_hold_the_instance_until_completion(app: Application) {
+        let s = state(&app).await;
+        let id = fleet(&s).await;
+        let agent = s.bus.agent().unwrap();
+        agent.hold_kind(action::INSTANCE_SYNC_ENVIRONMENT);
+        let path = format!("/api/v1/instances/{id}/environment");
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("{path}/APP_URL"),
+            Some(json!({"value": "https://app.test"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        agent.wait_for_held_receipt().await;
+        let key = operations::instances::instance_key(id);
+        assert!(s.locks.held_by(&key, &[environment::KIND]));
+        for (method, suffix, body) in [
+            (Method::PUT, "APP_KEY", Some(json!({"value": SECRET}))),
+            (Method::POST, "sync", None),
+        ] {
+            let (status, res) = call(&s, method, &format!("{path}/{suffix}"), body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error"]["code"], "instance.lifecycle_busy");
+        }
+        s.bus.release_held();
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(
+            s.locks
+                .wait_free(
+                    &key,
+                    &[environment::KIND],
+                    std::time::Duration::from_secs(5)
+                )
+                .await
+        );
+        let orders = runs(&s);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].kind, action::INSTANCE_SYNC_ENVIRONMENT);
+        assert_eq!(
+            set(&orders[0]),
+            [("APP_URL".into(), "https://app.test".into())]
+        );
+        assert_eq!(
+            idb::get(id).await.unwrap().unwrap().environment["APP_URL"],
+            "https://app.test"
+        );
+    }
+
     fn failing_agent() -> Application {
         crate::app::testing_with(|s| {
             s.bus = Arc::new(
@@ -540,14 +596,16 @@ mod tests {
             assert_eq!(res["error"]["code"], code, "{res}");
             assert!(!res.to_string().contains(SECRET), "{res}");
         }
-        let (status, _) = call(
+        let (status, res) = call(
             &s,
             Method::POST,
             &format!("/api/v1/instances/{id}/environment/sync"),
-            Some(json!({"force": "yes"})),
+            Some(json!({"force": SECRET})),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res["error"]["code"], "validation.failed");
+        assert!(!res.to_string().contains(SECRET));
         let (status, _) = call(
             &s,
             Method::PUT,
@@ -572,5 +630,20 @@ mod tests {
             "a refused update stored a key"
         );
         assert!(runs(&s).is_empty());
+
+        let audits = db::activities::list(
+            &db::activities::Filter {
+                command: Some("env:update"),
+                ..Default::default()
+            },
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(audits.len(), 7);
+        for audit in audits {
+            assert!(audit.properties["input"].is_null());
+            assert!(!serde_json::to_string(&audit).unwrap().contains(SECRET));
+        }
     }
 }
