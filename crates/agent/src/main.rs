@@ -303,17 +303,19 @@ async fn serve() -> anyhow::Result<()> {
         Err(err) => tracing::warn!(%err, "journal prune failed"),
     }
     let ctx = std::sync::Arc::new(ctx);
-    // The Gateway's calls: fast reads over request/reply, answered beside the orders.
+    let running = executor::bus::Running::default();
     let calls = {
-        let (client, prefix, node, seal, ctx) = (
+        let (client, prefix, node, seal, ctx, running, journal) = (
             client.clone(),
             config.subject_prefix.clone(),
             config.node.clone(),
             std::sync::Arc::clone(&seal),
             std::sync::Arc::clone(&ctx),
+            running.clone(),
+            journal.clone(),
         );
         tokio::spawn(async move {
-            let handler = std::sync::Arc::new(executor::calls::Calls(ctx));
+            let handler = std::sync::Arc::new(executor::calls::Calls(ctx, running, journal));
             orbit_proto::rpc::serve(client, &prefix, &node, seal, handler).await?;
             Err::<(), _>(anyhow::anyhow!("the call subscription ended"))
         })
@@ -336,7 +338,7 @@ async fn serve() -> anyhow::Result<()> {
             node: config.node.clone(),
             journal,
             changed,
-            running: executor::bus::Running::default(),
+            running,
             seal,
         },
         ctx,

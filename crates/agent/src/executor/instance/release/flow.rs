@@ -290,7 +290,15 @@ pub fn run(m: &mut impl Releases, plan: &Plan) -> Result<Value, ActionError> {
         (Ok(()), Ok(())) => {}
         (Err(e), Ok(())) => return Err(e),
         (Err(e), Err(c)) => {
-            return Err(e.map_message(|text| format!("{text}; the cleanup failed too: {c}")));
+            let code = if e.code() == orbit_proto::rpc::CANCELLED {
+                c.code()
+            } else {
+                e.code()
+            }
+            .to_owned();
+            return Err(e
+                .map_message(|text| format!("{text}; the cleanup failed too: {c}"))
+                .with_code(code));
         }
         (Ok(()), Err(c)) => {
             return Err(c.map_message(|text| format!("{text}; the new release serves")));
@@ -314,6 +322,9 @@ fn forward(
     j: &mut Journal,
     phases: &mut Phases,
 ) -> Result<(), ActionError> {
+    if !j.switch_started {
+        crate::executor::cancellation::checkpoint()?;
+    }
     match j.action() {
         Action::Deploy => {
             phases.run("build", || build(m, plan, j))?;
@@ -364,6 +375,9 @@ fn forward(
         j.ready = true;
         save(m, j).map(Outcome::Done)
     })?;
+    if !j.switch_started {
+        crate::executor::cancellation::checkpoint()?;
+    }
     phases.run("switch", || switch(m, j))?;
     phases.run("public", || public_ready(m, j))?;
     if j.action() == Action::Deploy && !plan.after_steps.is_empty() {
@@ -428,6 +442,7 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
         save(m, j)?;
     }
     for (index, step) in plan.steps.iter().enumerate() {
+        crate::executor::cancellation::checkpoint()?;
         let key = format!("before-{index}");
         if j.completed_steps.contains(&key) {
             continue;

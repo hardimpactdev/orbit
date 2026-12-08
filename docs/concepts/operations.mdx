@@ -24,9 +24,9 @@ When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or 
 3. Spawns the background job, which sends durable whole-action orders to target node agents and waits for receipts.
 4. Returns HTTP `202 Accepted` immediately with the Operation record and `poll_after_seconds`.
 
-<Note>
-  **Being built:** Explicit Operation cancellation (`operation:cancel`) is not built yet.
-</Note>
+## Cancel an Operation
+
+Call `POST /api/v1/operations/{operation}/cancel` or the `operation-cancel` MCP tool with the Operation UUID. Orbit stops the work at a safe point and releases the Operation's locks when it finishes cleaning up. The response has status `cancelled`, and any progress phases still running become `cancelled`. If the Operation has already finished, Orbit returns `409 operation.already_finished`.
 
 ## Concurrency and holds
 
@@ -222,6 +222,7 @@ Whether you are scripting against the HTTP API or calling Orbit from a coding ag
    - While `status` is `running`, wait `poll_after_seconds` and poll again. If the Gateway is briefly unreachable and comes back up, keep polling the same UUID: a durable Operation stays `running` (or finishes directly once its journaled receipt is read), and a short one ends `failed`.
    - When `status` is `succeeded`, stop polling (`poll_after_seconds` is `null`) and read `data.result`.
    - When `status` is `failed`, stop polling and read `data.error`. If `data.error` begins with `operation.interrupted`, start the request again.
+   - When `status` is `cancelled`, stop polling. The Operation has stopped.
 
 ### Live events
 
@@ -233,7 +234,7 @@ Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspec
 
 - `node` — show Operations targeting a specific node (or `*` for a multi-node `node.converge`).
 - `kind` — filter to one Operation kind (for example `node.add`).
-- `status` — filter to `running`, `succeeded`, or `failed`.
+- `status` — filter to `running`, `succeeded`, `failed`, or `cancelled`.
 - `limit` (`1` to `200`, default `50`) and `cursor` — walk through pages using `meta.next_cursor`.
 
 ## Next steps

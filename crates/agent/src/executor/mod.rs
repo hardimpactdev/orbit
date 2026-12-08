@@ -8,6 +8,7 @@ mod accounts;
 pub mod agent_install;
 pub mod bus;
 pub mod calls;
+mod cancellation;
 mod converge;
 mod database;
 mod docker;

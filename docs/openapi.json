@@ -7002,6 +7002,56 @@
         }
       }
     },
+    "/api/v1/operations/{operation}/cancel": {
+      "post": {
+        "operationId": "operation-cancel",
+        "summary": "Cancel an Operation",
+        "tags": [
+          "Operations"
+        ],
+        "description": "Asks a running Operation to stop at a safe point. Returns the Operation after it stops and releases its locks. Progress phases still running become cancelled. An Operation that finishes before it can stop returns 409.",
+        "parameters": [
+          {
+            "name": "operation",
+            "in": "path",
+            "required": true,
+            "description": "Operation UUID.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The cancelled Operation record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Operation already finished (operation.already_finished) or could not be stopped safely (operation.cancel_unavailable).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/activities": {
       "get": {
         "operationId": "activity-list",
@@ -14411,7 +14461,8 @@
         "enum": [
           "running",
           "succeeded",
-          "failed"
+          "failed",
+          "cancelled"
         ],
         "description": "Operation lifecycle status."
       },
@@ -14506,7 +14557,8 @@
                     "done",
                     "skipped",
                     "failed",
-                    "interrupted"
+                    "interrupted",
+                    "cancelled"
                   ]
                 },
                 "seconds": {

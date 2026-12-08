@@ -13,7 +13,8 @@
 //
 //! acknowledgement, well above the slots.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,11 +22,13 @@ use async_nats::jetstream::{self, AckKind};
 use chrono::Utc;
 use futures::StreamExt as _;
 use orbit_proto::seal::SealKey;
-use orbit_proto::{ActionRequest, ActionResult, Order, Progress, Receipt, action, stream, subject};
+use orbit_proto::{
+    ActionRequest, ActionResult, Order, Progress, Receipt, action, rpc, stream, subject,
+};
 use uuid::Uuid;
 
 use super::{
-    Context, agent_install, dispatch,
+    Context, agent_install, cancellation, dispatch,
     journal::{Entry, Journal},
     node_remove, progress,
 };
@@ -67,20 +70,70 @@ pub struct Bus {
 
 /// The ids of the orders this agent runs now.
 #[derive(Clone, Debug, Default)]
-pub struct Running(Arc<Mutex<HashSet<String>>>);
+pub struct Running(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
 
 impl Running {
-    /// Claims `order` for this run; false when a run of it is still in progress.
-    pub fn claim(&self, order: &str) -> bool {
-        self.0
-            .lock()
-            .expect("running orders")
-            .insert(order.to_owned())
+    fn claim<'a>(&'a self, order: &'a str) -> Option<RunningOrder<'a>> {
+        use std::collections::hash_map::Entry;
+
+        let mut running = self.0.lock().expect("running orders");
+        let Entry::Vacant(slot) = running.entry(order.to_owned()) else {
+            return None;
+        };
+        let signal = Arc::clone(slot.insert(Arc::default()));
+        Some(RunningOrder {
+            running: self,
+            order,
+            signal,
+            resuming: false,
+        })
     }
 
-    /// Releases `order` when its run ended.
-    pub fn release(&self, order: &str) {
-        self.0.lock().expect("running orders").remove(order);
+    /// Signals work in flight or durably fences an order that has yet to start.
+    pub(super) fn cancel(
+        &self,
+        journal: &Journal,
+        call: rpc::CancelOrder,
+    ) -> Result<rpc::CancelOrderReply, String> {
+        use rpc::CancelOrderReply::{Fenced, Finished, Recovering, Signaled};
+
+        if !orbit_proto::is_order_id(&call.id) {
+            return Err("validation.failed: invalid order id".into());
+        }
+        let running = self.0.lock().expect("running orders");
+        let entry = journal.get(&call.id);
+        if entry.as_ref().is_some_and(|entry| entry.result.is_some()) {
+            return Ok(Finished);
+        }
+        if let Some(signal) = running.get(&call.id) {
+            signal.store(true, Ordering::Release);
+            return Ok(Signaled);
+        }
+        if entry.is_some() {
+            return Ok(Recovering);
+        }
+        let result = ActionResult::failure(Uuid::nil(), rpc::cancelled());
+        journal
+            .put(&call.id, &call.kind, &result)
+            .map_err(|_| "operation.cancel_failed: could not fence the order".to_owned())?;
+        Ok(Fenced)
+    }
+}
+
+struct RunningOrder<'a> {
+    running: &'a Running,
+    order: &'a str,
+    signal: Arc<AtomicBool>,
+    resuming: bool,
+}
+
+impl Drop for RunningOrder<'_> {
+    fn drop(&mut self) {
+        self.running
+            .0
+            .lock()
+            .expect("running orders")
+            .remove(self.order);
     }
 }
 
@@ -154,21 +207,24 @@ async fn handle(
         let _ = message.ack_with(AckKind::Term).await;
         return;
     }
-    let (result, fresh, swap) = if let Some(stored) = bus.journal.get(&order.id) {
-        (journal_answer(&order, stored), false, None)
+    let Some(mut active) = bus.running.claim(&order.id) else {
+        // The run in progress sends the receipt. This copy can come back to the journal.
+        tracing::info!(id = %order.id, kind = %order.kind, "order already running");
+        return;
+    };
+    let stored = bus.journal.get(&order.id);
+    active.resuming = stored.is_some();
+    let (result, fresh, swap) = if let Some(result) =
+        stored.and_then(|entry| journal_answer(&order, entry))
+    {
+        (result, false, None)
     } else if Utc::now() > order.expires_at {
         tracing::info!(id = %order.id, kind = %order.kind, "expired order refused");
         let refused = ActionResult::failure(Uuid::nil(), "order expired before the node ran it");
         (refused, false, None)
-    } else if !bus.running.claim(&order.id) {
-        // The run in progress sends the receipt; this copy stays unacknowledged, so it comes back to the journal's
-        // answer if that run never ends.
-        tracing::info!(id = %order.id, kind = %order.kind, "order already running");
-        return;
     } else {
         match order.open(&bus.node, &bus.seal) {
             Err(err) => {
-                bus.running.release(&order.id);
                 // Sealed to another key, or lifted from another order: nothing runs.
                 tracing::warn!(id = %order.id, kind = %order.kind, %err, "order refused: its params do not open");
                 let refused = ActionResult::failure(
@@ -178,11 +234,21 @@ async fn handle(
                 (refused, false, None)
             }
             Ok(params) => {
+                if !active.resuming
+                    && let Err(err) = bus.journal.start(&order.id, &order.kind)
+                {
+                    tracing::error!(%err, id = %order.id, "could not journal order start");
+                    return;
+                }
                 tracing::info!(id = %order.id, kind = %order.kind, "order");
+                let request = ActionRequest {
+                    id: Uuid::new_v4(),
+                    kind: order.kind.clone(),
+                    params,
+                };
                 let (result, swap) =
-                    execute(bus, ctx, &message, &order, params, runner, alive).await;
+                    execute(bus, ctx, &message, request, runner, alive, &active).await;
                 let stored = bus.journal.put(&order.id, &order.kind, &result);
-                bus.running.release(&order.id);
                 if let Err(err) = stored {
                     // Without the journal a resend would run the action again; leave the order unacknowledged.
                     tracing::error!(%err, id = %order.id, "journal write failed");
@@ -192,6 +258,7 @@ async fn handle(
             }
         }
     };
+    drop(active);
     let receipt = Receipt {
         order: order.id.clone(),
         result: result.clone(),
@@ -226,19 +293,21 @@ fn should_stop_self(kind: &str, result: &ActionResult) -> bool {
 /// restarts the agent; an order that comes back after that gets the journal's answer, never a second swap.
 /// The answer to an order the journal holds a result for: that result when the journal ran the same kind under the id;
 /// otherwise a refusal, so an id reused for another action never gets that action's result and nothing runs.
-fn journal_answer(order: &Order, stored: Entry) -> ActionResult {
+fn journal_answer(order: &Order, stored: Entry) -> Option<ActionResult> {
     if stored.kind == order.kind {
-        tracing::info!(id = %order.id, kind = %order.kind, "order answered from the journal");
+        if stored.result.is_some() {
+            tracing::info!(id = %order.id, kind = %order.kind, "order answered from the journal");
+        }
         return stored.result;
     }
     tracing::warn!(id = %order.id, kind = %order.kind, ran = %stored.kind, "order refused: its id ran as another kind");
-    ActionResult::failure(
+    Some(ActionResult::failure(
         Uuid::nil(),
         format!(
             "order {} already ran as {}; refused as {}",
             order.id, stored.kind, order.kind
         ),
-    )
+    ))
 }
 
 async fn start_swap(bus: &Bus, ctx: &Arc<Context>, swap: Option<agent_install::swap::Plan>) {
@@ -255,20 +324,21 @@ async fn execute(
     bus: &Bus,
     ctx: &Arc<Context>,
     message: &jetstream::Message,
-    order: &Order,
-    params: serde_json::Value,
+    req: ActionRequest,
     runner: Runner,
     every: Duration,
+    active: &RunningOrder<'_>,
 ) -> (ActionResult, Option<agent_install::swap::Plan>) {
-    let req = ActionRequest {
-        id: Uuid::new_v4(),
-        kind: order.kind.clone(),
-        params,
-    };
     let ctx = Arc::clone(ctx);
     let (phases_tx, mut phases) = tokio::sync::mpsc::unbounded_channel::<Progress>();
-    let order_id = order.id.clone();
+    let order_id = active.order.to_owned();
+    let signal = Arc::clone(&active.signal);
+    let resuming = active.resuming;
     let mut work = tokio::task::spawn_blocking(move || {
+        let _cancel = cancellation::scope(signal);
+        if !resuming && let Err(error) = cancellation::checkpoint() {
+            return (ActionResult::failure(req.id, error), None);
+        }
         let _scope = progress::scope(
             &order_id,
             Box::new(move |p| {
@@ -300,7 +370,7 @@ async fn execute(
             Some(p) = phases.recv() => publish_progress(bus, &subject, &p).await,
             _ = alive.tick() => {
                 if let Err(err) = message.ack_with(AckKind::Progress).await {
-                    tracing::warn!(%err, id = %order.id, "progress ack failed");
+                    tracing::warn!(%err, id = %active.order, "progress ack failed");
                 }
             }
         }
@@ -524,14 +594,63 @@ mod tests {
     #[test]
     fn an_order_runs_once_at_a_time() {
         let running = Running::default();
-        assert!(running.claim("op.0"));
+        let active = running.claim("op.0").unwrap();
         assert!(
-            !running.claim("op.0"),
+            running.claim("op.0").is_none(),
             "a resent order waits for the run in progress"
         );
-        assert!(running.claim("op.1"));
-        running.release("op.0");
-        assert!(running.claim("op.0"));
+        assert!(running.claim("op.1").is_some());
+        drop(active);
+        assert!(running.claim("op.0").is_some());
+    }
+
+    #[test]
+    fn cancellation_fences_queued_orders_and_signals_a_running_order_at_its_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let running = Running::default();
+        let cancel = |id: &str| rpc::CancelOrder {
+            id: id.into(),
+            kind: action::INSTANCE_SETUP.into(),
+        };
+
+        assert_eq!(
+            running.cancel(&journal, cancel("op.0")).unwrap(),
+            rpc::CancelOrderReply::Fenced
+        );
+        let reopened = Journal::open(dir.path()).unwrap();
+        let entry = reopened.get("op.0").unwrap();
+        assert_eq!(entry.kind, action::INSTANCE_SETUP);
+        assert_eq!(
+            entry.result.unwrap().into_result().unwrap_err().code(),
+            rpc::CANCELLED
+        );
+
+        journal.start("op.1", action::INSTANCE_SETUP).unwrap();
+        assert_eq!(
+            running.cancel(&reopened, cancel("op.1")).unwrap(),
+            rpc::CancelOrderReply::Recovering
+        );
+        let active = running.claim("op.1").unwrap();
+        let _scope = cancellation::scope(Arc::clone(&active.signal));
+        cancellation::checkpoint().unwrap();
+        assert_eq!(
+            running.cancel(&journal, cancel("op.1")).unwrap(),
+            rpc::CancelOrderReply::Signaled
+        );
+        assert!(journal.get("op.1").unwrap().result.is_none());
+        let err = cancellation::checkpoint().unwrap_err();
+        assert_eq!(err.code(), rpc::CANCELLED);
+        let result = ActionResult::failure(Uuid::nil(), err);
+        journal
+            .put("op.1", action::INSTANCE_SETUP, &result)
+            .unwrap();
+        drop(active);
+        assert_eq!(
+            running.cancel(&journal, cancel("op.1")).unwrap(),
+            rpc::CancelOrderReply::Finished
+        );
+        assert_eq!(journal.get("op.1").unwrap().result, Some(result));
     }
 
     #[test]
@@ -551,13 +670,13 @@ mod tests {
         let ran = ActionResult::success(Uuid::nil(), serde_json::json!({"destroyed": true}));
         let stored = Entry {
             kind: action::INSTANCE_DESTROY.into(),
-            result: ran.clone(),
+            result: Some(ran.clone()),
         };
         assert_eq!(
             journal_answer(&order(action::INSTANCE_DESTROY), stored.clone()),
-            ran
+            Some(ran)
         );
-        let refused = journal_answer(&order(action::ROUTE_CADDY_CONVERGE), stored);
+        let refused = journal_answer(&order(action::ROUTE_CADDY_CONVERGE), stored).unwrap();
         assert!(!refused.ok);
         assert_eq!(
             refused.error.as_deref(),

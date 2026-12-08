@@ -40,7 +40,7 @@ fn operation_facts(op: db::Operation) -> OperationFacts {
         status: match op.status {
             db::Status::Running => OperationStatus::Running,
             db::Status::Succeeded => OperationStatus::Succeeded,
-            db::Status::Failed => OperationStatus::Failed,
+            db::Status::Failed | db::Status::Cancelled => OperationStatus::Failed,
         },
         error: op.error,
     }

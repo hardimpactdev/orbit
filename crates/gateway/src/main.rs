@@ -276,6 +276,7 @@ pub struct AppState {
     /// Every lock an admission or a running job holds: nodes, Route publication, database servers, imports, Instances
     /// running Operations hold, the capacity check and idempotency keys.
     pub locks: locks::Locks,
+    pub(crate) operation_runs: Arc<operations::cancel::Runs>,
     /// node:add's SSH step.
     pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
     /// The Gateway's NATS user and the auth callout's issuer.
@@ -326,6 +327,7 @@ impl AppState {
                 config.firewall_ports.transport(),
             ),
             locks: locks::Locks::default(),
+            operation_runs: Arc::default(),
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
@@ -371,6 +373,7 @@ impl AppState {
                 firewall::GatewayPorts::default().transport(),
             ),
             locks: locks::Locks::default(),
+            operation_runs: Arc::default(),
             bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),
             nats_keys: Arc::new(
                 nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")

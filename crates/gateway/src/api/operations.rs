@@ -8,6 +8,7 @@
 
 use axum::extract::{Path, Query, rejection::QueryRejection};
 use chrono::{DateTime, Utc};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -25,6 +26,7 @@ const COMPACT_INPUT_MAX_STR_BYTES: usize = 512;
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("operation:list", "/operations", list);
     route.get("operation:show", "/operations/{id}", show);
+    route.post("operation:cancel", "/operations/{operation}/cancel", cancel);
 }
 
 /// Seconds a caller waits before polling a running Operation again (`gw:operation_show.rs:362-375`):
@@ -160,7 +162,10 @@ async fn list_page(q: ListQuery) -> ApiResult {
     let status = match q.status.as_deref() {
         None => None,
         Some(s) => Some(Status::parse(s).ok_or_else(|| {
-            ApiError::validation("status", "status must be running, succeeded or failed")
+            ApiError::validation(
+                "status",
+                "status must be running, succeeded, failed or cancelled",
+            )
         })?),
     };
     let before = match q.cursor.as_deref() {
@@ -193,13 +198,43 @@ async fn show(Path(id): Path<String>) -> ApiResult {
     Ok(data(record(&id).await?))
 }
 
+async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiResult {
+    let op = find(&id).await?;
+    let finished = || {
+        ApiError::conflict(
+            "operation.already_finished",
+            "The Operation already finished.",
+        )
+    };
+    if op.status != Status::Running {
+        return Err(finished());
+    }
+    let requested = state.operation_runs.request(op.id).await;
+    let op = find(&id).await?;
+    match op.status {
+        Status::Cancelled if requested => {
+            let progress = crate::operations::progress::list(op.id).await?;
+            Ok(data(summary(op, progress)))
+        }
+        Status::Running => Err(ApiError::conflict(
+            "operation.cancel_unavailable",
+            "The Operation could not be stopped safely.",
+        )),
+        _ => Err(finished()),
+    }
+}
+
 /// The Operation as `operation:show` shows it, with its compact input, backoff, and progress.
 async fn record(id: &str) -> ApiResult<Value> {
+    let op = find(id).await?;
+    let progress = crate::operations::progress::list(op.id).await?;
+    Ok(summary(op, progress))
+}
+
+async fn find(id: &str) -> ApiResult<Operation> {
     let not_found = || ApiError::not_found(format!("operation {id} not found"));
     let uuid: Uuid = id.parse().map_err(|_| not_found())?;
-    let op = db::get_operation(uuid).await?.ok_or_else(not_found)?;
-    let progress = crate::operations::progress::list(uuid).await?;
-    Ok(summary(op, progress))
+    db::get_operation(uuid).await?.ok_or_else(not_found)
 }
 
 #[cfg(test)]
@@ -425,6 +460,158 @@ mod tests {
         let body: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         (result["isError"] == true, body)
+    }
+
+    static CANCEL_SIGNAL: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+    fn cancellation_app() -> Application {
+        use orbit_proto::{
+            action,
+            rpc::{self, Call},
+        };
+
+        crate::app::testing_mcp_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+                action::INSTANCE_SETUP => Err(rpc::cancelled()),
+                rpc::CancelOrder::KIND => {
+                    CANCEL_SIGNAL.notify_one();
+                    Ok(json!(rpc::CancelOrderReply::Signaled))
+                }
+                _ => panic!("unexpected action {kind}"),
+            });
+            agent.hold_kind(action::INSTANCE_SETUP);
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = cancellation_app)]
+    async fn cancellation_waits_for_the_agent_then_settles_progress_and_releases_locks(
+        app: Application,
+    ) {
+        use crate::operations::{self, instances::instance_key, progress};
+        use orbit_proto::{
+            Progress, action,
+            rpc::{Call, CancelOrder},
+        };
+
+        let s = state(&app).await;
+        let node = "n1";
+        let instance = 17;
+        let agent = s.bus.agent().unwrap();
+        db::insert_node(node, "h", &[], Utc::now()).await.unwrap();
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        let op = operations::start(
+            &s,
+            node,
+            action::INSTANCE_SETUP,
+            json!({"instance_id": instance}),
+            |state| async move {
+                operations::send_action(&state, node, action::INSTANCE_SETUP, json!({})).await
+            },
+        )
+        .await
+        .unwrap();
+        agent.wait_for_held_receipt().await;
+        let order = agent.runs()[0].order.clone();
+        let pending = Progress {
+            order: order.clone(),
+            phase: "setup".into(),
+            state: "running".into(),
+            seconds: None,
+            detail: None,
+        };
+        assert!(progress::record(node, &pending).await.unwrap());
+        crate::realtime::drain(&s, |_, _| std::future::ready(true)).await;
+        let key = instance_key(instance);
+        let id = op.id;
+        let path = format!("/api/v1/operations/{id}/cancel");
+        let (reply, ()) = tokio::join!(call(&s, Method::POST, &path, None), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), CANCEL_SIGNAL.notified())
+                .await
+                .unwrap();
+            assert!(s.locks.held(&key));
+            assert_eq!(
+                db::get_operation(id).await.unwrap().unwrap().status,
+                Status::Running
+            );
+            assert_eq!(
+                crate::realtime::drain(&s, |_, _| std::future::ready(true)).await,
+                0
+            );
+            s.bus.release_held();
+        });
+        let (status, body) = reply;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["status"], "cancelled");
+        assert_eq!(body["data"]["poll_after_seconds"], Value::Null);
+        assert_eq!(body["data"]["progress"][0]["state"], "cancelled");
+        assert!(s.locks.try_claim([key]).is_ok());
+        assert!(!progress::record(node, &pending).await.unwrap());
+        let requests = agent.runs();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].kind, CancelOrder::KIND);
+        assert_eq!(
+            requests[1].params,
+            json!({"id": order, "kind": action::INSTANCE_SETUP})
+        );
+
+        let mut events = Vec::new();
+        crate::realtime::drain(&s, |subject, body| {
+            events.push((subject, serde_json::from_slice::<Value>(&body).unwrap()));
+            std::future::ready(true)
+        })
+        .await;
+        assert_eq!(events[0].0, "orbit.events.operation.updated");
+        assert_eq!(events[0].1["data"]["status"], "cancelled");
+        assert_eq!(events[0].1["data"]["progress"][0]["state"], "cancelled");
+        assert_eq!(
+            db::get_operation(id).await.unwrap().unwrap().status,
+            Status::Cancelled
+        );
+
+        let (_, activity) = call(
+            &s,
+            Method::GET,
+            "/api/v1/activities?command=operation:cancel",
+            None,
+        )
+        .await;
+        assert_eq!(activity["data"][0]["target_type"], "operation");
+        assert_eq!(activity["data"][0]["target_id"], id.to_string());
+        assert_eq!(activity["data"][0]["status"], "succeeded");
+        let (error, refusal) = mcp_tool(&s, "operation-cancel", json!({"operation": id})).await;
+        assert!(error, "{refusal}");
+        assert_eq!(refusal["status"], 409);
+        assert_eq!(refusal["error"]["code"], "operation.already_finished");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn cancellation_refuses_an_operation_that_finished(app: Application) {
+        let s = state(&app).await;
+        let mut op = crate::operations::record("n1", "node.action", json!({}))
+            .await
+            .unwrap();
+        op.status = Status::Succeeded;
+        op.finished_at = Some(Utc::now());
+        db::finish_operation(&op).await.unwrap();
+
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/operations/{}/cancel", op.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "operation.already_finished");
+        assert_eq!(
+            db::get_operation(op.id).await.unwrap().unwrap().status,
+            Status::Succeeded
+        );
     }
 
     #[laravel::test(app = websocket_serving_app)]

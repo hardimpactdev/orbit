@@ -247,9 +247,15 @@ pub(super) async fn finish_failed_provision_rollback(
     }
     if load_step(STEP_ROLLBACK_WITHDRAW_ROUTES).await?.is_none() {
         if let Err(w) = withdraw_routes(state, id, false).await {
-            return Err(
-                error.map_message(|text| format!("{text}; withdrawing the Route also failed: {w}"))
-            );
+            let code = if error.code() == orbit_proto::rpc::CANCELLED {
+                w.code()
+            } else {
+                error.code()
+            }
+            .to_owned();
+            return Err(error
+                .map_message(|text| format!("{text}; withdrawing the Route also failed: {w}"))
+                .with_code(code));
         }
         record_step(STEP_ROLLBACK_WITHDRAW_ROUTES, &json!({})).await?;
     }

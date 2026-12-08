@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    db::{self, Result, Status, sql, ts},
+    db::{self, Result, sql, ts},
 };
 
 /// Records reports until the subscription ends.
@@ -50,23 +50,26 @@ pub async fn record(node: &str, p: &Progress) -> Result<bool> {
     if !fits(&p.phase) || !fits(&p.state) {
         return Ok(false);
     }
-    match db::get_operation(id).await? {
-        Some(op) if op.node == node && op.status == Status::Running => {}
-        _ => return Ok(false),
-    }
-    sql("INSERT INTO operation_progress (operation_id, position, phase, state, seconds, updated_at)
-         VALUES (?1, (SELECT COUNT(*) FROM operation_progress WHERE operation_id = ?1), ?2, ?3, ?4, ?5)
+    db::transaction(async |_| {
+        let changed = sql("INSERT INTO operation_progress (operation_id, position, phase, state, seconds, updated_at)
+         SELECT ?1, (SELECT COUNT(*) FROM operation_progress WHERE operation_id = ?1), ?2, ?3, ?4, ?5
+         WHERE EXISTS (SELECT 1 FROM operations WHERE id = ?1 AND node = ?6 AND status = 'running')
          ON CONFLICT (operation_id, phase) DO UPDATE SET state = excluded.state, seconds = excluded.seconds,
              updated_at = excluded.updated_at")?
-    .bind(id.to_string())
-    .bind(&p.phase)
-    .bind(&p.state)
-    .bind(p.seconds)
-    .bind(ts(Utc::now()))
-    .statement()
-    .await?;
-    crate::realtime::updated(crate::realtime::Record::Operation(id)).await?;
-    Ok(true)
+        .bind(id.to_string())
+        .bind(&p.phase)
+        .bind(&p.state)
+        .bind(p.seconds)
+        .bind(ts(Utc::now()))
+        .bind(node)
+        .update()
+        .await?;
+        if changed != 0 {
+            crate::realtime::updated(crate::realtime::Record::Operation(id)).await?;
+        }
+        Ok(changed != 0)
+    })
+    .await
 }
 
 /// The Operation's phases in the order they started: `{phase, state, seconds}`.
@@ -89,6 +92,7 @@ pub async fn list(id: Uuid) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Status;
     use crate::operations;
 
     fn report(order: &str, phase: &str, state: &str) -> Progress {

@@ -1,4 +1,4 @@
-//! Calls: the agent's fast, read-only answers over Core NATS request/reply, beside the JetStream orders.
+//! Calls: the agent's fast answers over Core NATS request/reply, beside the JetStream orders.
 //!
 //! The Gateway sends one [`Order`] whose params are a [`Call`], sealed to the node's key as every order is, as a request
 //! on `<prefix>.agent.<node>.rpc` ([`crate::subject::rpc`]). The agent answers once on the request's reply subject with
@@ -7,7 +7,7 @@
 //! reply subject of a request it received, within a minute ([`crate::subject::rpc`]); it has no other way to reach
 //! another inbox.
 //!
-//! A call never changes the node. Work that changes it, or that runs for minutes, is an order.
+//! Calls read node state or signal order cancellation. Whole actions run through JetStream.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +70,37 @@ pub fn request<C: Call>(
         expires_at,
         recipient,
     )
+}
+
+pub const CANCELLED: &str = "operation.cancelled";
+
+/// Signals cancellation for one exact JetStream order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelOrder {
+    pub id: String,
+    pub kind: String,
+}
+
+impl Call for CancelOrder {
+    const KIND: &'static str = "operation.cancel";
+    type Reply = CancelOrderReply;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelOrderReply {
+    /// The order had not started. The journal fences it against delivery and redelivery.
+    Fenced,
+    /// The action was signaled. Its receipt will say whether it stopped.
+    Signaled,
+    /// The action already has a journal result. Its receipt is authoritative.
+    Finished,
+    /// The agent restarted during the action. Its recovery must run to settle it.
+    Recovering,
+}
+
+pub fn cancelled() -> crate::ActionError {
+    crate::ActionError::coded(CANCELLED, "The Operation was cancelled.")
 }
 
 /// `instance.activity`: the last visit of each development Instance the node serves, from its Caddy's request
@@ -315,6 +346,10 @@ pub mod kind {
 
 /// What the agent does for each call. Each method blocks; [`serve`] runs it on a blocking thread.
 pub trait Handler: Send + Sync + 'static {
+    fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
+        Err("rpc.unknown: no operation.cancel handler".into())
+    }
+
     fn websocket_health(&self, _: WebsocketHealth) -> Result<bool, String> {
         Ok(false)
     }
@@ -402,6 +437,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         }};
     }
     match order.kind.as_str() {
+        CancelOrder::KIND => run!(CancelOrder, cancel_order),
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::INSTANCE_ACTIVITY => run!(InstanceActivity, instance_activity),

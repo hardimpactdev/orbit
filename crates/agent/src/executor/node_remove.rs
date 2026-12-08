@@ -554,7 +554,7 @@ mod tests {
             .put("remove-op.0", action::NODE_REMOVE, &res)
             .unwrap();
         assert_eq!(
-            journal.get("remove-op.0").map(|entry| entry.result),
+            journal.get("remove-op.0").and_then(|entry| entry.result),
             Some(res)
         );
         let follow_up = Order::sealed(

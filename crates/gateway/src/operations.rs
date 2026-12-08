@@ -3,6 +3,7 @@
 
 pub mod attach;
 pub mod auto_deploy;
+pub(crate) mod cancel;
 pub mod conn;
 pub mod converge;
 pub mod deployments;
@@ -270,6 +271,7 @@ pub type Job = Pin<Box<dyn Future<Output = JobResult> + Send>>;
 struct Steps {
     operation: Uuid,
     sent: Mutex<HashMap<String, u32>>,
+    run: std::sync::Arc<cancel::Run>,
 }
 
 tokio::task_local! {
@@ -443,12 +445,16 @@ pub fn run<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> F
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    spawn(op, job(state.clone()));
+    spawn(state, op, job(state.clone()));
 }
 
-fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'static) {
+fn spawn(
+    state: &AppState,
+    mut op: Operation,
+    job: impl Future<Output = JobResult> + Send + 'static,
+) {
     let id = op.id;
-    spawn_job(id, async move {
+    spawn_job(state, id, async move {
         finish(&mut op, job.await).await;
     });
 }
@@ -465,7 +471,7 @@ pub(crate) fn run_committing<T, Job, Commit>(
     Commit: Future<Output = db::Result<Value>> + Send + 'static,
 {
     let job = job(state.clone());
-    spawn_job(op.id, async move {
+    spawn_job(state, op.id, async move {
         let error = match job.await {
             Ok(candidate) => {
                 let result = db::transaction(async |_| {
@@ -490,13 +496,18 @@ pub(crate) fn run_committing<T, Job, Commit>(
     });
 }
 
-fn spawn_job(operation: Uuid, job: impl Future<Output = ()> + Send + 'static) {
+fn spawn_job(state: &AppState, operation: Uuid, job: impl Future<Output = ()> + Send + 'static) {
+    let guard = state.operation_runs.register(operation);
     let steps = Steps {
         operation,
         sent: Mutex::default(),
+        run: std::sync::Arc::clone(&guard.run),
     };
     // laravel's task carries the application context, so the job's queries reach the database.
-    laravel::task::spawn(STEPS.scope(steps, job));
+    laravel::task::spawn(STEPS.scope(steps, async move {
+        let _guard = guard;
+        job.await;
+    }));
 }
 
 async fn finish(op: &mut Operation, outcome: JobResult) {
@@ -559,6 +570,11 @@ async fn finish_gateway_release(op: &mut Operation, outcome: JobResult) -> db::R
 /// an SSH bootstrap error, or a converge step error) reaches neither the log, the store, nor
 /// `operation:show`. Data results (such as `database.read` rows) stay intact.
 fn conclude(op: &mut Operation, outcome: JobResult) {
+    let outcome = if outcome.is_ok() && cancel::stopped() {
+        Err(rpc::cancelled())
+    } else {
+        outcome
+    };
     match outcome {
         Ok(mut result) => {
             let kind = if op.kind == kind::ACTION {
@@ -573,7 +589,11 @@ fn conclude(op: &mut Operation, outcome: JobResult) {
             op.error_code = None;
         }
         Err(error) => {
-            op.status = Status::Failed;
+            op.status = if error.code() == rpc::CANCELLED {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            };
             op.result = None;
             op.error = Some(orbit_redact::redact_credentials(error.message()));
             op.error_code = Some(error.code().into());
@@ -677,7 +697,7 @@ pub async fn resume(state: &AppState) -> crate::db::Result<()> {
         };
         if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
-            spawn(op, job);
+            spawn(state, op, job);
         } else {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;
@@ -793,7 +813,10 @@ async fn add_node(
             .as_str()
             .and_then(|t| t.parse::<DateTime<Utc>>().ok())
             .ok_or_else(|| JobError::coded("node.add", "the recorded bootstrap has no key time"))?;
-        node = wait_for_first_heartbeat(state, &name, keyed_at, check_in_deadline).await?;
+        node = cancel::wait(async {
+            Ok(wait_for_first_heartbeat(state, &name, keyed_at, check_in_deadline).await?)
+        })
+        .await?;
         *joined = true;
     }
     let heartbeat = Utc::now();
@@ -1400,7 +1423,10 @@ pub(crate) async fn send_order(
         &recipient,
     )
     .map_err(|err| format!("seal the order for node {node}: {err}"))?;
-    state.bus.send(node, &order, timeout).await?.into_result()
+    // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
+    Box::pin(cancel::send(&state.bus, node, &recipient, &order, timeout))
+        .await?
+        .into_result()
 }
 
 #[cfg(test)]
@@ -1798,6 +1824,7 @@ mod resume_tests {
                     Steps {
                         operation,
                         sent: Mutex::default(),
+                        run: Default::default(),
                     },
                     async move {
                         let mut ids = vec![order_id(action::NODE_SETUP, None)];

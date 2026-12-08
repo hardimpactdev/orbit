@@ -363,6 +363,7 @@ pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> R
     let steps = super::Steps {
         operation: op.id,
         sent: Default::default(),
+        run: Default::default(),
     };
     let result = super::STEPS
         .scope(steps, async {

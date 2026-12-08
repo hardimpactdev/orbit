@@ -1,25 +1,28 @@
-//! The agent's answers to the Gateway's calls ([`orbit_proto::rpc`]): fast, read-only reads over Core NATS
-//! request/reply, served beside the order consumer. A call never changes the node, so it takes no journal entry, no
-//! Instance lock and no order slot. Every error goes through [`orbit_redact::redact_credentials`], as an order's does.
+//! The agent's answers to the Gateway's calls over Core NATS, served beside the order consumer.
+//! Cancellation can fence a queued order in the journal. Calls use no Instance lock or order slot.
 
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    ActivityReply, DatabaseQuery, DatabaseSchema, DatabaseTables, FirewallList, Handler,
-    InstanceActivity, ProcessLogs, ProcessLogsReply, QueryRows, SchemaTables, TableNames, ToolScan,
-    ToolScanReply, WebsocketHealth,
+    ActivityReply, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables,
+    FirewallList, Handler, InstanceActivity, ProcessLogs, ProcessLogsReply, QueryRows,
+    SchemaTables, TableNames, ToolScan, ToolScanReply, WebsocketHealth,
 };
 
-use super::{Context, database, firewall, processes};
+use super::{Context, bus::Running, database, firewall, journal::Journal, processes};
 
 /// Answers calls with the agent's [`Context`].
-pub struct Calls(pub Arc<Context>);
+pub struct Calls(pub Arc<Context>, pub Running, pub Journal);
 
 fn redacted<T>(result: Result<T, String>) -> Result<T, String> {
     result.map_err(|error| orbit_redact::redact_credentials(&error))
 }
 
 impl Handler for Calls {
+    fn cancel_order(&self, call: CancelOrder) -> Result<CancelOrderReply, String> {
+        self.1.cancel(&self.2, call)
+    }
+
     fn websocket_health(&self, call: WebsocketHealth) -> Result<bool, String> {
         Ok(super::websocket::healthy(&self.0, &call.0))
     }
@@ -62,13 +65,14 @@ mod tests {
     use super::*;
     use orbit_proto::rpc::{DatabaseLogin, ProcessRuntime, SqlDriver};
 
-    fn calls() -> Calls {
-        Calls(Arc::new(crate::executor::tests::ctx()))
-    }
-
     #[test]
     fn each_call_reaches_its_read() {
-        let calls = calls();
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Calls(
+            Arc::new(crate::executor::tests::ctx()),
+            Running::default(),
+            Journal::open(dir.path()).unwrap(),
+        );
         let login = DatabaseLogin {
             driver: SqlDriver::Pgsql,
             address: "127.0.0.1".into(),

@@ -168,11 +168,21 @@ async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> J
         imported,
         moved,
     } = rollback;
-    match roll_back(state, plan, imported, moved).await {
+    match super::cancel::settling(roll_back(state, plan, imported, moved)).await {
         Ok(()) => Err(error),
-        Err(r) => Err(error.map_message(|text| {
-            format!("{text}; the rollback failed too, the Instance needs a person: {r}")
-        })),
+        Err(r) => {
+            let code = if error.code() == orbit_proto::rpc::CANCELLED {
+                r.code()
+            } else {
+                error.code()
+            }
+            .to_owned();
+            Err(error
+                .map_message(|text| {
+                    format!("{text}; the rollback failed too, the Instance needs a person: {r}")
+                })
+                .with_code(code))
+        }
     }
 }
 
@@ -322,13 +332,13 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         .await?;
     }
     // The Instance has moved: a failed cleanup no longer rolls it back.
-    send_step(
+    super::cancel::settling(send_step(
         state,
         &plan.source,
         action::INSTANCE_DESTROY,
         "cleanup",
         json!({"instance_id": id}),
-    )
+    ))
     .await
     .map_err(|e| {
         StepError::Cleanup(JobError::coded(

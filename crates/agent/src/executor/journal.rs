@@ -1,6 +1,6 @@
-//! The agent's results journal (Orbit's ADR 0271): the result of every order it ran, by order id, with the order's
-//! kind. A resent order is answered from here and never runs twice; an order whose id names a result of another kind
-//! is refused, never answered with that result. One file per order, written to a
+//! The agent's order journal (Orbit's ADR 0271): records when an order starts and then stores its result.
+//! A resent order with a result is answered from here. A started order without a result must recover if resent.
+//! An order whose id names another kind is refused. One file per order, written to a
 //! temporary name, synced and renamed, so a crash leaves the old state or the new one. Results may
 //! hold secrets, so the folder is root only.
 
@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 /// How long a result stays: longer than the orders stream keeps an order.
 pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// One order the agent ran: its kind and its result.
+/// One order the agent started or fenced, with its result once it settles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub kind: String,
-    pub result: ActionResult,
+    pub result: Option<ActionResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +44,7 @@ impl Journal {
         is_order_id(order).then(|| self.dir.join(format!("{order}.json")))
     }
 
-    /// The stored kind and result of `order`, if the agent ran it.
+    /// The stored kind and optional result of `order`.
     pub fn get(&self, order: &str) -> Option<Entry> {
         let text = fs::read(self.path(order)?).ok()?;
         serde_json::from_slice(&text).ok()
@@ -52,6 +52,15 @@ impl Journal {
 
     /// Stores the kind and result of `order` durably before the receipt goes out.
     pub fn put(&self, order: &str, kind: &str, result: &ActionResult) -> std::io::Result<()> {
+        self.write(order, kind, Some(result.clone()))
+    }
+
+    /// Records that an order may have made changes before a restart.
+    pub fn start(&self, order: &str, kind: &str) -> std::io::Result<()> {
+        self.write(order, kind, None)
+    }
+
+    fn write(&self, order: &str, kind: &str, result: Option<ActionResult>) -> std::io::Result<()> {
         let path = self
             .path(order)
             .ok_or_else(|| std::io::Error::other("invalid order id"))?;
@@ -64,7 +73,7 @@ impl Journal {
             .open(&tmp)?;
         let entry = Entry {
             kind: kind.to_owned(),
-            result: result.clone(),
+            result,
         };
         file.write_all(&serde_json::to_vec(&entry).map_err(std::io::Error::other)?)?;
         file.sync_all()?;
@@ -109,7 +118,7 @@ mod tests {
             journal.get("op.1"),
             Some(Entry {
                 kind: "ping".into(),
-                result
+                result: Some(result)
             })
         );
         assert!(

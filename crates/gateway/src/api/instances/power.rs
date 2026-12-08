@@ -92,7 +92,9 @@ pub(super) async fn wake_held(
             .ok_or_else(|| ApiError::not_found("The Gateway lost the wake Operation."))?;
         match op.status {
             db::Status::Succeeded => return Ok(Ok(())),
-            db::Status::Failed => return Ok(Err(op.error.unwrap_or_default())),
+            db::Status::Failed | db::Status::Cancelled => {
+                return Ok(Err(op.error.unwrap_or_default()));
+            }
             db::Status::Running => {
                 if !ended.next().await {
                     return Ok(Err(format!(

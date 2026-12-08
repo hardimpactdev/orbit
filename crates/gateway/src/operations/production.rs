@@ -543,12 +543,12 @@ async fn record_readback(
 
 /// Records the readback (after success and failure alike) and the Processes in one transaction.
 async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> JobResult {
-    let read = send_action(
+    let read = super::cancel::settling(send_action(
         state,
         &ctx.instance.node,
         action::INSTANCE_RELEASE_READ,
         json!({"instance_id": ctx.instance.id}),
-    )
+    ))
     .await;
     let outcome = match &res {
         Ok(out) => jobs::Outcome::Installed(&out["started"]),
@@ -581,11 +581,20 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
         Err(e) => {
             return Err(match read {
                 Ok(_) => e,
-                Err(r) => e.map_message(|text| {
-                    format!(
-                        "{text}; deployment.selection_unconfirmed: the readback failed too: {r}"
-                    )
-                }),
+                Err(r) => {
+                    let code = if e.code() == orbit_proto::rpc::CANCELLED {
+                        "deployment.selection_unconfirmed"
+                    } else {
+                        e.code()
+                    }
+                    .to_owned();
+                    e.map_message(|text| {
+                        format!(
+                            "{text}; deployment.selection_unconfirmed: the readback failed too: {r}"
+                        )
+                    })
+                    .with_code(code)
+                }
             });
         }
     };

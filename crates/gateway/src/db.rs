@@ -620,6 +620,7 @@ pub enum Status {
     Running,
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 impl Status {
@@ -628,6 +629,7 @@ impl Status {
             Status::Running => "running",
             Status::Succeeded => "succeeded",
             Status::Failed => "failed",
+            Status::Cancelled => "cancelled",
         }
     }
 
@@ -638,6 +640,7 @@ impl Status {
             Status::Running => None,
             Status::Succeeded => Some("done"),
             Status::Failed => Some("interrupted"),
+            Status::Cancelled => Some("cancelled"),
         }
     }
 
@@ -646,6 +649,7 @@ impl Status {
             "running" => Some(Status::Running),
             "succeeded" => Some(Status::Succeeded),
             "failed" => Some(Status::Failed),
+            "cancelled" => Some(Status::Cancelled),
             _ => None,
         }
     }
@@ -711,7 +715,8 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
 
 /// Records an Operation's outcome in the caller's transaction.
 pub(crate) async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
-    sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6 WHERE id = ?1")?
+    let updated = sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6
+                       WHERE id = ?1 AND status = 'running'")?
         .bind(op.id.to_string())
         .bind(op.status.as_str())
         .bind(op.result.as_ref().map(|v| v.to_string()))
@@ -720,6 +725,9 @@ pub(crate) async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         .bind(&op.error_code)
         .update()
         .await?;
+    if updated == 0 {
+        return Ok(());
+    }
     // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
     if let Some(settled) = op.status.settled_phase() {
         sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?
@@ -729,7 +737,6 @@ pub(crate) async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             .update()
             .await?;
     }
-    realtime::updated(Record::Operation(op.id)).await?;
     let id = op.id;
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
@@ -739,6 +746,7 @@ pub(crate) async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         Ok(())
     })
     .await?;
+    realtime::updated(Record::Operation(op.id)).await?;
     sql("DELETE FROM operation_steps WHERE operation = ?1")?
         .bind(op.id.to_string())
         .delete()

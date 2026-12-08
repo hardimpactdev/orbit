@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::phpactor::{Pending as PendingIndex, Policy as IndexPolicy};
-use crate::executor::progress;
+use crate::executor::{cancellation, progress};
 
 /// One of the Project's setup steps (`instance.create`) or dev deploy steps (`instance.deploy`), as the Gateway sends
 /// it. Its command may hold secrets: it never reaches a log, a progress report or an error.
@@ -222,7 +222,9 @@ impl Phases {
                 Ok(v)
             }
             Err(e) => {
-                progress::report(name, "failed", Some(secs), None);
+                if e.code() != orbit_proto::rpc::CANCELLED {
+                    progress::report(name, "failed", Some(secs), None);
+                }
                 Err(e.in_phase(name))
             }
         }
@@ -291,6 +293,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
         None
     };
     let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
+    cancellation::checkpoint()?;
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
     let conn = phases.run("conn", || m.start_conn().map(Outcome::Done))?;
@@ -327,6 +330,7 @@ pub fn setup(m: &mut impl Machine, steps: &[Step]) -> Result<Value, ActionError>
     let started = Instant::now();
     let mut report = Vec::new();
     for step in steps {
+        cancellation::checkpoint()?;
         progress::report(&format!("step:{}", step.name), "running", None, None);
         let t = Instant::now();
         if let Err(e) = m.run_step(step) {
@@ -345,6 +349,7 @@ pub fn setup(m: &mut impl Machine, steps: &[Step]) -> Result<Value, ActionError>
         progress::report(&format!("step:{}", step.name), "done", Some(secs), None);
         report.push(json!({"name": step.name, "state": "done", "seconds": secs}));
     }
+    cancellation::checkpoint()?;
     Ok(json!({"steps": report, "seconds": seconds(started)}))
 }
 
@@ -407,6 +412,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
         Ok(Outcome::Done((head == commit, seeded)))
     })?;
     phases.run("github", || m.configure_github().map(Outcome::Done))?;
+    cancellation::checkpoint()?;
     let cleaned = if current == (true, true) {
         None
     } else {
@@ -441,6 +447,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
         }));
     };
     let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
+    cancellation::checkpoint()?;
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
     // Before the seed: a deploy whose units fail never replaces the seed (Orbit's chart checks after it).
@@ -519,6 +526,7 @@ fn steps(
     let mut report = Vec::new();
     let mut ran = false;
     for step in steps {
+        cancellation::checkpoint()?;
         let ids = if step.inputs.is_empty() {
             Vec::new()
         } else {

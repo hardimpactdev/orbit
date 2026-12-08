@@ -403,15 +403,20 @@ impl ToolAudit<'_> {
         arguments: &Value,
         error: &ApiError,
     ) {
-        let operation_id = arguments["id"]
-            .as_str()
-            .filter(|id| operation.name == "operation:show" && uuid::Uuid::parse_str(id).is_ok());
+        let operation_param = match operation.name {
+            "operation:show" => Some("id"),
+            "operation:cancel" => Some("operation"),
+            _ => None,
+        };
+        let operation_id = operation_param
+            .and_then(|param| arguments[param].as_str())
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok());
         let mut path = operation.path.clone();
         // A refusal before routing has no validated path parameters. Keep only the identifiers
         // the Activity contract allows from a refused MCP call.
         for param in path_parameters(&operation.path) {
             let value = match param {
-                "id" => operation_id.map(str::to_owned),
+                param if Some(param) == operation_param => operation_id.map(str::to_owned),
                 "activity" => arguments[param].as_i64().map(|id| id.to_string()),
                 "extension" => arguments[param]
                     .as_str()
