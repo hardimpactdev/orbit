@@ -1410,6 +1410,10 @@ mod tests {
             .unwrap();
         let event: Value = serde_json::from_slice(&first.payload).expect("not the forged message");
         assert_eq!(event["type"], "node.created");
+        // Subscribe after draining the fixture events so only the rename reaches this receiver.
+        let mut renamed = client.subscribe("orbit.events.node.*").await.unwrap();
+        client.flush().await.unwrap();
+
         let (status, _) = call(
             &s,
             Method::PATCH,
@@ -1420,7 +1424,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let publisher = tokio::spawn(run(live));
         for (kind, name) in [("node.deleted", "dev"), ("node.updated", "renamed")] {
-            let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            let event = tokio::time::timeout(Duration::from_secs(5), renamed.next())
                 .await
                 .unwrap()
                 .unwrap();
