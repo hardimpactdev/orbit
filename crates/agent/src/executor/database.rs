@@ -41,7 +41,6 @@ use super::{
     roles::{
         access,
         database::{self, Driver},
-        instances,
     },
 };
 
@@ -245,17 +244,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let bridge = access::bridge_gateway(s)?;
     if let Some(gateway) = bridge {
-        let name = instances::bridge(s);
-        instances::admit(
-            &name,
-            vec![database::ufw_rule_for(
-                s,
-                &gateway.to_string(),
-                driver,
-                port,
-            )],
-            "ufw",
-        )?;
+        database::admit_server_ufw(s, &gateway.to_string(), slug, driver, port, "ufw")?;
     }
     let mut binds = vec![address];
     binds.extend(bridge.filter(|b| *b != address));
@@ -465,6 +454,7 @@ pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
             })
         },
     )?;
+    database::revoke_server_ufw(s, slug, "ufw")?;
     Ok(
         json!({"container": container, "removed": removed, "volume": database::volume(s, slug), "backend": "absent"}),
     )

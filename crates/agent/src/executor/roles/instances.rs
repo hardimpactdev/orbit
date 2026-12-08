@@ -79,11 +79,17 @@ pub fn zfs_arc_conf(s: &Settings) -> String {
     format!("/etc/modprobe.d/{}-instances-zfs.conf", s.prefix)
 }
 
+/// The bridge name for `prefix`: the prefix without hyphens, cut to fit Linux's 15-character
+/// interface names, then `inst0` (`orbitinst0` with the plain prefix, as in Orbit).
+pub fn bridge_for_prefix(prefix: &str) -> String {
+    let base: String = prefix.chars().filter(|c| *c != '-').take(10).collect();
+    format!("{base}inst0")
+}
+
 /// The bridge every container of the node joins: the prefix without hyphens, cut to fit Linux's 15-character interface
 /// names, then `inst0` (`orbitinst0` with the plain prefix, as in Orbit).
 pub fn bridge(s: &Settings) -> String {
-    let base: String = s.prefix.chars().filter(|c| *c != '-').take(10).collect();
-    format!("{base}inst0")
+    bridge_for_prefix(&s.prefix)
 }
 
 /// The folder a nested node's pool of the flavor lives in, on the node's btrfs root. The role makes it.
@@ -981,9 +987,20 @@ pub fn bridge_tcp_rule(
     what: &'static str,
     port: u16,
 ) -> (&'static str, Vec<String>) {
+    let (_, args) = bridge_tcp_rule_owned(bridge, gateway, what, port);
+    (what, args)
+}
+
+/// Owned variant of [`bridge_tcp_rule`] for per-resource comment tags such as `database-server-<slug>`.
+pub fn bridge_tcp_rule_owned(
+    bridge: &str,
+    gateway: &str,
+    what: impl Into<String>,
+    port: u16,
+) -> (String, Vec<String>) {
     let port = port.to_string();
     (
-        what,
+        what.into(),
         [
             "allow", "in", "on", bridge, "to", gateway, "port", &port, "proto", "tcp",
         ]
@@ -994,11 +1011,12 @@ pub fn bridge_tcp_rule(
 }
 
 /// Bridge ufw rules for roles already installed on the node when the container host converges after them.
+/// Database server rules are per-server (`database-server-<slug>`) and converged separately from recorded servers.
 pub fn bridge_role_rules(
     bridge: &str,
     gateway: &str,
     installed_roles: &[String],
-    postgres_port: u16,
+    _postgres_port: u16,
 ) -> Vec<(&'static str, Vec<String>)> {
     let mut rules = Vec::new();
     if installed_roles.iter().any(|r| r == "websocket") {
@@ -1008,9 +1026,6 @@ pub fn bridge_role_rules(
             "websocket",
             access::INSTANCE_REVERB_PORT,
         ));
-    }
-    if installed_roles.iter().any(|r| r == "database") {
-        rules.push(bridge_tcp_rule(bridge, gateway, "database", postgres_port));
     }
     rules
 }
@@ -1033,9 +1048,17 @@ fn run_ufw(ufw: &str, args: &[&str]) -> Result<Option<String>, String> {
     }
 }
 
+/// Extracts the exact comment from a `ufw show added` line (`ufw ... comment '<comment>'`).
+fn added_line_comment(line: &str) -> Option<&str> {
+    let trimmed = line.trim_end();
+    let rest = trimmed.strip_suffix('\'')?;
+    let (_, comment) = rest.rsplit_once(" comment '")?;
+    Some(comment)
+}
+
 /// Whether a `ufw show added` line carries the exact comment `comment`.
 fn added_line_has_comment(line: &str, comment: &str) -> bool {
-    line.trim_end().ends_with(&format!(" comment '{comment}'"))
+    added_line_comment(line) == Some(comment)
 }
 
 /// Extracts the rule number and exact comment from one `ufw status numbered` line, such as
@@ -1089,9 +1112,9 @@ pub fn admit_bridge(bridge: &str, gateway: &str, ufw: &str) -> Result<bool, Stri
 
 /// Adds each of `rules` that `ufw show added` lacks (or whose destination/port drifted) by its comment `<bridge>-<what>`,
 /// on a node whose ufw is active. Answers whether anything changed.
-pub fn admit(
+pub fn admit<S: AsRef<str>>(
     bridge: &str,
-    rules: Vec<(&'static str, Vec<String>)>,
+    rules: Vec<(S, Vec<String>)>,
     ufw: &str,
 ) -> Result<bool, String> {
     let Ok(Some(status)) = run_ufw(ufw, &["status"]) else {
@@ -1105,6 +1128,7 @@ pub fn admit(
     };
     let mut changed = false;
     for (what, rule) in rules {
+        let what = what.as_ref();
         let comment = format!("{bridge}-{what}");
         let existing: Vec<&str> = added
             .lines()
@@ -1124,11 +1148,13 @@ pub fn admit(
     Ok(changed)
 }
 
-/// Removes every ufw rule whose comment is `<bridge>-<what>`. Answers whether any rule was removed.
-/// Works when ufw is active (`status numbered` + `--force delete <n>`, highest first) and when ufw is inactive
+/// Removes every ufw rule whose comment satisfies `matches`. Works when ufw is active
+/// (`status numbered` + `--force delete <n>`, highest first) and when ufw is inactive
 /// (`show added` + `--force delete <spec>`), and returns `Ok(false)` when ufw is absent.
-pub fn revoke(bridge: &str, what: &str, ufw: &str) -> Result<bool, String> {
-    let comment = format!("{bridge}-{what}");
+fn revoke_matching(
+    ufw: &str,
+    matches: impl Fn(&str) -> bool,
+) -> Result<bool, String> {
     let Ok(Some(numbered)) = run_ufw(ufw, &["status", "numbered"]) else {
         return Ok(false);
     };
@@ -1136,7 +1162,7 @@ pub fn revoke(bridge: &str, what: &str, ufw: &str) -> Result<bool, String> {
         let mut numbers: Vec<u32> = numbered
             .lines()
             .filter_map(parse_numbered_comment)
-            .filter(|(_, c)| *c == comment)
+            .filter(|(_, c)| matches(c))
             .map(|(n, _)| n)
             .collect();
         numbers.sort_unstable_by(|a, b| b.cmp(a));
@@ -1150,17 +1176,63 @@ pub fn revoke(bridge: &str, what: &str, ufw: &str) -> Result<bool, String> {
         return Ok(false);
     };
     let mut changed = false;
-    for line in added
-        .lines()
-        .filter(|line| added_line_has_comment(line, &comment))
-    {
-        if let Some(args) = delete_args_from_added(line, &comment) {
+    for line in added.lines() {
+        let Some(comment) = added_line_comment(line) else {
+            continue;
+        };
+        if !matches(comment) {
+            continue;
+        }
+        if let Some(args) = delete_args_from_added(line, comment) {
             let argv: Vec<&str> = args.iter().map(String::as_str).collect();
             run_ufw(ufw, &argv)?;
             changed = true;
         }
     }
     Ok(changed)
+}
+
+/// Removes every ufw rule whose comment is `<bridge>-<what>`. Answers whether any rule was removed.
+/// Works when ufw is active (`status numbered` + `--force delete <n>`, highest first) and when ufw is inactive
+/// (`show added` + `--force delete <spec>`), and returns `Ok(false)` when ufw is absent.
+pub fn revoke(bridge: &str, what: &str, ufw: &str) -> Result<bool, String> {
+    let comment = format!("{bridge}-{what}");
+    revoke_matching(ufw, |c| c == comment)
+}
+
+/// Removes every ufw rule whose comment starts with `<bridge>-<prefix>`.
+pub fn revoke_prefix(bridge: &str, prefix: &str, ufw: &str) -> Result<bool, String> {
+    let full = format!("{bridge}-{prefix}");
+    revoke_matching(ufw, |c| c.starts_with(&full))
+}
+
+/// Revokes `<bridge>-<what>` only if its added rule targets `port` (used to migrate a legacy
+/// driver-only database rule when creating a server on that same port without clobbering another
+/// server on a different port).
+pub fn revoke_if_port_matches(
+    bridge: &str,
+    what: &str,
+    port: u16,
+    ufw: &str,
+) -> Result<bool, String> {
+    let Some(added) = run_ufw(ufw, &["show", "added"])? else {
+        return Ok(false);
+    };
+    let comment = format!("{bridge}-{what}");
+    let port_str = port.to_string();
+    let matches_port = added.lines().any(|line| {
+        if !added_line_has_comment(line, &comment) {
+            return false;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens
+            .windows(2)
+            .any(|pair| pair[0] == "port" && pair[1] == port_str)
+    });
+    if !matches_port {
+        return Ok(false);
+    }
+    revoke(bridge, what, ufw)
 }
 
 /// Applies one [`BridgeFirewall`] step: admits the TCP rule on the bridge when the bridge exists and ufw is active, or
@@ -1478,10 +1550,12 @@ esac
         let rules = bridge_role_rules("orbitinst0", "10.253.0.1", &installed, 5433);
         assert_eq!(
             rules,
-            vec![
-                bridge_tcp_rule("orbitinst0", "10.253.0.1", "websocket", 8443),
-                bridge_tcp_rule("orbitinst0", "10.253.0.1", "database", 5433),
-            ]
+            vec![bridge_tcp_rule(
+                "orbitinst0",
+                "10.253.0.1",
+                "websocket",
+                8443
+            )]
         );
         assert!(
             bridge_role_rules("orbitinst0", "10.253.0.1", &["app-dev".into()], 5432).is_empty()

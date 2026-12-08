@@ -266,23 +266,82 @@ pub fn first_start_dir(s: &Settings) -> String {
     format!("/run/{}/database", s.prefix)
 }
 
-/// The ufw rule that lets Instance containers reach a database server on the bridge's address
-/// (comment `<bridge>-database`, `<bridge>-database-mysql`, or `<bridge>-database-valkey`).
-pub fn ufw_rule_for(
-    s: &Settings,
-    gateway: &str,
-    driver: Driver,
-    port: u16,
-) -> (&'static str, Vec<String>) {
-    let tag = match driver {
+/// Legacy driver-only ufw comment tags before per-server rules (`database-server-<slug>`).
+pub const LEGACY_UFW_TAGS: &[&str] = &["database", "database-mysql", "database-valkey"];
+
+/// Prefix for per-server database ufw rule tags (`<bridge>-database-server-<slug>`).
+pub const SERVER_UFW_TAG_PREFIX: &str = "database-server-";
+
+/// Legacy driver-only ufw comment tag for `driver`.
+pub const fn legacy_ufw_tag(driver: Driver) -> &'static str {
+    match driver {
         Driver::Pgsql => "database",
         Driver::Mysql => "database-mysql",
         Driver::Redis => "database-valkey",
-    };
-    instances::bridge_tcp_rule(&instances::bridge(s), gateway, tag, port)
+    }
 }
 
-pub fn install(s: &Settings) -> Vec<Step> {
+/// Per-server ufw tag (`database-server-<slug>`), never colliding with legacy driver-only tags.
+pub fn ufw_tag_for(slug: &str) -> String {
+    format!("{SERVER_UFW_TAG_PREFIX}{slug}")
+}
+
+/// The ufw rule that lets Instance containers reach one database server on the bridge's address
+/// (comment `<bridge>-database-server-<slug>`).
+pub fn ufw_rule_for(s: &Settings, gateway: &str, slug: &str, port: u16) -> (String, Vec<String>) {
+    instances::bridge_tcp_rule_owned(&instances::bridge(s), gateway, ufw_tag_for(slug), port)
+}
+
+/// Admits the per-server ufw bridge rule for `slug` on `port`, and migrates away a legacy
+/// driver-only rule for `driver` when it targets that same port.
+pub fn admit_server_ufw(
+    s: &Settings,
+    gateway: &str,
+    slug: &str,
+    driver: Driver,
+    port: u16,
+    ufw: &str,
+) -> Result<bool, String> {
+    let bridge = instances::bridge(s);
+    let mut changed = instances::admit(&bridge, vec![ufw_rule_for(s, gateway, slug, port)], ufw)?;
+    if instances::revoke_if_port_matches(&bridge, legacy_ufw_tag(driver), port, ufw)? {
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Removes the per-server ufw bridge rule for `slug` (`<bridge>-database-server-<slug>`).
+pub fn revoke_server_ufw(s: &Settings, slug: &str, ufw: &str) -> Result<bool, String> {
+    instances::revoke(&instances::bridge(s), &ufw_tag_for(slug), ufw)
+}
+
+/// Converges per-server ufw bridge rules for every recorded server on the node, then migrates away
+/// the old driver-only rules (`database`, `database-mysql`, `database-valkey`).
+pub fn converge_servers_ufw(
+    s: &Settings,
+    gateway: &str,
+    servers: &[(&str, u16)],
+    ufw: &str,
+) -> Result<bool, String> {
+    let bridge = instances::bridge(s);
+    let rules: Vec<(String, Vec<String>)> = servers
+        .iter()
+        .map(|&(slug, port)| ufw_rule_for(s, gateway, slug, port))
+        .collect();
+    let mut changed = if rules.is_empty() {
+        false
+    } else {
+        instances::admit(&bridge, rules, ufw)?
+    };
+    for &legacy in LEGACY_UFW_TAGS {
+        if instances::revoke(&bridge, legacy, ufw)? {
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+pub fn install(_s: &Settings) -> Vec<Step> {
     vec![
         Step::Packages(vec!["docker.io|docker-ce".into()]),
         Step::Service {
@@ -290,13 +349,6 @@ pub fn install(s: &Settings) -> Vec<Step> {
             restart_when: vec![],
             reload_when: vec![],
         },
-        Step::BridgeFirewall(instances::BridgeFirewall {
-            bridge: instances::bridge(s),
-            tag: "database",
-            state: instances::BridgeFirewallState::Present {
-                port: s.postgres_port,
-            },
-        }),
     ]
 }
 
@@ -657,12 +709,15 @@ impl Drop for FirstStart {
     }
 }
 
-/// Removes every database server container owned by this node's database role. With `purge`,
-/// removes every data volume labelled with the role and prefix too.
+/// Removes every database server container owned by this node's database role and every
+/// per-server bridge ufw rule. With `purge`, removes every data volume labelled with the role
+/// and prefix too.
 pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
+    let mut ufw_changed =
+        instances::revoke_prefix(&instances::bridge_for_prefix(prefix), SERVER_UFW_TAG_PREFIX, "ufw")?;
     // Without Docker there is no server to remove.
     if !Path::new("/var/run/docker.sock").exists() {
-        return Ok(false);
+        return Ok(ufw_changed);
     }
     let labels = role_labels(prefix);
     let mut changes = 0_u32;
@@ -707,7 +762,10 @@ pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
             .map_err(docker)?;
         }
     }
-    Ok(changes > 0)
+    if changes > 0 {
+        ufw_changed = true;
+    }
+    Ok(ufw_changed)
 }
 
 /// Waits until the engine itself answers its protocol at `address`. A TCP connect alone is not
@@ -818,20 +876,12 @@ mod tests {
     use crate::executor::roles::tests::settings;
 
     #[test]
-    fn the_role_installs_docker_admits_the_bridge_port_and_pins_all_three_engines() {
+    fn the_role_installs_docker_and_pins_all_three_engines() {
         let s = settings("orbit-omega");
         let steps = install(&s);
-        assert_eq!(steps.len(), 3);
+        assert_eq!(steps.len(), 2);
         assert_eq!(steps[0], Step::Packages(vec!["docker.io|docker-ce".into()]));
         assert!(matches!(&steps[1], Step::Service { unit, .. } if unit == "docker.service"));
-        assert_eq!(
-            steps[2],
-            Step::BridgeFirewall(instances::BridgeFirewall {
-                bridge: "orbitomegainst0".into(),
-                tag: "database",
-                state: instances::BridgeFirewallState::Present { port: 5432 },
-            })
-        );
 
         let pg = server(&s, Driver::Pgsql, "main-pg", 5432);
         assert_eq!(pg.container, "orbit-omega-db-main-pg");
@@ -844,6 +894,105 @@ mod tests {
         let vk = server(&s, Driver::Redis, "main-vk", 6379);
         assert_eq!(vk.container, "orbit-omega-db-main-vk");
         assert!(vk.image.starts_with("valkey/valkey@sha256:"));
+    }
+
+    #[test]
+    fn per_server_ufw_rules_do_not_overwrite_each_other_and_migrate_legacy_driver_rules() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ufw_path = dir.path().join("ufw");
+        let script = format!(
+            r#"#!/bin/sh
+d={}
+touch "$d/rules"
+case "$*" in
+status) echo 'Status: active' ;;
+"show added") cat "$d/rules" ;;
+"status numbered")
+  echo 'Status: active'
+  n=0
+  while IFS= read -r l; do
+    n=$((n+1))
+    c=${{l##*comment \'}}
+    echo "[ $n] x ALLOW IN y # ${{c%\'}}"
+  done < "$d/rules" ;;
+"--force delete "[0-9]*) sed -i "${{3}}d" "$d/rules" ;;
+allow*)
+  out=ufw
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "comment" ]; then out="$out comment '$2'"; shift 2; else out="$out $1"; shift; fi
+  done
+  echo "$out" >> "$d/rules" ;;
+esac
+"#,
+            dir.path().display()
+        );
+        std::fs::write(&ufw_path, script).unwrap();
+        std::fs::set_permissions(&ufw_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ufw = ufw_path.to_str().unwrap();
+
+        let s = settings("orbit");
+        let rules_file = dir.path().join("rules");
+
+        // Seed legacy driver-only rules (5432 for pgsql, 3306 for mysql, 6379 for valkey)
+        // plus an unrelated websocket rule that must stay intact.
+        std::fs::write(
+            &rules_file,
+            "\
+ufw allow in on orbitinst0 to 10.253.0.1 port 8443 proto tcp comment 'orbitinst0-websocket'
+ufw allow in on orbitinst0 to 10.253.0.1 port 5432 proto tcp comment 'orbitinst0-database'
+ufw allow in on orbitinst0 to 10.253.0.1 port 3306 proto tcp comment 'orbitinst0-database-mysql'
+ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0-database-valkey'
+",
+        )
+        .unwrap();
+
+        // Two PostgreSQL servers on different ports keep both rules without overwriting each other.
+        assert!(admit_server_ufw(&s, "10.253.0.1", "pg-a", Driver::Pgsql, 5432, ufw).unwrap());
+        assert!(admit_server_ufw(&s, "10.253.0.1", "pg-b", Driver::Pgsql, 5433, ufw).unwrap());
+        // A server literally named "mysql" does not collide with the legacy "database-mysql" tag.
+        assert!(admit_server_ufw(&s, "10.253.0.1", "mysql", Driver::Mysql, 3307, ufw).unwrap());
+
+        let after_admit = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(after_admit.contains("port 5432 proto tcp comment 'orbitinst0-database-server-pg-a'"));
+        assert!(after_admit.contains("port 5433 proto tcp comment 'orbitinst0-database-server-pg-b'"));
+        assert!(after_admit.contains("port 3307 proto tcp comment 'orbitinst0-database-server-mysql'"));
+        // Matching-port legacy pgsql rule (5432) migrated away; non-matching-port mysql (3306) stayed until converge.
+        assert!(!after_admit.contains("comment 'orbitinst0-database'\n"));
+        assert!(after_admit.contains("comment 'orbitinst0-database-mysql'\n"));
+
+        // Converge keeps all recorded servers (including custom ports) and migrates remaining legacy driver rules.
+        assert!(
+            converge_servers_ufw(
+                &s,
+                "10.253.0.1",
+                &[("pg-a", 5432), ("pg-b", 5433), ("mysql", 3307)],
+                ufw,
+            )
+            .unwrap()
+        );
+        let after_converge = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(after_converge.contains("comment 'orbitinst0-database-server-pg-a'"));
+        assert!(after_converge.contains("comment 'orbitinst0-database-server-pg-b'"));
+        assert!(after_converge.contains("comment 'orbitinst0-database-server-mysql'"));
+        assert!(!after_converge.contains("comment 'orbitinst0-database'\n"));
+        assert!(!after_converge.contains("comment 'orbitinst0-database-mysql'\n"));
+        assert!(!after_converge.contains("comment 'orbitinst0-database-valkey'\n"));
+        assert!(after_converge.contains("comment 'orbitinst0-websocket'"));
+
+        // Destroying pg-b removes only pg-b's rule.
+        assert!(revoke_server_ufw(&s, "pg-b", ufw).unwrap());
+        let after_destroy = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(after_destroy.contains("comment 'orbitinst0-database-server-pg-a'"));
+        assert!(!after_destroy.contains("comment 'orbitinst0-database-server-pg-b'"));
+        assert!(after_destroy.contains("comment 'orbitinst0-database-server-mysql'"));
+
+        // Role uninstall prefix revoke clears all remaining database-server-* rules without touching websocket.
+        assert!(instances::revoke_prefix("orbitinst0", SERVER_UFW_TAG_PREFIX, ufw).unwrap());
+        let after_uninstall = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(!after_uninstall.contains("database-server-"));
+        assert!(after_uninstall.contains("comment 'orbitinst0-websocket'"));
     }
 
     #[test]

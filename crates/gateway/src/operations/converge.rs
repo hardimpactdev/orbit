@@ -366,7 +366,14 @@ async fn apply(
         let db_servers = db::databases::list_servers_on_node(&target.node)
             .await
             .map_err(db_err)?;
-        if !db_servers.is_empty() {
+        let has_database_role = target.roles.iter().any(|(r, _)| r == "database");
+        if !db_servers.is_empty()
+            || (has_database_role
+                && work
+                    .roles
+                    .iter()
+                    .any(|r| matches!(r.as_str(), "database" | "app-dev" | "app-prod")))
+        {
             params["database_servers"] = json!(
                 db_servers
                     .iter()
