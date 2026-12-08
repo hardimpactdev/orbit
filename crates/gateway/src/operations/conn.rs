@@ -13,14 +13,16 @@
 use std::time::Duration;
 
 use chrono::Utc;
+use futures::future::join_all;
 use orbit_proto::{action, seal::SealKey};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{JobResult, db_err, load_step, record_step, send_step};
+use super::{JobResult, db_err, instances::instance_key, send_step};
 use crate::{
     AppState,
+    access::{AccessRemovalHook, HookFuture},
     db::{self, conn as cdb, instances as idb},
 };
 
@@ -37,60 +39,43 @@ pub fn subject() -> String {
     format!("orbit-held-{}", Uuid::new_v4().simple())
 }
 
-const STEP_BEFORE_ISSUE: &str = "forward.before_issue";
-const STEP_ROLLBACK_START: &str = "rollback.start";
-const STEP_ROLLBACK_MARK: &str = "rollback.mark";
-const STEP_ROLLBACK_REVOKE: &str = "rollback.revoke";
-
-/// conn.session_hold: issues the held session of row `held` and stores its token. A failed issue leaves nothing held:
-/// the row turns `revoking`, and a session the node may have issued goes with it. Rollback start and steps are
-/// recorded in `operation_steps` so a Gateway restart mid-rollback continues revoking and never re-issues a session.
+/// Issues the held session and stores its token. A failed issue leaves its subject for revocation.
 pub async fn hold(state: AppState, held: i64) -> JobResult {
-    if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
-        return finish_hold_rollback(&state, held, &rollback).await;
-    }
     let row = cdb::get_held(held)
         .await
         .map_err(db_err)?
         .ok_or("the held session was removed")?;
+    // Access removal can mark the row during issuance, but its revoke must wait for the in-flight issue to settle.
+    let _claim = state
+        .locks
+        .claim([instance_key(row.instance_id)], None)
+        .await
+        .expect("an untimed Instance claim waits until free");
+    let row = cdb::get_held(held)
+        .await
+        .map_err(db_err)?
+        .filter(|row| row.status == cdb::status::ISSUING)
+        .ok_or("node_access.required: the held session was withdrawn before issue")?;
     match issue(&state, &row).await {
         Ok(out) => Ok(out),
-        Err(e) => {
-            let rollback = json!({
-                "error": e,
-                "instance_id": row.instance_id,
-                "consumer": row.consumer,
-            });
-            record_step(STEP_ROLLBACK_START, &rollback).await?;
-            finish_hold_rollback(&state, held, &rollback).await
-        }
-    }
-}
-
-async fn finish_hold_rollback(state: &AppState, held: i64, rollback: &Value) -> JobResult {
-    let error = rollback["error"]
-        .as_str()
-        .unwrap_or("conn.session_hold failed")
-        .to_owned();
-    let instance_id = rollback["instance_id"]
-        .as_i64()
-        .ok_or("conn.session_hold: recorded rollback has no instance_id")?;
-    let consumer = rollback["consumer"]
-        .as_str()
-        .ok_or("conn.session_hold: recorded rollback has no consumer")?;
-    if load_step(STEP_ROLLBACK_MARK).await?.is_none() {
-        cdb::mark_held_revoking(held, Utc::now())
+        Err(error) => {
+            cdb::mark_held_revoking(held, Utc::now())
+                .await
+                .map_err(db_err)?;
+            if let Err(revoke_error) = revoke_instance_step(
+                &state,
+                row.instance_id,
+                &row.consumer,
+                "after-failure",
+                None,
+            )
             .await
-            .map_err(db_err)?;
-        record_step(STEP_ROLLBACK_MARK, &json!({})).await?;
-    }
-    if load_step(STEP_ROLLBACK_REVOKE).await?.is_none() {
-        if let Err(r) = revoke_instance_step(state, instance_id, consumer, "after-failure").await {
-            tracing::warn!(held, error = %r, "conn: revoking a failed hold failed; the next hold retries");
+            {
+                tracing::warn!(held, error = %revoke_error, "conn: revoking a failed hold failed; the next hold retries");
+            }
+            Err(error)
         }
-        record_step(STEP_ROLLBACK_REVOKE, &json!({})).await?;
     }
-    Err(error)
 }
 
 async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
@@ -98,11 +83,15 @@ async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", row.instance_id))?;
-    // What an earlier hold of this consumer left to revoke goes first, so the server holds one session per hold.
-    if load_step(STEP_BEFORE_ISSUE).await?.is_none() {
-        revoke_instance_step(state, row.instance_id, &row.consumer, "before-issue").await?;
-        record_step(STEP_BEFORE_ISSUE, &json!({})).await?;
-    }
+    // Keep this subject tracked even if access removal marks it revoking while we clear earlier holds.
+    revoke_instance_step(
+        state,
+        row.instance_id,
+        &row.consumer,
+        "before-issue",
+        Some(row.id),
+    )
+    .await?;
     // The key the token is sealed to lives only in this task: a Gateway restart fails the hold, and the caller holds again.
     let key = SealKey::generate();
     let params = json!({
@@ -149,13 +138,19 @@ async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
 }
 
 /// Revokes, on the Instance's server, every session of `consumer` that is `revoking`, and forgets them.
-/// Uses an order step keyed by `instance_id` so a resumed fan-out never answers one Instance from another's journal.
-pub async fn revoke_instance(state: &AppState, instance_id: i64, consumer: &str) -> JobResult {
+/// Each Instance has its own order step in the revoke Operation.
+async fn revoke_instance(state: &AppState, instance_id: i64, consumer: &str) -> JobResult {
+    let _claim = state
+        .locks
+        .claim([instance_key(instance_id)], None)
+        .await
+        .expect("an untimed Instance claim waits until free");
     revoke_instance_step(
         state,
         instance_id,
         consumer,
         &format!("instance-{instance_id}"),
+        None,
     )
     .await
 }
@@ -165,8 +160,10 @@ async fn revoke_instance_step(
     instance_id: i64,
     consumer: &str,
     step: &str,
+    except: Option<i64>,
 ) -> JobResult {
-    let rows = cdb::revoking(instance_id, consumer).await.map_err(db_err)?;
+    let mut rows = cdb::revoking(instance_id, consumer).await.map_err(db_err)?;
+    rows.retain(|row| Some(row.id) != except);
     if rows.is_empty() {
         return Ok(json!({"instance_id": instance_id, "revoked": [], "absent": []}));
     }
@@ -198,36 +195,30 @@ pub async fn pairing_revoke(state: AppState, consumer: String, serving: String) 
     let instances = cdb::revoking_instances(&consumer, &serving)
         .await
         .map_err(db_err)?;
-    let mut results = Vec::with_capacity(instances.len());
-    for id in instances {
-        results.push(revoke_instance(&state, id, &consumer).await?);
-    }
+    // A server that cannot be reached must not leave the consumer connected on other Instances.
+    let results = join_all(
+        instances
+            .into_iter()
+            .map(|id| revoke_instance(&state, id, &consumer)),
+    )
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"consumer": consumer, "serving": serving, "instances": results}))
 }
 
 /// In the access removal's transaction: the consumer's sessions on the serving node's Instances turn `revoking` and lose
 /// their token, so `conn:environment:session` never hands them out again.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "node:access:remove calls it; the nodes workstream lands that route"
-    )
-)]
 pub async fn access_removed(consumer: &str, serving: &str) -> db::Result<()> {
+    if consumer == serving {
+        return Ok(());
+    }
     cdb::mark_revoking(consumer, serving, Utc::now()).await
 }
 
 /// After the access removal: revokes the sessions [`access_removed`] marked, as a `conn.pairing_revoke` Operation, and
 /// waits for it. Nothing to revoke starts no Operation. Answers the Operation's error when it failed; running it again
 /// revokes what is left.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "node:access:remove calls it; the nodes workstream lands that route"
-    )
-)]
 pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> Result<(), String> {
     if cdb::revoking_instances(consumer, serving)
         .await
@@ -267,5 +258,27 @@ pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> R
                     .unwrap_or_else(|| format!("operation {} failed", op.id)));
             }
         }
+    }
+}
+
+/// Ends Conn sessions when the access grant that authorized them is removed.
+pub(crate) struct AccessRemoval;
+
+impl AccessRemovalHook for AccessRemoval {
+    fn removed<'a>(&'a self, consumer: &'a str, serving: &'a str) -> HookFuture<'a> {
+        Box::pin(access_removed(consumer, serving))
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        state: &'a AppState,
+        consumer: &'a str,
+        serving: &'a str,
+    ) -> HookFuture<'a> {
+        Box::pin(async move {
+            revoke_access(state, consumer, serving)
+                .await
+                .map_err(laravel::Error::msg)
+        })
     }
 }

@@ -172,9 +172,10 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
                 async move {
-                    AppState::connect(&config)
+                    let state = AppState::connect(&config)
                         .await
-                        .map_err(|err| laravel::Error::msg(format!("{err:#}")))
+                        .map_err(|err| laravel::Error::msg(format!("{err:#}")))?;
+                    Ok(with_access_hooks(state))
                 }
             });
         })
@@ -287,6 +288,11 @@ pub fn serve(config: Config) -> ApplicationBuilder {
         })
 }
 
+fn with_access_hooks(mut state: AppState) -> AppState {
+    state.access_hooks = Arc::new(vec![Arc::new(operations::conn::AccessRemoval)]);
+    state
+}
+
 /// A test application: an in-memory database that each test migrates and rolls back, a fresh
 /// `APP_KEY`, and a NATS client that never reaches a server.
 #[cfg(test)]
@@ -312,7 +318,7 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
     .with_services(move |services| {
         services.singleton(move |_| async move {
             api::tests::seed_serving().await?;
-            let mut state = AppState::offline().await;
+            let mut state = with_access_hooks(AppState::offline().await);
             change(&mut state);
             Ok(state)
         });
@@ -374,7 +380,7 @@ pub fn testing_on_changed(
             let path = file.clone();
             async move {
                 api::tests::seed_serving().await?;
-                let mut state = AppState::offline().await;
+                let mut state = with_access_hooks(AppState::offline().await);
                 state.bus = Arc::new(
                     crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
                         .with_agent(agent),

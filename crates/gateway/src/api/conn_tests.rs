@@ -11,7 +11,9 @@ use laravel::testing::MakesHttpRequests;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
-use crate::api::tests::{TestState, assert_operations_hold_none_of, finished, state};
+use crate::api::tests::{
+    SERVING_IP, SERVING_NODE, TestState, assert_operations_hold_none_of, call, finished, state,
+};
 use crate::bus::fake::{Agent, Answer, Run};
 use crate::db::{self, conn as cdb, instances as idb};
 use crate::operations::conn as ops;
@@ -45,13 +47,19 @@ fn refusing(kind: &str, params: &Value) -> Result<Value, String> {
     }
 }
 
+fn one_conn_server_is_unavailable(kind: &str, params: &Value) -> Result<Value, String> {
+    if kind == action::CONN_SESSION_REVOKE && params["subjects"][0] == "orbit-held-unavailable" {
+        return Err("conn.environment_asleep: the instance is frozen".into());
+    }
+    answer(kind, params)
+}
+
 /// Runs `test` on a Gateway with a file database and the fake agent answering with `answer`.
 fn with_agent(answer: Answer, test: impl AsyncFnOnce(TestState, Arc<Agent>)) {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-conn-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let agent = Agent::new(answer);
     let app = crate::app::testing_on(
-        &dir.join("gateway.db"),
+        &dir.path().join("gateway.db"),
         &Encrypter::generate_key(Cipher::Aes256Cbc),
         Arc::clone(&agent),
     );
@@ -60,16 +68,20 @@ fn with_agent(answer: Answer, test: impl AsyncFnOnce(TestState, Arc<Agent>)) {
         let s = state(&app).await;
         test(s, agent).await;
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Nodes `sabre` (app-dev, online, with the agent's seal key) and `shark`, and an active Instance on sabre whose Conn
 /// Server reported environment `env-1`. Answers the Instance's id.
 async fn fleet(agent: &Agent) -> i64 {
     let now = Utc::now();
-    for (node, host) in [("sabre", "10.44.0.10"), ("shark", "10.44.0.11")] {
+    for (node, host, wireguard) in [
+        ("sabre", "192.168.6.10", "10.44.0.10"),
+        ("shark", "192.168.6.11", "10.44.0.11"),
+    ] {
         db::insert_node(node, host, &[], now).await.unwrap();
-        db::access::set_address(node, Some(host)).await.unwrap();
+        db::access::set_address(node, Some(wireguard))
+            .await
+            .unwrap();
         db::set_role(node, "app-dev", "active", now).await.unwrap();
         db::record_seal_key(node, &agent.seal_key(node))
             .await
@@ -78,9 +90,6 @@ async fn fleet(agent: &Agent) -> i64 {
             .await
             .unwrap();
     }
-    db::access::add_grant("sabre", crate::api::tests::SERVING_NODE, now)
-        .await
-        .unwrap();
     let id = crate::api::instances::tests::instance_on(
         "sabre",
         "shop",
@@ -168,10 +177,27 @@ fn only_a_known_node_with_access_reads_a_held_session() {
         let res = s
             .app
             .request(Method::GET, "/api/v1/conn/environments/env-9/session")
-            .with_ip(SABRE)
+            .with_ip(SERVING_IP)
             .await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         assert!(agent.runs().is_empty(), "a refused caller started nothing");
+
+        db::access::add_grant("shark", SERVING_NODE, Utc::now())
+            .await
+            .unwrap();
+        let (status, body, _) = get(&s, SHARK).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        db::access::add_grant("shark", "sabre", Utc::now())
+            .await
+            .unwrap();
+        for (ip, consumer) in [(SABRE, "sabre"), (SHARK, "shark")] {
+            let (status, body, _) = get(&s, ip).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{consumer}: {body}");
+            let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert_eq!(done["result"]["consumer"], consumer);
+        }
     });
 }
 
@@ -179,22 +205,41 @@ fn only_a_known_node_with_access_reads_a_held_session() {
 fn removing_access_revokes_the_held_session_at_once() {
     with_agent(answer, async |s, agent| {
         let id = fleet(&agent).await;
-        let (_, body, _) = get(&s, SABRE).await;
+        db::access::add_grant("shark", "sabre", Utc::now())
+            .await
+            .unwrap();
+        let (_, body, _) = get(&s, SHARK).await;
         finished(&s, body["data"]["id"].as_str().unwrap()).await;
-        let (_, held, _) = get(&s, SABRE).await;
+        let (_, held, _) = get(&s, SHARK).await;
         let token = held["data"]["access_token"].as_str().unwrap().to_owned();
         let subject = token.strip_prefix("tok-").unwrap().to_owned();
 
-        crate::api::transaction(async || Ok(ops::access_removed("sabre", "sabre").await?))
-            .await
-            .unwrap();
-        // From here on the Gateway never hands the token out again.
-        let row = cdb::open(id, "sabre").await.unwrap();
-        assert!(row.is_none(), "{row:?}");
-        ops::revoke_access(&s, "sabre", "sabre").await.unwrap();
+        let uri = "/api/v1/nodes/sabre/access/shark";
+        agent.hold_kind(action::CONN_SESSION_REVOKE);
+        let removal = laravel::task::spawn({
+            let s = s.clone();
+            async move { call(&s, Method::DELETE, uri, None).await }
+        });
+        agent.wait_for_held_receipt().await;
+        assert!(!db::access::has_grant("shark", "sabre").await.unwrap());
+        let revoking = cdb::revoking(id, "shark").await.unwrap();
+        assert_eq!(revoking.len(), 1);
+        assert!(revoking[0].token.is_none());
+        assert!(
+            !removal.is_finished(),
+            "the removal waits for the Conn Server"
+        );
+        agent.hold(false);
+        s.bus.release_held();
+        let (status, removed) = removal.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["data"]["already_absent"], false);
+        let (status, refused, _) = get(&s, SHARK).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["error"]["code"], "node_access.required");
         let revoked = of(&agent.runs(), action::CONN_SESSION_REVOKE);
         assert_eq!(revoked, [json!({"instance_id": id, "subjects": [subject]})]);
-        let (_, ops_list) = crate::api::tests::call(
+        let (_, ops_list) = call(
             &s,
             Method::GET,
             "/api/v1/operations?kind=conn.pairing_revoke",
@@ -210,11 +255,153 @@ fn removing_access_revokes_the_held_session_at_once() {
             .unwrap();
         assert_eq!(left, 0);
         // Nothing left to revoke: a second removal starts nothing.
-        ops::revoke_access(&s, "sabre", "sabre").await.unwrap();
+        let (status, removed) = call(&s, Method::DELETE, uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["data"]["already_absent"], true);
         assert_eq!(of(&agent.runs(), action::CONN_SESSION_REVOKE).len(), 1);
         // A new read issues a new session, not the revoked one.
-        let (status, _, _) = get(&s, SABRE).await;
+        db::access::add_grant("shark", "sabre", Utc::now())
+            .await
+            .unwrap();
+        let (status, _, _) = get(&s, SHARK).await;
         assert_eq!(status, StatusCode::ACCEPTED);
+    });
+}
+
+#[test]
+fn removing_a_self_grant_preserves_the_instances_own_session() {
+    with_agent(answer, async |s, agent| {
+        fleet(&agent).await;
+        db::access::add_grant("sabre", "sabre", Utc::now())
+            .await
+            .unwrap();
+        let (status, body, _) = get(&s, SABRE).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let (_, held, _) = get(&s, SABRE).await;
+
+        let (status, removed) =
+            call(&s, Method::DELETE, "/api/v1/nodes/sabre/access/sabre", None).await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["data"]["already_absent"], false);
+        assert!(of(&agent.runs(), action::CONN_SESSION_REVOKE).is_empty());
+        let (status, after, _) = get(&s, SABRE).await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["data"]["access_token"], held["data"]["access_token"]);
+    });
+}
+
+#[test]
+fn removal_revokes_reachable_sessions_when_another_instance_is_asleep() {
+    with_agent(one_conn_server_is_unavailable, async |s, agent| {
+        let unavailable = fleet(&agent).await;
+        let active = crate::api::instances::tests::instance_on(
+            "sabre",
+            "other",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+        let now = Utc::now();
+        db::access::add_grant("shark", "sabre", now).await.unwrap();
+        for (instance, subject) in [
+            (unavailable, "orbit-held-unavailable"),
+            (active, "orbit-held-active"),
+        ] {
+            let held = cdb::insert_issuing(instance, "shark", subject, now)
+                .await
+                .unwrap();
+            cdb::set_held(
+                held,
+                "34b47148-e42d-4eb9-ba80-136a207be51f",
+                "fixture-token",
+                now,
+            )
+            .await
+            .unwrap();
+        }
+
+        let (status, body) =
+            call(&s, Method::DELETE, "/api/v1/nodes/sabre/access/shark", None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+        assert!(!db::access::has_grant("shark", "sabre").await.unwrap());
+        assert_eq!(of(&agent.runs(), action::CONN_SESSION_REVOKE).len(), 2);
+        assert!(cdb::revoking(active, "shark").await.unwrap().is_empty());
+        let pending = cdb::revoking(unavailable, "shark").await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].token.is_none());
+    });
+}
+
+#[test]
+fn retry_revokes_the_session_of_an_interrupted_hold_before_issuing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    agent.hold_kind(action::CONN_SESSION_ISSUE);
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (id, operation, subject) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&first).await;
+        let id = fleet(&agent).await;
+        let (status, body, _) = get(&s, SABRE).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        agent.wait_for_held_receipt().await;
+        let held = cdb::open(id, "sabre").await.unwrap().unwrap();
+        assert_eq!(held.status, cdb::status::ISSUING);
+        (
+            id,
+            body["data"]["id"].as_str().unwrap().to_owned(),
+            held.subject,
+        )
+    }));
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let s = state(&second).await;
+        crate::operations::resume(&s).await.unwrap();
+        let done = finished(&s, &operation).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error"], crate::operations::interrupt::ERROR);
+        assert!(cdb::open(id, "sabre").await.unwrap().is_none());
+
+        let (status, body, _) = get(&s, SABRE).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(cdb::revoking(id, "sabre").await.unwrap().is_empty());
+        let runs = agent.runs();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[1].kind, action::CONN_SESSION_REVOKE);
+        assert_eq!(
+            runs[1].params,
+            json!({"instance_id": id, "subjects": [subject]})
+        );
+        assert_eq!(runs[2].kind, action::CONN_SESSION_ISSUE);
+        assert_ne!(runs[2].params["subject"], subject);
+    }));
+}
+
+#[test]
+fn retry_releases_a_hold_if_restart_stopped_after_failing_its_operation() {
+    with_agent(answer, async |s, agent| {
+        let id = fleet(&agent).await;
+        let orphan = cdb::insert_issuing(id, "sabre", "orbit-held-interrupted", Utc::now())
+            .await
+            .unwrap();
+        let (status, body, _) = get(&s, SABRE).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(cdb::get_held(orphan).await.unwrap().is_none());
+        assert_eq!(
+            of(&agent.runs(), action::CONN_SESSION_REVOKE),
+            [json!({"instance_id": id, "subjects": ["orbit-held-interrupted"]}),]
+        );
     });
 }
 

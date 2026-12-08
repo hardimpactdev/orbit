@@ -9,10 +9,9 @@
 //! Ported from Orbit's `held_session.rs` (`families/conn_tasks/conn/public`). Left out: renewal, pairings, the admin
 //! session the old Gateway kept per server, and the managed-authority notices.
 
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, Path},
+    Extension,
+    extract::Path,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -23,6 +22,7 @@ use serde_json::json;
 use super::{ApiError, ApiResult, accepted, data};
 use crate::{
     AppState,
+    access::{self, Caller},
     db::{self, conn as cdb, instances as idb},
     operations::{self, conn as ops},
 };
@@ -33,27 +33,25 @@ pub fn routes(route: &mut Router) {
 
 async fn session(
     state: Inject<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(Caller { node: consumer, .. }): Extension<Caller>,
     Path(environment): Path<String>,
 ) -> ApiResult<Response> {
-    let consumer = caller::node(peer.ip()).await?.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::FORBIDDEN,
-            "peer.identity_unknown",
-            "Active WireGuard peer identity required.",
-        )
-    })?;
-    let env = cdb::by_environment(&environment)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("Conn environment {environment} not found")))?;
-    if !caller::allows(&state, &consumer, &env.node).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "node_access.required",
-            format!("node {consumer} has no access to node {}", env.node),
-        ));
-    }
     let started = super::transaction(async || {
+        let env = cdb::by_environment(&environment).await?.ok_or_else(|| {
+            ApiError::not_found(format!("Conn environment {environment} not found"))
+        })?;
+        // A grant removed after middleware admission must not issue or return a token.
+        if !access::allows(&consumer, &env.node).await? {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "node_access.required",
+                "Node access is required.",
+            )
+            .with_details(json!({
+                "consumer_node": {"name": consumer},
+                "serving_node": {"name": env.node},
+            })));
+        }
         let i = idb::get(env.instance_id).await?.ok_or_else(|| {
             ApiError::not_found(format!("Conn environment {environment} not found"))
         })?;
@@ -63,28 +61,24 @@ async fn session(
                 format!("instance {} is {}", i.id, i.status),
             ));
         }
-        match cdb::open(i.id, &consumer).await? {
-            Some(held) if held.status == cdb::status::HELD => Ok(Answer::Held(held)),
-            Some(held) => match cdb::hold_operation(held.id).await? {
-                Some(op) => Ok(Answer::Running(op)),
-                // Its Operation ended without recording it, so it is no longer open.
-                None => Err(ApiError::conflict(
-                    "conn.session_pending",
-                    "the held session is being settled; read again",
-                )),
-            },
-            None => {
-                let held =
-                    cdb::insert_issuing(i.id, &consumer, &ops::subject(), Utc::now()).await?;
-                let input = json!({"held_id": held, "instance_id": i.id, "consumer": consumer});
-                let op = operations::record(&i.node, ops::HOLD, input).await?;
-                Ok(Answer::Started(op, held))
+        if let Some(held) = cdb::open(i.id, &consumer).await? {
+            if held.status == cdb::status::HELD {
+                return Ok(Answer::Held(env, held));
             }
+            if let Some(op) = cdb::hold_operation(held.id).await? {
+                return Ok(Answer::Running(op));
+            }
+            // A restart can leave an interrupted Operation recorded before it releases the row.
+            cdb::mark_held_revoking(held.id, Utc::now()).await?;
         }
+        let held = cdb::insert_issuing(i.id, &consumer, &ops::subject(), Utc::now()).await?;
+        let input = json!({"held_id": held, "instance_id": i.id, "consumer": consumer});
+        let op = operations::record(&i.node, ops::HOLD, input).await?;
+        Ok(Answer::Started(op, held))
     })
     .await?;
     match started {
-        Answer::Held(held) => {
+        Answer::Held(env, held) => {
             let token = held
                 .token
                 .ok_or_else(|| ApiError::conflict("conn.session_pending", "read again"))?;
@@ -118,27 +112,7 @@ async fn session(
 }
 
 enum Answer {
-    Held(cdb::Held),
+    Held(cdb::Environment, cdb::Held),
     Running(String),
     Started(db::Operation, i64),
-}
-
-/// Who calls and what it reaches.
-pub(crate) mod caller {
-    use std::net::IpAddr;
-
-    use crate::{AppState, db};
-
-    /// The node whose address the connection comes from.
-    pub async fn node(ip: IpAddr) -> db::Result<Option<String>> {
-        db::sql("SELECT name FROM nodes WHERE host = ?1")?
-            .bind(ip.to_canonical().to_string())
-            .scalar()
-            .await
-    }
-
-    /// Whether `consumer` reaches `serving`: the node itself.
-    pub async fn allows(_state: &AppState, consumer: &str, serving: &str) -> db::Result<bool> {
-        Ok(consumer == serving)
-    }
 }

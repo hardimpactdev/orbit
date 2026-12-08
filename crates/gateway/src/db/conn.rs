@@ -289,13 +289,6 @@ pub async fn hold_operation(held: i64) -> Result<Option<String>> {
 
 /// Every open session of `consumer` on Instances of `serving` turns `revoking` and loses its token, so the Gateway never
 /// hands it out again.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "node:access:remove calls it through operations::conn::access_removed"
-    )
-)]
 pub async fn mark_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE conn_held_sessions SET status = ?3, token = NULL, updated_at = ?4

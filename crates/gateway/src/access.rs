@@ -90,6 +90,8 @@ pub enum Scope {
     Node(String),
     /// One Instance: a grant to the node it lives on.
     Instance(i64),
+    /// One Conn environment: its own node or a consumer with a direct grant to it.
+    Conn(String),
 }
 
 /// The top-level collections a `GET` lists.
@@ -129,6 +131,9 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         | "nodes/{node}/access/{consumer}"
         | "nodes/{node}/credentials"
         | "nodes/{node}/roles/{role}/relocate" => Scope::Gateway,
+        "conn/environments/{environment}/session" => param("environment")
+            .cloned()
+            .map_or(Scope::Gateway, Scope::Conn),
         path if path.starts_with("nodes/{node}") => {
             param("node").cloned().map_or(Scope::Gateway, Scope::Node)
         }
@@ -137,6 +142,14 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
             .map_or(Scope::Gateway, Scope::Instance),
         _ => Scope::Gateway,
     }
+}
+
+/// A session belongs to its consumer until the direct grant to the serving node ends.
+pub async fn allows(consumer: &str, serving: &str) -> db::Result<bool> {
+    if consumer == serving {
+        return Ok(true);
+    }
+    adb::has_grant(consumer, serving).await
 }
 
 /// Why a caller may not go on: the node it acts as, and the serving node it lacks a grant to (none when the scope has no
@@ -153,6 +166,18 @@ pub async fn admit(
     consumer: &str,
     scope: &Scope,
 ) -> db::Result<Result<(), Refused>> {
+    // Conn sessions outlive the request, so admission and revocation use the same direct access edge.
+    if let Scope::Conn(environment) = scope
+        && let Some(env) = db::conn::by_environment(environment).await?
+    {
+        return Ok(if allows(consumer, &env.node).await? {
+            Ok(())
+        } else {
+            Err(Refused {
+                serving: Some(env.node),
+            })
+        });
+    }
     if has_gateway_authority(state, consumer).await? {
         return Ok(Ok(()));
     }
@@ -164,7 +189,7 @@ pub async fn admit(
                 Err(Refused { serving: None })
             });
         }
-        Scope::Gateway => None,
+        Scope::Gateway | Scope::Conn(_) => None,
         Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),
         Scope::Instance(id) => db::instances::get(*id).await?.map(|i| i.node),
     };
