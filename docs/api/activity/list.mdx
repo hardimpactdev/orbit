@@ -5,42 +5,39 @@ openapi: "/openapi.json GET /api/v1/activities"
 description: "List Activity records newest first with filters and cursor pagination."
 ---
 
-## Behavior
+Call `GET /api/v1/activities?target_type=firewall_rule&target_id=42` to see Activity for firewall rule 42. The MCP tool `activity-list` accepts the same filters as named arguments. The Gateway uses the calling node's WireGuard identity and checks its access before looking up records.
 
-- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized` if missing or invalid).
-- **Execution**: Reads Activity rows newest first from the Gateway database. Makes no node contact and starts no Operation. Available over HTTP (`GET /api/v1/activities`) and MCP (`tools/call` `activity-list` with the same filters as named arguments).
-- **What is recorded**:
-  - One row per HTTP `/api/v1` API call, with `command` (the API page title, such as `route:create`), `status` (`succeeded` or `failed`), `error_code`, redacted `message`, target (`target_type`, `target_id`), `target_node`, `operation_id` (on `202 Accepted` responses), `duration_ms`, and redacted request details (`properties`, with bodies up to 64 KiB).
-  - Every `/api/v1` call echoes its `X-Orbit-Request-Id` header (the caller's non-nil UUID when sent, otherwise a new UUID) and stores it as `request_id`.
-  - All mutating calls and all failed calls (`status >= 400`, including refused bearer tokens) are recorded.
-  - Successful reads (`GET` and `HEAD`) are sampled once per 60 seconds per command, caller address, and path so polling does not fill the table.
-  - **Not recorded**: successful `activity:*` reads (`activity:list` and `activity:show`), `GET /health`, `POST /mcp` tool calls, and extension routes outside the core command table. Failed `activity:*` HTTP calls are still recorded.
-- **Defaults**: Returns up to 25 rows of changes and failures by default. Successful read requests (`GET` and `HEAD`) are omitted unless `include_reads=true`. Failed or running reads remain in the list regardless of `include_reads`.
-- **Filtering**:
-  - `since`: returns rows created at or after this time (`created_at >= since`). Accepts RFC 3339 timestamps with an explicit offset or `Z`, or a date or date-time without an offset interpreted in UTC (at most 64 characters).
-  - `target_type` and `target_id`: filter by target entity kind (`node`, `instance`, `process`, `route`, `project`, `operation`, `database_connection`, `database_server`, `websocket_app`, `schedule`, `tool`, `firewall_rule`) and optional non-empty string ID (a numeric ID, a node name, or an Operation UUID; `target_id` requires `target_type`). When `target_type=node` and `target_id` is set, also matches rows whose `target_node` is that node.
-  - `caller_node`: calling node name. Calls authenticated with the API bearer token have `caller_node: null` and do not match.
-  - `command`: exact command name (1 to 255 characters), such as `route:create`.
-  - `status`: `running`, `succeeded`, or `failed`.
-  - `request_id`: exact API request UUID.
-  - `include_reads`: boolean (`false`/`0` by default; `true`/`1` to include successful `GET` and `HEAD` rows).
-- **Pagination**: Pass `limit` (1 to 200, default 25) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
-- **Row shape**: Returns lean rows (`id`, `command`, `status`, `error_code`, `message`, `caller_node`, `target_node`, `target_type`, `target_id`, `operation_id`, `duration_ms`, `created_at`). Open one row with [`activity:show`](/api/activity/show) for `request_id`, `caller_ip`, `exit_code`, and full redacted `properties`.
+## What Orbit records
+
+The Gateway audits HTTP API commands and recognized MCP tool calls under the same command name and caller identity. Each row includes the outcome, the most specific named target, its node when known, and the Operation ID when the call starts one. The `X-Orbit-Request-Id` response header carries the caller's non-nil UUID or a new UUID.
+
+Changes and failures are recorded, including calls refused at admission. Successful reads are sampled once per 60 seconds per command, caller address, and path. Successful `activity:list` and `activity:show` calls are omitted. For the request fields retained in each row, see [activity:show](/api/activity/show).
+
+## Filters
+
+| Field | Behavior |
+| --- | --- |
+| `since` | Include rows at or after this time. Use RFC 3339 with an offset or `Z`, or a date or date-time in UTC. |
+| `target_type` | Match `node`, `instance`, `process`, `route`, `project`, `operation`, `database_connection`, `database_server`, `websocket_app`, `schedule`, `tool`, or `firewall_rule`. |
+| `target_id` | Narrow `target_type` to one ID. With `target_type=node`, also match the row's `target_node`. |
+| `caller_node` | Match the calling node's name. |
+| `command` | Match an exact command, such as `firewall-rule:destroy`. |
+| `status` | Match `running`, `succeeded`, or `failed`. |
+| `request_id` | Match the API request UUID. |
+| `include_reads` | Set to `true` to include sampled successful reads. The default is `false`. |
+
+Rows come newest first. Pass `limit` from 1 to 200 to change the default page size of 25. For the next page, send `meta.next_cursor` as `cursor`. A `null` cursor marks the last page.
+
+Open a row with [activity:show](/api/activity/show) to see its request ID, caller address, exit code, and properties.
 
 ## Flow
 
 <div className="flow-at" data-chart="activity/list"></div>
 
-<Accordion title="Changes from Orbit">
-- Replaced WireGuard peer identity and node access checks (`403 peer.identity_unknown`, `node_access.required`) with bearer token authentication (`401 unauthorized`).
-- Replaced numeric `caller_node_id` and `target_node_id` with node names (`caller_node`, `target_node`), and made `target_id` a string (numeric ID, node name, or Operation UUID).
-- Aligned error codes (`validation_failed`, `internal`), `meta.next_cursor` pagination, and target kinds with the current API; MCP and extension routes are not recorded as Activity rows.
-</Accordion>
-
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | A query parameter is invalid (`limit`, `cursor`, `since`, `target_type`, `target_id` without `target_type` or empty, `command`, `status`, `request_id`, or `include_reads`). |
+| `403` | `peer.identity_unknown`, `node_access.required`, or `peer.origin_forbidden` | The peer has no active node identity or the request lacks access. |
+| `422` | `validation.failed` | A query parameter is invalid (`limit`, `cursor`, `since`, `target_type`, `target_id` without `target_type` or empty, `command`, `status`, `request_id`, or `include_reads`). |
 | `500` | `internal` | Internal database error. |

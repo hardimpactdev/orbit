@@ -5948,7 +5948,7 @@
         "tags": [
           "Activity"
         ],
-        "description": "Lists Activity records newest first with optional filters and cursor pagination. Shows changes and failures by default; successful GET and HEAD reads are sampled once per 60 seconds per command, caller address, and path, and omitted unless `include_reads=true`. Successful `activity:*` reads, MCP calls, and extension routes are not recorded.",
+        "description": "Lists Activity records newest first with optional filters and cursor pagination. Shows changes and failures by default; successful GET and HEAD reads are sampled once per 60 seconds per command, caller address, and path, and omitted unless `include_reads=true`. HTTP commands and recognized MCP tool calls share the same audit rules. Successful `activity:*` reads are omitted.",
         "parameters": [
           {
             "name": "limit",
@@ -6000,7 +6000,7 @@
             "name": "caller_node",
             "in": "query",
             "required": false,
-            "description": "Filter by the name of the node that made the call. Calls made with the API token have no caller node.",
+            "description": "Filter by the name of the node that made the call. The node is identified by its WireGuard address.",
             "schema": {
               "type": "string"
             }
@@ -6072,8 +6072,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "description": "The calling node has no active WireGuard identity or lacks access."
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -6113,8 +6113,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "description": "The calling node has no active WireGuard identity or lacks access."
           },
           "404": {
             "$ref": "#/components/responses/NotFound"

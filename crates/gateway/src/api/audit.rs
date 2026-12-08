@@ -1,19 +1,13 @@
-//! Records one Activity row per API call, as Orbit's `RecordCommandActivity` does: the command (the docs page title of
-//! the matched route), the outcome, the error, the target, the Operation it started and the redacted input.
-//!
-//! - A failed call (status 400 or more) is always recorded, refused callers included.
-//! - A successful read (`GET`, `HEAD`) is recorded once per command, caller address and path in each
-//!   [`READ_SAMPLE_SECONDS`](crate::db::activities::READ_SAMPLE_SECONDS) window, and never for `activity:*`.
-//! - Every call echoes its request id in `X-Orbit-Request-Id`: the caller's when it sent a UUID, else a new one.
-//!
-//! Ported from the old Rust Gateway's `read_audit.rs` and the PHP Gateway's `RecordCommandActivity`, with the
-//! sanitizer from `orbit-redact`.
+//! Records the outcome and approved request metadata of HTTP commands and MCP tool calls.
 
-use std::time::Instant;
+use std::{collections::BTreeMap, net::SocketAddr, time::Instant};
 
-use axum::body::Body;
-use axum::http::{HeaderValue, Method};
-use chrono::Utc;
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, Query},
+    http::{HeaderValue, Method, StatusCode},
+};
+use chrono::{DateTime, Utc};
 use laravel::http::{Next, Request, middleware};
 use serde_json::{Map, Value, json};
 
@@ -25,9 +19,9 @@ include!(concat!(env!("OUT_DIR"), "/commands.rs"));
 pub const REQUEST_ID_HEADER: &str = "x-orbit-request-id";
 
 /// A request body larger than this is not read into the row's properties.
-const LARGEST_RECORDED_BODY: u64 = 64 * 1024;
+pub(crate) const LARGEST_RECORDED_BODY: u64 = 64 * 1024;
 
-/// Route parameters that name a call's target, with the target kind. The first one in the path wins.
+/// Route parameters that identify an Activity target.
 const TARGET_PARAMS: &[(&str, &str)] = &[
     ("node", "node"),
     ("serving_node_id", "node"),
@@ -83,21 +77,134 @@ pub(crate) fn request_id(sent: Option<&str>) -> String {
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), |u| u.to_string())
 }
 
-/// The input with secret keys' values replaced and secret-looking text redacted, using the shared
-/// key sanitizer ([`crate::redact::sanitize`]).
-pub use crate::redact::sanitize;
+/// The command's approved body fields. Each field is a scalar with a documented metadata purpose.
+fn input_fields(command: &str) -> &'static [&'static str] {
+    match command {
+        "node:add" | "node:update" => &["name", "platform"],
+        "node:action" => &["kind"],
+        "node:role:add" => &["role"],
+        "node:role:remove" => &["purge_data"],
+        "firewall-rule:create" => &["port", "protocol", "source", "action"],
+        "process:create" | "process:update" => {
+            &["target_type", "target_id", "name", "runtime", "start"]
+        }
+        "schedule:create" => &["target_type", "target_id", "name", "schedule", "enabled"],
+        "project:schedule:create" | "project:schedule:update" => &["name", "enabled"],
+        "instance:setup-step:create"
+        | "instance:setup-step:update"
+        | "instance:teardown-step:create"
+        | "instance:teardown-step:update"
+        | "project:dev-deploy-step:create"
+        | "project:dev-deploy-step:update"
+        | "instance:deploy:step:create"
+        | "instance:deploy:step:update" => {
+            &["name", "position", "phase", "required", "timeout_seconds"]
+        }
+        "database:create" | "database:user:create" => {
+            &["name", "database", "username", "read_only"]
+        }
+        "github:app:install" => &["name", "owner"],
+        // SQL, environment updates, arbitrary payloads, and new commands keep no input by default.
+        _ => &[],
+    }
+}
 
-fn query_map(query: Option<&str>) -> Value {
-    let map: Map<String, Value> = query
-        .unwrap_or_default()
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (k.to_owned(), json!(v))
+fn query_fields(command: &str) -> &'static [&'static str] {
+    match command {
+        "activity:list" => &[
+            "limit",
+            "cursor",
+            "since",
+            "target_type",
+            "target_id",
+            "caller_node",
+            "command",
+            "status",
+            "request_id",
+            "include_reads",
+        ],
+        "operation:list" => &["limit", "cursor", "node", "kind", "status"],
+        _ => &[],
+    }
+}
+
+fn selected_fields(value: &Value, fields: &[&str]) -> Map<String, Value> {
+    fields
+        .iter()
+        .filter_map(|field| {
+            let value = match value.get(field)? {
+                Value::String(s) => json!(orbit_redact::redact_text(s)),
+                v @ (Value::Bool(_) | Value::Number(_)) => v.clone(),
+                _ => return None,
+            };
+            Some(((*field).to_owned(), value))
+        })
+        .collect()
+}
+
+/// Apply the same rules at capture and when scrubbing stored rows.
+pub(crate) fn properties(
+    command: &str,
+    method: &str,
+    path: &str,
+    query: &Value,
+    input: &Value,
+) -> Value {
+    let query: Map<String, Value> = selected_fields(query, query_fields(command))
+        .into_iter()
+        .map(|(key, value)| {
+            let text = match value {
+                Value::String(text) => text,
+                scalar => scalar.to_string(),
+            };
+            (key, Value::String(text))
         })
         .collect();
-    Value::Object(map)
+    let input = selected_fields(input, input_fields(command));
+    let input = (!input.is_empty()).then_some(input);
+    json!({"method": method, "path": path, "query": query, "input": input})
+}
+
+/// Write handlers and extension tools may include raw payloads in errors. Keep their stable error codes.
+pub(crate) fn error_message(command: &str, method: &str, message: Option<&str>) -> Option<String> {
+    if matches!(method, "GET" | "HEAD")
+        && COMMANDS
+            .iter()
+            .any(|(m, _, c)| *m == "GET" && *c == command)
+    {
+        message.map(orbit_redact::redact_text)
+    } else {
+        None
+    }
+}
+
+fn target(uri: &str, params: &[(String, String)]) -> Option<(&'static str, String)> {
+    // Project-scoped definitions have local names, so their globally identifiable target is the Project.
+    let project_definition = uri.starts_with("/api/v1/projects/{project}/");
+    uri.rsplit('/')
+        .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
+        .filter(|name| !project_definition || *name == "project")
+        .find_map(|name| {
+            let (_, kind) = TARGET_PARAMS.iter().find(|(param, _)| *param == name)?;
+            let (_, id) = params.iter().find(|(param, _)| param == name)?;
+            Some((*kind, id.clone()))
+        })
+}
+
+pub(crate) fn caller(request: &Request) -> (Option<String>, Option<String>) {
+    let node = request
+        .extension::<crate::access::Caller>()
+        .map(|caller| caller.node.clone());
+    let ip = request
+        .extension::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0.ip().to_canonical().to_string());
+    (node, ip)
+}
+
+pub(crate) fn set_request_id(headers: &mut axum::http::HeaderMap, request_id: &str) {
+    if let Ok(value) = HeaderValue::from_str(request_id) {
+        headers.insert(REQUEST_ID_HEADER, value);
+    }
 }
 
 /// The node a target lives on, for the Activity's `target_node`.
@@ -114,14 +221,89 @@ async fn target_node(kind: &str, id: &str) -> db::Result<Option<String>> {
     db::sql(query)?.bind(id).scalar::<String>().await
 }
 
+/// The metadata shared by HTTP calls and their MCP equivalents.
+pub(crate) struct Call<'a> {
+    pub request_id: &'a str,
+    pub command: &'a str,
+    pub method: &'a Method,
+    pub path: &'a str,
+    pub caller_node: Option<String>,
+    pub caller_ip: Option<String>,
+    pub target: Option<(&'a str, &'a str)>,
+    pub parent_node: Option<String>,
+    pub query: &'a Value,
+    pub input: &'a Value,
+    pub started: Instant,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Call<'_> {
+    pub(crate) async fn record(self, status: StatusCode, body: &Value) {
+        let command = self.command;
+        if let Err(err) = self.insert(status, body).await {
+            tracing::error!(%err, command, "record Activity");
+        }
+    }
+
+    async fn insert(self, status: StatusCode, body: &Value) -> db::Result<()> {
+        let failed = status.as_u16() >= 400;
+        if !failed
+            && matches!(*self.method, Method::GET | Method::HEAD)
+            && (self.command.starts_with("activity:")
+                || db::activities::read_sampled(
+                    self.command,
+                    self.caller_ip.as_deref(),
+                    self.path,
+                    self.created_at,
+                )
+                .await?)
+        {
+            return Ok(());
+        }
+        let operation_id = if status == StatusCode::ACCEPTED {
+            body["data"]["id"].as_str().map(str::to_owned)
+        } else {
+            None
+        };
+        let node = match self.target {
+            Some((kind, id)) if self.parent_node.is_none() => target_node(kind, id).await?,
+            _ => self.parent_node,
+        };
+        let target_node = node.or_else(|| {
+            operation_id.as_ref()?;
+            body["data"]["node"].as_str().map(str::to_owned)
+        });
+        let error = &body["error"];
+        let method = self.method.as_str();
+        db::activities::insert(&NewActivity {
+            request_id: self.request_id.to_owned(),
+            command: self.command.to_owned(),
+            method: method.to_owned(),
+            path: self.path.to_owned(),
+            status: if failed { "failed" } else { "succeeded" },
+            http_status: status.as_u16(),
+            error_code: error["code"].as_str().map(str::to_owned),
+            message: error_message(self.command, method, error["message"].as_str()),
+            caller_node: self.caller_node,
+            caller_ip: self.caller_ip,
+            target_node,
+            target_type: self.target.map(|(kind, _)| kind.to_owned()),
+            target_id: self.target.map(|(_, id)| id.to_owned()),
+            operation_id,
+            duration_ms: i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX),
+            properties: properties(self.command, method, self.path, self.query, self.input),
+            created_at: self.created_at,
+        })
+        .await?;
+        Ok(())
+    }
+}
+
 #[middleware]
 pub async fn record_activity(request: Request, next: Next) -> laravel::http::Response {
     let started = Instant::now();
     let created_at = Utc::now();
-    let caller_ip = Some(request.ip().to_string());
-    let caller_node = request
-        .extension::<crate::access::Caller>()
-        .map(|caller| caller.node.clone());
+    let (caller_node, caller_ip) = caller(&request);
     let request_id = request_id(request.header(REQUEST_ID_HEADER));
     let route = request
         .current_route()
@@ -129,42 +311,37 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     let mut http = request.into_http();
     let method = http.method().clone();
     let path = http.uri().path().to_owned();
-    let query = query_map(http.uri().query());
-    let small = http
-        .headers()
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|n| n <= LARGEST_RECORDED_BODY);
+    let command = route.as_ref().and_then(|(uri, _)| command(&method, uri));
     let mut input = Value::Null;
-    if small {
-        let body = std::mem::take(http.body_mut());
-        let bytes = axum::body::to_bytes(body, LARGEST_RECORDED_BODY as usize)
-            .await
-            .unwrap_or_default();
-        input = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        *http.body_mut() = Body::from(bytes);
+    let mut query = Value::Null;
+    if let Some(command) = command {
+        if !query_fields(command).is_empty() {
+            query = Query::<BTreeMap<String, String>>::try_from_uri(http.uri())
+                .map_or(Value::Null, |Query(query)| json!(query));
+        }
+        let small = http
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|n| n <= LARGEST_RECORDED_BODY);
+        if small && !input_fields(command).is_empty() {
+            let body = std::mem::take(http.body_mut());
+            let bytes = axum::body::to_bytes(body, LARGEST_RECORDED_BODY as usize)
+                .await
+                .unwrap_or_default();
+            input = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            *http.body_mut() = Body::from(bytes);
+        }
     }
 
     let mut response = next.run(Request::from_http(http)).await.into_http();
-    if let Ok(value) = HeaderValue::from_str(&request_id) {
-        response.headers_mut().insert(REQUEST_ID_HEADER, value);
-    }
-    let Some((uri, params)) = route else {
-        return laravel::http::Response::from_http(response);
-    };
-    let Some(command) = command(&method, &uri) else {
-        tracing::warn!(%uri, "no command for this route, so no Activity; add its docs page");
+    set_request_id(response.headers_mut(), &request_id);
+    let (Some((uri, params)), Some(command)) = (route, command) else {
         return laravel::http::Response::from_http(response);
     };
     let status = response.status();
-    let read = method == Method::GET || method == Method::HEAD;
-    if status.as_u16() < 400 && read && command.starts_with("activity:") {
-        return laravel::http::Response::from_http(response);
-    }
-
-    // The body is read only when the row needs it: the error, or the Operation a start answered with.
     let mut body = Value::Null;
-    if status.as_u16() >= 400 || status == axum::http::StatusCode::ACCEPTED {
+    if status.as_u16() >= 400 || status == StatusCode::ACCEPTED {
         let (parts, stream) = response.into_parts();
         let bytes = axum::body::to_bytes(stream, usize::MAX)
             .await
@@ -173,164 +350,27 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
         response = axum::http::Response::from_parts(parts, Body::from(bytes));
     }
 
-    let record = async {
-        if status.as_u16() < 400
-            && read
-            && db::activities::read_sampled(command, caller_ip.as_deref(), &path, created_at)
-                .await?
-        {
-            return Ok(());
-        }
-        let target = params.iter().find_map(|(name, value)| {
-            TARGET_PARAMS
-                .iter()
-                .find(|(param, _)| param == name)
-                .map(|(_, kind)| ((*kind).to_owned(), value.clone()))
-        });
-        let mut node = match &target {
-            Some((kind, id)) => target_node(kind, id).await?,
-            None => None,
-        };
-        let operation_id = (status == axum::http::StatusCode::ACCEPTED)
-            .then(|| body["data"]["id"].as_str().map(str::to_owned))
-            .flatten();
-        if node.is_none() && operation_id.is_some() {
-            node = body["data"]["node"].as_str().map(str::to_owned);
-        }
-        let error = &body["error"];
-        db::activities::insert(&NewActivity {
-            request_id: request_id.clone(),
-            command: command.to_owned(),
-            method: method.as_str().to_owned(),
-            path: path.clone(),
-            status: if status.as_u16() < 400 {
-                "succeeded"
-            } else {
-                "failed"
-            },
-            http_status: status.as_u16(),
-            error_code: error["code"].as_str().map(str::to_owned),
-            message: error["message"].as_str().map(orbit_redact::redact_text),
-            caller_node,
-            caller_ip: caller_ip.clone(),
-            target_node: node,
-            target_type: target.as_ref().map(|(kind, _)| kind.clone()),
-            target_id: target.map(|(_, id)| id),
-            operation_id,
-            duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-            properties: json!({
-                "method": method.as_str(),
-                "path": path,
-                "query": sanitize(&query),
-                "input": sanitize(&input),
-            }),
-            created_at,
-        })
-        .await
-        .map(|_| ())
-    };
-    // A lost Activity row never fails the call it describes.
-    if let Err(err) = record.await {
-        tracing::error!(%err, command, "record Activity");
+    let target = target(&uri, &params);
+    let parent_node = params.into_iter().find_map(|(name, value)| {
+        matches!(name.as_str(), "node" | "serving_node_id").then_some(value)
+    });
+    Call {
+        request_id: &request_id,
+        command,
+        method: &method,
+        path: &path,
+        caller_node,
+        caller_ip,
+        target: target.as_ref().map(|(kind, id)| (*kind, id.as_str())),
+        parent_node,
+        query: &query,
+        input: &input,
+        started,
+        created_at,
     }
+    .record(status, &body)
+    .await;
     laravel::http::Response::from_http(response)
-}
-
-/// One audited MCP `tools/call` invocation.
-pub(crate) struct McpCall<'a> {
-    pub request_id: &'a str,
-    pub command: &'a str,
-    pub tool: &'a str,
-    pub read_only: bool,
-    pub path: &'a str,
-    pub caller: &'a crate::access::Caller,
-    pub caller_ip: Option<&'a str>,
-    pub arguments: &'a Value,
-    pub target: Option<(&'a str, &'a str)>,
-    pub outcome: &'a Result<Value, super::ApiError>,
-    pub http_status: u16,
-    pub duration_ms: i64,
-    pub created_at: chrono::DateTime<Utc>,
-}
-
-/// Records one Activity row for an MCP `tools/call`, applying the same read-sampling, `activity:*`
-/// exemption, error recording, target resolution and secret redaction as HTTP [`record_activity`].
-pub(crate) async fn record_mcp(call: McpCall<'_>) {
-    if call.outcome.is_ok() && call.read_only && call.command.starts_with("activity:") {
-        return;
-    }
-    let method = if call.read_only { "GET" } else { "POST" };
-    let record = async {
-        if call.outcome.is_ok()
-            && call.read_only
-            && db::activities::read_sampled(
-                call.command,
-                call.caller_ip,
-                call.path,
-                call.created_at,
-            )
-            .await?
-        {
-            return Ok(());
-        }
-        let mut node = match call.target {
-            Some((kind, id)) => target_node(kind, id).await?,
-            None => None,
-        };
-        let (status, error_code, message, operation_id) = match call.outcome {
-            Ok(body) => {
-                let op_id = (call.http_status == axum::http::StatusCode::ACCEPTED.as_u16())
-                    .then(|| body["data"]["id"].as_str().map(str::to_owned))
-                    .flatten();
-                if node.is_none()
-                    && (op_id.is_some() || matches!(call.target, Some(("operation", _))))
-                {
-                    node = body["data"]["node"].as_str().map(str::to_owned);
-                }
-                ("succeeded", None, None, op_id)
-            }
-            Err(err) => {
-                let body = err.body();
-                let error = &body["error"];
-                (
-                    "failed",
-                    error["code"].as_str().map(str::to_owned),
-                    error["message"].as_str().map(orbit_redact::redact_text),
-                    None,
-                )
-            }
-        };
-        db::activities::insert(&NewActivity {
-            request_id: call.request_id.to_owned(),
-            command: call.command.to_owned(),
-            method: method.to_owned(),
-            path: call.path.to_owned(),
-            status,
-            http_status: call.http_status,
-            error_code,
-            message,
-            caller_node: Some(call.caller.node.clone()),
-            caller_ip: call.caller_ip.map(str::to_owned),
-            target_node: node,
-            target_type: call.target.map(|(kind, _)| kind.to_owned()),
-            target_id: call.target.map(|(_, id)| id.to_owned()),
-            operation_id,
-            duration_ms: call.duration_ms,
-            properties: json!({
-                "transport": "mcp",
-                "tool": call.tool,
-                "method": method,
-                "path": call.path,
-                "input": sanitize(call.arguments),
-            }),
-            created_at: call.created_at,
-        })
-        .await
-        .map(|_| ())
-    };
-    if let Err(err) = record.await {
-        tracing::error!(%err, command = call.command, tool = call.tool, "record MCP Activity");
-    }
 }
 
 #[cfg(test)]
@@ -364,7 +404,7 @@ mod tests {
             "apiKey": "hunter2",
             "command": ["sh", "-c", "curl -H 'Authorization: Bearer abcdefgh12345678' x"],
         });
-        let out = sanitize(&input);
+        let out = crate::redact::sanitize(&input);
         let text = out.to_string();
         assert!(!text.contains("hunter2"), "{text}");
         assert!(!text.contains("abcdefgh12345678"), "{text}");

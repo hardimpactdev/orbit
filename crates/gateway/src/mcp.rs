@@ -16,7 +16,7 @@ use axum::{
     Extension, Json,
     body::Bytes,
     extract::ConnectInfo,
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
@@ -254,55 +254,129 @@ fn error_result(error: &ApiError) -> Value {
 }
 
 fn with_request_id(mut response: Response, request_id: &str) -> Response {
-    if let Ok(value) = HeaderValue::from_str(request_id) {
-        response
-            .headers_mut()
-            .insert(audit::REQUEST_ID_HEADER, value);
-    }
+    audit::set_request_id(response.headers_mut(), request_id);
     response
 }
 
-fn tool_command(name: &str) -> &str {
-    match name {
-        "extension-list" => "extension:list",
-        "extension-enable" => "extension:enable",
-        "extension-disable" => "extension:disable",
-        "activity-list" => "activity:list",
-        "activity-show" => "activity:show",
-        "operation-list" => "operation:list",
-        "operation-show" => "operation:show",
-        "websocket-sync" => "websocket:sync",
-        "github-app-show" => "github:app:show",
-        "github-app-install" => "github:app:install",
-        "github-app-sync" => "github:app:sync",
-        "github-app-destroy" => "github:app:destroy",
-        other => other,
+/// The HTTP method and route that describe a core tool's work in Activity.
+fn tool_route(name: &str) -> Option<(Method, &'static str)> {
+    Some(match name {
+        "extension-list" => (Method::GET, "/api/v1/extensions"),
+        "extension-enable" => (Method::POST, "/api/v1/extensions/{extension}/enable"),
+        "extension-disable" => (Method::POST, "/api/v1/extensions/{extension}/disable"),
+        "activity-list" => (Method::GET, "/api/v1/activities"),
+        "activity-show" => (Method::GET, "/api/v1/activities/{activity}"),
+        "operation-list" => (Method::GET, "/api/v1/operations"),
+        "operation-show" => (Method::GET, "/api/v1/operations/{id}"),
+        "websocket-sync" => (Method::POST, "/api/v1/websocket-sync"),
+        "github-app-show" => (Method::GET, "/api/v1/github/app"),
+        "github-app-destroy" => (Method::DELETE, "/api/v1/github/app"),
+        "github-app-install" => (Method::POST, "/api/v1/github/app/install"),
+        "github-app-sync" => (Method::POST, "/api/v1/github/app/sync"),
+        _ => return None,
+    })
+}
+
+struct ToolAudit<'a> {
+    entry: &'a Entry,
+    arguments: &'a Value,
+    request_id: &'a str,
+    caller_node: Option<String>,
+    caller_ip: Option<String>,
+    started: Instant,
+    created_at: chrono::DateTime<Utc>,
+}
+
+impl ToolAudit<'_> {
+    async fn record(self, status: StatusCode, body: &Value) {
+        let name = self.entry.name;
+        let activity_id = self.arguments["activity"].as_i64().map(|id| id.to_string());
+        let operation_id = self.arguments["id"]
+            .as_str()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok());
+        let slug = self.arguments["extension"].as_str().filter(|slug| {
+            !slug.is_empty()
+                && slug
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        });
+        let (method, command, path) = match tool_route(name) {
+            Some((method, template)) => {
+                let Some(command) = audit::command(&method, template) else {
+                    tracing::error!(tool = name, "no command for MCP tool's HTTP route");
+                    return;
+                };
+                let path = template
+                    .replace("{activity}", activity_id.as_deref().unwrap_or("{activity}"))
+                    .replace("{id}", operation_id.unwrap_or("{id}"))
+                    .replace("{extension}", slug.unwrap_or("{extension}"));
+                (method, command, path)
+            }
+            None => {
+                let method = if self.entry.read_only {
+                    Method::GET
+                } else {
+                    Method::POST
+                };
+                (method, name, format!("/mcp/{name}"))
+            }
+        };
+        let (query, input) = if method == Method::GET {
+            (self.arguments, &Value::Null)
+        } else {
+            (&Value::Null, self.arguments)
+        };
+        audit::Call {
+            request_id: self.request_id,
+            command,
+            method: &method,
+            path: &path,
+            caller_node: self.caller_node,
+            caller_ip: self.caller_ip,
+            target: operation_id
+                .filter(|_| name == "operation-show")
+                .map(|id| ("operation", id)),
+            parent_node: None,
+            query,
+            input,
+            started: self.started,
+            created_at: self.created_at,
+        }
+        .record(status, body)
+        .await;
     }
 }
 
-fn tool_path_and_target<'a>(
-    name: &'a str,
-    arguments: &'a Value,
-) -> (String, Option<(&'static str, &'a str)>) {
-    match name {
-        "operation-show" => match arguments.get("id").and_then(Value::as_str) {
-            Some(id) if !id.is_empty() => {
-                (format!("/api/v1/operations/{id}"), Some(("operation", id)))
-            }
-            _ => ("/api/v1/operations".into(), None),
-        },
-        "operation-list" => ("/api/v1/operations".into(), None),
-        "activity-list" => ("/api/v1/activities".into(), None),
-        "activity-show" => ("/api/v1/activities".into(), None),
-        "websocket-sync" => ("/api/v1/websocket-sync".into(), None),
-        "extension-list" | "extension-enable" | "extension-disable" => {
-            ("/api/v1/extensions".into(), None)
+/// Records a recognized tool call refused before it reached the MCP handler.
+pub(crate) async fn record_refusal(request: laravel::http::Request, error: ApiError) -> Response {
+    let started = Instant::now();
+    let created_at = Utc::now();
+    let (caller_node, caller_ip) = audit::caller(&request);
+    let request_id = audit::request_id(request.header(audit::REQUEST_ID_HEADER));
+    let bytes = axum::body::to_bytes(
+        request.into_http().into_body(),
+        audit::LARGEST_RECORDED_BODY as usize,
+    )
+    .await;
+    if let Ok(bytes) = bytes
+        && let Ok(request) = serde_json::from_slice::<Value>(&bytes)
+        && request["method"] == "tools/call"
+        && let Some(name) = request["params"]["name"].as_str()
+        && let Some(entry) = catalogue().into_iter().find(|e| e.name == name)
+    {
+        ToolAudit {
+            entry: &entry,
+            arguments: &request["params"]["arguments"],
+            request_id: &request_id,
+            caller_node,
+            caller_ip,
+            started,
+            created_at,
         }
-        "github-app-show" | "github-app-destroy" => ("/api/v1/github/app".into(), None),
-        "github-app-install" => ("/api/v1/github/app/install".into(), None),
-        "github-app-sync" => ("/api/v1/github/app/sync".into(), None),
-        other => (format!("/mcp/{other}"), None),
+        .record(error.status(), &error.body())
+        .await;
     }
+    with_request_id(error.into_response(), &request_id)
 }
 
 async fn handle(
@@ -379,7 +453,7 @@ async fn list() -> ApiResult<Vec<Value>> {
         .collect())
 }
 
-async fn extension_call(call: ToolCall, caller: &Caller, arguments: Value) -> ApiResult<Value> {
+async fn extension_call(call: &ToolCall, caller: &Caller, arguments: Value) -> ApiResult<Value> {
     let host = laravel::container::resolve::<dyn Host>().await?;
     call(host.into(), caller.into(), arguments)
         .await
@@ -408,11 +482,10 @@ async fn call(
         );
     };
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-    let (path, target) = tool_path_and_target(entry.name, &arguments);
     let starts_operation = matches!(entry.call, Call::CoreState(_));
     let outcome = if let Some(slug) = entry.extension {
         match db::extensions::is_enabled(slug).await {
-            Ok(true) => match entry.call {
+            Ok(true) => match &entry.call {
                 Call::Extension(call) => extension_call(call, caller, arguments.clone()).await,
                 _ => unreachable!("extension entries always use Call::Extension"),
             },
@@ -431,26 +504,33 @@ async fn call(
             Call::Extension(_) => unreachable!("extension entries have an extension slug"),
         }
     };
-    let http_status = match &outcome {
-        Ok(_) if starts_operation => StatusCode::ACCEPTED.as_u16(),
-        Ok(_) => StatusCode::OK.as_u16(),
-        Err(err) => err.status().as_u16(),
+    let status = match &outcome {
+        Ok(_) if starts_operation => StatusCode::ACCEPTED,
+        Ok(_) => StatusCode::OK,
+        Err(err) => err.status(),
     };
-    audit::record_mcp(audit::McpCall {
+    let error_body;
+    let body = match &outcome {
+        Ok(body) => body,
+        Err(err) => {
+            error_body = err.body();
+            &error_body
+        }
+    };
+    ToolAudit {
+        entry: &entry,
+        arguments: if arguments.to_string().len() <= audit::LARGEST_RECORDED_BODY as usize {
+            &arguments
+        } else {
+            &Value::Null
+        },
         request_id,
-        command: tool_command(entry.name),
-        tool: entry.name,
-        read_only: entry.read_only,
-        path: &path,
-        caller,
-        caller_ip: Some(&peer.to_canonical().to_string()),
-        arguments: &arguments,
-        target,
-        outcome: &outcome,
-        http_status,
-        duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        caller_node: Some(caller.node.clone()),
+        caller_ip: Some(peer.to_canonical().to_string()),
+        started,
         created_at,
-    })
+    }
+    .record(status, body)
     .await;
     rpc_result(
         id,

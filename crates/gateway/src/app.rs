@@ -637,6 +637,54 @@ mod tests {
     }
 
     #[test]
+    fn startup_scrubs_preexisting_audit_rows_once() {
+        let (dir, app) = scratch("audit-scrub");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db::{self, activities};
+            migrate().await.unwrap();
+            db::sql("PRAGMA user_version = 0").unwrap().statement().await.unwrap();
+            for (command, properties, message) in [
+                ("database:query", r#"{"input":{"sql":"SELECT 'fixture-query'"},"query":{"sql":"fixture-query"}}"#, "query failed: SELECT 'fixture-query'"),
+                ("env:update", r#"{"input":{"value":"fixture-env"}}"#, "invalid fixture-env"),
+                ("process:create", r#"{"input":{"name":"worker","command":["echo","fixture-arg"],"custom":{"spec":"fixture-nested"}}}"#, "command failed: fixture-arg"),
+                ("unknown:command", "{invalid fixture-json", "invalid fixture-input"),
+            ] {
+                db::sql("INSERT INTO activities (request_id, command, method, path, status, message, properties, created_at)
+                         VALUES ('older', ?1, 'POST', '/api/v1/test', 'failed', ?2, ?3, '2026-12-08T00:00:00Z')")
+                    .unwrap().bind(command).bind(message).bind(properties).statement().await.unwrap();
+            }
+            migrate().await.unwrap();
+            let rows = activities::list(&activities::Filter::default(), 10).await.unwrap();
+            assert_eq!(rows.len(), 4);
+            for row in &rows {
+                assert!(!serde_json::to_string(row).unwrap().contains("fixture"));
+            }
+            assert_eq!(rows[1].properties["input"], serde_json::json!({"name": "worker"}));
+            assert_eq!(rows[2].properties["input"], serde_json::Value::Null);
+            assert_eq!(rows[3].properties["query"], serde_json::json!({}));
+            assert_eq!(db::sql("PRAGMA user_version").unwrap().scalar::<i64>().await.unwrap(), Some(1));
+            // A second startup does not rewrite the history.
+            migrate().await.unwrap();
+            let again = activities::list(&activities::Filter::default(), 10).await.unwrap();
+            assert_eq!(serde_json::to_value(rows).unwrap(), serde_json::to_value(again).unwrap());
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn core_schema_has_no_record_event_triggers() {
+        let (dir, app) = scratch("event-schema");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            let count = crate::db::sql("SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'
+                                      AND (name GLOB 'record_*' OR instr(lower(sql), 'record_events') > 0)")
+                .unwrap().scalar::<i64>().await.unwrap();
+            assert_eq!(count, Some(0));
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn upgrading_the_previous_schema_assigns_only_unique_ipv4_hosts() {
         let (dir, app) = scratch("wireguard-upgrade");
         laravel::testing::__run(app.scope(async || {

@@ -401,6 +401,177 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn audit_keeps_only_approved_input_fields(app: Application) {
+        let s = state(&app).await;
+        for (path, method, command, input, kept) in [
+            (
+                "/api/v1/database-connections/missing/query?sql=fixture-query",
+                Method::POST,
+                "database:query",
+                json!({"sql": "SELECT 'fixture-query'", "write": false}),
+                Value::Null,
+            ),
+            (
+                "/api/v1/database-connections/missing/query",
+                Method::POST,
+                "database:query",
+                json!({"sql": "DELETE FROM fixture_table", "write": true}),
+                Value::Null,
+            ),
+            (
+                "/api/v1/instances/999/environment/CUSTOM",
+                Method::PUT,
+                "env:update",
+                json!({"value": "fixture-env", "other": "fixture-extra"}),
+                Value::Null,
+            ),
+            (
+                "/api/v1/processes",
+                Method::POST,
+                "process:create",
+                json!({"name": "worker", "command": ["echo", "fixture-arg"],
+                    "environment": {"CUSTOM": "fixture-env"}, "unknown": "fixture-extra"}),
+                json!({"name": "worker"}),
+            ),
+        ] {
+            call(&s, method, path, Some(input)).await;
+            let row = crate::db::activities::list(
+                &Filter {
+                    command: Some(command),
+                    ..Filter::default()
+                },
+                1,
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+            assert_eq!(row.properties["input"], kept, "{command}");
+            assert_eq!(row.properties["query"], json!({}), "{command}");
+            assert!(!serde_json::to_string(&row).unwrap().contains("fixture"));
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn firewall_rule_calls_filter_by_the_specific_target(app: Application) {
+        let s = state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        call(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/n1/firewall-rules/99",
+            None,
+        )
+        .await;
+        let body = activities(&s, "?target_type=firewall_rule&target_id=99").await;
+        let rows = body["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{body}");
+        assert_eq!(rows[0]["target_type"], "firewall_rule");
+        assert_eq!(rows[0]["target_id"], "99");
+        assert_eq!(rows[0]["target_node"], "n1");
+        assert_eq!(activities(&s, "?target_type=node&target_id=n1").await, body);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mcp_and_http_share_audit_fields_and_read_sampling(app: Application) {
+        let s = state(&app).await;
+        let mcp = |name, arguments| {
+            json!({"jsonrpc": "2.0", "id": 1,
+            "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+        };
+        for (method, path, tool, args) in [
+            (
+                Method::GET,
+                "/api/v1/operations?status=failed",
+                "operation-list",
+                json!({"status": "failed"}),
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/github/app",
+                "github-app-destroy",
+                json!({}),
+            ),
+        ] {
+            s.app.request(method, path).await;
+            s.app.post("/mcp").json(mcp(tool, args)).await;
+        }
+        let rows = crate::db::activities::list(
+            &Filter {
+                command: Some("operation:list"),
+                include_reads: true,
+                ..Filter::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].properties["query"], json!({"status": "failed"}));
+
+        let mut rows = crate::db::activities::list(
+            &Filter {
+                command: Some("github:app:destroy"),
+                ..Filter::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &mut rows {
+            assert_eq!(
+                row.caller_node.as_deref(),
+                Some(crate::api::tests::SERVING_NODE)
+            );
+            row.id = 0;
+            row.created_at = chrono::DateTime::UNIX_EPOCH;
+            row.request_id.clear();
+            row.duration_ms = None;
+        }
+        assert_eq!(
+            serde_json::to_value(&rows[0]).unwrap(),
+            serde_json::to_value(&rows[1]).unwrap()
+        );
+        assert_eq!(rows[0].properties["method"], "DELETE");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_refused_mcp_tool_records_the_wireguard_caller(app: Application) {
+        use crate::db::{self, activities};
+        let s = state(&app).await;
+        db::insert_node("operator", "ssh.example.com", &[], Utc::now())
+            .await
+            .unwrap();
+        db::access::set_address("operator", Some("10.1.2.3"))
+            .await
+            .unwrap();
+        let reply = s.app.post("/mcp").with_ip([10, 1, 2, 3])
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "github-app-destroy", "arguments": {"payload": "fixture-input"}}}))
+            .await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        let id = reply.header("x-orbit-request-id").unwrap();
+        let rows = activities::list(
+            &Filter {
+                request_id: Some(id),
+                ..Filter::default()
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        let row = &rows[0];
+        assert_eq!(row.command, "github:app:destroy");
+        assert_eq!(row.error_code.as_deref(), Some("node_access.required"));
+        assert_eq!(row.caller_node.as_deref(), Some("operator"));
+        assert_eq!(row.caller_ip.as_deref(), Some("10.1.2.3"));
+        assert!(row.properties["input"].is_null());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn refused_calls_are_recorded_and_bad_filters_refused(app: Application) {
         let s = state(&app).await;
         let response = s.app.get("/api/v1/nodes").with_ip([10, 44, 0, 99]).await;

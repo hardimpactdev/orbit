@@ -419,6 +419,32 @@ pub(super) mod tests {
             crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         }
         crate::api::tests::assert_operations_hold_none_of(&["secret_table", "shop-secret"]).await;
+        let audit = db::activities::list(
+            &db::activities::Filter {
+                command: Some("database:query"),
+                ..Default::default()
+            },
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            audit.iter().filter(|row| row.status == "succeeded").count(),
+            4
+        );
+        for row in &audit {
+            assert!(row.properties["input"].is_null());
+        }
+        let audit = serde_json::to_string(&audit).unwrap();
+        for payload in [
+            "secret_table",
+            "shop-secret",
+            "personal_access_tokens",
+            "SELECT refused",
+        ] {
+            assert!(!audit.contains(payload));
+        }
+
         // A database that is not active takes no SQL.
         ddb::set_database_status(id, "failed", Utc::now())
             .await

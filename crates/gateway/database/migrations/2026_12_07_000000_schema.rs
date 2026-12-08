@@ -665,7 +665,66 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             .statement()
             .await?;
     }
-    ensure_node_access(tx).await
+    ensure_node_access(tx).await?;
+    ensure_audit_scrub(tx).await
+}
+
+/// Already-adopted databases also contain rows written before input rules were enforced.
+async fn ensure_audit_scrub(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    use crate::api::audit;
+    use serde_json::Value;
+
+    if tx
+        .query("PRAGMA user_version")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or_default()
+        >= 1
+    {
+        return Ok(());
+    }
+
+    // Work in bounded pages. The scrub and its version marker commit together before serving.
+    let mut after = i64::MIN;
+    loop {
+        let rows = tx
+            .query(
+                "SELECT id, command, method, path, properties, message
+             FROM activities WHERE id > ?1 ORDER BY id LIMIT 256",
+            )
+            .bind(after)
+            .select()
+            .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            let id: i64 = row.try_get(0)?;
+            let command: String = row.try_get(1)?;
+            let method: String = row.try_get(2)?;
+            let path: String = row.try_get(3)?;
+            let raw: String = row.try_get(4)?;
+            let message: Option<String> = row.try_get(5)?;
+            let old = serde_json::from_str::<Value>(&raw).unwrap_or_default();
+            // The old MCP recorder put read filters under input and omitted query.
+            let (query, input) = if old["transport"] == "mcp" && method == "GET" {
+                (&old["input"], &Value::Null)
+            } else {
+                (&old["query"], &old["input"])
+            };
+            let properties = audit::properties(&command, &method, &path, query, input);
+            let safe_message = audit::error_message(&command, &method, message.as_deref());
+            tx.query("UPDATE activities SET properties = ?2, message = ?3 WHERE id = ?1")
+                .bind(id)
+                .bind(properties.to_string())
+                .bind(safe_message)
+                .statement()
+                .await?;
+            after = id;
+        }
+    }
+    tx.query("PRAGMA user_version = 1").statement().await?;
+    Ok(())
 }
 
 async fn ensure_node_access(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {

@@ -15,18 +15,15 @@ sequenceDiagram
   %%> - MCP: `tools/call` with name `activity-list` and the same parameters as arguments
   %%> Input:
   %%> - every parameter is optional; with none, the newest 25 changes and failures
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and node access check (403 peer.identity_unknown) — bearer auth only
-  Note over G: Check bearer token<br/>Authorization header
+  Note over G: Check node identity and access<br/>WireGuard peer
   %%> Why:
-  %%> - the caller is authenticated by its bearer token in `Authorization`
-  %%> - a missing or invalid token is refused before validation (`401 unauthorized`)
-  %% deviation: caller_node and target_node use node names and target_id is a string instead of numeric IDs; error code is validation_failed — matches SQLite schema and error envelope
+  %%> - the socket peer identifies the calling node
+  %%> - an unknown peer or a peer without access receives `403` before validation
   Note over G: Validate filters<br/>limit · cursor · since · target
   %%> What it does:
-  %%> - refuse a bad value with `validation_failed` (`422`)
+  %%> - refuse a bad value with `validation.failed` (`422`)
   %%> - `target_id` needs `target_type` and is a string (numeric ID, node name, or Operation UUID); `caller_node` is a node name
   alt valid request
-    %% deviation: naive since timestamps read in UTC instead of Gateway timezone; reads sampled once per 60 s; meta.next_cursor pagination — matches built activity handler
     G->>D: Select matching rows<br/>since · target · include_reads
     %%> What it does:
     %%> - one indexed select, ordered by id descending, at most `limit` rows
@@ -41,15 +38,14 @@ sequenceDiagram
     %%> Result:
     %%> - lean rows, newest first; an empty `data[]` when nothing matches
     %%> - `meta.next_cursor` is `null` when there is no older page
-    %%> - a successful `activity:list` call writes no Activity row (and MCP calls are never recorded)
+    %%> - a successful `activity:list` call writes no Activity row
   else refused or failed
-    %% deviation: MCP calls are not recorded in Activity — only /api/v1 HTTP calls are audited
-    G->>D: Record failed HTTP call<br/>one Activity row
+    G->>D: Record failed call<br/>one Activity row
     %%> Why:
-    %%> - on HTTP, the self-audit row exists only on failure so polling does not fill the table; MCP calls are not recorded
+    %%> - both transports record failures and omit successful Activity reads
     %%> - the row carries `error_code` and `request_id` (echoed in `X-Orbit-Request-Id`)
-    G--xC: Error reply<br/>401 · 422 · 500 · error.code
+    G--xC: Error reply<br/>403 · 422 · 500 · error.code
     %%> Result:
-    %%> - the standard error envelope (`unauthorized`, `validation_failed`, or `internal`)
+    %%> - the standard error envelope (`peer.identity_unknown`, `node_access.required`, `validation.failed`, or `internal`)
     %%> - MCP returns `isError: true` with the same envelope and HTTP status
   end

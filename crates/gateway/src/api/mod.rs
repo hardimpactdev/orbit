@@ -125,6 +125,9 @@ async fn admit_caller(
 ) -> laravel::http::Response {
     match authorize_caller(&state, &request).await {
         Ok(()) => next.run(request).await,
+        Err(err) if request.uri().path() == "/mcp" => {
+            laravel::http::Response::from_http(crate::mcp::record_refusal(request, err).await)
+        }
         Err(err) => laravel::http::Response::from_http(err.into_response()),
     }
 }

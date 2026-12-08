@@ -15,38 +15,33 @@ sequenceDiagram
   %%> - MCP: `tools/call` with name `activity-show` and `{"activity": ID}` as arguments
   %%> Input:
   %%> - `activity` is required: a positive integer
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and node access check (403) — bearer auth only
-  Note over G: Check bearer token<br/>Authorization header
+  Note over G: Check node identity and access<br/>WireGuard peer
   %%> Why:
-  %%> - the caller is authenticated by its bearer token in `Authorization`
-  %%> - authentication is checked before the lookup, so an unauthenticated caller gets `401 unauthorized` for any ID and cannot probe which IDs exist
-  %% deviation: error codes use not_found and validation_failed instead of dotted codes — matches standard API error envelope
+  %%> - the socket peer identifies the calling node
+  %%> - an unknown peer or a peer without access receives `403` before the lookup
   Note over G: Parse the ID<br/>positive integer
   %%> What it does:
   %%> - over HTTP, a path that is not a positive integer returns `404 not_found`, as for an unknown ID
-  %%> - over MCP, a missing or non-positive/non-integer `activity` is refused with `validation_failed` (`422`) before any lookup
+  %%> - over MCP, a missing or non-positive/non-integer `activity` is refused with `validation.failed` (`422`) before any lookup
   alt row exists
-    %% deviation: caller_node and target_node use node names and target_id is a string instead of numeric IDs; status is stored as succeeded directly — matches SQLite schema
     G->>D: Select the row<br/>by primary key
     %%> What it does:
     %%> - one select by ID; `caller_node` and `target_node` are node names and `target_id` is a string
-    %%> - `properties` (`method`, `path`, `query`, `input`) is always a JSON object (`{}` when empty) with secrets redacted
+    %%> - `properties` (`method`, `path`, `query`, `input`) contains approved request metadata
     %%> Not included:
     %%> - no node contact, no NATS action, and no Operation started
-    %% deviation: returns data without meta.request_id (request_id is in the row and X-Orbit-Request-Id header) — standard single-record API envelope
     G-->>C: 200 Record<br/>data
     %%> Result:
     %%> - every field of an `activity:list` row, plus `request_id`, `caller_ip`, `exit_code`, and `properties`
-    %%> - `message` holds the whole redacted error message of a failed row
-    %%> - a successful `activity:show` call writes no Activity row (and MCP calls are never recorded)
+    %%> - `message` can hold a redacted error message for a failed read
+    %%> - a successful `activity:show` call writes no Activity row
   else refused, unknown, or failed
-    %% deviation: MCP calls are not recorded in Activity — only /api/v1 HTTP calls are audited
-    G->>D: Record failed HTTP call<br/>one Activity row
+    G->>D: Record failed call<br/>one Activity row
     %%> Why:
-    %%> - on HTTP, the self-audit row exists only on failure, as for `activity:list`; MCP calls are not recorded
+    %%> - both transports record failures and omit successful Activity reads
     %%> - the row carries `error_code` and `request_id` (echoed in `X-Orbit-Request-Id`)
-    G--xC: Error reply<br/>401 · 404 · 422 · 500 · error.code
+    G--xC: Error reply<br/>403 · 404 · 422 · 500 · error.code
     %%> Result:
-    %%> - the standard error envelope (`unauthorized`, `not_found`, `validation_failed`, or `internal`)
+    %%> - the standard error envelope (`peer.identity_unknown`, `node_access.required`, `not_found`, `validation.failed`, or `internal`)
     %%> - MCP returns `isError: true` with the same envelope and HTTP status
   end

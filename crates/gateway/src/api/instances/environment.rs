@@ -369,6 +369,20 @@ mod tests {
             assert!(!text.contains(SECRET), "{text}");
         }
         assert_operations_hold_none_of(&[SECRET]).await;
+        let audit = db::activities::list(
+            &db::activities::Filter {
+                command: Some("env:update"),
+                ..Default::default()
+            },
+            1,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(audit.status, "succeeded");
+        assert!(audit.properties["input"].is_null());
+        assert!(!serde_json::to_string(&audit).unwrap().contains(SECRET));
         let logged = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
         assert!(!logged.contains(SECRET), "a log line holds the value");
     }
