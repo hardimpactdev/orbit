@@ -1,0 +1,74 @@
+---
+title: "Private certificates"
+description: "How Orbit signs the HTTPS certificates of private Routes with one Fleet Root CA and a certificate authority per node, and how Instances, browsers and devices trust them."
+---
+
+Every private Route (a domain under the Gateway's private suffix, default `.orbit`) and Reverb's listener for Instances (`reverb.orbit:8443`) serve HTTPS with a certificate that chains to one **Fleet Root CA**. Trust that one root on a device, and every private site on every node opens without a warning. Inside an Instance, `curl https://<private route>` works without `-k`, because each Instance image already trusts the root.
+
+## How the chain is built
+
+The chain has three levels:
+
+| Certificate | Held by | Key | Validity |
+| --- | --- | --- | --- |
+| **Fleet Root CA** | The Gateway, one per fleet | Encrypted with `APP_KEY` in the Gateway's database; never sent to a node | 10 years when the Gateway generates it; an imported root keeps its own |
+| **Node CA** (intermediate) | Each node that serves sites (`app-dev`, `app-prod`, `ingress` or `websocket`) | Sent sealed to that node only | 365 days, never past the root's end |
+| **Site certificate** | The node's web proxy, per private domain | Made on the node | Short-lived; the web proxy renews it with the node CA |
+
+Each node CA is an ECDSA P-256 certificate authority with path length 0, so it can sign site certificates but no further authority. Its name constraint permits only names under the fleet's private suffix: a node CA cannot sign a certificate that a client would accept for any other domain.
+
+## Delivery to nodes
+
+The Gateway issues a node's CA the first time the node takes a serving role, and sends the root certificate, the node CA certificate and its private key with [`node:role:add`](/api/node/role-add) and [`node:converge`](/api/node/converge). Like every order, the params are sealed to the node's own key, so the CA key is never plain text on the message bus and never appears in an Operation's record.
+
+The agent keeps them in a file only root reads, writes them into the web proxy's own storage (the key readable by the web proxy's user only) and configures the web proxy's certificate authority with the root and the node CA. Each node reports a digest of the certificates it holds; a converge sends a node the current certificates when its digest differs.
+
+A node without a serving role gets no node CA. When such a node next receives role work, it deletes one it kept.
+
+## Renewal and rotation
+
+A [`node:converge`](/api/node/converge) issues a new node CA when any of these hold:
+
+- fewer than 90 days of the current one are left;
+- the Fleet Root CA changed;
+- the Gateway's private suffix changed.
+
+The node reloads its web proxy with the new CA, and site certificates issued from then on chain through it. Renewal happens only during a converge, so converge each node at least every 90 days.
+
+## Trust inside Instances
+
+Each node builds its Instance images with the Fleet Root CA in the system trust store (`/usr/local/share/ca-certificates/orbit-fleet-root.crt`). The SHA-256 of the root is part of the image's name, so a new root builds a new image at the node's next converge. Containers created from then on trust it; a running container keeps the trust its image gave it.
+
+Tools that read the system trust store (`curl`, PHP, Composer, Git) accept private sites at once. Node.js uses its own bundled list unless it is told to read the system store.
+
+## Generate or import the root
+
+The Gateway makes a root the first time a node needs one. To choose the root yourself, run `orbit-gateway fleet-ca` on the Gateway host with the Gateway's environment (`ORBIT_DB` and `APP_KEY`), before nodes are added or with `--replace`:
+
+```sh
+# A new ECDSA P-256 root, valid for 10 years
+orbit-gateway fleet-ca generate
+
+# A root your devices already trust: its certificate and private key as PEM files
+orbit-gateway fleet-ca import root.crt root.key
+
+# The stored root's public facts and certificate
+orbit-gateway fleet-ca show
+```
+
+Each command prints one JSON line with the root's `source` (`generated` or `imported`), `subject`, `sha256` (of the certificate's DER, as `openssl x509 -fingerprint -sha256` prints it, without colons), `not_after` and `certificate`. Nothing prints the key.
+
+`import` takes any CA certificate with its key, RSA (such as RSA-4096) or ECDSA, in PKCS #8 (`PRIVATE KEY`) or, for RSA, PKCS #1 (`RSA PRIVATE KEY`). It refuses the root when:
+
+| Code | When |
+| --- | --- |
+| `fleet_ca.exists` | A root is stored and `--replace` is not given. |
+| `fleet_ca.certificate_invalid` | The file is not exactly one PEM `CERTIFICATE`. |
+| `fleet_ca.not_ca` | The certificate is not `CA:TRUE`, or names key usages without `keyCertSign`. |
+| `fleet_ca.expired` | The certificate is not valid now. |
+| `fleet_ca.key_invalid` | The key is encrypted, a SEC1 `EC PRIVATE KEY` (convert it with `openssl pkcs8 -topk8 -nocrypt`), or not a key. |
+| `fleet_ca.key_mismatch` | The key does not belong to the certificate. |
+
+A refused import leaves the stored root as it was. After a replaced root, [converge](/api/node/converge) every node: each gets a new node CA, and its Instance images rebuild with the new root.
+
+To trust the root on a device, save the `certificate` from `fleet-ca show` as a file and add it to the device's trust store.

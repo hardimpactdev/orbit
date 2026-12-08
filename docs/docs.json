@@ -76,6 +76,7 @@
               "concepts/tools",
               "concepts/sleep-transfer-and-logs",
               "concepts/routes",
+              "concepts/certificates",
               "concepts/databases",
               "concepts/websockets",
               "concepts/vpn",

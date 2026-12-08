@@ -37,7 +37,7 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
-    %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, and cfgmgmt; default private/public sites use Caddy's internal CA or ACME instead of per-site CSR signing (operation:direct:certificate-sign)
+    %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, and cfgmgmt; private sites take certificates from the node CA under the Fleet Root CA, which the Gateway issues per node and sends sealed, and public sites use ACME, instead of per-site CSR signing (operation:direct:certificate-sign)
     GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
     %%> What it does:
     %%> - loads every `active` Route plus this `pending` Route on the serving node (resolving development app Routes to port 8080 and production Routes to `upstream.caddy`) and publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout)
