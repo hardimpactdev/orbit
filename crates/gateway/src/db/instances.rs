@@ -475,6 +475,20 @@ pub async fn auto_deploying() -> Result<Vec<Instance>> {
     Ok(out)
 }
 
+/// Each active development Instance on `node` with its recorded address (the container's site upstream), in id order.
+pub async fn development_addresses(node: &str) -> Result<Vec<(i64, String)>> {
+    let rows = sql("SELECT id, address FROM instances
+         WHERE node = ?1 AND kind IS NOT ?2 AND status = ?3 AND address IS NOT NULL ORDER BY id")?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(status::ACTIVE)
+    .select()
+    .await?;
+    rows.iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
+}
+
 /// The project's production Instance on `node`, if any.
 pub async fn production_on(project_id: i64, node: &str) -> Result<Option<i64>> {
     sql("SELECT id FROM instances WHERE project_id = ?1 AND node = ?2 AND kind = ?3")?

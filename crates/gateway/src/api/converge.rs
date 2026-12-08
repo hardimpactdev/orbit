@@ -270,6 +270,42 @@ mod tests {
         call(state, Method::POST, uri, body).await
     }
 
+    /// An app-dev converge carries each active development Instance's recorded address, so the agent pins a running
+    /// container that predates address pinning to the upstream Caddy routes to. Other roles carry none.
+    #[laravel::test(app = crate::app::testing)]
+    async fn an_app_dev_converge_carries_the_recorded_development_addresses(app: Application) {
+        let _state = state(&app).await;
+        node("n1", &[("app-dev", "active"), ("websocket", "active")]).await;
+        node("n2", &[("app-dev", "active")]).await;
+        for query in [
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+              VALUES (1, 'p', 'p', 'PPP', 'laravel', 'public', 't', 't')",
+            "INSERT INTO instances (id, project_id, node, name, status, kind, address, created_at, updated_at) VALUES
+              (3, 1, 'n1', 'default', 'active', 'development', '10.253.0.30', 't', 't'),
+              (4, 1, 'n1', 'feat', 'active', 'development', '10.253.0.40', 't', 't'),
+              (5, 1, 'n1', 'new', 'creating', 'development', NULL, 't', 't'),
+              (6, 1, 'n1', 'gone', 'destroying', 'development', '10.253.0.60', 't', 't'),
+              (7, 1, 'n1', 'live', 'active', 'production', '10.253.0.70', 't', 't'),
+              (8, 1, 'n2', 'other', 'active', 'development', '10.253.0.80', 't', 't')",
+        ] {
+            db::sql(query).unwrap().statement().await.unwrap();
+        }
+        let target = |node: &db::Node| crate::operations::converge::Target::of(node, None);
+        let n1 = target(&db::get_node("n1").await.unwrap().unwrap());
+
+        let params = crate::operations::converge::role_params(&n1, &["app-dev".into()], false)
+            .await
+            .unwrap();
+        assert_eq!(
+            params["instances"],
+            json!([{"id": 3, "address": "10.253.0.30"}, {"id": 4, "address": "10.253.0.40"}])
+        );
+        let params = crate::operations::converge::role_params(&n1, &["websocket".into()], false)
+            .await
+            .unwrap();
+        assert!(params.get("instances").is_none(), "{params}");
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn a_node_in_sync_gets_no_work_and_its_failed_role_becomes_active(app: Application) {
         let state = state(&app).await;

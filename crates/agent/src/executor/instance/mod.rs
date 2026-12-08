@@ -85,7 +85,7 @@ fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
 }
 
 /// `instance-<id>`, the container of Instance `id`.
-pub(super) fn container_name(id: u64) -> String {
+pub(crate) fn container_name(id: u64) -> String {
     format!("instance-{id}")
 }
 

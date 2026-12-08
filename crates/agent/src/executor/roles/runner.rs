@@ -5,7 +5,7 @@
 //! its `manager_ensure` and `unit_ensure`; packages, users, scripts and the HTTP wait stay
 //! commands here.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -78,6 +78,9 @@ pub struct Run {
     packages: Option<BTreeSet<String>>,
     /// `node.converge` with `full`: steps that compare live state with a digest re-apply anyway.
     full: bool,
+    /// The address the Gateway records for each development container on the node, by container name, when
+    /// `node.converge` carries them: the instance-host step pins a running container's unpinned NIC to it.
+    dev_addresses: Option<BTreeMap<String, String>>,
 }
 
 /// An `orbit-host` failure as a step error.
@@ -108,6 +111,12 @@ impl Run {
             full,
             ..Self::default()
         }
+    }
+
+    /// Carries the Gateway's recorded development container addresses, by container name, to the instance-host step.
+    pub fn with_dev_addresses(mut self, addresses: BTreeMap<String, String>) -> Self {
+        self.dev_addresses = Some(addresses);
+        self
     }
 
     /// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
@@ -199,7 +208,9 @@ impl Run {
                 restart_when,
                 reload_when,
             } => self.service(unit, restart_when, reload_when),
-            Step::InstanceHost(host) => super::instances::converge(host, self.full),
+            Step::InstanceHost(host) => {
+                super::instances::converge(host, self.full, self.dev_addresses.as_ref())
+            }
             Step::InstanceImage(img) => super::instances::build_image(img),
             Step::DatabaseRemove { prefix, purge } => super::database::remove_all(prefix, *purge),
             Step::WaitHttp { url, secs } => wait_http(url, *secs).map(|()| false),

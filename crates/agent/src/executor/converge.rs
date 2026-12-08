@@ -25,6 +25,14 @@ struct DatabaseServer {
     port: u16,
 }
 
+/// A development Instance on the node and the address the Gateway records as its upstream.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevInstance {
+    id: u64,
+    address: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
@@ -35,9 +43,13 @@ struct Params {
     settings: Option<orbit_proto::RoleSettings>,
     #[serde(default)]
     database_servers: Option<Vec<DatabaseServer>>,
+    /// The node's development Instances with a recorded address. With them, the app-dev instance-host step pins each
+    /// running container's unpinned NIC to its address, or reports the Instance when the container holds another.
+    #[serde(default)]
+    instances: Option<Vec<DevInstance>>,
 }
 
-/// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [...]}`.
+/// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [...], "instances"?: [{id, address}]}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
@@ -62,6 +74,14 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let mut outcomes = Map::new();
     // One run for every role: a path one role changes restarts the services of the roles after it.
     let mut run = roles::Run::new(p.full);
+    if let Some(instances) = p.instances {
+        run = run.with_dev_addresses(
+            instances
+                .into_iter()
+                .map(|i| (crate::executor::instance::container_name(i.id), i.address))
+                .collect(),
+        );
+    }
     let mut any_failed = false;
     for name in &p.roles {
         if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
@@ -117,6 +137,24 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::executor::tests::ctx;
+
+    #[test]
+    fn params_carry_the_recorded_development_addresses() {
+        let p = Params::deserialize(&json!({
+            "roles": ["app-dev"],
+            "instances": [{"id": 3, "address": "10.253.0.30"}],
+        }))
+        .unwrap();
+        let instances = p.instances.unwrap();
+        assert_eq!(
+            (instances[0].id, instances[0].address.as_str()),
+            (3, "10.253.0.30")
+        );
+        assert!(
+            Params::deserialize(&json!({"roles": [], "instances": [{"id": 3}]})).is_err(),
+            "an Instance without its address"
+        );
+    }
 
     #[test]
     fn an_in_sync_role_is_skipped_unless_full() {

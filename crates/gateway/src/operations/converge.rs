@@ -376,30 +376,7 @@ async fn apply(
     }
     let mut role_outcomes = None;
     if !work.roles.is_empty() {
-        let settings = db::get_node(&target.node)
-            .await
-            .map_err(db_err)?
-            .map(|node| node.settings)
-            .unwrap_or_default();
-        let mut params = json!({"roles": work.roles, "full": full, "settings": settings});
-        let db_servers = db::databases::list_servers_on_node(&target.node)
-            .await
-            .map_err(db_err)?;
-        let has_database_role = target.roles.iter().any(|(r, _)| r == "database");
-        if !db_servers.is_empty()
-            || (has_database_role
-                && work
-                    .roles
-                    .iter()
-                    .any(|r| matches!(r.as_str(), "database" | "app-dev" | "app-prod")))
-        {
-            params["database_servers"] = json!(
-                db_servers
-                    .iter()
-                    .map(|s| json!({"slug": s.slug, "driver": s.driver, "port": s.port}))
-                    .collect::<Vec<_>>()
-            );
-        }
+        let params = role_params(target, &work.roles, full).await?;
         let res = send_order(
             state,
             &target.node,
@@ -447,6 +424,51 @@ async fn apply(
     }
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// The agent's `node.converge` params for `roles`, the roles of `target` that converge now. Carries the node's database
+/// servers when any converge role binds them, and, when `app-dev` converges, each active development Instance's
+/// recorded address: the agent pins a running container's unpinned NIC to it, and refuses to pin one that holds
+/// another, since Caddy routes to the recorded address.
+pub(crate) async fn role_params(
+    target: &Target,
+    roles: &[String],
+    full: bool,
+) -> Result<Value, String> {
+    let settings = db::get_node(&target.node)
+        .await
+        .map_err(db_err)?
+        .map(|node| node.settings)
+        .unwrap_or_default();
+    let mut params = json!({"roles": roles, "full": full, "settings": settings});
+    let db_servers = db::databases::list_servers_on_node(&target.node)
+        .await
+        .map_err(db_err)?;
+    let has_database_role = target.roles.iter().any(|(r, _)| r == "database");
+    if !db_servers.is_empty()
+        || (has_database_role
+            && roles
+                .iter()
+                .any(|r| matches!(r.as_str(), "database" | "app-dev" | "app-prod")))
+    {
+        params["database_servers"] = json!(
+            db_servers
+                .iter()
+                .map(|s| json!({"slug": s.slug, "driver": s.driver, "port": s.port}))
+                .collect::<Vec<_>>()
+        );
+    }
+    if roles.iter().any(|r| r == "app-dev") {
+        params["instances"] = json!(
+            db::instances::development_addresses(&target.node)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .map(|(id, address)| json!({"id": id, "address": address}))
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(params)
 }
 
 /// What still binds another Instance bridge address than the node reports now (its fresh state's `bridge_address`):
