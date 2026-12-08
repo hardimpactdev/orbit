@@ -294,7 +294,10 @@ mod tests {
             ("phases.rs", include_str!("../phases.rs")),
             ("mod.rs", include_str!("../mod.rs")),
         ] {
-            assert!(!source.contains("check_units"), "{file} waits for stability");
+            assert!(
+                !source.contains("check_units"),
+                "{file} waits for stability"
+            );
             assert!(!source.contains("NRestarts"), "{file} reads NRestarts");
         }
     }
