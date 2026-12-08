@@ -29,13 +29,20 @@ fn binary() -> Option<PathBuf> {
 }
 
 /// A port nothing listens on, never the same twice in this process. Caddy binds its ports with `SO_REUSEPORT`, so two
-/// test Caddys given the same port would share its connections.
+/// test Caddys given the same port would share its connections. The port lies below the kernel's ephemeral range, so no
+/// outgoing connection or `:0` listener of the tests takes it before Caddy binds it.
 fn free_port() -> u16 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let offset = std::process::id() % 2000 * 10;
+    let ephemeral: u32 = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|r| r.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32_768);
+    let first = ephemeral.saturating_sub(10_000).max(1_024);
+    let span = ephemeral - first;
+    let offset = std::process::id() % 1_000 * 10;
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = u16::try_from(30_000 + (offset + n) % 30_000).unwrap();
+        let port = u16::try_from(first + (offset + n) % span).unwrap();
         if std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
             return port;
         }
@@ -214,15 +221,15 @@ impl Live {
             .unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         // Caddy logs once it serves its first configuration; the rest of its log is drained in the background.
+        let mut early = Vec::new();
         loop {
-            let line = lines
-                .next_line()
-                .await
-                .unwrap()
-                .expect("caddy exited before it served");
+            let Some(line) = lines.next_line().await.unwrap() else {
+                panic!("caddy exited before it served: {early:#?}");
+            };
             if line.contains("serving initial configuration") {
                 break;
             }
+            early.push(line);
         }
         let echo = std::env::var_os("ORBIT_TEST_CADDY_LOG").is_some();
         let log = Arc::clone(&self.log);
