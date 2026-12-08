@@ -19,14 +19,18 @@ use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection as _, MySqlConnection, PgConnection};
 
 use super::super::roles::database::Driver;
-use super::{ADMIN_TIMEOUT, Context, attempt_tag, mysql, name_param, session, valid_name};
+use super::{
+    ADMIN_TIMEOUT, Context, attempt_tag, mysql, name_param, privilege, session, valid_name,
+};
 
-/// Parameterized catalog read of the plan's roles (oid, elevated flags, replication, attempt tag).
-pub(super) const ROLES_READ_SQL: &str = "SELECT rolname::text, oid::bigint, \
-     rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls, \
-     rolreplication, \
-     coalesce(shobj_description(oid, 'pg_authid') = $2::text, false) \
-     FROM pg_catalog.pg_authid WHERE rolname::text = ANY($1)";
+/// Parameterized catalog read of the plan's roles (oid, Orbit's privilege rule, replication, attempt tag).
+pub(super) const ROLES_READ_SQL: &str = concat!(
+    "SELECT r.rolname::text, r.oid::bigint, ",
+    privilege::pg_elevated!(),
+    ", r.rolreplication, \
+     coalesce(shobj_description(r.oid, 'pg_authid') = $2::text, false) \
+     FROM pg_catalog.pg_authid r WHERE r.rolname::text = ANY($1)"
+);
 
 /// Parameterized catalog read of the plan's databases (name, oid, owner oid, allow_connections).
 pub(super) const DATABASE_READ_SQL: &str = "SELECT datname::text, oid::bigint, datdba::bigint, datallowconn \
@@ -80,7 +84,7 @@ enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Role {
     oid: i64,
-    /// SUPERUSER, CREATEDB, CREATEROLE or BYPASSRLS.
+    /// SUPERUSER, CREATEDB, CREATEROLE, BYPASSRLS or any role membership (`privilege`).
     elevated: bool,
     replication: bool,
     /// Its comment is the connection's create attempt.
@@ -634,19 +638,17 @@ async fn my_read_account(
     attempt: Option<&str>,
 ) -> Result<Option<MyAccount>, String> {
     let elsewhere = mysql::user_elsewhere(conn, name).await?;
-    let row: Option<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT CAST(Super_priv = 'Y' AS SIGNED), \
-                CAST(Create_user_priv = 'Y' OR Grant_priv = 'Y' AS SIGNED), \
-                CAST(Repl_slave_priv = 'Y' AS SIGNED) \
-         FROM mysql.user WHERE User = ? AND Host = '%'",
+    let row: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(Repl_slave_priv = 'Y' AS SIGNED) FROM mysql.user WHERE User = ? AND Host = '%'",
     )
     .bind(name)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|_| "database.query_failed: failed to inspect MySQL account".to_owned())?;
-    let Some((superuser, createrole, replication)) = row else {
+    let Some(replication) = row else {
         return Ok(None);
     };
+    let elevated = privilege::my_elevated(conn, name).await?;
     let tag: Option<String> = sqlx::query_scalar(
         "SELECT JSON_UNQUOTE(JSON_EXTRACT(ATTRIBUTE, '$.attempt')) \
          FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'",
@@ -657,7 +659,7 @@ async fn my_read_account(
     .map_err(|_| "database.query_failed: failed to inspect MySQL account attributes".to_owned())?
     .flatten();
     Ok(Some(MyAccount {
-        elevated: superuser == 1 || createrole == 1,
+        elevated,
         replication: replication == 1,
         elsewhere,
         tagged: attempt.is_some() && tag.as_deref() == attempt,

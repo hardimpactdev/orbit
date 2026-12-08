@@ -2,8 +2,9 @@
 //!
 //! - `database.register`: proves ownership of an existing SQL database and plain login on a managed
 //!   PostgreSQL or MySQL server without re-creating the database or changing its password. Refuses
-//!   missing databases, foreign owners, elevated roles (including elevated role memberships on
-//!   PostgreSQL), or roles already tagged by another Orbit record, proves authentication over TCP
+//!   missing databases, foreign owners, logins with any privilege beyond their own databases
+//!   (`privilege`: on PostgreSQL any role membership, on MySQL any global or dynamic privilege
+//!   or role), or roles already tagged by another Orbit record, proves authentication over TCP
 //!   (both wrong-password refusal and real login), and tags the owner role with the record's
 //!   `attempt` so Orbit can manage and safely destroy it later.
 //! - `database.test_clean`: resets one or more databases in a connection's recorded test pool so
@@ -15,8 +16,8 @@ use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, MySqlConnection,
 
 use super::super::roles::database::Driver;
 use super::{
-    ADMIN_TIMEOUT, Context, attempt_tag, bool_param, mysql, name_param_max, pg_exec, session,
-    str_param, valid_name_max,
+    ADMIN_TIMEOUT, Context, attempt_tag, bool_param, mysql, name_param_max, pg_exec, privilege,
+    session, str_param, valid_name_max,
 };
 
 /// Maximum databases a single test-clean call may reset: serial test database plus up to 32 workers.
@@ -28,8 +29,8 @@ pub(super) struct PgRoleInfo {
     pub oid: i64,
     pub can_login: bool,
     pub has_password: bool,
+    /// Orbit's privilege rule (`privilege::PG_ELEVATED`) or `REPLICATION`: an elevated attribute or any membership.
     pub elevated: bool,
-    pub elevated_member: bool,
     pub tag: Option<String>,
 }
 
@@ -44,7 +45,7 @@ pub(super) fn check_pg_role(
             "database.ownership_unproven: role {username} does not exist on the server"
         ));
     };
-    if role.elevated || role.elevated_member {
+    if role.elevated {
         return Err(format!(
             "database.role_elevated: role {username} holds or inherits elevated privileges"
         ));
@@ -114,40 +115,27 @@ async fn read_pg_role(
     conn: &mut PgConnection,
     username: &str,
 ) -> Result<Option<PgRoleInfo>, String> {
-    let row: Option<(i64, bool, bool, bool, Option<String>)> = sqlx::query_as(
-        "SELECT oid::bigint, rolcanlogin, rolpassword IS NOT NULL, \
-                rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls, \
-                shobj_description(oid, 'pg_authid') \
-         FROM pg_catalog.pg_authid WHERE rolname = $1::name",
+    let row: Option<(i64, bool, bool, bool, Option<String>)> =
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT r.oid::bigint, r.rolcanlogin, r.rolpassword IS NOT NULL, \
+                r.rolreplication OR {}, \
+                shobj_description(r.oid, 'pg_authid') \
+         FROM pg_catalog.pg_authid r WHERE r.rolname = $1::name",
+            privilege::PG_ELEVATED
+        )))
+        .bind(username)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|_| "database.query_failed: failed to read role catalog".to_owned())?;
+    Ok(
+        row.map(|(oid, can_login, has_password, elevated, tag)| PgRoleInfo {
+            oid,
+            can_login,
+            has_password,
+            elevated,
+            tag,
+        }),
     )
-    .bind(username)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|_| "database.query_failed: failed to read role catalog".to_owned())?;
-    let Some((oid, can_login, has_password, elevated, tag)) = row else {
-        return Ok(None);
-    };
-    let elevated_member: bool = sqlx::query_scalar(
-        "SELECT EXISTS ( \
-            SELECT 1 FROM pg_catalog.pg_authid r \
-            WHERE r.oid <> $1::oid \
-              AND pg_has_role($2::name, r.oid, 'MEMBER') \
-              AND (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls) \
-         )",
-    )
-    .bind(oid)
-    .bind(username)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(|_| "database.query_failed: failed to inspect role memberships".to_owned())?;
-    Ok(Some(PgRoleInfo {
-        oid,
-        can_login,
-        has_password,
-        elevated,
-        elevated_member,
-        tag,
-    }))
 }
 
 async fn pg_prove_login(
@@ -296,22 +284,19 @@ async fn read_my_account(
     username: &str,
 ) -> Result<Option<MyAccountInfo>, String> {
     let elsewhere = mysql::user_elsewhere(conn, username).await?;
-    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+    let row: Option<(i64, i64)> = sqlx::query_as(
         "SELECT CAST(account_locked = 'N' AS SIGNED), \
-                CAST(authentication_string <> '' AS SIGNED), \
-                CAST(Super_priv = 'Y' OR Create_user_priv = 'Y' OR Grant_priv = 'Y' \
-                     OR Repl_slave_priv = 'Y' OR Shutdown_priv = 'Y' OR Process_priv = 'Y' \
-                     OR File_priv = 'Y' OR Reload_priv = 'Y' OR Create_priv = 'Y' \
-                     OR Drop_priv = 'Y' AS SIGNED) \
+                CAST(authentication_string <> '' AS SIGNED) \
          FROM mysql.user WHERE User = ? AND Host = '%'",
     )
     .bind(username)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|_| "database.query_failed: failed to inspect MySQL account".to_owned())?;
-    let Some((open, has_password, elevated)) = row else {
+    let Some((open, has_password)) = row else {
         return Ok(None);
     };
+    let elevated = privilege::my_elevated(conn, username).await?;
     let tag: Option<String> = sqlx::query_scalar(
         "SELECT JSON_UNQUOTE(JSON_EXTRACT(ATTRIBUTE, '$.attempt')) \
          FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'",
@@ -323,7 +308,7 @@ async fn read_my_account(
     .flatten();
     Ok(Some(MyAccountInfo {
         elsewhere,
-        elevated: elevated == 1,
+        elevated,
         open: open == 1,
         has_password: has_password == 1,
         tag,
@@ -539,7 +524,6 @@ async fn clean_pg_async(
             ));
         };
         let allowed = !role.elevated
-            && !role.elevated_member
             && (adopt_owner || (attempt.is_some() && role.tag.as_deref() == attempt));
         if !allowed {
             return Err(format!(
@@ -785,7 +769,6 @@ mod tests {
             can_login: true,
             has_password: true,
             elevated: false,
-            elevated_member: false,
             tag: None,
         };
         assert_eq!(check_pg_role("app", Some(&plain), ATTEMPT), Ok(42));
@@ -805,23 +788,16 @@ mod tests {
                 .unwrap_err()
                 .starts_with("database.name_conflict:")
         );
-        // Elevated direct attribute or elevated role membership is refused.
-        for bad in [
-            PgRoleInfo {
-                elevated: true,
-                ..plain.clone()
-            },
-            PgRoleInfo {
-                elevated_member: true,
-                ..plain.clone()
-            },
-        ] {
-            assert!(
-                check_pg_role("app", Some(&bad), ATTEMPT)
-                    .unwrap_err()
-                    .starts_with("database.role_elevated:")
-            );
-        }
+        // An elevated attribute or any role membership is refused.
+        let bad = PgRoleInfo {
+            elevated: true,
+            ..plain.clone()
+        };
+        assert!(
+            check_pg_role("app", Some(&bad), ATTEMPT)
+                .unwrap_err()
+                .starts_with("database.role_elevated:")
+        );
         // Locked or passwordless role is refused.
         for bad in [
             PgRoleInfo {
@@ -1117,6 +1093,32 @@ mod tests {
                 "database": "inherited_db",
                 "username": "inherited_owner",
                 "password": "inherited-pw",
+                "attempt": ATTEMPT,
+            }),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("database.role_elevated:"), "{err}");
+
+        // A plain role that belongs only to pg_execute_server_program reaches the server's shell: refused.
+        admin_exec(
+            "postgres",
+            "CREATE ROLE program_owner LOGIN PASSWORD 'program-pw'",
+        );
+        admin_exec(
+            "postgres",
+            "GRANT pg_execute_server_program TO program_owner",
+        );
+        admin_exec("postgres", "CREATE DATABASE program_db OWNER program_owner");
+        let err = register(
+            &ctx,
+            &json!({
+                "driver": "pgsql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "program_db",
+                "username": "program_owner",
+                "password": "program-pw",
                 "attempt": ATTEMPT,
             }),
         )
@@ -1478,6 +1480,115 @@ mod tests {
         );
         eprintln!(
             "[pg-proof] 3. attach-on-create .env live TCP connection passed (db={cur_db} user={cur_user})"
+        );
+
+        // ---- 4. A foreign owner is never adopted, and a failed create retries with its attempt ----
+        admin_exec(
+            "postgres",
+            "CREATE ROLE shop_default LOGIN PASSWORD 'foreign-shop-pw'",
+        );
+        admin_exec("postgres", "CREATE DATABASE shop OWNER shop_default");
+        login_exec(
+            "shop_default",
+            "foreign-shop-pw",
+            "shop",
+            "CREATE TABLE orders (id int); INSERT INTO orders VALUES (7)",
+        )
+        .unwrap();
+        let shop_attempt = "cccccccccccccccccccccccccccccccc";
+        let shop_create = json!({
+            "driver": "pgsql",
+            "address": address.to_string(),
+            "port": port,
+            "root_password": root_pw,
+            "database": "shop",
+            "databases": ["shop", "shop_test"],
+            "username": "shop_default",
+            "password": "orbit-would-set-this-pw",
+            "attempt": shop_attempt,
+            "adopt_owner": false,
+        });
+        let err = create(&ctx, &shop_create).unwrap_err();
+        assert!(err.starts_with("database.name_conflict:"), "{err}");
+        assert!(!db_exists("shop_test"), "a refused create makes nothing");
+        // The foreign password still works: the create never touched the role.
+        assert_eq!(
+            login_scalar(
+                "shop_default",
+                "foreign-shop-pw",
+                "shop",
+                "SELECT id::text FROM orders"
+            )
+            .unwrap(),
+            "7"
+        );
+        // Destroying what a failed create left, without adopting the owner, keeps the foreign role and database.
+        destroy::destroy(
+            &ctx,
+            &json!({
+                "driver": "pgsql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop",
+                "databases": ["shop", "shop_test"],
+                "owner": "shop_default",
+                "drop_owner": true,
+                "adopt_owner": false,
+                "users": [],
+                "attempt": shop_attempt,
+                "strict": false,
+            }),
+        )
+        .expect("lenient destroy of a failed create");
+        assert!(db_exists("shop"), "the foreign database stays");
+        assert_eq!(
+            login_scalar(
+                "shop_default",
+                "foreign-shop-pw",
+                "shop",
+                "SELECT id::text FROM orders"
+            )
+            .unwrap(),
+            "7"
+        );
+
+        // Retry: a create that stopped after making its tagged owner and one database runs again with the same attempt
+        // and password and finishes.
+        let retry_attempt = "dddddddddddddddddddddddddddddddd";
+        let retry_pw = "retry-owner-secret-123";
+        let retry_dbs = ["retry_app", "retry_app_test", "retry_app_test_test_1"];
+        let retry_create = json!({
+            "driver": "pgsql",
+            "address": address.to_string(),
+            "port": port,
+            "root_password": root_pw,
+            "database": "retry_app",
+            "databases": retry_dbs,
+            "username": "retry_owner",
+            "password": retry_pw,
+            "attempt": retry_attempt,
+        });
+        create(&ctx, &retry_create).expect("first create");
+        admin_exec("postgres", "DROP DATABASE retry_app_test_test_1");
+        admin_exec("postgres", "ALTER ROLE retry_owner NOLOGIN");
+        create(&ctx, &retry_create).expect("retry with the same attempt");
+        for db_name in retry_dbs {
+            assert!(db_exists(db_name), "{db_name} exists after the retry");
+        }
+        login_exec("retry_owner", retry_pw, "retry_app_test_test_1", "SELECT 1").unwrap();
+        // Another attempt never takes the tagged owner over.
+        let other = json!({"attempt": OTHER, "password": "someone-else-pw-1234"});
+        let mut taken = retry_create.clone();
+        taken
+            .as_object_mut()
+            .unwrap()
+            .extend(other.as_object().unwrap().clone());
+        let err = create(&ctx, &taken).unwrap_err();
+        assert!(err.starts_with("database.name_conflict:"), "{err}");
+        login_exec("retry_owner", retry_pw, "retry_app", "SELECT 1").unwrap();
+        eprintln!(
+            "[pg-proof] 4. foreign owner refused and kept by a lenient destroy; failed create retried with its attempt"
         );
     }
 }

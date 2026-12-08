@@ -142,21 +142,25 @@ async fn read_owner(conn: &mut MySqlConnection, owner: &str) -> Result<Option<Ow
         "SELECT JSON_UNQUOTE(JSON_EXTRACT(a.ATTRIBUTE, '$.attempt')) AS tag, \
                 CAST(u.account_locked = 'N' AS SIGNED) AS open, \
                 CAST(u.authentication_string <> '' AS SIGNED) AS credential, \
-                CAST(u.Super_priv = 'N' AND u.Create_user_priv = 'N' AND u.Grant_priv = 'N' AND u.Repl_slave_priv = 'N' AS SIGNED) AS plain \
+                CAST(u.Repl_slave_priv = 'N' AS SIGNED) AS plain \
          FROM mysql.user u \
          LEFT JOIN information_schema.USER_ATTRIBUTES a \
            ON BINARY a.USER = BINARY u.User AND a.HOST = u.Host \
          WHERE u.User = ? AND u.Host = '%'",
     )
     .bind(owner)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|_| "database.query_failed: failed to read MySQL owner account".to_owned())?;
-    Ok(row.map(|(tag, open, credential, plain)| OwnerRow {
+    let Some((tag, open, credential, plain)) = row else {
+        return Ok(None);
+    };
+    let elevated = super::privilege::my_elevated(conn, owner).await?;
+    Ok(Some(OwnerRow {
         tag,
         open: open == 1,
         credential: credential == 1,
-        plain: plain == 1,
+        plain: plain == 1 && !elevated,
     }))
 }
 

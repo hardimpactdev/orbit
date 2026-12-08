@@ -53,7 +53,7 @@ sequenceDiagram
     alt PostgreSQL (pgsql)
       A->>PG: Inspect role, memberships and database<br/>sqlx · pg_authid · pg_database
       %%> What it does:
-      %%> - connects as admin over `sqlx` on the server's private address; refuses missing role (`database.ownership_unproven`), elevated attributes or inherited elevated role memberships (`database.role_elevated`), `NOLOGIN` or missing password (`database.owner_login_failed`), and roles tagged by another record (`database.name_conflict`)
+      %%> - connects as admin over `sqlx` on the server's private address; refuses missing role (`database.ownership_unproven`), elevated attributes or membership in any role, such as `pg_execute_server_program` (`database.role_elevated`), `NOLOGIN` or missing password (`database.owner_login_failed`), and roles tagged by another record (`database.name_conflict`)
       %%> - verifies `database` exists (`database.not_found`) and is owned by `username` (`database.ownership_unproven`), and reads any builtin `C` or `C.UTF-8` locale
       A->>PG: Prove wrong-password refusal and TCP login<br/>sqlx · SELECT current_user
       %%> What it does:
@@ -64,7 +64,7 @@ sequenceDiagram
     else MySQL (mysql)
       A->>PG: Inspect account, hosts, grants and schema<br/>sqlx TLS · mysql.user · USER_ATTRIBUTES
       %%> What it does:
-      %%> - connects over TLS as admin via `sqlx`; refuses missing `'<user>'@'%'` or accounts at other hosts (`database.ownership_unproven`), elevated privileges (`database.role_elevated`), locked or passwordless accounts (`database.owner_login_failed`), and accounts tagged by another record (`database.name_conflict`)
+      %%> - connects over TLS as admin via `sqlx`; refuses missing `'<user>'@'%'` or accounts at other hosts (`database.ownership_unproven`), any global privilege besides `USAGE`, dynamic privilege (`mysql.global_grants`) or role (`database.role_elevated`), locked or passwordless accounts (`database.owner_login_failed`), and accounts tagged by another record (`database.name_conflict`)
       %%> - verifies `database` exists (`database.not_found`) and `'<user>'@'%'` holds grants on it (`database.ownership_unproven`)
       A->>PG: Prove wrong-password refusal and TLS login<br/>sqlx TLS · CURRENT_USER · DATABASE
       %%> What it does:

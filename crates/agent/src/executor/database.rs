@@ -23,6 +23,7 @@ mod destroy;
 mod dump;
 pub mod import;
 mod mysql;
+mod privilege;
 pub mod read;
 mod register;
 mod session;
@@ -473,7 +474,7 @@ fn attempt_tag(attempt: &str) -> bool {
 }
 
 /// Whether an existing role may be claimed by this `database.create` attempt: only when it holds
-/// no elevated attribute and either carries this attempt's tag or is an adopted owner recorded by
+/// no privilege beyond its own databases (`privilege`) and either carries this attempt's tag or is an adopted owner recorded by
 /// the Gateway (`adopt_owner`, e.g. an Instance's shared owner or a pool repair).
 fn owner_allowed(tag: Option<&str>, elevated: bool, attempt: &str, adopt_owner: bool) -> bool {
     !elevated && (adopt_owner || tag == Some(attempt))
@@ -577,11 +578,11 @@ async fn create_async(
             .execute(&mut conn)
             .await
             .map_err(|_| "database.query_failed: failed to lock role catalog".to_owned())?;
-        let existing: Option<(Option<String>, bool)> = sqlx::query_as(
-            "SELECT shobj_description(oid, 'pg_authid'), \
-                    rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls \
-             FROM pg_catalog.pg_authid WHERE rolname = $1::name",
-        )
+        let existing: Option<(Option<String>, bool)> = sqlx::query_as(concat!(
+            "SELECT shobj_description(r.oid, 'pg_authid'), r.rolreplication OR ",
+            privilege::pg_elevated!(),
+            " FROM pg_catalog.pg_authid r WHERE r.rolname = $1::name"
+        ))
         .bind(user)
         .fetch_optional(&mut conn)
         .await
@@ -2513,6 +2514,192 @@ mod tests {
         .expect("mysql database.destroy");
         assert_eq!(destroyed["dropped"], true);
         eprintln!("[mysql] database.destroy ok: {destroyed}");
+
+        // 5c. register refuses global and dynamic privileges and roles; a foreign owner is never adopted; a failed
+        // create retries with its attempt.
+        let my_admin = |stmts: &[&str]| {
+            session::block_on(async {
+                let mut conn = admin2.my_connect("").await?;
+                for stmt in stmts {
+                    sqlx::raw_sql(AssertSqlSafe((*stmt).to_owned()))
+                        .execute(&mut conn)
+                        .await
+                        .map_err(|e| format!("{stmt}: {e}"))?;
+                }
+                let _ = conn.close().await;
+                Ok::<_, String>(())
+            })
+            .unwrap()
+            .unwrap();
+        };
+        let my_login = |user: &str, pw: &str, db: &str| -> Result<(), String> {
+            session::block_on(async {
+                let opts = session::my_options(address, port, user, pw, db);
+                let conn = session::my_connect(&opts).await?;
+                let _ = conn.close().await;
+                Ok::<_, String>(())
+            })?
+        };
+        let my_user_exists = |user: &str| -> bool {
+            session::block_on(async {
+                let mut conn = admin2.my_connect("").await.unwrap();
+                let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mysql.user WHERE User = ?")
+                    .bind(user)
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+                let _ = conn.close().await;
+                n
+            })
+            .unwrap()
+                != 0
+        };
+        let my_schema_exists = |db: &str| -> bool {
+            session::block_on(async {
+                let mut conn = admin2.my_connect("").await.unwrap();
+                let found = mysql::schema_exists(&mut conn, db).await.unwrap();
+                let _ = conn.close().await;
+                found
+            })
+            .unwrap()
+        };
+        my_admin(&[
+            "CREATE USER 'sys_owner'@'%' IDENTIFIED BY 'sys-owner-pw-1234'",
+            "GRANT SYSTEM_USER ON *.* TO 'sys_owner'@'%'",
+            "CREATE DATABASE sys_db",
+            "GRANT ALL PRIVILEGES ON `sys_db`.* TO 'sys_owner'@'%'",
+            "CREATE USER 'global_owner'@'%' IDENTIFIED BY 'global-owner-pw-1234'",
+            "GRANT SELECT, INSERT, UPDATE, DELETE, ALTER ON *.* TO 'global_owner'@'%'",
+            "CREATE DATABASE global_db",
+            "GRANT ALL PRIVILEGES ON `global_db`.* TO 'global_owner'@'%'",
+            "CREATE ROLE 'admin_role'",
+            "GRANT ROLE_ADMIN ON *.* TO 'admin_role'",
+            "CREATE USER 'role_owner'@'%' IDENTIFIED BY 'role-owner-pw-1234'",
+            "GRANT 'admin_role' TO 'role_owner'@'%'",
+            "CREATE DATABASE role_db",
+            "GRANT ALL PRIVILEGES ON `role_db`.* TO 'role_owner'@'%'",
+        ]);
+        for (db, user, pw) in [
+            ("sys_db", "sys_owner", "sys-owner-pw-1234"),
+            ("global_db", "global_owner", "global-owner-pw-1234"),
+            ("role_db", "role_owner", "role-owner-pw-1234"),
+        ] {
+            let err = register(
+                &ctx,
+                &json!({
+                    "driver": "mysql",
+                    "address": address.to_string(),
+                    "port": port,
+                    "root_password": root_pw_2,
+                    "database": db,
+                    "username": user,
+                    "password": pw,
+                    "attempt": ATTEMPT,
+                }),
+            )
+            .unwrap_err();
+            assert!(err.starts_with("database.role_elevated:"), "{user}: {err}");
+        }
+
+        // A foreign owner and its database: the create refuses before any change and a lenient destroy keeps both.
+        my_admin(&[
+            "CREATE USER 'shop_default'@'%' IDENTIFIED BY 'foreign-shop-pw-1234'",
+            "CREATE DATABASE shop",
+            "GRANT ALL PRIVILEGES ON `shop`.* TO 'shop_default'@'%'",
+            "CREATE DATABASE orphan_db",
+        ]);
+        let foreign_attempt = "cccccccccccccccccccccccccccccccc";
+        let err = create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw_2,
+                "database": "shop",
+                "databases": ["shop", "shop_test"],
+                "test_prefix": "shop_test",
+                "username": "shop_default",
+                "password": "orbit-would-set-this-pw",
+                "attempt": foreign_attempt,
+                "adopt_owner": false,
+            }),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("database.name_conflict:"), "{err}");
+        assert!(!my_schema_exists("shop_test"));
+        my_login("shop_default", "foreign-shop-pw-1234", "shop")
+            .expect("foreign password unchanged");
+        // A foreign database with a free owner name: refused before the owner is made.
+        let err = create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw_2,
+                "database": "orphan_db",
+                "username": "orphan_owner",
+                "password": "orphan-owner-pw-1234",
+                "attempt": foreign_attempt,
+            }),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("database.name_conflict:"), "{err}");
+        assert!(
+            !my_user_exists("orphan_owner"),
+            "a refused create makes no owner"
+        );
+        destroy(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw_2,
+                "database": "shop",
+                "databases": ["shop", "shop_test"],
+                "test_prefix": "shop_test",
+                "owner": "shop_default",
+                "drop_owner": true,
+                "adopt_owner": false,
+                "users": [],
+                "attempt": foreign_attempt,
+                "strict": false,
+            }),
+        )
+        .expect("lenient destroy of a failed create");
+        assert!(my_schema_exists("shop"), "the foreign database stays");
+        my_login("shop_default", "foreign-shop-pw-1234", "shop").expect("the foreign owner stays");
+
+        // Retry: a create that stopped part-way runs again with its attempt and password and finishes.
+        let retry_attempt = "dddddddddddddddddddddddddddddddd";
+        let retry = json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "root_password": root_pw_2,
+            "database": "retry_app",
+            "databases": ["retry_app", "retry_app_test", "retry_app_test_test_1"],
+            "test_prefix": "retry_app_test",
+            "username": "retry_owner",
+            "password": "retry-owner-pw-1234",
+            "attempt": retry_attempt,
+        });
+        create(&ctx, &retry).expect("first create");
+        my_admin(&[
+            "DROP DATABASE retry_app_test_test_1",
+            "ALTER USER 'retry_owner'@'%' ACCOUNT LOCK",
+        ]);
+        create(&ctx, &retry).expect("retry with the same attempt");
+        assert!(my_schema_exists("retry_app_test_test_1"));
+        my_login(
+            "retry_owner",
+            "retry-owner-pw-1234",
+            "retry_app_test_test_1",
+        )
+        .expect("retried owner logs in");
+        eprintln!("[mysql] register privilege refusals, foreign owner kept, create retry ok");
 
         // 6. database_server.destroy removes container.
         let srv_del = server_destroy(&ctx, &json!({"driver": "mysql", "slug": slug}))

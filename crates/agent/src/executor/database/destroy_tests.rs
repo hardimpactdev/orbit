@@ -253,7 +253,8 @@ fn the_plan_is_checked() {
 fn the_read_queries_roles_and_the_database_with_parameters() {
     assert!(ROLES_READ_SQL.contains("rolname::text = ANY($1)"));
     assert!(
-        ROLES_READ_SQL.contains("coalesce(shobj_description(oid, 'pg_authid') = $2::text, false)")
+        ROLES_READ_SQL
+            .contains("coalesce(shobj_description(r.oid, 'pg_authid') = $2::text, false)")
     );
     assert!(DATABASE_READ_SQL.contains("datname::text = ANY($1)"));
     let f = found(
