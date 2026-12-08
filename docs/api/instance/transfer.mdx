@@ -63,6 +63,7 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 | `409` | `websocket.registry_pending` | An attached WebSocket app has no confirmed listener node yet. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active` or has no container. |
+| `409` | `node.agent_outdated` | The Project serves web pages and the destination node's agent does not take `instance.transfer_import.web`; converge the destination first. |
 | `409` | `conn.port_unavailable` | The Instance runs a Conn Server and the destination node has no free Conn Server port. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.transfer` request. |
 | `409` | `route.publication_held` | Another Route publication or withdrawal is running on the source or destination node; the transfer holds both. |
