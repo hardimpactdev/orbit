@@ -73,7 +73,7 @@ description: "Create and start a development Instance in an Incus container on a
 | `409` | `instance.default_seed_in_flight` | The Project's `default` has no seed yet, or a deploy is retaking it. |
 | `409` | `instance.default_elsewhere` | A copy must run on the same node as the Project's `default` Instance. |
 | `409` | `process.target_unsupported` | A `development` Project process does not use the `systemd` runtime. |
-| `409` | `route.domain_conflict` | Another Route already serves the requested `domain`, or it is a reserved platform hostname. |
+| `409` | `route.domain_conflict` | Another Route already serves the requested `domain`, a running `route:update` moves another Route away from it, or it is a reserved platform hostname. |
 | `409` | `conn.port_unavailable` | The target node has no free Conn Server port in its configured port range. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.create` request. |
 | `409` | `route.publication_held` | Another Route publication or withdrawal is running on the node. Only checked when the Instance gets a domain and Route. |
