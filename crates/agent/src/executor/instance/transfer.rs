@@ -387,7 +387,7 @@ fn deadline() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(MOVE_SECONDS)
 }
 
-/// Rebind a restored default to its node. Keep the archived workspace and clear its old checkout marker.
+/// Rebind a restored default to its node. Keep the archived workspace and clear source-managed files.
 pub(super) fn prepare_seed(
     ctx: &Context,
     project: &str,
@@ -395,10 +395,14 @@ pub(super) fn prepare_seed(
     seed: &SeedArchive,
 ) -> Result<(), String> {
     let checkout_mark = format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix);
+    // The source's fleet-wide PHP settings load its own data bridge, which is not part of this runtime.
+    let source_files = [
+        checkout_mark.as_str(),
+        "/etc/orbit/php/conf.d/99-orbit-runtime.ini",
+    ];
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let local = orbit_incus::NodeSystem::new(orbit_incus::DEFAULT_SOCKET, until);
-    if let Err(error) = local.prepare_seed(project, name, &seed.sha256, settings(), &checkout_mark)
-    {
+    if let Err(error) = local.prepare_seed(project, name, &seed.sha256, settings(), &source_files) {
         if error.code == "instance.seed_archive_shape" {
             let _ = incus::ensure(project, name, 120, orbit_incus::InstanceState::Absent);
         }

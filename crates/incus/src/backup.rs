@@ -48,7 +48,7 @@ impl NodeSystem {
         self.upload_backup(&path, &headers, size, file)
     }
 
-    /// Clears the old checkout mark and applies this node's settings before a restored container starts.
+    /// Clears source-managed files and applies this node's settings before a restored container starts.
     ///
     /// A matching archive ID makes the update safe to repeat after an interrupted create.
     ///
@@ -62,10 +62,13 @@ impl NodeSystem {
         name: &str,
         archive_id: &str,
         mut settings: BTreeMap<String, String>,
-        checkout_mark: &str,
+        source_files: &[&str],
     ) -> Result<(), Failure> {
         resources(&[project, name])?;
-        let checkout_mark = FilePath::new(project, name, checkout_mark)?;
+        let source_files = source_files
+            .iter()
+            .map(|path| FilePath::new(project, name, path))
+            .collect::<Result<Vec<_>, _>>()?;
         let path = format!(
             "/1.0/instances/{}?project={}",
             encoded(name),
@@ -104,7 +107,9 @@ impl NodeSystem {
         let local = Local {
             server: self.clone(),
         };
-        local.delete_file(checkout_mark, self.deadline())?;
+        for path in source_files {
+            local.delete_file(path, self.deadline())?;
+        }
         // The import already allocates the destination ID map. Incus also needs the disk's
         // recorded ownership map for the first boot and refuses deletion of its volatile keys.
         for key in [
@@ -372,7 +377,10 @@ mod tests {
 
     use std::time::Duration;
 
-    const CHECKOUT_MARK: &str = "/var/lib/orbit/workspace-checkout";
+    const SOURCE_FILES: &[&str] = &[
+        "/var/lib/orbit/workspace-checkout",
+        "/etc/orbit/php/conf.d/99-orbit-runtime.ini",
+    ];
     const INSTANCE: &str = "/1.0/instances/instance-19?project=orbit";
 
     #[test]
@@ -398,7 +406,7 @@ mod tests {
                 "instance-19",
                 "abc",
                 settings.clone(),
-                CHECKOUT_MARK,
+                SOURCE_FILES,
             )
             .unwrap();
         incus
@@ -407,17 +415,27 @@ mod tests {
                 "instance-19",
                 "abc",
                 settings.clone(),
-                CHECKOUT_MARK,
+                SOURCE_FILES,
             )
             .unwrap();
         let wrong = incus
-            .prepare_seed("orbit", "instance-19", "xyz", settings, CHECKOUT_MARK)
+            .prepare_seed("orbit", "instance-19", "xyz", settings, SOURCE_FILES)
             .unwrap_err();
         assert_eq!(wrong.code, "instance.seed_archive_mismatch");
 
         let calls = fake.calls();
-        assert_eq!(calls[1].method, "DELETE");
-        assert!(calls[1].target.contains("workspace-checkout"));
+        let deletions = calls
+            .iter()
+            .filter(|call| call.method == "DELETE")
+            .map(|call| call.target.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            deletions,
+            [
+                "/1.0/instances/instance-19/files?project=orbit&path=%2Fvar%2Flib%2Forbit%2Fworkspace-checkout",
+                "/1.0/instances/instance-19/files?project=orbit&path=%2Fetc%2Forbit%2Fphp%2Fconf.d%2F99-orbit-runtime.ini",
+            ]
+        );
         let updates: Vec<_> = calls.iter().filter(|call| call.method == "PUT").collect();
         assert_eq!(updates.len(), 1);
         assert!(updates[0].if_match.is_some());
@@ -453,13 +471,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let incus = NodeSystem::new(fake.socket(), deadline);
         let error = incus
-            .prepare_seed(
-                "orbit",
-                "instance-19",
-                "abc",
-                BTreeMap::new(),
-                CHECKOUT_MARK,
-            )
+            .prepare_seed("orbit", "instance-19", "abc", BTreeMap::new(), SOURCE_FILES)
             .unwrap_err();
         assert_eq!(error.code, "instance.seed_archive_shape");
         assert_eq!(fake.calls().len(), 1);
