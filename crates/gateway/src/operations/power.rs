@@ -43,6 +43,17 @@ pub async fn wake_params(i: &Instance, ready_seconds: u64) -> Result<Value, Stri
     Ok(json!({"instance_id": i.id, "web": serves_web(i).await?, "ready_seconds": ready_seconds}))
 }
 
+/// The agent's `instance.sleep` params. `route` says whether Caddy publishes a wake site for the Instance (an active
+/// app Route): only then must Caddy's loaded configuration send a marked visit to the wake handler before the sleep.
+/// An Instance without one (a package, or a copy without a domain) has no visit to wake it, so the agent skips that
+/// check (Orbit's `InstanceSleep` `route`).
+pub async fn sleep_params(i: &Instance) -> Result<Value, String> {
+    let route = crate::db::routes::publishes_wake(i.id)
+        .await
+        .map_err(db_err)?;
+    Ok(json!({"instance_id": i.id, "route": route}))
+}
+
 const STEP_SLEEP_ROUTE: &str = "forward.sleep_route";
 const STEP_ROLLBACK_START: &str = "rollback.start";
 const STEP_ROLLBACK_WAKE: &str = "rollback.wake";
@@ -56,7 +67,7 @@ pub async fn sleep(state: AppState, id: i64) -> JobResult {
     }
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let params = json!({"instance_id": i.id});
+    let params = sleep_params(&i).await?;
     let res = if load_step(STEP_SLEEP_ROUTE).await?.is_some() {
         send_step(
             &state,

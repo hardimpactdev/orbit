@@ -6,9 +6,9 @@
 //! the Instance runs; Caddy then proxies the visit as usual. The work itself is [`orbit_power`], the old agent's power
 //! crate.
 //!
-//! - Sleep: refuse unless Caddy's loaded configuration sends a marked visit to the activation endpoint; then the marker,
-//!   the swap limits opened, an Incus freeze, a plan of the resident memory, and a reclaim into swap. When the memory
-//!   does not fit in swap the container is stopped instead.
+//! - Sleep: when the Instance has a Route (`route`), refuse unless Caddy's loaded configuration sends a marked visit to
+//!   the activation endpoint; then the marker, the swap limits opened, an Incus freeze, a plan of the resident memory,
+//!   and a reclaim into swap. When the memory does not fit in swap the container is stopped instead.
 //! - Wake: read the planned memory back from swap, unfreeze, close the swap limits, wait until the web port answers,
 //!   and remove the marker. A container that sleep stopped is booted first.
 //! - Activity: the time of each Instance's last visit, from its Caddy access log.
@@ -55,6 +55,9 @@ fn power(s: &Settings) -> Result<&'static Power, String> {
 #[serde(deny_unknown_fields)]
 struct SleepParams {
     instance_id: u64,
+    /// Whether Caddy publishes a wake site for the Instance. Only then must its loaded configuration send a marked
+    /// visit to the wake handler before the sleep; an Instance without a Route has no visit to wake it.
+    route: bool,
 }
 
 /// Params [`SleepParams`]. Answers the sleep receipt: `{sleep: "frozen"|"stopped", plan, reason, processes, ...}`.
@@ -72,7 +75,9 @@ pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, String> {
             container_name(p.instance_id)
         ));
     }
-    power.require_sleep_route(&id).map_err(|e| e.to_string())?;
+    if p.route {
+        power.require_sleep_route(&id).map_err(|e| e.to_string())?;
+    }
     let receipt = power
         .sleep(&id, orbit_proto::action::INSTANCE_SLEEP)
         .map_err(|e| e.to_string())?;
@@ -311,6 +316,19 @@ mod tests {
             checked_id(0).unwrap_err(),
             "params.instance_id must be positive"
         );
+    }
+
+    /// The Gateway says whether the Instance has a Route; a sleep without one skips the wake-handler check.
+    #[test]
+    fn sleep_params_carry_the_route() {
+        let p: SleepParams = parse(&json!({"instance_id": 3, "route": false})).unwrap();
+        assert!(!p.route);
+        assert!(
+            parse::<SleepParams>(&json!({"instance_id": 3, "route": true}))
+                .unwrap()
+                .route
+        );
+        assert!(parse::<SleepParams>(&json!({"instance_id": 3})).is_err());
     }
 
     #[test]

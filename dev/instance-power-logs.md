@@ -6,7 +6,7 @@ The agent side is built and proven; the Gateway endpoints come after the laravel
 
 | Kind | Params | Output |
 | --- | --- | --- |
-| `instance.sleep` | `{"instance_id": u64}` | `{"sleep": "frozen"\|"stopped", "plan": "ready"\|"skipped", "reason": str\|null, "processes", "mapping_bytes", "ram_bytes", "swap_bytes", "residual_anon_bytes", "residual_file_bytes", "total_us", "reclaim_us", "swap_subtree"}` |
+| `instance.sleep` | `{"instance_id": u64, "route": bool}` (`route`: an active app Route serves it; only then the wake-handler check runs) | `{"sleep": "frozen"\|"stopped", "plan": "ready"\|"skipped", "reason": str\|null, "processes", "mapping_bytes", "ram_bytes", "swap_bytes", "residual_anon_bytes", "residual_file_bytes", "total_us", "reclaim_us", "swap_subtree"}` |
 | `instance.wake` | `{"instance_id": u64, "web"?: bool (default true), "ready_seconds"?: 1..300 (default 30)}` | `{"wake": "resumed"\|"booted", "restore": "complete"\|"partial"\|"skipped"\|"not_needed", "reason", "processes", "pages_read", "pages_failed", "restore_us", "total_us"}` |
 | `instance.activity` | `{"instance_ids": [u64]}` (at most 1,000) | `{"times": {"<id>": unix_seconds\|null}}` |
 

@@ -231,6 +231,16 @@ pub async fn published_vites(instance_id: i64) -> Result<Vec<Option<String>>> {
     .collect()
 }
 
+/// Whether Caddy publishes a site with a wake handler for Instance `instance_id`: an active app Route serves it.
+pub async fn publishes_wake(instance_id: i64) -> Result<bool> {
+    let rows = sql("SELECT 1 FROM routes
+         WHERE instance_id = ?1 AND status = 'active' AND upstream IS NULL LIMIT 1")?
+    .bind(instance_id)
+    .select()
+    .await?;
+    Ok(!rows.is_empty())
+}
+
 pub async fn delete(id: i64) -> Result<()> {
     sql("DELETE FROM routes WHERE id = ?1")?
         .bind(id)

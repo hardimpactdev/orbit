@@ -15,7 +15,7 @@ A sleeping Instance keeps its [Route](/concepts/routes) and its address. Its fir
 
 Sleep first creates the Instance's asleep marker, then freezes the container and pushes its memory to swap. The agent records which memory pages each process had in RAM, so wake can read those pages back. When the container's memory does not fit in swap, sleep powers the container off instead, and the next wake boots it.
 
-Sleep refuses while the Instance's Route on the node has no wake handler (`instance.sleep_route_unready`), so a sleeping Instance is never left without a way to wake it.
+Sleep refuses while the Instance's Route on the node has no wake handler (`instance.sleep_route_unready`), so a sleeping Instance is never left without a way to wake it. An Instance without an active app Route, such as a package or a copy without a domain, has no visit to wake it, so it sleeps without that check; wake it with [`instance:wake`](/api/instance/wake).
 
 ### How a visit wakes the Instance
 

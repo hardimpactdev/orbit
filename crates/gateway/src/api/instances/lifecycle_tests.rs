@@ -1051,3 +1051,51 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
         );
     }
 }
+
+/// A sleep checks Caddy's wake handler only when an active app Route publishes one: an Instance without a Route (a
+/// package, or a copy without a domain) sleeps without it, and a pending Route or a custom proxy does not count.
+#[laravel::test(app = crate::app::testing)]
+async fn sleep_asks_for_the_wake_check_only_with_an_active_app_route(_app: Application) {
+    dev_node("dev", "10.9.0.5", false).await;
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let route = |i: &idb::Instance| {
+        let i = i.clone();
+        async move { operations::power::sleep_params(&i).await.unwrap() }
+    };
+    let inst = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(
+        route(&inst).await,
+        json!({"instance_id": id, "route": false})
+    );
+
+    let insert = |domain: &str, upstream: Option<&str>| rdb::NewRoute {
+        domain: domain.into(),
+        publication: "private".into(),
+        node: "dev".into(),
+        instance_id: Some(id),
+        web_root: None,
+        upstream: upstream.map(Into::into),
+    };
+    let proxy = rdb::insert(
+        &insert("proxy.orbit", Some("http://10.0.0.9:80")),
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    rdb::set_status(proxy, "active", Utc::now()).await.unwrap();
+    let app_route = rdb::insert(&insert("shop.orbit", None), Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        route(&inst).await["route"],
+        false,
+        "pending and proxy Routes publish no wake site"
+    );
+
+    rdb::set_status(app_route, "active", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(route(&inst).await["route"], true);
+}
