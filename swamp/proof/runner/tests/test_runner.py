@@ -321,5 +321,25 @@ class RunnerExecutionTest(unittest.TestCase):
         sleep.assert_called_once()
 
 
+    def test_reset_restores_the_instance_pools_with_the_guests(self):
+        fleet = fleet_module.Fleet(FakeFleet().nodes)
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            out = 'app-dev-instance-pool\napp-prod-release-pool\n' if argv[1:4] == ['storage', 'volume', 'list'] else ''
+            return subprocess.CompletedProcess(argv, 0, out, '')
+
+        with patch.object(fleet_module.subprocess, 'run', side_effect=run), \
+                patch.object(fleet, 'wait_gateway_ready', return_value={}), patch.object(fleet, 'wait_nodes_online'):
+            fleet.reset()
+        restores = [c[1:] for c in calls if c[1:3] in (['snapshot', 'restore'], ['storage', 'volume'])]
+        self.assertIn(['storage', 'volume', 'snapshot', 'restore', 'inner', 'app-dev-instance-pool', 'base'], restores)
+        self.assertIn(['storage', 'volume', 'snapshot', 'restore', 'inner', 'app-prod-release-pool', 'base'], restores)
+        starts = [i for i, c in enumerate(calls) if c[1] == 'start']
+        pools = [i for i, c in enumerate(calls) if c[1:5] == ['storage', 'volume', 'snapshot', 'restore']]
+        self.assertLess(max(pools), min(starts))
+
+
 if __name__ == '__main__':
     unittest.main()

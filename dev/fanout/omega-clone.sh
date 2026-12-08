@@ -256,6 +256,8 @@ print(json.dumps({"description": "Omega fan-out clone " + sys.argv[1] + " (copy 
   wait_fleet "$name"
   local boot=$((SECONDS - t))
   clone_hostname "$name"
+  inner_pool_base_ensure "$name"
+  wait_fleet "$name"
   for dev in "${FENCE_UNITS[@]}"; do
     cx "$name" systemctl is-active --quiet "$dev" && die "$dev is active in $name"
   done

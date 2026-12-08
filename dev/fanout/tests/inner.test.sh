@@ -96,4 +96,18 @@ make_db; gw_db >/dev/null; check "an empty migrations table moves aside" "$(move
 make_db $(earlier 40); check "a whole earlier chain is kept" "$(gw_db; moved)" kept
 make_db 2026_12_07_000000_schema; check "a database on the schema migration is kept" "$(gw_db; moved)" kept
 rm -rf "$state"; mkdir -p "$state"; check "no database is no change" "$(gw_db)" ""
+# The inner reset and base retake also cover the Instance pools (custom volumes outside the guests' root disks).
+pools() { # pools <function>: run it against a fake clone and print the incus commands it sent
+  FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"
+    say() { :; }; now_utc() { :; }
+    cx() { local ct=$1; shift; echo "$*" >>"$LOG"; case "$*" in "incus storage volume list"*) printf "app-dev-instance-pool\napp-prod-release-pool\n" ;; "incus list"*) printf "gateway,STOPPED\napp-dev,STOPPED\napp-prod,STOPPED\n" ;; esac; }
+    "$2" c' t "$HERE" "$1" 2>&1
+}
+LOG=$stub/pools.log; export LOG
+: >"$LOG"; pools inner_reset >/dev/null
+check "a reset restores each pool's base" "$(grep -c '^incus storage volume snapshot restore inner .* base$' "$LOG")" 2
+check "the pools are restored before the guests start" \
+  "$(grep -n 'volume snapshot restore\|xargs -r incus start' "$LOG" | tail -1 | grep -c 'incus start')" 1
+: >"$LOG"; pools inner_retake_base >/dev/null
+check "a base retake snapshots each pool" "$(grep -c '^incus storage volume snapshot create inner .* base$' "$LOG")" 2
 exit "$fail"

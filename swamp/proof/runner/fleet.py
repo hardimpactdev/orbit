@@ -20,6 +20,7 @@ DEFAULT_GATEWAY_URL = 'http://10.232.2.11:8080'
 TERMINAL_STATUSES = ('succeeded', 'failed', 'cancelled')
 READY_SECONDS = 120
 OPERATION_SECONDS = 180
+INNER_POOL = 'inner'
 
 # Run inside the selected guest so the Gateway sees that guest's source address.
 GUEST_HTTP_HELPER = r"""
@@ -280,8 +281,16 @@ class Fleet:
             time.sleep(0.5)
         raise FleetError(f'inner nodes did not come online within {seconds}s ({last_err})')
 
+    def pool_volumes(self):
+        """The inner guests' Instance pools: custom volumes outside the guests' root disks, snapshotted beside them."""
+        done = subprocess.run(self._incus_cmd('storage', 'volume', 'list', INNER_POOL, 'type=custom', '-f', 'csv', '-c', 'n'),
+                              capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        if done.returncode != 0:
+            raise FleetError(f'incus storage volume list {INNER_POOL}: {done.stderr.strip()}')
+        return [line.strip() for line in done.stdout.splitlines() if line.strip()]
+
     def reset(self, snapshot='base', ready_seconds=READY_SECONDS):
-        """Restore inner guests to their `base` snapshot and wait for Gateway, NATS, and enrolled nodes."""
+        """Restore inner guests and their Instance pools to `base` and wait for Gateway, NATS, and enrolled nodes."""
         started = time.monotonic()
         for role in ROLES:
             guest = self.nodes[role]['instance']
@@ -291,6 +300,11 @@ class Fleet:
             done = subprocess.run(self._incus_cmd('snapshot', 'restore', guest, snapshot), capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
             if done.returncode != 0:
                 raise FleetError(f'incus snapshot restore {guest} {snapshot}: {done.stderr.strip()}')
+        for volume in self.pool_volumes():
+            done = subprocess.run(self._incus_cmd('storage', 'volume', 'snapshot', 'restore', INNER_POOL, volume, snapshot),
+                                  capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            if done.returncode != 0:
+                raise FleetError(f'incus storage volume snapshot restore {INNER_POOL} {volume} {snapshot}: {done.stderr.strip()}')
         for role in ROLES:
             guest = self.nodes[role]['instance']
             done = subprocess.run(self._incus_cmd('start', guest), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)

@@ -581,6 +581,41 @@ base_limits() { # base_limits <ct>
 # One line per inner node: online, agent, roles. Fails when a node is offline or a role is not active.
 fleet_check() { cx "$1" "$FLEET_TOOL" check; }
 
+# The inner guests' Instance pools (inner-setup.sh): custom volumes on the inner pool, outside the guests' root disks, so a
+# guest snapshot does not hold them. Each gets its own `base` snapshot beside the guests', or a reset leaves the containers
+# of the last proof on the pool while the restored Gateway and Incus have forgotten them.
+inner_pool_volumes() { cx "$1" incus storage volume list inner type=custom -f csv -c n; }
+
+inner_stop_guests() { # inner_stop_guests <ct>
+  # shellcheck disable=SC2016
+  cx "$1" sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 != "STOPPED" { print $1 }'"'"' | xargs -r incus stop --timeout 90' \
+    || die "cannot stop the inner guests in $1"
+}
+
+# The pools' `base` snapshots, retaken. The guests must be stopped.
+inner_pool_snapshot() { # inner_pool_snapshot <ct>
+  local ct=$1 vol vols
+  vols=$(inner_pool_volumes "$ct") || die "cannot list the inner pool volumes in $ct"
+  for vol in $vols; do
+    if cx "$ct" incus storage volume snapshot show inner "$vol" base >/dev/null 2>&1; then
+      cx "$ct" incus storage volume snapshot delete inner "$vol" base || die "cannot delete the old base of $vol in $ct"
+    fi
+    cx "$ct" incus storage volume snapshot create inner "$vol" base || die "cannot take base of $vol in $ct"
+  done
+}
+
+# A clone of a base taken before the pools had `base` snapshots: take them now, while the clone is still its base.
+inner_pool_base_ensure() { # inner_pool_base_ensure <ct>
+  local ct=$1 vol vols missing=0
+  vols=$(inner_pool_volumes "$ct") || die "cannot list the inner pool volumes in $ct"
+  for vol in $vols; do cx "$ct" incus storage volume snapshot show inner "$vol" base >/dev/null 2>&1 || missing=1; done
+  [ "$missing" = 1 ] || return 0
+  inner_stop_guests "$ct"
+  inner_pool_snapshot "$ct"
+  inner_start "$ct"
+  say "inner pool base taken in $ct: ${vols//$'\n'/ }"
+}
+
 # The inner guests' `base` snapshots: what a proof's --reset restores. Taken with the guests stopped.
 inner_retake_base() { # inner_retake_base <ct>
   local ct=$1 guest states running=()
@@ -597,6 +632,7 @@ inner_retake_base() { # inner_retake_base <ct>
     fi
     cx "$ct" incus snapshot create "$guest" base || die "cannot take base of $guest in $ct"
   done
+  inner_pool_snapshot "$ct"
   INNER_BASE_AT=$(now_utc)
   say "inner base retaken in $ct: ${INNER_GUESTS[*]} (stopped)"
 }
@@ -610,12 +646,15 @@ inner_start() { # inner_start <ct>
 
 # Restores the inner guests to their `base` snapshots and starts them: a clean inner fleet for a proof.
 inner_reset() { # inner_reset <ct>
-  local ct=$1 guest
+  local ct=$1 guest vol vols
   cx "$ct" incus snapshot show gateway base >/dev/null 2>&1 || die "$ct has no inner base snapshots (omega-base.sh refresh takes them)"
-  # shellcheck disable=SC2016
-  cx "$ct" sh -c 'incus list -c ns -f csv | awk -F, '"'"'$2 != "STOPPED" { print $1 }'"'"' | xargs -r incus stop --timeout 90' \
-    || die "cannot stop the inner guests in $ct"
+  vols=$(inner_pool_volumes "$ct") || die "cannot list the inner pool volumes in $ct"
+  inner_stop_guests "$ct"
   for guest in "${INNER_GUESTS[@]}"; do cx "$ct" incus snapshot restore "$guest" base || die "cannot restore $guest/base in $ct"; done
+  for vol in $vols; do
+    cx "$ct" incus storage volume snapshot restore inner "$vol" base \
+      || die "cannot restore $vol/base in $ct (omega-clone.sh create takes it on a clone of an older base)"
+  done
   inner_start "$ct"
   say "inner fleet in $ct reset to its base snapshots"
 }
