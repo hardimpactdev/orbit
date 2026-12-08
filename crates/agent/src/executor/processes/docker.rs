@@ -14,6 +14,7 @@
 //! ([`orbit_docker::container_update`]).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,9 +24,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::check::{self, Checked, Failure, HealthCheck, Revert, Run, Timing, Wait};
 use super::journal::{MAX_ENTRY_TEXT_BYTES, MESSAGE_CUT};
+use super::render;
 use super::unit::{
-    Control, Output, ProcessError, System, converge_failed, invalid, logs_failed, remove_failed,
-    restart_failed, start_failed, stop_failed, unit_name,
+    Control, Files as _, Local, Output, ProcessError, System, converge_failed, invalid,
+    logs_failed, remove_failed, restart_failed, start_failed, stop_failed, unit_name,
 };
 use crate::executor::logs::docker::{self as docker_logs, Piece};
 
@@ -330,33 +332,50 @@ fn order(input: &DockerInput, name: &str, env: Option<&str>, on_demand: bool) ->
     order
 }
 
-/// Writes the root-only environment file, or removes it when the Process has none.
-fn write_environment(
+/// Candidate environment file staged for a docker `process.create` or `process.update`.
+struct StagedEnv {
+    path: String,
+    /// Whether this call wrote `path`; when `false`, the running container already uses it, so a
+    /// refusal or rollback must leave it alone.
+    written: bool,
+}
+
+impl StagedEnv {
+    /// Removes the candidate file this call wrote, and removes the Process's folder if it is now
+    /// empty (leaving any earlier container's file untouched).
+    fn discard(self, environment_dir: &str, id: u64) {
+        if !self.written {
+            return;
+        }
+        let _ = Local.remove(Path::new(&self.path));
+        let folder = render::environment_folder(environment_dir, id);
+        let _ = Local.remove_dir(Path::new(&folder));
+    }
+}
+
+/// Writes the Process's root-only environment file at its content-addressed path
+/// `<environment_dir>/<id>/<sha256>.env` (matching systemd). Clearing the environment leaves any
+/// existing file alone until the new container is verified and committed.
+fn stage_environment(
     input: &DockerInput,
     place: &Place<'_>,
-) -> Result<Option<String>, ProcessError> {
-    let path = format!("{}/{}.env", place.environment_dir, input.process_id);
-    let io_fail = |step: &str, e: std::io::Error| converge_failed(step.into(), Output::io(&e));
+) -> Result<Option<StagedEnv>, ProcessError> {
     if input.environment.is_empty() {
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(io_fail("remove-environment", e));
-            }
-            _ => return Ok(None),
-        }
+        return Ok(None);
     }
-    let content: String = input
-        .environment
-        .iter()
-        .map(|(k, v)| format!("{k}={v}\n"))
-        .collect();
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .create(place.environment_dir)
-        .map_err(|e| io_fail("prepare-environment", e))?;
-    super::unit::write_root_file(Path::new(&path), &content, 0o600)
-        .map_err(|e| io_fail("write-environment", e))?;
-    Ok(Some(path))
+    let mut content = render::environment_marker(input.process_id);
+    for (k, v) in &input.environment {
+        let _ = writeln!(content, "{k}={v}");
+    }
+    let path = render::environment_path(place.environment_dir, input.process_id, &content);
+    let written = super::write_environment_file(
+        &mut Local,
+        place.environment_dir,
+        input.process_id,
+        &path,
+        &content,
+    )?;
+    Ok(Some(StagedEnv { path, written }))
 }
 
 /// The container when it is the Process's own; a container of that name with another owner is refused.
@@ -393,16 +412,40 @@ pub fn create(
     engine
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
-    let env = write_environment(input, place)?;
-    let (changes, parked) = engine
-        .apply(&order(input, &name, env.as_deref(), place.on_demand))
-        .map_err(|c| docker_failed("create", c))?;
+    let staged = stage_environment(input, place)?;
+    let (changes, parked) = match engine.apply(&order(
+        input,
+        &name,
+        staged.as_ref().map(|s| s.path.as_str()),
+        place.on_demand,
+    )) {
+        Ok(applied) => applied,
+        Err(c) => {
+            if let Some(s) = staged {
+                s.discard(place.environment_dir, input.process_id);
+            }
+            return Err(docker_failed("create", c));
+        }
+    };
     if let Some(parked) = parked {
         parked.commit().map_err(|c| docker_failed("commit", c))?;
     }
-    Ok(
-        json!({"container": name, "image": input.image, "changed": changes > 0, "state": state(engine, &name)}),
+    let keep = staged.as_ref().map(|s| s.path.as_str());
+    let environment_left = super::prune_environment_files(
+        &mut Local,
+        place.environment_dir,
+        input.process_id,
+        keep,
+        converge_failed,
     )
+    .is_err();
+    Ok(json!({
+        "container": name,
+        "image": input.image,
+        "changed": changes > 0,
+        "state": state(engine, &name),
+        "environment_left": environment_left,
+    }))
 }
 
 /// `process.update` of a docker Process. A new image (or any other change) replaces the container; a running Process
@@ -424,47 +467,73 @@ pub fn update(
     engine
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
-    let env = write_environment(input, place)?;
-    let (changes, parked) =
-        match engine.apply(&order(input, &name, env.as_deref(), place.on_demand)) {
-            Ok(applied) => applied,
-            // The replacement did not read back as ordered, such as a container that exits at once: the replace has put
-            // the previous container back already. Read that it runs as before.
-            Err(code) if code == READBACK_MISMATCH => {
-                return Err(match engine.read(&name) {
-                    Ok(Some(now)) if now.image == before.image && now.status == before.status => {
-                        ProcessError::UpgradeRolledBack {
-                            detail: format!(
-                                "{name} did not run on {} ({code}); it runs {} again",
-                                input.image, before.image
-                            ),
-                        }
-                    }
-                    _ => ProcessError::RollbackFailed {
-                        step: "switch-back".into(),
-                        output: Output {
-                            exit_code: 1,
-                            stdout: String::new(),
-                            stderr: format!(
-                                "{code}; {name} does not run {} as before",
-                                before.image
-                            ),
-                        },
-                    },
-                });
+    let staged = stage_environment(input, place)?;
+    let (changes, parked) = match engine.apply(&order(
+        input,
+        &name,
+        staged.as_ref().map(|s| s.path.as_str()),
+        place.on_demand,
+    )) {
+        Ok(applied) => applied,
+        // The replacement did not read back as ordered, such as a container that exits at once: the replace has put
+        // the previous container back already. Read that it runs as before.
+        Err(code) if code == READBACK_MISMATCH => {
+            if let Some(s) = staged {
+                s.discard(place.environment_dir, input.process_id);
             }
-            Err(code) => return Err(docker_failed("replace", code)),
-        };
-    let answer = |outcome: &str| {
-        json!({"container": name, "image": input.image, "previous_image": before.image,
-            "outcome": outcome, "state": state(engine, &name)})
+            return Err(match engine.read(&name) {
+                Ok(Some(now)) if now.image == before.image && now.status == before.status => {
+                    ProcessError::UpgradeRolledBack {
+                        detail: format!(
+                            "{name} did not run on {} ({code}); it runs {} again",
+                            input.image, before.image
+                        ),
+                    }
+                }
+                _ => ProcessError::RollbackFailed {
+                    step: "switch-back".into(),
+                    output: Output {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!("{code}; {name} does not run {} as before", before.image),
+                    },
+                },
+            });
+        }
+        Err(code) => {
+            if let Some(s) = staged {
+                s.discard(place.environment_dir, input.process_id);
+            }
+            return Err(docker_failed("replace", code));
+        }
+    };
+    let finish = |outcome: &str, keep: Option<&str>| {
+        let environment_left = super::prune_environment_files(
+            &mut Local,
+            place.environment_dir,
+            input.process_id,
+            keep,
+            converge_failed,
+        )
+        .is_err();
+        json!({
+            "container": name,
+            "image": input.image,
+            "previous_image": before.image,
+            "outcome": outcome,
+            "state": state(engine, &name),
+            "environment_left": environment_left,
+        })
     };
     let Some(parked) = parked else {
-        return Ok(answer(if changes > 0 { "applied" } else { "unchanged" }));
+        return Ok(finish(
+            if changes > 0 { "applied" } else { "unchanged" },
+            staged.as_ref().map(|s| s.path.as_str()),
+        ));
     };
     if !input.start {
         parked.commit().map_err(|c| docker_failed("commit", c))?;
-        return Ok(answer("applied"));
+        return Ok(finish("applied", staged.as_ref().map(|s| s.path.as_str())));
     }
     let parked = std::cell::Cell::new(Some(parked));
     let mut targets: Vec<Box<dyn Checked + '_>> = vec![Box::new(Container {
@@ -485,21 +554,31 @@ pub fn update(
             if let Some(parked) = parked.take() {
                 parked.commit().map_err(|c| docker_failed("commit", c))?;
             }
-            Ok(answer("applied"))
+            Ok(finish("applied", staged.as_ref().map(|s| s.path.as_str())))
         }
-        Err(Failure::RolledBack { reason }) => Err(ProcessError::UpgradeRolledBack {
-            detail: format!("{reason}; {name} runs {} again", before.image),
-        }),
+        Err(Failure::RolledBack { reason }) => {
+            if let Some(s) = staged {
+                s.discard(place.environment_dir, input.process_id);
+            }
+            Err(ProcessError::UpgradeRolledBack {
+                detail: format!("{reason}; {name} runs {} again", before.image),
+            })
+        }
         Err(
             Failure::RollbackFailed { reason, why } | Failure::RollbackUnavailable { reason, why },
-        ) => Err(ProcessError::RollbackFailed {
-            step: "switch-back".into(),
-            output: Output {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: format!("{reason}; {why}"),
-            },
-        }),
+        ) => {
+            if let Some(s) = staged {
+                s.discard(place.environment_dir, input.process_id);
+            }
+            Err(ProcessError::RollbackFailed {
+                step: "switch-back".into(),
+                output: Output {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{reason}; {why}"),
+                },
+            })
+        }
     }
 }
 
@@ -615,13 +694,13 @@ pub fn destroy(
             .remove(container)
             .map_err(|code| failed_step("remove", code, remove_failed))?;
     }
-    let path = format!("{}/{}.env", place.environment_dir, target.process_id);
-    match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(remove_failed("remove-environment".into(), Output::io(&e)));
-        }
-        _ => {}
-    }
+    super::prune_environment_files(
+        &mut Local,
+        place.environment_dir,
+        target.process_id,
+        None,
+        remove_failed,
+    )?;
     Ok(
         json!({"container": name, "removed": had, "parked_removed": doomed.len() - usize::from(had)}),
     )
@@ -956,15 +1035,26 @@ mod tests {
         let engine = Fake(world.clone());
         let out = create(&engine, &place, &input(OLD)).unwrap();
         assert_eq!(out["container"], "orbit-process-7-redis");
-        let file = dir.join("7.env");
+        let files = env_files(&dir, 7);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let file = &files[0];
+        assert!(file.starts_with(dir.join("7")), "{file:?}");
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "REDIS_PASSWORD=hunter22\n"
+            std::fs::read_to_string(file).unwrap(),
+            "# Orbit Process 7\nREDIS_PASSWORD=hunter22\n"
         );
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("7"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
         );
 
         let out = update(
@@ -1187,7 +1277,8 @@ mod tests {
         );
         assert!(world.container.borrow().is_none());
         assert!(world.stray.borrow().is_empty());
-        assert!(!dir.join("7.env").exists());
+        assert!(env_files(&dir, 7).is_empty());
+        assert!(!dir.join("7").exists());
         // A repeat finds nothing and changes nothing.
         let out = destroy(&engine, &place, &target("docker")).unwrap();
         assert_eq!(out["removed"], false);
@@ -1362,7 +1453,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out["outcome"], "applied");
-        assert!(!dir.join("7.env").exists());
+        assert!(env_files(&dir, 7).is_empty());
+        assert!(!dir.join("7").exists());
 
         let out = update(
             &engine,
@@ -1512,6 +1604,156 @@ mod tests {
             "restored container must run previous health_check even when update cleared it: {:?}",
             world.health_runs.borrow()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn env_files(dir: &Path, id: u64) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        let folder = dir.join(id.to_string());
+        if let Ok(entries) = std::fs::read_dir(&folder) {
+            files.extend(entries.map(|e| e.unwrap().path()));
+        }
+        let legacy = dir.join(format!("{id}.env"));
+        if legacy.exists() {
+            files.push(legacy);
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn failed_or_rolled_back_docker_changes_keep_previous_env_and_clean_up_candidate() {
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+
+        // 1. Failed first create removes the env file it wrote.
+        world.refused.borrow_mut().push(OLD.into());
+        assert!(create(&engine, &place, &input(OLD)).is_err());
+        assert!(
+            env_files(&dir, 7).is_empty(),
+            "failed first create must leave no env file: {:?}",
+            env_files(&dir, 7)
+        );
+        world.refused.borrow_mut().clear();
+
+        // 2. Successful create writes a content-addressed env file under <dir>/7/<sha256>.env.
+        create(&engine, &place, &input(OLD)).unwrap();
+        let initial_files = env_files(&dir, 7);
+        assert_eq!(initial_files.len(), 1, "{initial_files:?}");
+        assert!(
+            initial_files[0].starts_with(dir.join("7")),
+            "expected content-addressed path under <dir>/7/: {:?}",
+            initial_files[0]
+        );
+        let initial_text = std::fs::read_to_string(&initial_files[0]).unwrap();
+        assert!(initial_text.contains("REDIS_PASSWORD=hunter22\n"));
+
+        // 3. Refused update (READBACK_MISMATCH) with new env cleans candidate and keeps old file.
+        let mut rotated = input(NEW);
+        rotated
+            .environment
+            .insert("REDIS_PASSWORD".into(), "new-secret".into());
+        world.refused.borrow_mut().push(NEW.into());
+        let err = update(
+            &engine,
+            &place,
+            &rotated,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+        assert_eq!(env_files(&dir, 7), initial_files);
+        assert_eq!(
+            std::fs::read_to_string(&initial_files[0]).unwrap(),
+            initial_text
+        );
+        world.refused.borrow_mut().clear();
+
+        // 4. Rolled-back update (verify fails) with new env cleans candidate and keeps old file.
+        world.broken.borrow_mut().push(NEW.into());
+        let err = update(
+            &engine,
+            &place,
+            &rotated,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+        assert_eq!(env_files(&dir, 7), initial_files);
+        assert_eq!(
+            std::fs::read_to_string(&initial_files[0]).unwrap(),
+            initial_text
+        );
+
+        // 5. Rolled-back update with cleared env never deletes the running container's old file.
+        let mut cleared = input(NEW);
+        cleared.environment.clear();
+        let err = update(
+            &engine,
+            &place,
+            &cleared,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+        assert_eq!(env_files(&dir, 7), initial_files);
+        assert_eq!(
+            std::fs::read_to_string(&initial_files[0]).unwrap(),
+            initial_text
+        );
+
+        // 6. Rolled-back update with unchanged env keeps the shared env file.
+        let err = update(
+            &engine,
+            &place,
+            &input(NEW),
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+        assert_eq!(env_files(&dir, 7), initial_files);
+        world.broken.borrow_mut().clear();
+
+        // 7. Successful update with new env prunes the old file and keeps only the new one.
+        update(
+            &engine,
+            &place,
+            &rotated,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap();
+        let after_files = env_files(&dir, 7);
+        assert_eq!(after_files.len(), 1, "{after_files:?}");
+        assert_ne!(after_files, initial_files);
+        assert!(
+            std::fs::read_to_string(&after_files[0])
+                .unwrap()
+                .contains("REDIS_PASSWORD=new-secret\n")
+        );
+
+        // 8. Successful update with cleared env removes the env file and folder.
+        update(
+            &engine,
+            &place,
+            &cleared,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap();
+        assert!(env_files(&dir, 7).is_empty());
+        assert!(!dir.join("7").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

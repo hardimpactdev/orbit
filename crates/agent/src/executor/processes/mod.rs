@@ -335,7 +335,9 @@ fn create<P: Programs, F: Files>(
     // the previous unit keeps its own file until the new one is active, and a rollback brings
     // back both.
     let written = match &files.environment {
-        Some((path, content)) => write_environment(node, environment_dir, spec.id, path, content)?,
+        Some((path, content)) => {
+            write_environment_file(&mut node.files, environment_dir, spec.id, path, content)?
+        }
         None => false,
     };
     let desired = if start {
@@ -360,12 +362,16 @@ fn create<P: Programs, F: Files>(
         }
     };
     let keep = files.environment.as_ref().map(|(path, _)| path.as_str());
-    let environment_left = prune_environment(node, environment_dir, spec.id, keep).is_err();
+    let environment_left = prune_environment_files(
+        &mut node.files,
+        environment_dir,
+        spec.id,
+        keep,
+        converge_failed,
+    )
+    .is_err();
     let state = if staged.in_desired_state(desired) {
-        staged
-            .state
-            .clone()
-            .unwrap_or_else(|| "unknown".to_owned())
+        staged.state.clone().unwrap_or_else(|| "unknown".to_owned())
     } else {
         unit::status(node, spec.id, &files.unit)?
     };
@@ -380,8 +386,8 @@ fn create<P: Programs, F: Files>(
 
 /// Writes the Process's root-only environment file at its content's path, unless it is there.
 /// Answers whether this call wrote it.
-fn write_environment<P: Programs, F: Files>(
-    node: &mut Node<P, F>,
+pub(super) fn write_environment_file<F: Files>(
+    files: &mut F,
     environment_dir: &str,
     id: u64,
     path: &str,
@@ -391,18 +397,17 @@ fn write_environment<P: Programs, F: Files>(
         |step: &str, error: std::io::Error| converge_failed(step.into(), Output::io(&error));
     let folder = render::environment_folder(environment_dir, id);
     for dir in [environment_dir, folder.as_str()] {
-        node.files
+        files
             .make_dir(Path::new(dir), 0o700)
             .map_err(|e| io_fail("prepare-environment", e))?;
     }
-    let current = node
-        .files
+    let current = files
         .read(Path::new(path))
         .map_err(|e| io_fail("inspect-environment", e))?;
     if current.as_deref() == Some(content) {
         return Ok(false);
     }
-    node.files
+    files
         .write_root(Path::new(path), content, 0o600)
         .map_err(|e| io_fail("write-environment", e))?;
     Ok(true)
@@ -420,17 +425,16 @@ fn drop_unreferenced<P: Programs, F: Files>(node: &mut Node<P, F>, unit: &str, p
 
 /// Removes the Process's environment files other than `keep`, and its folder when nothing is
 /// kept. Only files named by a digest are the Process's; any other entry stays.
-fn prune_environment<P: Programs, F: Files>(
-    node: &mut Node<P, F>,
+pub(super) fn prune_environment_files<F: Files>(
+    files: &mut F,
     environment_dir: &str,
     id: u64,
     keep: Option<&str>,
+    fail: unit::Fail,
 ) -> Result<(), ProcessError> {
-    let io_fail =
-        |step: &str, error: std::io::Error| converge_failed(step.into(), Output::io(&error));
+    let io_fail = |step: &str, error: std::io::Error| fail(step.into(), Output::io(&error));
     let folder = render::environment_folder(environment_dir, id);
-    let names = node
-        .files
+    let names = files
         .list(Path::new(&folder))
         .map_err(|e| io_fail("list-environment", e))?;
     for name in names {
@@ -438,12 +442,12 @@ fn prune_environment<P: Programs, F: Files>(
         if keep == Some(path.as_str()) || !digest_file(&name) {
             continue;
         }
-        node.files
+        files
             .remove(Path::new(&path))
             .map_err(|e| io_fail("remove-environment", e))?;
     }
     if keep.is_none() {
-        node.files
+        files
             .remove_dir(Path::new(&folder))
             .map_err(|e| io_fail("remove-environment", e))?;
     }
@@ -541,7 +545,13 @@ fn remove_with_environment<P: Programs, F: Files>(
     unit: &str,
 ) -> Result<bool, ProcessError> {
     let removed = unit::remove(node, process_id, unit)?;
-    prune_environment(node, environment_dir, process_id, None)?;
+    prune_environment_files(
+        &mut node.files,
+        environment_dir,
+        process_id,
+        None,
+        converge_failed,
+    )?;
     Ok(removed)
 }
 
