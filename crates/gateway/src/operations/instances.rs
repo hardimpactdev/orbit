@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 
 use super::attach;
 use super::processes as jobs;
+use crate::api::projects::rules::ProjectType;
 use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
@@ -79,6 +80,20 @@ pub fn serves_web(p: &Project) -> bool {
 /// [`serves_web`] by the Project's type.
 pub fn serves_web_kind(kind: &str) -> bool {
     !matches!(kind, "laravel-package" | "node-package")
+}
+
+/// Uses the Project types from `project.detect`. A monorepo's Composer manifest is checked in its checkout.
+fn php_index_policy(i: &Instance, p: &Project) -> &'static str {
+    if !i.is_default() {
+        return "skip";
+    }
+    match p.kind.parse::<ProjectType>() {
+        Ok(ProjectType::LaravelApp | ProjectType::LaravelPackage | ProjectType::SymfonyApp) => {
+            "php"
+        }
+        Ok(ProjectType::Monorepo) => "composer",
+        _ => "skip",
+    }
 }
 
 pub(crate) async fn load(id: i64) -> Result<(Instance, Project), String> {
@@ -541,6 +556,7 @@ async fn create_phases(
                 "processes": jobs::instance_params(&plan.records),
                 "dev_env": {"domain": instance_domain(&i).await?},
                 "seed": i.is_default(),
+                "php_index": php_index_policy(&i, &p),
                 "seed_archive": seed_archive,
                 "attachments": attachments.order,
                 "conn": conn,
@@ -969,6 +985,7 @@ async fn deploy_default(
                 "branch": branch,
                 "commit": commit,
                 "application": application(&i, &p),
+                "php_index": php_index_policy(&i, &p),
                 "steps": steps,
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),
@@ -1149,6 +1166,27 @@ mod tests {
             auto_deploy: idb::AutoDeploy::default(),
             power: idb::power::AWAKE.into(),
         }
+    }
+
+    #[test]
+    fn only_development_defaults_of_php_capable_projects_request_an_index() {
+        let mut i = instance(None);
+        for (kind, policy) in [
+            ("laravel-app", "php"),
+            ("laravel-package", "php"),
+            ("symfony-app", "php"),
+            ("monorepo", "composer"),
+            ("node-package", "skip"),
+            ("generic", "skip"),
+        ] {
+            assert_eq!(php_index_policy(&i, &project(None, kind)), policy, "{kind}");
+        }
+        let laravel = project(None, "laravel-app");
+        i.name = "feature".into();
+        assert_eq!(php_index_policy(&i, &laravel), "skip");
+        i.name = "default".into();
+        i.kind = idb::kind::PRODUCTION.into();
+        assert_eq!(php_index_policy(&i, &laravel), "skip");
     }
 
     #[test]

@@ -82,6 +82,8 @@ struct CreateParams {
     /// Take the seed: the Project's default.
     #[serde(default)]
     seed: bool,
+    #[serde(default)]
+    php_index: super::phpactor::Policy,
     /// The Project's mail setting: `mailpit` (the default) points the stock mailer line at the node's Mailpit.
     #[serde(default)]
     mail: mail::Mail,
@@ -103,6 +105,8 @@ struct DeployParams {
     #[serde(default)]
     commit: Option<String>,
     application: String,
+    #[serde(default)]
+    php_index: super::phpactor::Policy,
     #[serde(default)]
     steps: Vec<Step>,
     #[serde(default)]
@@ -213,6 +217,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
         instance_id: p.instance_id,
         steps: &p.steps,
         seed: p.seed,
+        php_index: p.php_index,
         attachments: p.attachments.is_some(),
     };
     m.attachments = p.attachments;
@@ -252,6 +257,7 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
         instance_id: p.instance_id,
         branch: &p.branch,
         commit: p.commit.as_deref(),
+        php_index: p.php_index,
         steps: &p.steps,
         attachments: p.attachments.is_some(),
     };
@@ -1166,6 +1172,16 @@ impl Machine for Container<'_> {
             .map_err(|e| format!("deployment.processes_inactive: {e}"))
     }
 
+    fn php_index(&mut self, policy: super::phpactor::Policy) -> Result<bool, String> {
+        super::phpactor::index(
+            &self.ctx.roles,
+            &self.project,
+            &self.name,
+            &self.application,
+            policy,
+        )
+    }
+
     fn snapshots(&mut self) -> Result<Vec<String>, String> {
         Ok(incus::instance(&self.project, &self.name)?
             .ok_or_else(|| format!("container {} not found", self.name))?
@@ -1447,6 +1463,9 @@ mod tests {
             }
             Ok(())
         }
+        fn php_index(&mut self, _policy: super::super::phpactor::Policy) -> Result<bool, String> {
+            panic!("the Git pipeline fixture has no Phpactor runtime")
+        }
         fn snapshots(&mut self) -> Result<Vec<String>, String> {
             Ok(self.snapshots.lock().expect("snapshots").clone())
         }
@@ -1594,6 +1613,7 @@ mod tests {
             instance_id: 1,
             branch: "main",
             commit: Some(&fx.c2),
+            php_index: Default::default(),
             steps: &[],
             attachments: false,
         };
@@ -1679,6 +1699,7 @@ mod tests {
                     instance_id: INSTANCE_ID,
                     branch: "main",
                     commit: Some(&commit),
+                    php_index: Default::default(),
                     steps: &[],
                     attachments: false,
                 };
@@ -1777,6 +1798,7 @@ mod tests {
                 instance_id: 1,
                 branch: "main",
                 commit: Some(&fx.side),
+                php_index: Default::default(),
                 steps: &[],
                 attachments: false,
             },

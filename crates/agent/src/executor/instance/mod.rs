@@ -30,6 +30,7 @@ pub(super) mod incus;
 mod machine;
 pub(super) mod mail;
 mod phases;
+mod phpactor;
 mod release;
 pub mod render;
 mod source;
