@@ -176,11 +176,65 @@ fn is_not_found(err: &str) -> bool {
     lower.contains("not found") || lower.contains("no such file")
 }
 
-struct Incus;
+/// Runs `incus` commands for [`Incus`]. Tests plug in a fake CLI to exercise real command
+/// construction without touching the host's Incus daemon.
+trait Runner {
+    fn command(&self, secs: u64, argv: &[&str]) -> Result<String, String>;
+    fn exec(
+        &self,
+        project: &str,
+        container: &str,
+        secs: u64,
+        argv: &[&str],
+    ) -> Result<String, String>;
+}
 
-impl Backend for Incus {
+struct SystemRunner;
+
+impl Runner for SystemRunner {
+    fn command(&self, secs: u64, argv: &[&str]) -> Result<String, String> {
+        incus::command(secs, argv)
+    }
+
+    fn exec(
+        &self,
+        project: &str,
+        container: &str,
+        secs: u64,
+        argv: &[&str],
+    ) -> Result<String, String> {
+        incus::exec(project, container, secs, argv)
+    }
+}
+
+/// Percent-encodes a query parameter value (as `orbit_host::at::At::state` does).
+fn encode_query(value: &str, keep: &[u8]) -> String {
+    use std::fmt::Write as _;
+    value.bytes().fold(String::new(), |mut text, byte| {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || keep.contains(&byte) {
+            text.push(char::from(byte));
+        } else {
+            let _ = write!(text, "%{byte:02X}");
+        }
+        text
+    })
+}
+
+/// `/1.0/instances/<container>/files?project=<project>&path=<path>`: `incus query` refuses
+/// `--project`, so the project goes in the query string alongside `path`.
+fn files_url(project: &str, container: &str, path: &str) -> String {
+    format!(
+        "/1.0/instances/{container}/files?project={}&path={}",
+        encode_query(project, b""),
+        encode_query(path, b"/"),
+    )
+}
+
+struct Incus<R = SystemRunner>(R);
+
+impl<R: Runner> Backend for Incus<R> {
     fn list(&self, project: &str) -> Result<String, String> {
-        incus::command(
+        self.0.command(
             SECS,
             &[
                 "incus",
@@ -196,12 +250,12 @@ impl Backend for Incus {
     }
 
     fn exec(&self, project: &str, container: &str, argv: &[&str]) -> Result<String, String> {
-        incus::exec(project, container, SECS, argv)
+        self.0.exec(project, container, SECS, argv)
     }
 
     fn list_files(&self, project: &str, container: &str, dir: &str) -> Result<Vec<String>, String> {
-        let url = format!("/1.0/instances/{container}/files?path={dir}");
-        match incus::command(SECS, &["incus", "query", "--project", project, &url]) {
+        let url = files_url(project, container, dir);
+        match self.0.command(SECS, &["incus", "query", "--", &url]) {
             Ok(out) => serde_json::from_str(&out).map_err(|e| format!("parse file list: {e}")),
             Err(err) if is_not_found(&err) => Ok(Vec::new()),
             Err(err) => Err(err),
@@ -214,8 +268,8 @@ impl Backend for Incus {
         container: &str,
         path: &str,
     ) -> Result<Option<String>, String> {
-        let url = format!("/1.0/instances/{container}/files?path={path}");
-        match incus::command(SECS, &["incus", "query", "--project", project, &url]) {
+        let url = files_url(project, container, path);
+        match self.0.command(SECS, &["incus", "query", "--", &url]) {
             Ok(out) => Ok(Some(out)),
             Err(err) if is_not_found(&err) => Ok(None),
             Err(err) => Err(err),
@@ -223,11 +277,11 @@ impl Backend for Incus {
     }
 
     fn delete_file(&self, project: &str, container: &str, path: &str) -> Result<(), String> {
-        let url = format!("/1.0/instances/{container}/files?path={path}");
-        match incus::command(
-            SECS,
-            &["incus", "query", "--project", project, "-X", "DELETE", &url],
-        ) {
+        let url = files_url(project, container, path);
+        match self
+            .0
+            .command(SECS, &["incus", "query", "-X", "DELETE", "--", &url])
+        {
             Ok(_) => Ok(()),
             Err(err) if is_not_found(&err) => Ok(()),
             Err(err) => Err(err),
@@ -239,7 +293,7 @@ impl Backend for Incus {
 /// containers (live releases and parked releases that still hold a pending run). A container
 /// that cannot be read is left for the next read.
 pub fn collect(s: &Settings) -> Result<Vec<Ended>, String> {
-    collect_with(&Incus, s)
+    collect_with(&Incus(SystemRunner), s)
 }
 
 fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, String> {
@@ -262,7 +316,7 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
                         out.lines()
                             .filter_map(|line| parse_in(&dev_project, &name, true, id, line)),
                     ),
-                    Err(err) => tracing::debug!(%err, container = %name, "read Schedule runs"),
+                    Err(err) => tracing::warn!(%err, container = %name, "read Schedule runs"),
                 }
             }
         }
@@ -290,7 +344,7 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
                         out.lines()
                             .filter_map(|line| parse_in(&prod_project, name, true, *id, line)),
                     ),
-                    Err(err) => tracing::debug!(%err, container = %name, "read Schedule runs"),
+                    Err(err) => tracing::warn!(%err, container = %name, "read Schedule runs"),
                 }
             }
             for (id, name, running) in &containers {
@@ -300,7 +354,7 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
                 let entries = match backend.list_files(&prod_project, name, &folder) {
                     Ok(entries) => entries,
                     Err(err) => {
-                        tracing::debug!(%err, container = %name, "list parked Schedule runs");
+                        tracing::warn!(%err, container = %name, "list parked Schedule runs");
                         continue;
                     }
                 };
@@ -313,7 +367,7 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
                         Ok(Some(content)) => content,
                         Ok(None) => continue,
                         Err(err) => {
-                            tracing::debug!(%err, container = %name, schedule = %entry, "read parked Schedule run");
+                            tracing::warn!(%err, container = %name, schedule = %entry, "read parked Schedule run");
                             continue;
                         }
                     };
@@ -348,7 +402,7 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
 
 /// Deletes the record of `ended` when it still holds the run that was reported.
 pub fn acknowledge(s: &Settings, ended: &Ended) -> Result<(), String> {
-    acknowledge_with(&Incus, s, ended)
+    acknowledge_with(&Incus(SystemRunner), s, ended)
 }
 
 fn acknowledge_with(backend: &dyn Backend, s: &Settings, ended: &Ended) -> Result<(), String> {
@@ -716,5 +770,134 @@ mod tests {
         assert!(!record.exists());
         assert_eq!(sh(READ, &[folder, "orbit-schedule-"]), "");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Exercises the real [`Incus`] backend's command construction for parked production releases:
+    /// refuses `--project` on `incus query` (matching real Incus), requires `?project=` in the
+    /// query URL, and verifies collect + acknowledge end to end.
+    #[test]
+    fn incus_query_puts_project_in_url_and_never_passes_project_flag() {
+        struct FakeCli {
+            prod_project: String,
+            parked: String,
+            folder: String,
+            files: RefCell<HashMap<String, String>>,
+            commands: RefCell<Vec<Vec<String>>>,
+        }
+
+        impl Runner for FakeCli {
+            fn command(&self, _secs: u64, argv: &[&str]) -> Result<String, String> {
+                self.commands
+                    .borrow_mut()
+                    .push(argv.iter().map(|a| (*a).to_owned()).collect());
+                match argv {
+                    ["incus", "list", "--project", project, ..] => {
+                        if *project == self.prod_project {
+                            Ok(format!("{},STOPPED\n", self.parked))
+                        } else {
+                            Err("Error: Project not found".into())
+                        }
+                    }
+                    ["incus", "query", rest @ ..] => {
+                        assert!(
+                            !rest.contains(&"--project"),
+                            "incus query refuses --project: {argv:?}"
+                        );
+                        let (method, url) = match rest {
+                            ["--", url] => ("GET", *url),
+                            ["-X", "DELETE", "--", url] => ("DELETE", *url),
+                            other => panic!("unexpected incus query args: {other:?}"),
+                        };
+                        let prefix = format!(
+                            "/1.0/instances/{}/files?project={}&path=",
+                            self.parked, self.prod_project
+                        );
+                        let path = url
+                            .strip_prefix(&prefix)
+                            .unwrap_or_else(|| panic!("bad query URL {url}, expected {prefix}..."));
+                        match method {
+                            "GET" if path == self.folder => {
+                                let mut names: Vec<String> =
+                                    self.files.borrow().keys().cloned().collect();
+                                names.sort();
+                                Ok(serde_json::to_string(&names).unwrap())
+                            }
+                            "GET" => {
+                                let id = path
+                                    .strip_prefix(&format!("{}/", self.folder))
+                                    .expect("file path under folder");
+                                self.files
+                                    .borrow()
+                                    .get(id)
+                                    .cloned()
+                                    .ok_or_else(|| "Error: not found".into())
+                            }
+                            "DELETE" => {
+                                let id = path
+                                    .strip_prefix(&format!("{}/", self.folder))
+                                    .expect("file path under folder");
+                                self.files.borrow_mut().remove(id);
+                                Ok(String::new())
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    other => panic!("unexpected incus command: {other:?}"),
+                }
+            }
+
+            fn exec(
+                &self,
+                _project: &str,
+                _container: &str,
+                _secs: u64,
+                argv: &[&str],
+            ) -> Result<String, String> {
+                panic!("parked container must not use incus exec: {argv:?}")
+            }
+        }
+
+        let s = crate::executor::tests::ctx().roles;
+        let prod_project = instances::project(&s, Flavor::Production);
+        let parked = "instance-7-bbbbbbbbbbbb".to_owned();
+        let cli = FakeCli {
+            prod_project: prod_project.clone(),
+            parked: parked.clone(),
+            folder: folder(&s.prefix),
+            files: RefCell::new(HashMap::from([(
+                OTHER.into(),
+                "1765000100 exit-code exited 2\n".into(),
+            )])),
+            commands: RefCell::new(Vec::new()),
+        };
+        let backend = Incus(cli);
+
+        let ended = collect_with(&backend, &s).unwrap();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0].run.schedule_id, OTHER);
+        assert_eq!(ended[0].run.exit_code, Some(2));
+        assert!(!ended[0].running);
+
+        acknowledge_with(&backend, &s, &ended[0]).unwrap();
+        assert!(
+            backend.0.files.borrow().is_empty(),
+            "acknowledged run record must be deleted"
+        );
+        let queries: Vec<Vec<String>> = backend
+            .0
+            .commands
+            .borrow()
+            .iter()
+            .filter(|c| c.get(1).map(String::as_str) == Some("query"))
+            .cloned()
+            .collect();
+        // list_files + read_file (collect) + read_file + delete_file (acknowledge)
+        assert_eq!(queries.len(), 4, "{queries:?}");
+        assert!(queries.iter().all(|q| !q.iter().any(|a| a == "--project")));
+        assert!(
+            queries[3].iter().any(|a| a == "DELETE"),
+            "acknowledge must DELETE via query: {:?}",
+            queries[3]
+        );
     }
 }
