@@ -5,22 +5,29 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{connect, input, not_converged, plain, Failure, State, NAME};
+use crate::{connect, not_converged, plain, Failure, State, NAME};
 
-#[derive(Debug, Deserialize)]
+/// Network request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    name: String,
-    state: State,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus resource name.
+    pub name: String,
+    /// Desired presence or running state.
+    pub state: State,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
     /// Present only, and only `bridge`.
     #[serde(default, rename = "type")]
-    kind: Option<String>,
+    pub kind: Option<String>,
+    /// Configuration keys and their values.
     #[serde(default)]
-    config: BTreeMap<String, String>,
+    pub config: BTreeMap<String, String>,
 }
 
 /// Converge one managed bridge, or remove it when nothing uses it.
@@ -35,9 +42,8 @@ struct Input {
 /// `incus.input_invalid`, `incus.network_type`, `incus.network_unmanaged`, `incus.network_address`,
 /// `incus.network_in_use`, `incus.network_project`, `incus.operation_timeout`, `incus.api_failed` or
 /// `incus.not_converged`.
-pub fn network_ensure(raw: &Value) -> Result<u32, Failure> {
-    let input: Input = input(raw)?;
-    if !wanted(&input) {
+pub fn network_ensure(input: &Input) -> Result<u32, Failure> {
+    if !wanted(input) {
         return Err(Failure::new(
             "incus.input_invalid",
             "present takes type bridge and a closed configuration; absent takes neither",
@@ -51,8 +57,8 @@ pub fn network_ensure(raw: &Value) -> Result<u32, Failure> {
     let path = format!("/1.0/networks/{}?project={}", input.name, input.project);
     let found = client.get(&path)?;
     match input.state {
-        State::Absent => remove(&client, &path, &input, found),
-        State::Present => apply(&client, &path, &input, found),
+        State::Absent => remove(&client, &path, input, found),
+        State::Present => apply(&client, &path, input, found),
     }
 }
 
@@ -309,8 +315,8 @@ mod tests {
     fn a_missing_bridge_is_created_and_a_repeat_only_reads() {
         let fake = Fake::new();
         let body = present(&fake.socket(), &config());
-        assert_eq!(network_ensure(&body).expect("create"), 1);
-        assert_eq!(network_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(network_ensure, &body).expect("create"), 1);
+        assert_eq!(incus_fixture!(network_ensure, &body).expect("again"), 0);
         let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
         assert_eq!(methods, ["GET", "POST", "GET", "GET"]);
         let doc = fake
@@ -342,11 +348,11 @@ mod tests {
             json!({ "name": "other", "type": "bridge" }),
         );
         let body = present(&fake.socket(), &config());
-        assert_eq!(network_ensure(&body).expect("patch"), 1);
+        assert_eq!(incus_fixture!(network_ensure, &body).expect("patch"), 1);
         assert_eq!(fake.calls()[1].method, "PATCH");
         assert_eq!(fake.calls()[1].if_match.as_deref(), Some("\"t1\""));
         assert_eq!(fake.calls()[1].body["description"], "container host");
-        assert_eq!(network_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(network_ensure, &body).expect("again"), 0);
         let doc = fake.doc("/1.0/networks/br0?project=default").expect("doc");
         assert_eq!(doc["config"]["ipv4.dhcp.ranges"], "10.0.0.2-10.0.0.254");
         assert_eq!(doc["description"], "container host");
@@ -373,7 +379,7 @@ mod tests {
             json!({ "name": "br0", "type": "bridge", "managed": true, "config": { "ipv4.address": "10.1.0.1/24" } }),
         );
         assert_eq!(
-            network_ensure(&present(&socket, &config()))
+            incus_fixture!(network_ensure, &present(&socket, &config()))
                 .expect_err("address")
                 .code,
             "incus.network_address"
@@ -383,7 +389,7 @@ mod tests {
             json!({ "name": "br0", "type": "physical", "managed": true, "config": config() }),
         );
         assert_eq!(
-            network_ensure(&present(&socket, &config()))
+            incus_fixture!(network_ensure, &present(&socket, &config()))
                 .expect_err("type")
                 .code,
             "incus.network_type"
@@ -393,7 +399,7 @@ mod tests {
             json!({ "name": "br0", "type": "bridge", "managed": false, "config": config() }),
         );
         assert_eq!(
-            network_ensure(&present(&socket, &config()))
+            incus_fixture!(network_ensure, &present(&socket, &config()))
                 .expect_err("managed")
                 .code,
             "incus.network_unmanaged"
@@ -413,15 +419,17 @@ mod tests {
             "socket": socket, "project": "default", "name": "br0", "state": "absent", "timeout_ms": 5000
         });
         assert_eq!(
-            network_ensure(&absent).expect_err("used").code,
+            incus_fixture!(network_ensure, &absent)
+                .expect_err("used")
+                .code,
             "incus.network_in_use"
         );
         fake.insert(
             "/1.0/networks/br0?project=default",
             json!({ "name": "br0", "type": "bridge", "managed": true, "used_by": [] }),
         );
-        assert_eq!(network_ensure(&absent).expect("delete"), 1);
-        assert_eq!(network_ensure(&absent).expect("again"), 0);
+        assert_eq!(incus_fixture!(network_ensure, &absent).expect("delete"), 1);
+        assert_eq!(incus_fixture!(network_ensure, &absent).expect("again"), 0);
         assert!(fake.doc("/1.0/networks/br0?project=default").is_none());
         let calls = fake.calls().len();
         for body in [
@@ -430,7 +438,9 @@ mod tests {
             json!({ "socket": socket, "project": "default", "name": "br0", "state": "absent", "config": config(), "timeout_ms": 5000, "extra": 1 }),
         ] {
             assert_eq!(
-                network_ensure(&body).expect_err("input").code,
+                incus_fixture!(network_ensure, &body)
+                    .expect_err("input")
+                    .code,
                 "incus.input_invalid"
             );
         }
@@ -449,7 +459,9 @@ mod tests {
             json!({ "name": "br0", "type": "physical", "managed": true, "used_by": [] }),
         );
         assert_eq!(
-            network_ensure(&absent).expect_err("type").code,
+            incus_fixture!(network_ensure, &absent)
+                .expect_err("type")
+                .code,
             "incus.network_type"
         );
         assert_eq!(
@@ -464,7 +476,9 @@ mod tests {
             json!({ "name": "br0", "type": "bridge", "managed": false, "used_by": [] }),
         );
         assert_eq!(
-            network_ensure(&absent).expect_err("unmanaged").code,
+            incus_fixture!(network_ensure, &absent)
+                .expect_err("unmanaged")
+                .code,
             "incus.network_unmanaged"
         );
         fake.insert(
@@ -472,7 +486,9 @@ mod tests {
             json!({ "name": "br0", "type": "bridge", "used_by": [] }),
         );
         assert_eq!(
-            network_ensure(&absent).expect_err("missing").code,
+            incus_fixture!(network_ensure, &absent)
+                .expect_err("missing")
+                .code,
             "incus.network_unmanaged"
         );
         assert!(fake.calls().iter().all(|call| call.method == "GET"));
@@ -497,7 +513,9 @@ mod tests {
             "timeout_ms": 5000
         });
         assert_eq!(
-            network_ensure(&present).expect_err("create").code,
+            incus_fixture!(network_ensure, &present)
+                .expect_err("create")
+                .code,
             "incus.network_project"
         );
         fake.insert(
@@ -512,14 +530,18 @@ mod tests {
             }),
         );
         assert_eq!(
-            network_ensure(&present).expect_err("patch").code,
+            incus_fixture!(network_ensure, &present)
+                .expect_err("patch")
+                .code,
             "incus.network_project"
         );
         let absent = json!({
             "socket": socket, "project": "apps", "name": "br0", "state": "absent", "timeout_ms": 5000
         });
         assert_eq!(
-            network_ensure(&absent).expect_err("delete").code,
+            incus_fixture!(network_ensure, &absent)
+                .expect_err("delete")
+                .code,
             "incus.network_project"
         );
         assert!(fake.calls().iter().all(|call| call.method == "GET"));
@@ -538,7 +560,7 @@ mod tests {
         );
         let mut body = present(&fake.socket(), &config());
         body["project"] = json!("nets");
-        assert_eq!(network_ensure(&body).expect("create"), 1);
+        assert_eq!(incus_fixture!(network_ensure, &body).expect("create"), 1);
         assert!(fake
             .calls()
             .iter()
@@ -585,7 +607,7 @@ mod tests {
             "config": config(),
             "timeout_ms": 5000
         });
-        let error = network_ensure(&present).expect_err("shared");
+        let error = incus_fixture!(network_ensure, &present).expect_err("shared");
         assert_eq!(error.code, "incus.api_failed");
         assert_eq!(error.detail, "the network answer names another project");
         assert!(fake.calls().iter().all(|call| call.method == "GET"));
@@ -606,7 +628,9 @@ mod tests {
             }),
         );
         assert_eq!(
-            network_ensure(&present).expect_err("differing").code,
+            incus_fixture!(network_ensure, &present)
+                .expect_err("differing")
+                .code,
             "incus.api_failed"
         );
         assert!(fake.calls().iter().all(|call| call.method == "GET"));

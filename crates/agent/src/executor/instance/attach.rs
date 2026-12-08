@@ -20,6 +20,7 @@
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
+use orbit_incus::{AclRequest, DeviceRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -285,22 +286,33 @@ pub(super) fn withdraw(
 /// The order for the Instance's own ACL with one rule per attached server. With none it stays, allowing nothing: every
 /// container of the Instance (its development container, or its preparation and every release) names it on its NIC, so
 /// only the Instance's destroy deletes it.
-fn own_acl_order(s: &Settings, instance_id: u64, endpoints: &BTreeSet<access::Endpoint>) -> Value {
-    json!({
-        "project": "default", "name": access::instance_acl(s, instance_id), "state": "present",
-        "timeout_ms": 60_000,
-        "description": format!("Orbit: the servers Instance {instance_id} attached"),
-        "egress": access::instance_rules(endpoints),
-    })
+fn own_acl_order(
+    s: &Settings,
+    instance_id: u64,
+    endpoints: &BTreeSet<access::Endpoint>,
+) -> AclRequest {
+    AclRequest {
+        project: "default".into(),
+        name: access::instance_acl(s, instance_id),
+        timeout_ms: 60_000,
+        description: format!("Orbit: the servers Instance {instance_id} attached"),
+        egress: access::instance_rules(endpoints),
+        ..AclRequest::default()
+    }
 }
 
 /// The order for the container's NIC: it names the guard and the Instance's own ACL, and every other key it holds stays
 /// (a release's reserved `ipv4.address`). It is never removed.
-fn nic_order(s: &Settings, instance_id: u64, project: &str, name: &str) -> Value {
-    json!({
-        "project": project, "instance": name, "device": "eth0", "state": "present", "merge": true,
-        "timeout_ms": 60_000, "config": access::instance_nic(s, instance_id),
-    })
+fn nic_order(s: &Settings, instance_id: u64, project: &str, name: &str) -> DeviceRequest {
+    DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: "eth0".into(),
+        merge: true,
+        timeout_ms: 60_000,
+        config: Some(access::instance_nic(s, instance_id)),
+        ..DeviceRequest::default()
+    }
 }
 
 /// Ensures the Instance's own ACL ([`own_acl_order`]). Answers the number of changes.
@@ -487,27 +499,27 @@ mod tests {
     fn the_last_detach_empties_the_acl_and_keeps_the_nic() {
         let s = &crate::executor::tests::ctx().roles;
         let none = own_acl_order(s, 7, &BTreeSet::new());
-        assert_eq!(none["state"], "present");
-        assert_eq!(none["name"], access::instance_acl(s, 7));
-        assert_eq!(none["egress"], json!([]));
+        assert_eq!(none.state, orbit_incus::State::Present);
+        assert_eq!(none.name, access::instance_acl(s, 7));
+        assert!(none.egress.is_empty());
         let one = BTreeSet::from([access::Endpoint {
             address: "10.0.0.7".parse().unwrap(),
             port: 5432,
         }]);
-        assert_eq!(
-            own_acl_order(s, 7, &one)["egress"][0]["destination"],
-            "10.0.0.7"
-        );
+        assert_eq!(own_acl_order(s, 7, &one).egress[0].destination, "10.0.0.7");
 
         let nic = nic_order(s, 7, "orbit-releases", "instance-7-abc");
-        assert_eq!(nic["state"], "present");
-        assert_eq!(
-            nic["merge"], true,
-            "the NIC keeps ipv4.address and its other keys"
+        assert_eq!(nic.state, orbit_incus::State::Present);
+        assert!(nic.merge, "the NIC keeps ipv4.address and its other keys");
+        assert!(
+            nic.config
+                .as_ref()
+                .expect("NIC configuration")
+                .get("ipv4.address")
+                .is_none()
         );
-        assert!(nic["config"].get("ipv4.address").is_none());
         assert_eq!(
-            nic["config"]["security.acls"],
+            nic.config.as_ref().expect("NIC configuration")["security.acls"],
             format!("{},{}", access::guard_acl(s), access::instance_acl(s, 7))
         );
     }

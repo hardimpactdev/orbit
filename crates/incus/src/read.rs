@@ -12,11 +12,15 @@ use crate::instance::{
 };
 use crate::Failure;
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+/// Readiness parameters for the Incus client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(from = "bool")]
-enum Readiness {
+#[non_exhaustive]
+pub enum Readiness {
+    /// Read immediately.
     #[default]
     Immediate,
+    /// Wait for the Incus daemon first.
     Wait,
 }
 
@@ -30,32 +34,54 @@ impl From<bool> for Readiness {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Instance query parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default, deserialize_with = "nullable")]
-    socket: Socket,
-    project: String,
-    name: String,
-    timeout_seconds: u64,
+    pub socket: Socket,
+    /// Incus project name.
+    pub project: String,
+    /// Incus resource name.
+    pub name: String,
+    /// Deadline budget in seconds.
+    pub timeout_seconds: u64,
     /// Also answer the type, `ephemeral` and the expanded disk devices.
     #[serde(default)]
-    expanded: bool,
+    pub expanded: bool,
     /// Also answer the expanded configuration and every expanded device.
     #[serde(default)]
-    devices: bool,
+    pub devices: bool,
     /// Also include the last recorded start time.
     #[serde(default)]
-    last_used_at: bool,
+    pub last_used_at: bool,
     /// Also read global IPv4 addresses of the named guest interface from current Incus state.
     #[serde(default, deserialize_with = "given")]
-    ipv4_interface: Option<String>,
+    pub ipv4_interface: Option<String>,
     /// Wait, within `timeout_seconds`, until Incus answers `GET /internal/ready`, then read.
     #[serde(default)]
-    ready: Readiness,
+    pub ready: Readiness,
     /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
     #[serde(default, deserialize_with = "given")]
-    socket_root: Option<String>,
+    pub socket_root: Option<String>,
+}
+
+impl Input {
+    /// A read of a named instance on the node's Incus daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns `incus.input_invalid` for an invalid target or time budget.
+    pub fn new(project: &str, name: &str, timeout_seconds: u64) -> Result<Self, Failure> {
+        validate_target(None, None, project, name, timeout_seconds)?;
+        Ok(Self {
+            project: project.into(),
+            name: name.into(),
+            timeout_seconds,
+            ..Self::default()
+        })
+    }
 }
 
 /// What the read answers, as the receipt's output.
@@ -159,9 +185,7 @@ pub struct Snapshot {
 /// `incus.input_invalid` for an input outside the admitted shape; `incus.api_failed` for an Incus error other than a missing
 /// instance, an unreachable socket, a `socket_root` that is not a folder it can open, or an answer without the fields read;
 /// `incus.operation_timeout` past the deadline, an Incus that is still not ready with `ready` included.
-pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
-    let input: Input =
-        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+pub fn instance_read(input: &Input) -> Result<InstanceRead, Failure> {
     if input.ipv4_interface.as_ref().is_some_and(|interface| {
         interface.is_empty()
             || interface.len() > 15
@@ -269,7 +293,7 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
             Answer::Sync(snapshot)
                 if snapshot.get("name").and_then(Value::as_str) != Some(name.as_str()) =>
             {
-                return Err(malformed(&one, "another snapshot's name"))
+                return Err(malformed(&one, "another snapshot's name"));
             }
             Answer::Sync(snapshot) => snapshot
                 .get("created_at")

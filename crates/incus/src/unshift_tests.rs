@@ -201,8 +201,14 @@ fn without_unshift_every_request_body_and_the_root_are_as_before() {
     let pool = Pool::new();
     let fake = fake(&pool);
 
-    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));
-    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(0));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running")),
+        Ok(2)
+    );
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running")),
+        Ok(0)
+    );
 
     let get = |target: &str| ("GET".to_owned(), target.to_owned(), Value::Null);
     let copy = "/1.0/instances/copy-1?project=throwaway";
@@ -241,7 +247,7 @@ fn shifts_a_stopped_copy_back_after_its_marker_and_before_its_start_then_a_repea
     let fake = fake(&pool);
 
     assert_eq!(
-        instance_ensure(&unshift_order(&fake)),
+        incus_fixture!(instance_ensure, &unshift_order(&fake)),
         Ok(3),
         "the copy, the shift and the start"
     );
@@ -267,7 +273,10 @@ fn shifts_a_stopped_copy_back_after_its_marker_and_before_its_start_then_a_repea
     assert!(at("GET", "/1.0/storage-pools/default") < patch);
     assert!(patch < at("PUT", "/1.0/instances/copy-1/state?project=throwaway"));
 
-    assert_eq!(instance_ensure(&unshift_order(&fake)), Ok(0));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &unshift_order(&fake)),
+        Ok(0)
+    );
     assert_eq!(named(&pool.file()), (5, 6));
 }
 
@@ -282,7 +291,11 @@ fn a_copy_that_records_a_map_or_a_source_without_one_is_started_as_it_is() {
         fake.config("copy-1", &config);
         fake.config("seed", &seed);
 
-        assert_eq!(instance_ensure(&order), Ok(1), "only the start");
+        assert_eq!(
+            incus_fixture!(instance_ensure, &order),
+            Ok(1),
+            "only the start"
+        );
 
         assert!(pool.untouched());
         assert!(!patched(&fake));
@@ -303,7 +316,7 @@ fn a_running_copy_is_not_walked() {
     let order = existing(&fake);
     fake.with("throwaway", "copy-1", "Running", Some("seeds/seed/base"));
 
-    assert_eq!(instance_ensure(&order), Ok(0));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(0));
 
     assert!(pool.untouched());
     assert_eq!(
@@ -323,7 +336,7 @@ fn the_root_pool_is_the_one_of_the_disk_mounted_at_root_whatever_its_name() {
     fake.pool("other", &json!({"name": "other", "driver": "zfs"}));
     fake.devices("copy-1", &json!({"system": {"type": "disk", "path": "/", "pool": "default"}, "root": {"type": "disk", "path": "/data", "pool": "other"}}));
 
-    assert_eq!(instance_ensure(&order), Ok(2));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(2));
 
     assert_eq!(named(&pool.file()), (5, 6));
 }
@@ -341,7 +354,7 @@ fn the_default_project_has_no_prefix_in_its_root_folder() {
     let mut order = without_socket(fake.order(&json!({"state": "running", "project": "default", "unshift": {"project": "seeds", "instance": "seed"}})));
     order["project"] = json!("default");
 
-    assert_eq!(instance_ensure(&order), Ok(2));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(2));
 
     assert_eq!(
         named(&pool.dir.path().join("containers/copy-1/rootfs/etc/file")),
@@ -358,7 +371,7 @@ fn refuses_a_root_pool_that_is_not_btrfs_or_another_incus_before_any_change() {
         &json!({"name": "default", "driver": "zfs", "config": {"source": pool.source()}}),
     );
 
-    let failure = instance_ensure(&unshift_order(&fake)).expect_err("a refusal");
+    let failure = incus_fixture!(instance_ensure, &unshift_order(&fake)).expect_err("a refusal");
 
     assert_eq!(failure.code, "incus.idmap_unshift_unsupported");
     assert!(pool.untouched());
@@ -379,7 +392,7 @@ fn refuses_a_root_pool_that_is_not_btrfs_or_another_incus_before_any_change() {
         let mut order = unshift_order(&fake);
         order[key] = value;
         assert_eq!(
-            instance_ensure(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_ensure, &order).map_err(|failure| failure.code),
             Err("incus.idmap_unshift_unsupported"),
             "{key}"
         );
@@ -464,7 +477,7 @@ fn refuses_before_any_change_and_keeps_the_copy() {
             order["unshift"]["instance"] = json!("gone");
         }
 
-        let failure = instance_ensure(&order).expect_err(case);
+        let failure = incus_fixture!(instance_ensure, &order).expect_err(case);
 
         assert_eq!(
             failure.code, "incus.idmap_unshift_failed",
@@ -499,7 +512,7 @@ fn a_marker_the_copy_took_over_from_its_source_does_not_count() {
         &json!({"volatile.uuid": UUID, UNSHIFT_KEY: "uuid-of-the-seed"}),
     );
 
-    assert_eq!(instance_ensure(&order), Ok(2));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(2));
 
     assert_eq!(named(&pool.file()), (5, 6));
     assert_eq!(fake.config_of("copy-1")[UNSHIFT_KEY], UUID);
@@ -518,7 +531,7 @@ fn refuses_a_copy_from_another_source_before_any_change() {
         let order = existing(&fake);
         fake.with("throwaway", "copy-1", "Stopped", marker);
 
-        let failure = instance_ensure(&order).expect_err("a conflict");
+        let failure = incus_fixture!(instance_ensure, &order).expect_err("a conflict");
 
         assert_eq!(failure.code, "incus.source_conflict", "{marker:?}");
         assert!(pool.untouched());
@@ -539,7 +552,7 @@ fn the_walk_never_follows_a_link_out_of_the_root() {
     shifted_file(&outside.path().join("file"), BASE + 5, BASE + 6);
     std::os::unix::fs::symlink(outside.path(), pool.root().join("etc/out")).expect("a link");
 
-    assert_eq!(instance_ensure(&order), Ok(2));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(2));
 
     assert_eq!(named(&pool.file()), (5, 6));
     assert_eq!(
@@ -632,7 +645,7 @@ fn refuses_unshift_input_outside_its_shape_before_any_request() {
         ),
     ] {
         assert_eq!(
-            instance_ensure(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_ensure, &order).map_err(|failure| failure.code),
             Err("incus.input_invalid"),
             "{order}"
         );
@@ -643,7 +656,7 @@ fn refuses_unshift_input_outside_its_shape_before_any_request() {
         ));
     absent["force"] = json!(true);
     assert_eq!(
-        instance_ensure(&absent).map_err(|failure| failure.code),
+        incus_fixture!(instance_ensure, &absent).map_err(|failure| failure.code),
         Err("incus.input_invalid")
     );
     assert_eq!(fake.requests(), Vec::<String>::new());
@@ -668,7 +681,7 @@ fn of_two_overlapping_calls_exactly_one_walks_and_the_other_refuses() {
                 scope.spawn(|| {
                     TEST_DEFAULT_SOCKET
                         .with(|socket| *socket.borrow_mut() = Some(fake.socket.clone()));
-                    instance_ensure(&order)
+                    incus_fixture!(instance_ensure, &order)
                 })
             })
             .collect();
@@ -721,7 +734,7 @@ fn a_copy_read_without_an_etag_is_not_claimed() {
     let order = existing(&fake);
     fake.no_etags();
 
-    let failure = instance_ensure(&order).expect_err("no claim");
+    let failure = incus_fixture!(instance_ensure, &order).expect_err("no claim");
 
     assert_eq!(failure.code, "incus.idmap_unshift_failed");
     assert!(failure.detail.contains("ETag"), "{}", failure.detail);
@@ -853,7 +866,7 @@ fn mounts_in_a_namespace() {
         let fake = fake_at(&pool);
         let order = existing(&fake);
 
-        let failure = instance_ensure(&order).expect_err("a mount crossing");
+        let failure = incus_fixture!(instance_ensure, &order).expect_err("a mount crossing");
 
         assert_eq!(
             failure.code,
@@ -893,7 +906,7 @@ fn config_then_the_unshift_each_change_the_copy_under_the_etag_they_read() {
     order["config"] = json!({"limits.cpu": "2"});
 
     assert_eq!(
-        instance_ensure(&order),
+        incus_fixture!(instance_ensure, &order),
         Ok(3),
         "the config, the shift and the start"
     );

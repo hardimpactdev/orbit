@@ -2,7 +2,7 @@
 //! container. A production Instance's log is in its live release, whose `storage` links into the shared volume the
 //! release mounts at `/srv/shared`; the agent reads that volume where the node keeps it.
 
-use serde_json::Value;
+use super::incus::ExpandedInstance;
 
 use super::super::logs::laravel::Mount;
 use super::super::roles::runtime::Flavor;
@@ -62,17 +62,18 @@ fn plain(name: &str) -> bool {
 }
 
 /// The release's shared volume, as the disk device at `/srv/shared` names it, where the node keeps it.
-fn shared_mount(instance: &Value, project: &str, name: &str) -> Result<Mount, String> {
+fn shared_mount(instance: &ExpandedInstance, project: &str, name: &str) -> Result<Mount, String> {
     let device = instance
-        .get("expanded_devices")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|d| d.values())
-        .find(|d| d["type"] == "disk" && d["path"] == SHARED)
+        .expanded_devices
+        .values()
+        .find(|device| {
+            device.get("type").map(String::as_str) == Some("disk")
+                && device.get("path").map(String::as_str) == Some(SHARED)
+        })
         .ok_or_else(|| format!("container {name} mounts no shared volume"))?;
     let (Some(pool), Some(volume)) = (
-        device["pool"].as_str().filter(|p| plain(p)),
-        device["source"].as_str().filter(|v| plain(v)),
+        device.get("pool").filter(|p| plain(p)),
+        device.get("source").filter(|v| plain(v)),
     ) else {
         return Err(format!("container {name} has an invalid shared volume"));
     };
@@ -82,10 +83,15 @@ fn shared_mount(instance: &Value, project: &str, name: &str) -> Result<Mount, St
     })
 }
 
-fn root_of(instance: &Value, project: &str, name: &str) -> Result<(String, Vec<u32>), String> {
+fn root_of(
+    instance: &ExpandedInstance,
+    project: &str,
+    name: &str,
+) -> Result<(String, Vec<u32>), String> {
     let pool = instance
-        .pointer("/expanded_devices/root/pool")
-        .and_then(Value::as_str)
+        .expanded_devices
+        .get("root")
+        .and_then(|disk| disk.get("pool"))
         .filter(|p| plain(p))
         .ok_or_else(|| format!("container {name} has no root pool"))?;
     let mut forbidden = vec![0];
@@ -108,10 +114,11 @@ struct Range {
 }
 
 /// The node's uid of the container's `root`, from its recorded ID map; `None` on idmapped mounts, which record none.
-fn root_host_uid(instance: &Value) -> Result<Option<u32>, String> {
+fn root_host_uid(instance: &ExpandedInstance) -> Result<Option<u32>, String> {
     let text = instance
-        .pointer("/config/volatile.last_state.idmap")
-        .and_then(Value::as_str)
+        .config
+        .get("volatile.last_state.idmap")
+        .map(String::as_str)
         .unwrap_or("[]");
     let ranges: Vec<Range> =
         serde_json::from_str(text).map_err(|e| format!("invalid idmap: {e}"))?;
@@ -124,7 +131,11 @@ fn root_host_uid(instance: &Value) -> Result<Option<u32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    fn fixture(value: Value) -> ExpandedInstance {
+        serde_json::from_value(value).expect("Instance fixture")
+    }
 
     #[test]
     fn the_root_lies_in_the_pool_and_both_roots_are_forbidden() {
@@ -133,16 +144,19 @@ mod tests {
             "config": {"volatile.last_state.idmap": "[{\"Isuid\":true,\"Isgid\":false,\"Hostid\":1065536,\"Nsid\":0,\"Maprange\":65536},{\"Isuid\":false,\"Isgid\":true,\"Hostid\":1065536,\"Nsid\":0,\"Maprange\":65536}]"}
         });
         assert_eq!(
-            root_of(&instance, "orbit-instances", "instance-7").unwrap(),
+            root_of(&fixture(instance), "orbit-instances", "instance-7").unwrap(),
             (
                 "/var/lib/incus/storage-pools/orbit-instances/containers/orbit-instances_instance-7/rootfs".into(),
                 vec![0, 1_065_536]
             )
         );
         let unmapped = json!({"expanded_devices": {"root": {"pool": "p"}}, "config": {}});
-        assert_eq!(root_of(&unmapped, "x", "instance-1").unwrap().1, vec![0]);
+        assert_eq!(
+            root_of(&fixture(unmapped), "x", "instance-1").unwrap().1,
+            vec![0]
+        );
         let bad = json!({"expanded_devices": {"root": {"pool": "../etc"}}});
-        assert!(root_of(&bad, "x", "instance-1").is_err());
+        assert!(root_of(&fixture(bad), "x", "instance-1").is_err());
     }
 
     /// A production release's log root carries its shared volume where Incus keeps it on the node.
@@ -153,7 +167,7 @@ mod tests {
             "shared": {"type": "disk", "path": "/srv/shared", "pool": "orbit-releases", "source": "instance-4-shared"},
         }});
         assert_eq!(
-            shared_mount(&release, "orbit-releases", "instance-4-0123456789ab").unwrap(),
+            shared_mount(&fixture(release), "orbit-releases", "instance-4-0123456789ab").unwrap(),
             Mount {
                 at: "/srv/shared".into(),
                 host: "/var/lib/incus/storage-pools/orbit-releases/custom/orbit-releases_instance-4-shared".into(),
@@ -161,8 +175,8 @@ mod tests {
         );
         let none =
             json!({"expanded_devices": {"root": {"type": "disk", "path": "/", "pool": "p"}}});
-        assert!(shared_mount(&none, "p", "instance-4-x").is_err());
+        assert!(shared_mount(&fixture(none), "p", "instance-4-x").is_err());
         let bad = json!({"expanded_devices": {"shared": {"type": "disk", "path": "/srv/shared", "pool": "p", "source": "../x"}}});
-        assert!(shared_mount(&bad, "p", "instance-4-x").is_err());
+        assert!(shared_mount(&fixture(bad), "p", "instance-4-x").is_err());
     }
 }

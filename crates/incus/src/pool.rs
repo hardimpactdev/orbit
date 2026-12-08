@@ -6,15 +6,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::API_FAILED;
 use crate::read::encode;
-use crate::{connect, input, resources, Failure};
+use crate::{connect, resources, Failure};
 
-#[derive(Debug, Deserialize)]
+/// Pool query parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    pool: String,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus storage pool name.
+    pub pool: String,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
 }
 
 /// What the read answers, as the receipt's output.
@@ -34,8 +38,7 @@ pub struct PoolRead {
 /// `incus.input_invalid` for an input outside the admitted shape; `incus.pool_missing` for a pool Incus does not hold;
 /// `incus.api_failed` for any other Incus error or an answer without a string driver, for another pool or with a
 /// configuration value that is not a string; `incus.operation_timeout` past the deadline.
-pub fn pool_read(raw: &serde_json::Value) -> Result<PoolRead, Failure> {
-    let input: Input = input(raw)?;
+pub fn pool_read(input: &Input) -> Result<PoolRead, Failure> {
     resources(&[&input.pool])?;
     let client = connect(input.socket.as_deref(), input.timeout_ms, &[])?;
     let url = format!("/1.0/storage-pools/{}", encode(&input.pool));
@@ -85,22 +88,26 @@ fn valid_zfs_child_dataset(source: &str) -> bool {
     (3..=200).contains(&source.len()) && ok(first) && ok(second) && segments.all(ok)
 }
 
-#[derive(Debug, Deserialize)]
+/// Pool request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EnsureInput {
+pub struct EnsureInput {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    pool: String,
+    pub socket: Option<String>,
+    /// Incus storage pool name.
+    pub pool: String,
     /// The storage driver to create when the pool is missing: `btrfs` (default) or `zfs`.
     #[serde(default = "default_driver")]
-    driver: String,
+    pub driver: String,
     /// For `btrfs`, the new absolute folder a missing pool's subvolumes go in; for `zfs`, the
     /// child ZFS dataset (`<parent>/<name>`) Incus creates the pool on.
-    source: String,
+    pub source: String,
     /// `user.*` keys a new pool carries, such as the owner key of the role that made it.
     #[serde(default)]
-    config: BTreeMap<String, String>,
-    timeout_ms: u64,
+    pub config: BTreeMap<String, String>,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
 }
 
 /// Makes a missing storage pool with `driver` (`btrfs` or `zfs`) at `source`, with the `user.*`
@@ -113,8 +120,7 @@ struct EnsureInput {
 /// `incus.input_invalid` for an input outside the admitted shape; `incus.pool_driver_unsupported` for a pool that is there
 /// with another driver; `incus.api_failed` for a request Incus refuses or answers unexpectedly; `incus.operation_timeout`
 /// past the deadline; `incus.readback_mismatch` when the new pool does not read back with `driver`.
-pub fn pool_ensure(raw: &serde_json::Value) -> Result<u32, Failure> {
-    let input: EnsureInput = input(raw)?;
+pub fn pool_ensure(input: &EnsureInput) -> Result<u32, Failure> {
     resources(&[&input.pool])?;
     match input.driver.as_str() {
         "btrfs" => {
@@ -158,8 +164,8 @@ pub fn pool_ensure(raw: &serde_json::Value) -> Result<u32, Failure> {
             )),
         };
     }
-    let mut config = input.config;
-    config.insert("source".to_owned(), input.source);
+    let mut config = input.config.clone();
+    config.insert("source".to_owned(), input.source.clone());
     let body = serde_json::json!({"name": input.pool, "driver": input.driver, "config": config});
     client.change("POST", "/1.0/storage-pools", Some(&body), None)?;
     match client.get(&url)? {
@@ -182,13 +188,13 @@ mod ensure_tests {
     #[test]
     fn a_missing_pool_is_made_with_btrfs_in_the_source_and_a_repeat_answers_zero() {
         let fake = Fake::new();
-        assert_eq!(pool_ensure(&order(&fake)), Ok(1));
+        assert_eq!(incus_fixture!(pool_ensure, &order(&fake)), Ok(1));
         let doc = fake
             .doc("/1.0/storage-pools/orbit-instances")
             .expect("the pool");
         assert_eq!(doc["driver"], "btrfs");
         assert_eq!(doc["config"]["source"], "/var/lib/orbit/instance-pool/pool");
-        assert_eq!(pool_ensure(&order(&fake)), Ok(0));
+        assert_eq!(incus_fixture!(pool_ensure, &order(&fake)), Ok(0));
     }
 
     #[test]
@@ -196,7 +202,7 @@ mod ensure_tests {
         let fake = Fake::new();
         let mut input = order(&fake);
         input["config"] = json!({"user.orbit.instance-host": "true"});
-        assert_eq!(pool_ensure(&input), Ok(1));
+        assert_eq!(incus_fixture!(pool_ensure, &input), Ok(1));
         let doc = fake
             .doc("/1.0/storage-pools/orbit-instances")
             .expect("the pool");
@@ -211,14 +217,14 @@ mod ensure_tests {
             "/1.0/storage-pools/orbit-instances",
             json!({"name": "orbit-instances", "driver": "zfs", "config": {}}),
         );
-        assert_eq!(pool_ensure(&order(&fake)), Ok(0));
+        assert_eq!(incus_fixture!(pool_ensure, &order(&fake)), Ok(0));
         let fake = Fake::new();
         fake.insert(
             "/1.0/storage-pools/orbit-instances",
             json!({"name": "orbit-instances", "driver": "dir", "config": {}}),
         );
         assert_eq!(
-            pool_ensure(&order(&fake)).map_err(|failure| failure.code),
+            incus_fixture!(pool_ensure, &order(&fake)).map_err(|failure| failure.code),
             Err("incus.pool_driver_unsupported")
         );
     }
@@ -234,14 +240,14 @@ mod ensure_tests {
             "config": {"user.orbit-omega.instance-host": "true"},
             "timeout_ms": 5000,
         });
-        assert_eq!(pool_ensure(&input), Ok(1));
+        assert_eq!(incus_fixture!(pool_ensure, &input), Ok(1));
         let doc = fake
             .doc("/1.0/storage-pools/omega-instances")
             .expect("the zfs pool");
         assert_eq!(doc["driver"], "zfs");
         assert_eq!(doc["config"]["source"], "fast/omega-instances");
         assert_eq!(doc["config"]["user.orbit-omega.instance-host"], "true");
-        assert_eq!(pool_ensure(&input), Ok(0));
+        assert_eq!(incus_fixture!(pool_ensure, &input), Ok(0));
     }
 
     #[test]
@@ -263,7 +269,7 @@ mod ensure_tests {
                 "timeout_ms": 5000,
             });
             assert_eq!(
-                pool_ensure(&input).map_err(|failure| failure.code),
+                incus_fixture!(pool_ensure, &input).map_err(|failure| failure.code),
                 Err("incus.input_invalid"),
                 "source {source:?}"
             );
@@ -284,7 +290,7 @@ mod ensure_tests {
             let mut input = order(&fake);
             input[field] = value.clone();
             assert_eq!(
-                pool_ensure(&input).map_err(|failure| failure.code),
+                incus_fixture!(pool_ensure, &input).map_err(|failure| failure.code),
                 Err("incus.input_invalid"),
                 "{field} {value}"
             );

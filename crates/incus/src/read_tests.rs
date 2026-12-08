@@ -195,7 +195,7 @@ fn answers_the_status_config_and_snapshots_of_one_instance_without_recursion() {
             ("after", "2026-11-28T11:00:00Z", json!({})),
         ],
     );
-    let read = instance_read(&fake.order()).expect("a read");
+    let read = incus_fixture!(instance_read, &fake.order()).expect("a read");
     let InstanceRead::Present {
         status,
         config,
@@ -258,7 +258,7 @@ fn answers_the_last_start_time_only_on_request() {
     );
     let mut order = fake.order();
     order["last_used_at"] = json!(true);
-    let read = instance_read(&order).expect("a start time read");
+    let read = incus_fixture!(instance_read, &order).expect("a start time read");
     let InstanceRead::Present { last_used_at, .. } = read else {
         panic!("present: {read:?}")
     };
@@ -283,7 +283,7 @@ fn a_long_snapshot_history_with_large_configs_reads_one_snapshot_at_a_time() {
     // the usual 5 s.
     let mut order = fake.order();
     order["timeout_seconds"] = json!(600);
-    let read = instance_read(&order).expect("a read");
+    let read = incus_fixture!(instance_read, &order).expect("a read");
     let InstanceRead::Present { snapshots, .. } = read else {
         panic!("present: {read:?}")
     };
@@ -315,7 +315,7 @@ fn reads_any_snapshot_name_incus_admits() {
             (long.as_str(), "2026-11-28T13:01:00Z", json!({})),
         ],
     );
-    let read = instance_read(&fake.order()).expect("a read");
+    let read = incus_fixture!(instance_read, &fake.order()).expect("a read");
     let InstanceRead::Present { snapshots, .. } = read else {
         panic!("present: {read:?}")
     };
@@ -348,7 +348,7 @@ fn takes_each_listed_name_as_it_stands_and_reads_it_by_that_name() {
             ("a\u{7f}b", "2026-11-28T13:00:00Z", json!({})),
         ],
     );
-    let read = instance_read(&fake.order()).expect("a read");
+    let read = incus_fixture!(instance_read, &fake.order()).expect("a read");
     let InstanceRead::Present { snapshots, .. } = read else {
         panic!("present: {read:?}")
     };
@@ -398,7 +398,7 @@ fn refuses_a_snapshot_answer_for_another_name() {
         ),
     ]));
     assert_eq!(
-        instance_read(&fake.order()).map_err(|failure| failure.code),
+        incus_fixture!(instance_read, &fake.order()).map_err(|failure| failure.code),
         Err("incus.api_failed")
     );
 }
@@ -421,7 +421,7 @@ fn refuses_a_snapshot_url_of_another_instance_or_project() {
             (SNAPSHOTS.to_owned(), sync(&json!([url]))),
         ]));
         assert_eq!(
-            instance_read(&fake.order()).map_err(|failure| failure.code),
+            incus_fixture!(instance_read, &fake.order()).map_err(|failure| failure.code),
             Err("incus.api_failed"),
             "{url}"
         );
@@ -438,7 +438,7 @@ fn serializes_as_the_receipt_output() {
         ),
         (SNAPSHOTS.to_owned(), sync(&json!([]))),
     ]));
-    let read = instance_read(&fake.order()).expect("a read");
+    let read = incus_fixture!(instance_read, &fake.order()).expect("a read");
     assert_eq!(
         serde_json::to_value(&read).expect("JSON"),
         json!({"state": "present", "status": "Running", "config": {"volatile.uuid": "u"}, "snapshots": []})
@@ -452,7 +452,10 @@ fn serializes_as_the_receipt_output() {
 #[test]
 fn a_missing_instance_reads_absent() {
     let fake = Fake::new(BTreeMap::new());
-    assert_eq!(instance_read(&fake.order()), Ok(InstanceRead::Absent));
+    assert_eq!(
+        incus_fixture!(instance_read, &fake.order()),
+        Ok(InstanceRead::Absent)
+    );
     assert_eq!(fake.targets(), [INSTANCE]);
 }
 
@@ -485,7 +488,7 @@ fn every_other_incus_error_fails() {
     ] {
         let fake = Fake::new(routes.clone());
         assert_eq!(
-            instance_read(&fake.order()).map_err(|failure| failure.code),
+            incus_fixture!(instance_read, &fake.order()).map_err(|failure| failure.code),
             Err("incus.api_failed"),
             "{routes:?}"
         );
@@ -534,7 +537,7 @@ fn an_answer_without_the_fields_read_fails() {
     for routes in cases {
         let fake = Fake::new(routes.clone());
         assert_eq!(
-            instance_read(&fake.order()).map_err(|failure| failure.code),
+            incus_fixture!(instance_read, &fake.order()).map_err(|failure| failure.code),
             Err("incus.api_failed"),
             "{routes:?}"
         );
@@ -545,7 +548,7 @@ fn an_answer_without_the_fields_read_fails() {
 fn an_unreachable_socket_fails() {
     let order = json!({"socket": "/nonexistent/incus.socket", "project": "throwaway", "name": "copy-1", "timeout_seconds": 1});
     assert_eq!(
-        instance_read(&order).map_err(|failure| failure.code),
+        incus_fixture!(instance_read, &order).map_err(|failure| failure.code),
         Err("incus.api_failed")
     );
 }
@@ -576,7 +579,7 @@ fn refuses_an_input_outside_its_shape_before_any_request() {
     cases.push(missing);
     for order in cases {
         assert_eq!(
-            instance_read(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_read, &order).map_err(|failure| failure.code),
             Err("incus.input_invalid"),
             "{order}"
         );
@@ -617,7 +620,7 @@ fn expanded_answers_the_type_ephemeral_and_every_expanded_disk_with_its_origin()
     let fake = Fake::new(routes(&expandable()));
     let mut order = fake.order();
     order["expanded"] = json!(true);
-    let read = instance_read(&order).expect("a read");
+    let read = incus_fixture!(instance_read, &order).expect("a read");
     assert_eq!(
         serde_json::to_value(&read).expect("JSON"),
         json!({
@@ -673,7 +676,8 @@ fn expanded_answers_an_ephemeral_virtual_machine_and_one_without_disks() {
     let fake = Fake::new(routes(&metadata));
     let mut order = fake.order();
     order["expanded"] = json!(true);
-    let read = serde_json::to_value(instance_read(&order).expect("a read")).expect("JSON");
+    let read =
+        serde_json::to_value(incus_fixture!(instance_read, &order).expect("a read")).expect("JSON");
     assert_eq!(
         (&read["type"], &read["ephemeral"], &read["disks"]),
         (&json!("virtual-machine"), &json!(true), &json!([]))
@@ -686,13 +690,14 @@ fn without_expanded_the_answer_is_byte_identical() {
     let plain =
         r#"{"state":"present","status":"Running","config":{"volatile.uuid":"u"},"snapshots":[]}"#;
     assert_eq!(
-        serde_json::to_string(&instance_read(&fake.order()).expect("a read")).expect("JSON"),
+        serde_json::to_string(&incus_fixture!(instance_read, &fake.order()).expect("a read"))
+            .expect("JSON"),
         plain
     );
     let mut off = fake.order();
     off["expanded"] = json!(false);
     assert_eq!(
-        serde_json::to_string(&instance_read(&off).expect("a read")).expect("JSON"),
+        serde_json::to_string(&incus_fixture!(instance_read, &off).expect("a read")).expect("JSON"),
         plain
     );
     // And a plain read needs none of the expanded fields.
@@ -700,7 +705,8 @@ fn without_expanded_the_answer_is_byte_identical() {
         &json!({"name": "copy-1", "status": "Running", "config": {"volatile.uuid": "u"}}),
     ));
     assert_eq!(
-        serde_json::to_string(&instance_read(&fake.order()).expect("a read")).expect("JSON"),
+        serde_json::to_string(&incus_fixture!(instance_read, &fake.order()).expect("a read"))
+            .expect("JSON"),
         plain
     );
 }
@@ -728,7 +734,7 @@ fn expanded_fails_an_answer_without_the_fields_it_reads() {
         let mut order = fake.order();
         order["expanded"] = json!(true);
         assert_eq!(
-            instance_read(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_read, &order).map_err(|failure| failure.code),
             Err("incus.api_failed"),
             "{metadata}"
         );
@@ -742,7 +748,7 @@ fn expanded_takes_only_a_boolean() {
         let mut order = fake.order();
         order["expanded"] = value;
         assert_eq!(
-            instance_read(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_read, &order).map_err(|failure| failure.code),
             Err("incus.input_invalid"),
             "{order}"
         );
@@ -785,7 +791,7 @@ fn with(order: &Value, extra: &Value) -> Value {
 }
 
 fn read_value(order: &Value) -> Value {
-    serde_json::to_value(instance_read(order).expect("a read")).expect("JSON")
+    serde_json::to_value(incus_fixture!(instance_read, order).expect("a read")).expect("JSON")
 }
 
 #[test]
@@ -847,7 +853,7 @@ fn ready_retries_a_socket_that_is_not_there_yet() {
         std::fs::rename(from, to).expect("the socket back");
     });
     assert_eq!(
-        instance_read(&fake.order())
+        incus_fixture!(instance_read, &fake.order())
             .expect_err("no socket yet")
             .code,
         "incus.api_failed",
@@ -869,10 +875,10 @@ fn ready_retries_a_socket_that_is_not_there_yet() {
 fn ready_fails_operation_timeout_when_incus_is_still_not_ready_at_the_deadline() {
     let fake = ready_fake(usize::MAX);
     let started = std::time::Instant::now();
-    let failure = instance_read(&with(
-        &fake.order(),
-        &json!({"ready": true, "timeout_seconds": 1}),
-    ))
+    let failure = incus_fixture!(
+        instance_read,
+        &with(&fake.order(), &json!({"ready": true, "timeout_seconds": 1}),)
+    )
     .expect_err("never ready");
     assert_eq!(failure.code, "incus.operation_timeout");
     assert!(
@@ -891,9 +897,12 @@ fn ready_takes_only_a_boolean() {
     let fake = ready_fake(0);
     for ready in [json!("yes"), json!(1), json!(null)] {
         assert_eq!(
-            instance_read(&with(&fake.order(), &json!({"ready": ready})))
-                .expect_err("refused")
-                .code,
+            incus_fixture!(
+                instance_read,
+                &with(&fake.order(), &json!({"ready": ready}))
+            )
+            .expect_err("refused")
+            .code,
             "incus.input_invalid",
             "{ready}"
         );
@@ -955,17 +964,20 @@ fn a_link_in_the_root_that_points_out_of_it_resolves_inside_it() {
         assert_eq!(read_value(&plain)["status"], json!("Running"), "{target}");
         let before = fake.targets().len();
         assert_eq!(
-            instance_read(&in_root(&fake, root.path()))
+            incus_fixture!(instance_read, &in_root(&fake, root.path()))
                 .expect_err("refused")
                 .code,
             "incus.api_failed",
             "{target}"
         );
         assert_eq!(
-            instance_read(&with(
-                &in_root(&fake, root.path()),
-                &json!({"ready": true, "timeout_seconds": 1})
-            ))
+            incus_fixture!(
+                instance_read,
+                &with(
+                    &in_root(&fake, root.path()),
+                    &json!({"ready": true, "timeout_seconds": 1})
+                )
+            )
             .expect_err("refused")
             .code,
             "incus.operation_timeout",
@@ -1015,7 +1027,7 @@ fn a_dot_dot_link_in_the_root_resolves_while_other_renames_run() {
     };
     let reads: Vec<_> = (0..200)
         .map(|_| {
-            instance_read(&in_root(&fake, root.path()))
+            incus_fixture!(instance_read, &in_root(&fake, root.path()))
                 .map_err(|failure| (failure.code, failure.detail))
         })
         .collect();
@@ -1043,7 +1055,9 @@ fn socket_root_refuses_a_proc_magic_link() {
         &json!({"socket_root": "/proc", "socket": magic}),
     );
     assert_eq!(
-        instance_read(&order).expect_err("refused").code,
+        incus_fixture!(instance_read, &order)
+            .expect_err("refused")
+            .code,
         "incus.api_failed"
     );
     assert_eq!(fake.targets().len(), before, "nothing reached the socket");
@@ -1074,7 +1088,7 @@ fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
     ];
     for case in invalid {
         assert_eq!(
-            instance_read(&with(&fake.order(), &case))
+            incus_fixture!(instance_read, &with(&fake.order(), &case))
                 .expect_err("refused")
                 .code,
             "incus.input_invalid",
@@ -1084,7 +1098,7 @@ fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
     for root in [scratch.path().join("missing"), file] {
         let case = json!({"socket_root": root.display().to_string(), "ready": true});
         assert_eq!(
-            instance_read(&with(&fake.order(), &case))
+            incus_fixture!(instance_read, &with(&fake.order(), &case))
                 .expect_err("refused")
                 .code,
             "incus.api_failed",
@@ -1111,10 +1125,10 @@ fn ready_takes_only_http_200_and_never_parses_the_body() {
     // A 202 for good is never ready.
     let fake = ready_fake(0);
     fake.ready.lock().expect("ready").then = reply(202, &sync(&Value::Null).1.to_string());
-    let failure = instance_read(&with(
-        &fake.order(),
-        &json!({"ready": true, "timeout_seconds": 1}),
-    ))
+    let failure = incus_fixture!(
+        instance_read,
+        &with(&fake.order(), &json!({"ready": true, "timeout_seconds": 1}),)
+    )
     .expect_err("never 200");
     assert_eq!(failure.code, "incus.operation_timeout");
     assert!(fake.targets().iter().all(|target| target == READY));
@@ -1185,7 +1199,7 @@ fn a_null_socket_without_socket_root_is_still_the_default_socket() {
     // Nothing connects: the order passes its socket check and stops at a budget of 0.
     let order =
         json!({"socket": null, "project": "throwaway", "name": "copy-1", "timeout_seconds": 0});
-    let failure = instance_read(&order).expect_err("the budget refuses");
+    let failure = incus_fixture!(instance_read, &order).expect_err("the budget refuses");
     assert_eq!(
         (failure.code, failure.detail.as_str()),
         ("incus.input_invalid", "timeout_seconds")
@@ -1210,7 +1224,7 @@ fn devices_answers_the_expanded_config_and_every_expanded_device_of_any_type() {
     let fake = Fake::new(routes(&devised()));
     let mut order = fake.order();
     order["devices"] = json!(true);
-    let read = instance_read(&order).expect("a read");
+    let read = incus_fixture!(instance_read, &order).expect("a read");
     assert_eq!(
         serde_json::to_value(&read).expect("JSON"),
         json!({
@@ -1237,7 +1251,8 @@ fn devices_answers_the_expanded_config_and_every_expanded_device_of_any_type() {
     );
     // With `expanded` too, both sets of fields come.
     order["expanded"] = json!(true);
-    let both = serde_json::to_value(instance_read(&order).expect("a read")).expect("JSON");
+    let both =
+        serde_json::to_value(incus_fixture!(instance_read, &order).expect("a read")).expect("JSON");
     assert!(
         both.get("disks").is_some() && both.get("expanded_devices").is_some(),
         "{both}"
@@ -1250,13 +1265,14 @@ fn without_devices_the_answer_is_byte_identical() {
     let plain =
         r#"{"state":"present","status":"Running","config":{"volatile.uuid":"u"},"snapshots":[]}"#;
     assert_eq!(
-        serde_json::to_string(&instance_read(&fake.order()).expect("a read")).expect("JSON"),
+        serde_json::to_string(&incus_fixture!(instance_read, &fake.order()).expect("a read"))
+            .expect("JSON"),
         plain
     );
     let mut off = fake.order();
     off["devices"] = json!(false);
     assert_eq!(
-        serde_json::to_string(&instance_read(&off).expect("a read")).expect("JSON"),
+        serde_json::to_string(&incus_fixture!(instance_read, &off).expect("a read")).expect("JSON"),
         plain
     );
     assert_eq!(fake.targets(), [INSTANCE, SNAPSHOTS, INSTANCE, SNAPSHOTS]);
@@ -1285,7 +1301,7 @@ fn devices_fails_an_answer_without_string_maps() {
         let mut order = fake.order();
         order["devices"] = json!(true);
         assert_eq!(
-            instance_read(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_read, &order).map_err(|failure| failure.code),
             Err("incus.api_failed"),
             "{metadata}"
         );
@@ -1299,7 +1315,7 @@ fn devices_takes_only_a_boolean() {
         let mut order = fake.order();
         order["devices"] = value;
         assert_eq!(
-            instance_read(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_read, &order).map_err(|failure| failure.code),
             Err("incus.input_invalid"),
             "{order}"
         );
@@ -1321,7 +1337,7 @@ fn devices_reads_within_one_deadline_of_at_most_60_seconds() {
     let mut order = fake.order();
     order["timeout_seconds"] = json!(2);
     order["devices"] = json!(true);
-    let failure = instance_read(&order).expect_err("a timeout");
+    let failure = incus_fixture!(instance_read, &order).expect_err("a timeout");
     assert_eq!(
         failure.code, "incus.operation_timeout",
         "{}",
@@ -1357,7 +1373,8 @@ fn instance_read_names_only_global_ipv4_addresses_on_the_requested_interface() {
     let fake = Fake::new(replies);
     let mut order = fake.order();
     order["ipv4_interface"] = json!("eth0");
-    let read = serde_json::to_value(instance_read(&order).expect("a read")).unwrap();
+    let read =
+        serde_json::to_value(incus_fixture!(instance_read, &order).expect("a read")).unwrap();
     assert_eq!(read["ipv4_addresses"], json!(["10.253.6.10"]));
     assert_eq!(fake.targets(), [INSTANCE, &state, SNAPSHOTS]);
 }

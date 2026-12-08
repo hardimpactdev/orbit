@@ -38,6 +38,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use orbit_incus::{
+    InstanceRequest, InstanceState, SnapshotRequest, SnapshotSource, State, UnshiftSource,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -138,7 +141,7 @@ fn pull_file(project: &str, name: &str, path: &str) -> Result<Option<String>, St
 
 /// A `orbit-git` failure as an action error; its detail masks any credential.
 fn git_error(failure: orbit_git::Failure) -> String {
-    format!("{}: {}", failure.code, failure.detail)
+    failure.to_string()
 }
 
 /// Git as `agent` inside the container.
@@ -243,49 +246,58 @@ fn fetch(
 }
 
 /// Orbit's container settings: an isolated ID map, 4 CPUs, 8 GiB and 4,096 processes, for a create and a copy alike.
-fn settings() -> Value {
-    json!({"security.idmap.isolated": "true", "limits.cpu": "4", "limits.memory": "8GiB", "limits.processes": "4096"})
+fn settings() -> std::collections::BTreeMap<String, String> {
+    let mut config = release_settings();
+    config.insert("security.idmap.isolated".into(), "true".into());
+    config
 }
 
-/// A release container's settings: Orbit's limits on the default unprivileged ID map, which every release of the
-/// Instance shares with its shared volume, so a clone needs no shift either.
-fn release_settings() -> Value {
-    json!({"limits.cpu": "4", "limits.memory": "8GiB", "limits.processes": "4096"})
+/// The resource limits that apply to every release of an Instance.
+fn release_settings() -> std::collections::BTreeMap<String, String> {
+    [
+        ("limits.cpu", "4"),
+        ("limits.memory", "8GiB"),
+        ("limits.processes", "4096"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.into()))
+    .collect()
 }
 
 /// Makes the container from the Instance image in the flavor's project, with [`settings`] and `config`, and a 40 GiB root
 /// disk where the pool can bound it (a btrfs pool takes no size).
-fn create_from_image(
-    s: &Settings,
-    flavor: Flavor,
-    name: &str,
-    config: &Value,
-) -> Result<&'static str, String> {
+fn create_from_image(s: &Settings, flavor: Flavor, name: &str) -> Result<&'static str, String> {
     let pool = instances::pool(s, flavor);
     let role = match flavor {
         Flavor::Development => "app-dev",
         Flavor::Production => "app-prod",
     };
-    let driver = orbit_incus::pool_read(&json!({"pool": pool, "timeout_ms": 30_000}))
-        .map_err(|f| match f.code {
-            "incus.pool_missing" => format!("pool {pool} not found: add the {role} role first"),
-            _ => incus::incus_error(f),
-        })?
-        .driver;
-    let mut merged = match flavor {
+    let driver = orbit_incus::pool_read(&orbit_incus::PoolQuery {
+        pool: pool.clone(),
+        timeout_ms: 30_000,
+        socket: None,
+    })
+    .map_err(|f| match f.code {
+        "incus.pool_missing" => format!("pool {pool} not found: add the {role} role first"),
+        _ => incus::incus_error(f),
+    })?
+    .driver;
+    let config = match flavor {
         Flavor::Development => settings(),
         Flavor::Production => release_settings(),
     };
-    if let (Some(m), Some(c)) = (merged.as_object_mut(), config.as_object()) {
-        m.extend(c.clone());
-    }
-    let mut input = json!({
-        "project": instances::project(s, flavor), "name": name, "image": instances::image(s), "timeout_seconds": 600,
-        "config": merged,
-    });
-    if driver == "zfs" {
-        input["root"] = json!({"pool": pool, "size": "40GiB"});
-    }
+    let input = orbit_incus::CreateRequest {
+        project: instances::project(s, flavor),
+        name: name.into(),
+        image: instances::image(s),
+        timeout_seconds: 600,
+        config,
+        socket: None,
+        root: (driver == "zfs").then(|| orbit_incus::RootDisk {
+            pool,
+            size: "40GiB".into(),
+        }),
+    };
     orbit_incus::instance_create(&input).map_err(incus::incus_error)?;
     Ok("image")
 }
@@ -311,12 +323,8 @@ fn copy_seed(
         ));
     }
     attach::own_acl(s, instance_id, &BTreeSet::new())?;
-    incus::ensure(
-        project,
-        name,
-        600,
-        copy_order(s, instance_id, project, source, snapshot),
-    )?;
+    orbit_incus::instance_ensure(&copy_order(s, instance_id, project, name, source, snapshot))
+        .map_err(incus::incus_error)?;
     Ok("seed")
 }
 
@@ -325,12 +333,28 @@ fn copy_order(
     s: &Settings,
     instance_id: u64,
     project: &str,
+    name: &str,
     source: &str,
     snapshot: &str,
-) -> Value {
-    json!({"state": "stopped", "profiles": ["default"], "config": settings(),
-        "devices": {"eth0": access::instance_nic(s, instance_id)},
-        "source": {"project": project, "instance": source, "snapshot": snapshot}})
+) -> InstanceRequest {
+    InstanceRequest {
+        project: project.into(),
+        name: name.into(),
+        timeout_seconds: 600,
+        state: InstanceState::Stopped,
+        profiles: Some(vec!["default".into()]),
+        config: Some(settings()),
+        devices: Some(std::collections::BTreeMap::from([(
+            "eth0".into(),
+            access::instance_nic(s, instance_id),
+        )])),
+        source: Some(SnapshotSource {
+            project: project.into(),
+            instance: source.into(),
+            snapshot: snapshot.into(),
+        }),
+        ..InstanceRequest::default()
+    }
 }
 
 /// Writes a stopped copy's own machine id, from its Incus UUID, as Orbit's create writes it before the first start. The
@@ -364,18 +388,25 @@ fn start_container(project: &str, name: &str, unshift: Option<&str>) -> Result<(
     if incus::instance(project, name)?.is_some_and(|c| c.status != "Running") {
         incus::mask_wait_online(project, name)?;
     }
-    let mut order = json!({"state": "running"});
-    if let Some(source) = unshift {
-        order["unshift"] = json!({"project": project, "instance": source});
-    }
-    if let Err(e) = incus::ensure(project, name, 120, order) {
+    let order = InstanceRequest {
+        unshift: unshift.map(|source| UnshiftSource {
+            project: project.into(),
+            instance: source.into(),
+        }),
+        ..InstanceRequest::new(project, name, 120, InstanceState::Running)
+            .map_err(incus::incus_error)?
+    };
+    if let Err(e) = orbit_incus::instance_ensure(&order).map_err(incus::incus_error) {
         if unshift.is_some() && e.starts_with("incus.idmap_unshift") {
-            let _ = incus::ensure(
-                project,
-                name,
-                120,
-                json!({"state": "absent", "force": true}),
-            );
+            let cleanup = InstanceRequest {
+                project: project.into(),
+                name: name.into(),
+                state: InstanceState::Absent,
+                force: true,
+                timeout_seconds: 120,
+                ..InstanceRequest::default()
+            };
+            let _ = orbit_incus::instance_ensure(&cleanup);
             return Err(format!("instance.clone_idmap_unshift_failed: {e}"));
         }
         return Err(e);
@@ -655,15 +686,17 @@ fn wait_port(project: &str, name: &str, port: u16) -> Result<(), String> {
 }
 
 /// One snapshot of the container, `present` or `absent`.
-fn snapshot(project: &str, name: &str, snapshot: &str, state: &str) -> Result<u32, String> {
-    let mut order = json!({
-        "project": project, "instance": name, "name": snapshot, "state": state, "timeout_ms": 300_000,
-    });
-    // A seed is a stopped-units filesystem snapshot, never the running state.
-    if state == "present" {
-        order["stateful"] = json!(false);
-    }
-    orbit_incus::snapshot_ensure(&order).map_err(incus::incus_error)
+fn snapshot(project: &str, name: &str, snapshot: &str, state: State) -> Result<u32, String> {
+    orbit_incus::snapshot_ensure(&SnapshotRequest {
+        project: project.into(),
+        instance: name.into(),
+        name: snapshot.into(),
+        state,
+        timeout_ms: 300_000,
+        stateful: (state == State::Present).then_some(false),
+        ..SnapshotRequest::default()
+    })
+    .map_err(incus::incus_error)
 }
 
 /// The container's mail path to the node's Mailpit and, with [`mail::Mail::Mailpit`], the stock mailer line (Orbit's
@@ -897,18 +930,21 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         json!([])
     };
     if existed {
-        incus::ensure(
-            &project,
-            &name,
-            300,
-            json!({"state": "absent", "force": true}),
-        )?;
+        orbit_incus::instance_ensure(&InstanceRequest {
+            force: true,
+            ..InstanceRequest::new(&project, &name, 300, InstanceState::Absent)
+                .map_err(incus::incus_error)?
+        })
+        .map_err(incus::incus_error)?;
     }
     // The servers the Instance attached go with its container: its own ACL is no longer in use.
-    orbit_incus::acl_ensure(
-        &json!({"project": "default", "name": access::instance_acl(s, p.instance_id),
-        "state": "absent", "timeout_ms": 60_000}),
-    )
+    orbit_incus::acl_ensure(&orbit_incus::AclRequest {
+        project: "default".into(),
+        name: access::instance_acl(s, p.instance_id),
+        state: State::Absent,
+        timeout_ms: 60_000,
+        ..orbit_incus::AclRequest::default()
+    })
     .map_err(incus::incus_error)?;
     let mirror = mirror(s, p.instance_id);
     match std::fs::remove_dir_all(&mirror) {
@@ -932,8 +968,8 @@ mod tests {
     #[test]
     fn a_seed_copy_takes_its_own_nic() {
         let s = &crate::executor::tests::ctx().roles;
-        let order = copy_order(s, 9, "orbit-dev", "instance-3", "seed-c1");
-        let nic = &order["devices"]["eth0"];
+        let order = copy_order(s, 9, "orbit-dev", "instance-9", "instance-3", "seed-c1");
+        let nic = &order.devices.expect("seed devices")["eth0"];
         assert_eq!(
             nic["security.acls"],
             format!("{},{}", access::guard_acl(s), access::instance_acl(s, 9))
@@ -941,8 +977,8 @@ mod tests {
         assert_eq!(nic["security.acls.default.egress.action"], "reject");
         assert_eq!(nic["network"], instances::bridge(s));
         // Not the default's reserved address: the copy's create reserves the one the bridge gives it.
-        assert!(nic.get("ipv4.address").is_none(), "{nic}");
-        assert_eq!(order["source"]["instance"], "instance-3");
+        assert!(nic.get("ipv4.address").is_none(), "{nic:?}");
+        assert_eq!(order.source.expect("seed source").instance, "instance-3");
     }
 
     #[test]

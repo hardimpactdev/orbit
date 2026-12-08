@@ -19,6 +19,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use orbit_incus::{NetworkRequest, PoolQuery, PoolRequest, ProfileRequest, ProjectRequest};
 use serde_json::{Value, json};
 
 use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime};
@@ -580,7 +581,7 @@ pub fn host_free(local: &orbit_incus::Local, r: &Removal) -> Result<(), String> 
     let deadline = Instant::now() + Duration::from_secs(REMOVAL_SECS);
     let read = |path: &str| {
         local
-            .query_optional(path, deadline)
+            .query_optional::<Value>(path, deadline)
             .map_err(crate::executor::instance::incus::incus_error)
     };
     if read(&format!("/1.0/projects/{}", r.project))?.is_some() {
@@ -649,7 +650,7 @@ fn host_remove_with(
     let deadline = Instant::now() + Duration::from_secs(REMOVAL_SECS);
     let read = |path: &str| {
         local
-            .query_optional(path, deadline)
+            .query_optional::<Value>(path, deadline)
             .map_err(crate::executor::instance::incus::incus_error)
     };
     let change = |method: &str, path: &str, body: Option<&Value>| {
@@ -683,7 +684,7 @@ fn host_remove_with(
         // The default profile cannot be deleted; emptying it, under the ETag of its read, lets the project go.
         let profile = format!("/1.0/profiles/default?project={}", r.project);
         if let Some((_, etag)) = local
-            .query_tagged(&profile, deadline)
+            .query_tagged::<Value>(&profile, deadline)
             .map_err(crate::executor::instance::incus::incus_error)?
         {
             local
@@ -834,27 +835,47 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
 /// files are root's and world-readable, so the container reads them as `nobody`. Every session gets
 /// the runtime folder's `PATH`, Vite+ home, and `proxy` (`http://<gateway>:3128`) as its egress
 /// proxy.
-pub fn profile(host: &Host, proxy: Option<&str>) -> serde_json::Value {
+pub fn profile(host: &Host, proxy: Option<&str>) -> ProfileRequest {
     let mut config = BTreeMap::from([("environment.PATH".to_owned(), host.path.clone())]);
     for (key, value) in environment(&host.vp_home, proxy) {
         config.insert(format!("environment.{key}"), value);
     }
-    let mut devices = json!({
-        "root": {"type": "disk", "path": "/", "pool": host.pool},
-        "eth0": access::nic(&host.bridge, &host.guard_acl),
-    });
+    let device = |properties: &[(&str, &str)]| -> BTreeMap<String, String> {
+        properties
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect()
+    };
+    let mut devices = BTreeMap::from([
+        (
+            "root".into(),
+            device(&[("type", "disk"), ("path", "/"), ("pool", &host.pool)]),
+        ),
+        ("eth0".into(), access::nic(&host.bridge, &host.guard_acl)),
+    ]);
     let mut host_sources = Vec::new();
     if let Some(runtime) = &host.runtime {
-        devices["runtime"] = json!({"type": "disk", "source": runtime, "path": runtime, "readonly": "true",
-            "shift": "false"});
+        devices.insert(
+            "runtime".into(),
+            device(&[
+                ("type", "disk"),
+                ("source", runtime),
+                ("path", runtime),
+                ("readonly", "true"),
+                ("shift", "false"),
+            ]),
+        );
         host_sources.push(runtime.clone());
     }
-    json!({
-        "project": host.project, "name": "default", "state": "present", "timeout_ms": 60_000,
-        "config": config,
-        "devices": devices,
-        "host_sources": host_sources,
-    })
+    ProfileRequest {
+        project: host.project.clone(),
+        name: "default".into(),
+        timeout_ms: 60_000,
+        config,
+        devices,
+        host_sources,
+        ..ProfileRequest::default()
+    }
 }
 
 /// The first `/24` of `10.253.0.0/16` that no address or route of the node touches, as `10.253.<n>`.
@@ -1038,9 +1059,12 @@ pub fn converge(
     // The profile's NICs name the guard ACL, so it exists first.
     changes += access::guard_ensure(&host.guard_acl, &host.allowed_bridge_ports, gateway_ip)?;
 
-    changes += orbit_incus::project_ensure(&json!({
-        "name": host.project, "state": "present", "timeout_ms": 60_000, "config": project_config(host),
-    }))
+    changes += orbit_incus::project_ensure(&ProjectRequest {
+        name: host.project.clone(),
+        timeout_ms: 60_000,
+        config: project_config(host),
+        ..ProjectRequest::default()
+    })
     .map_err(incus)?;
     let proxy = egress::origin(gateway);
     changes += orbit_incus::profile_ensure(&profile(host, Some(&proxy))).map_err(incus)?;
@@ -1067,7 +1091,9 @@ fn converge_existing_instances(
     let local = orbit_incus::Local::default();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let list_path = format!("/1.0/instances?project={}&recursion=1", host.project);
-    let list = local.query(&list_path, deadline).map_err(incus_err)?;
+    let list = local
+        .query::<Value>(&list_path, deadline)
+        .map_err(incus_err)?;
     let Some(items) = list.as_array() else {
         return Ok((false, Vec::new()));
     };
@@ -1289,20 +1315,23 @@ where
 
 /// The `incus.network.ensure` order for the Instance bridge: NAT IPv4, no IPv6, and `raw.dnsmasq: port=0`
 /// so dnsmasq serves DHCP without exposing DNS on port 53 to containers (`instance-host.yml`).
-pub fn bridge_order(bridge: &str, address: &str) -> serde_json::Value {
-    json!({
-        "project": "default",
-        "name": bridge,
-        "state": "present",
-        "type": "bridge",
-        "timeout_ms": 60_000,
-        "config": {
-            "ipv4.address": address,
-            "ipv4.nat": "true",
-            "ipv6.address": "none",
-            "raw.dnsmasq": "port=0",
-        },
-    })
+pub fn bridge_order(bridge: &str, address: &str) -> NetworkRequest {
+    NetworkRequest {
+        project: "default".into(),
+        name: bridge.into(),
+        kind: Some("bridge".into()),
+        timeout_ms: 60_000,
+        config: [
+            ("ipv4.address", address),
+            ("ipv4.nat", "true"),
+            ("ipv6.address", "none"),
+            ("raw.dnsmasq", "port=0"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect(),
+        ..NetworkRequest::default()
+    }
 }
 
 /// Whether `pool` is already this prefix's ZFS Incus pool on `dataset`.
@@ -1323,19 +1352,18 @@ pub fn converge_pool(
     zfs_exists: impl Fn(&str) -> Result<bool, String>,
 ) -> Result<(u32, orbit_incus::PoolRead), String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
-    let mut read_req = json!({"pool": host.pool, "timeout_ms": 30_000});
-    if let Some(socket) = socket {
-        read_req["socket"] = json!(socket);
-    }
+    let read_req = PoolQuery {
+        pool: host.pool.clone(),
+        timeout_ms: 30_000,
+        socket: socket.map(str::to_owned),
+    };
     let existing = match orbit_incus::pool_read(&read_req) {
         Ok(pool) => Some(pool),
         Err(f) if f.code == "incus.pool_missing" => None,
         Err(f) => return Err(incus(f)),
     };
     let mut order = pool_order(host, existing.as_ref(), nested, filesystem, zfs_exists)?;
-    if let Some(socket) = socket {
-        order["socket"] = json!(socket);
-    }
+    order.socket = socket.map(str::to_owned);
     let changes = orbit_incus::pool_ensure(&order).map_err(|f| match f.code {
         "incus.pool_driver_unsupported" => format!(
             "instance.pool_driver_unsupported: pool {} must use zfs or btrfs",
@@ -1366,16 +1394,16 @@ pub fn pool_order(
     nested: bool,
     filesystem: impl Fn(&str) -> Option<String>,
     zfs_exists: impl Fn(&str) -> Result<bool, String>,
-) -> Result<serde_json::Value, String> {
-    let btrfs_order = || {
-        json!({
-            "pool": host.pool,
-            "driver": "btrfs",
-            "source": format!("{}/pool", host.nested_source),
-            "config": {host.pool_owner.as_str(): "true"},
-            "timeout_ms": 60_000,
-        })
+) -> Result<PoolRequest, String> {
+    let request = |driver: &str, source: String| PoolRequest {
+        pool: host.pool.clone(),
+        driver: driver.into(),
+        source,
+        config: BTreeMap::from([(host.pool_owner.clone(), "true".into())]),
+        timeout_ms: 60_000,
+        socket: None,
     };
+    let btrfs_order = || request("btrfs", format!("{}/pool", host.nested_source));
     if let Some(pool) = existing {
         return match &host.zfs_parent_dataset {
             Some(parent) => {
@@ -1389,13 +1417,7 @@ pub fn pool_order(
                         host.pool, host.pool_owner
                     ));
                 }
-                Ok(json!({
-                    "pool": host.pool,
-                    "driver": "zfs",
-                    "source": dataset,
-                    "config": {host.pool_owner.as_str(): "true"},
-                    "timeout_ms": 60_000,
-                }))
+                Ok(request("zfs", dataset))
             }
             None => Ok(btrfs_order()),
         };
@@ -1414,13 +1436,7 @@ pub fn pool_order(
                 host.pool, host.pool_owner
             ));
         }
-        return Ok(json!({
-            "pool": host.pool,
-            "driver": "zfs",
-            "source": dataset,
-            "config": {host.pool_owner.as_str(): "true"},
-            "timeout_ms": 60_000,
-        }));
+        return Ok(request("zfs", dataset));
     }
     if !nested {
         return Err(format!(
@@ -2204,52 +2220,48 @@ exit 0
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"));
         // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
-        assert_eq!(real["devices"]["eth0"]["security.acls"], "orbit-instances");
+        assert_eq!(real.devices["eth0"]["security.acls"], "orbit-instances");
         assert_eq!(
-            real["devices"]["eth0"]["security.acls.default.egress.action"],
+            real.devices["eth0"]["security.acls.default.egress.action"],
             "reject"
         );
-        assert_eq!(real["devices"]["eth0"]["security.ipv4_filtering"], "true");
-        assert_eq!(real["devices"]["eth0"]["security.mac_filtering"], "true");
-        assert_eq!(real["devices"]["runtime"]["shift"], "false");
-        assert_eq!(real["devices"]["runtime"]["readonly"], "true");
-        assert_eq!(real["devices"]["eth0"]["security.port_isolation"], "true");
-        assert_eq!(real["devices"]["root"]["pool"], "orbit-instances");
-        assert_eq!(real["host_sources"], json!(["/opt/orbit-runtime"]));
+        assert_eq!(real.devices["eth0"]["security.ipv4_filtering"], "true");
+        assert_eq!(real.devices["eth0"]["security.mac_filtering"], "true");
+        assert_eq!(real.devices["runtime"]["shift"], "false");
+        assert_eq!(real.devices["runtime"]["readonly"], "true");
+        assert_eq!(real.devices["eth0"]["security.port_isolation"], "true");
+        assert_eq!(real.devices["root"]["pool"], "orbit-instances");
+        assert_eq!(real.host_sources, ["/opt/orbit-runtime"]);
         assert_eq!(
-            real["config"]["environment.https_proxy"],
+            real.config["environment.https_proxy"],
             "http://10.253.0.1:3128"
         );
         assert_eq!(
-            real["config"]["environment.NO_PROXY"],
+            real.config["environment.NO_PROXY"],
             "localhost,127.0.0.1,::1,10.253.0.1,.orbit,.omega,.test,.prod"
         );
         assert_eq!(
-            real["config"]["environment.no_proxy"],
+            real.config["environment.no_proxy"],
             "localhost,127.0.0.1,::1,10.253.0.1,.orbit,.omega,.test,.prod"
         );
         assert_eq!(
-            real["config"]["environment.VP_HOME"],
+            real.config["environment.VP_HOME"],
             "/var/lib/orbit/vite-plus-home"
         );
-        assert_eq!(real["config"]["environment.VP_NO_UPDATE_CHECK"], "1");
-        assert_eq!(real["config"]["environment.NODE_USE_ENV_PROXY"], "1");
+        assert_eq!(real.config["environment.VP_NO_UPDATE_CHECK"], "1");
+        assert_eq!(real.config["environment.NODE_USE_ENV_PROXY"], "1");
         let releases = Host {
             runtime: None,
             ..host.clone()
         };
         let release = profile(&releases, Some("http://10.253.0.1:3128"));
-        assert!(release["devices"].get("runtime").is_none());
-        assert_eq!(release["host_sources"], json!([]));
+        assert!(!release.devices.contains_key("runtime"));
+        assert!(release.host_sources.is_empty());
         let plain = profile(&host, None);
-        assert!(plain["config"].get("environment.http_proxy").is_none());
-        assert!(
-            plain["config"]
-                .get("environment.NODE_USE_ENV_PROXY")
-                .is_none()
-        );
+        assert!(!plain.config.contains_key("environment.http_proxy"));
+        assert!(!plain.config.contains_key("environment.NODE_USE_ENV_PROXY"));
         assert_eq!(
-            plain["config"]["environment.VP_HOME"],
+            plain.config["environment.VP_HOME"],
             "/var/lib/orbit/vite-plus-home"
         );
     }
@@ -2278,10 +2290,10 @@ exit 0
         assert!(folder.is_dir());
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(folder.permissions().mode() & 0o777, 0o711);
-        assert_eq!(order["pool"], "orbit-omega-instances");
-        assert_eq!(order["driver"], "btrfs");
-        assert_eq!(order["source"], format!("{}/pool", host.nested_source));
-        assert_eq!(order["config"]["user.orbit-omega.instance-host"], "true");
+        assert_eq!(order.pool, "orbit-omega-instances");
+        assert_eq!(order.driver, "btrfs");
+        assert_eq!(order.source, format!("{}/pool", host.nested_source));
+        assert_eq!(order.config["user.orbit-omega.instance-host"], "true");
         // A second run finds the folder and makes the same order; with the pool there, `pool_ensure` answers 0.
         assert_eq!(
             pool_order(&host, None, true, btrfs, no_zfs),
@@ -2292,11 +2304,11 @@ exit 0
             "/1.0/storage-pools/orbit-omega-instances",
             json!({"name": "orbit-omega-instances", "driver": "btrfs", "config": {}}),
         );
-        let existing = orbit_incus::pool_read(&json!({
-            "socket": fake.socket(),
-            "pool": "orbit-omega-instances",
-            "timeout_ms": 5000,
-        }))
+        let existing = orbit_incus::pool_read(&PoolQuery {
+            socket: Some(fake.socket()),
+            pool: "orbit-omega-instances".into(),
+            timeout_ms: 5_000,
+        })
         .expect("pool read");
         assert_eq!(
             pool_order(&host, Some(&existing), true, btrfs, no_zfs),
@@ -2319,10 +2331,10 @@ exit 0
         };
         let order = pool_order(&host, None, false, |_| None, |ds| Ok(ds == "fast"))
             .expect("the zfs pool order");
-        assert_eq!(order["pool"], "omega-instances");
-        assert_eq!(order["driver"], "zfs");
-        assert_eq!(order["source"], "fast/omega-instances");
-        assert_eq!(order["config"]["user.orbit-omega.instance-host"], "true");
+        assert_eq!(order.pool, "omega-instances");
+        assert_eq!(order.driver, "zfs");
+        assert_eq!(order.source, "fast/omega-instances");
+        assert_eq!(order.config["user.orbit-omega.instance-host"], "true");
 
         // Missing parent dataset refuses before any Incus call.
         let err = pool_order(&host, None, false, |_| None, |_| Ok(false)).unwrap_err();
@@ -2441,8 +2453,8 @@ exit 0
     fn bridge_order_disables_dnsmasq_dns_on_fresh_and_existing_bridges() {
         let fake = orbit_incus::fake::Fake::new();
         let mut order = bridge_order("orbitomegainst0", "10.253.2.1/24");
-        order["socket"] = json!(fake.socket());
-        assert_eq!(order["config"]["raw.dnsmasq"], "port=0");
+        order.socket = Some(fake.socket());
+        assert_eq!(order.config["raw.dnsmasq"], "port=0");
 
         // Fresh bridge gets raw.dnsmasq=port=0.
         assert_eq!(orbit_incus::network_ensure(&order), Ok(1));
@@ -2470,7 +2482,7 @@ exit 0
             }),
         );
         let mut order = bridge_order("orbitomegainst0", "10.253.2.1/24");
-        order["socket"] = json!(existing.socket());
+        order.socket = Some(existing.socket());
         assert_eq!(orbit_incus::network_ensure(&order), Ok(1));
         assert!(existing.calls().iter().any(|c| c.method == "PATCH"));
         let doc = existing

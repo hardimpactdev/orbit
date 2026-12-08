@@ -177,11 +177,12 @@ impl Facts {
 }
 
 fn read_default_profile(project: &str) -> Option<BTreeMap<String, String>> {
-    match orbit_incus::profile_read(&serde_json::json!({
-        "project": project,
-        "name": "default",
-        "timeout_ms": 5_000,
-    }))
+    match orbit_incus::profile_read(&orbit_incus::ProfileQuery {
+        project: project.into(),
+        name: "default".into(),
+        timeout_ms: 5_000,
+        socket: None,
+    })
     .ok()?
     {
         orbit_incus::ProfileRead::Present { config, .. } => Some(config),
@@ -192,13 +193,13 @@ fn read_default_profile(project: &str) -> Option<BTreeMap<String, String>> {
 fn read_bridge(bridge: &str) -> Option<BridgeFact> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let path = format!("/1.0/networks/{bridge}?project=default");
-    let doc = orbit_incus::Local::default().query(&path, deadline).ok()?;
-    let config = doc.get("config")?.as_object()?;
-    let address = config
-        .get("ipv4.address")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let dnsmasq_disabled = config.get("raw.dnsmasq").and_then(|v| v.as_str()) == Some("port=0");
+    #[derive(serde::Deserialize)]
+    struct Network {
+        config: BTreeMap<String, String>,
+    }
+    let mut network: Network = orbit_incus::Local::default().query(&path, deadline).ok()?;
+    let address = network.config.remove("ipv4.address");
+    let dnsmasq_disabled = network.config.get("raw.dnsmasq").map(String::as_str) == Some("port=0");
     Some(BridgeFact {
         address,
         dnsmasq_disabled,

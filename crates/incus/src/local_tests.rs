@@ -238,7 +238,10 @@ fn serve(
         return;
     };
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-    let _ = write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    let _ = write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
     let socket = WebSocket::from_raw_socket(stream, Role::Server, None);
     let secret = path.split("?secret=").nth(1).unwrap_or("").to_owned();
     match secret.as_str() {
@@ -440,14 +443,14 @@ fn query_reads_only_paths_under_the_api() {
     let local = fake.local();
     assert_eq!(
         local
-            .query("/etc/passwd", Instant::now() + Duration::from_secs(1))
+            .query::<Value>("/etc/passwd", Instant::now() + Duration::from_secs(1))
             .expect_err("refused")
             .code,
         "incus.input_invalid"
     );
     assert_eq!(
         local
-            .query("/1.0 x", Instant::now() + Duration::from_secs(1))
+            .query::<Value>("/1.0 x", Instant::now() + Duration::from_secs(1))
             .expect_err("refused")
             .code,
         "incus.input_invalid"
@@ -470,18 +473,18 @@ fn query_optional_treats_only_404_as_missing() {
     let deadline = Instant::now() + Duration::from_secs(2);
     assert_eq!(
         local
-            .query_optional("/1.0/network-acls/present?project=default", deadline)
+            .query_optional::<Value>("/1.0/network-acls/present?project=default", deadline)
             .expect("200"),
         Some(json!({"egress": []}))
     );
     assert_eq!(
         local
-            .query_optional("/1.0/network-acls/missing?project=default", deadline)
+            .query_optional::<Value>("/1.0/network-acls/missing?project=default", deadline)
             .expect("404 is None"),
         None
     );
     let err = local
-        .query_optional("/1.0/network-acls/broken?project=default", deadline)
+        .query_optional::<Value>("/1.0/network-acls/broken?project=default", deadline)
         .expect_err("500 must fail");
     assert_eq!(err.code, API_FAILED);
 }
@@ -508,7 +511,12 @@ fn a_large_file_streams_once_in_each_direction() {
             let mut reader = BufReader::new(&mut client);
             let mut line = String::new();
             reader.read_line(&mut line).expect("the request line");
-            assert_eq!(line, format!("{method} /1.0/instances/demo/files?project=orbit-dev&path=%2Fsrv%2Fa%20b HTTP/1.0\r\n"));
+            assert_eq!(
+                line,
+                format!(
+                    "{method} /1.0/instances/demo/files?project=orbit-dev&path=%2Fsrv%2Fa%20b HTTP/1.0\r\n"
+                )
+            );
             let mut headers = Vec::new();
             loop {
                 line.clear();
@@ -535,7 +543,7 @@ fn a_large_file_streams_once_in_each_direction() {
                     );
                 }
                 reader
-                    .take(len as u64)
+                    .take(u64::try_from(len).expect("file length"))
                     .read_to_end(&mut uploaded)
                     .expect("file upload");
                 client
@@ -557,7 +565,13 @@ fn a_large_file_streams_once_in_each_direction() {
         mode: 0o640,
     };
     local
-        .put_file(path, owner, len as u64, bytes.as_slice(), deadline)
+        .put_file(
+            path,
+            owner,
+            u64::try_from(len).expect("file length"),
+            bytes.as_slice(),
+            deadline,
+        )
         .expect("one upload");
     let mut downloaded = Vec::new();
     let read = local

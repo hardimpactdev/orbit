@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::instance::no_proxy;
 use crate::read::string_map;
-use crate::{connect, input, not_converged, plain, Failure, State, NAME};
+use crate::{connect, not_converged, plain, Failure, State, NAME};
 
 /// What `incus.profile.read` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,35 +30,48 @@ pub enum ProfileRead {
     },
 }
 
-#[derive(Debug, Deserialize)]
+/// Profile request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EnsureInput {
+pub struct EnsureInput {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    name: String,
-    state: State,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus resource name.
+    pub name: String,
+    /// Desired presence or running state.
+    pub state: State,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
     /// Omitted keeps the description Incus holds. Present and empty clears it.
     #[serde(default, deserialize_with = "crate::instance::given")]
-    description: Option<String>,
+    pub description: Option<String>,
+    /// Configuration keys and their values.
     #[serde(default)]
-    config: BTreeMap<String, String>,
+    pub config: BTreeMap<String, String>,
+    /// Devices of the resource.
     #[serde(default)]
-    devices: BTreeMap<String, BTreeMap<String, String>>,
+    pub devices: BTreeMap<String, BTreeMap<String, String>>,
     /// Absolute host paths a folder disk may mount. The Gateway sends them.
     #[serde(default)]
-    host_sources: Vec<String>,
+    pub host_sources: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// Profile query parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadInput {
+pub struct ReadInput {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    name: String,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus resource name.
+    pub name: String,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
 }
 
 /// Merge one profile's description and admitted keys, or remove the profile when nothing uses it.
@@ -73,9 +86,8 @@ struct ReadInput {
 ///
 /// `incus.input_invalid`, `incus.project_missing`, `incus.project_profiles_not_owned`, `incus.profile_in_use`,
 /// `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
-pub fn profile_ensure(raw: &Value) -> Result<u32, Failure> {
-    let input: EnsureInput = input(raw)?;
-    if !wanted(&input) {
+pub fn profile_ensure(input: &EnsureInput) -> Result<u32, Failure> {
+    if !wanted(input) {
         return Err(Failure::new(
             "incus.input_invalid",
             "present takes a closed configuration, devices and host sources; absent takes none",
@@ -90,7 +102,7 @@ pub fn profile_ensure(raw: &Value) -> Result<u32, Failure> {
     let found = client.get(&path)?;
     match input.state {
         State::Absent => remove(&client, &path, &input.project, &input.name, found),
-        State::Present => apply(&client, &path, &input, found),
+        State::Present => apply(&client, &path, input, found),
     }
 }
 
@@ -101,8 +113,7 @@ pub fn profile_ensure(raw: &Value) -> Result<u32, Failure> {
 /// # Errors
 ///
 /// `incus.input_invalid`, `incus.operation_timeout` or `incus.api_failed`.
-pub fn profile_read(raw: &Value) -> Result<ProfileRead, Failure> {
-    let input: ReadInput = input(raw)?;
+pub fn profile_read(input: &ReadInput) -> Result<ProfileRead, Failure> {
     let client = connect(
         input.socket.as_deref(),
         input.timeout_ms,
@@ -602,8 +613,8 @@ mod tests {
             "present",
             &json!({ "description": "runtime", "config": config(), "devices": device() }),
         );
-        assert_eq!(profile_ensure(&body).expect("create"), 1);
-        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("create"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("again"), 0);
         let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
         assert_eq!(methods, ["GET", "GET", "POST", "GET", "GET", "GET"]);
         let doc = fake
@@ -629,10 +640,13 @@ mod tests {
             )
         };
         assert_eq!(
-            profile_ensure(&nic(json!({
-                "security.ipv4_filtering": "true",
-                "security.mac_filtering": "true",
-            }))),
+            incus_fixture!(
+                profile_ensure,
+                &nic(json!({
+                    "security.ipv4_filtering": "true",
+                    "security.mac_filtering": "true",
+                }))
+            ),
             Ok(1)
         );
         let doc = fake
@@ -649,7 +663,8 @@ mod tests {
             json!({"security.mac_filtering": "false"}),
         ] {
             assert_eq!(
-                profile_ensure(&nic(refused.clone())).map_err(|failure| failure.code),
+                incus_fixture!(profile_ensure, &nic(refused.clone()))
+                    .map_err(|failure| failure.code),
                 Err("incus.input_invalid"),
                 "{refused}"
             );
@@ -673,10 +688,10 @@ mod tests {
             "present",
             &json!({ "description": "runtime", "config": config(), "devices": device() }),
         );
-        assert_eq!(profile_ensure(&body).expect("put"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("put"), 1);
         assert_eq!(fake.calls()[2].method, "PUT");
         assert_eq!(fake.calls()[2].if_match.as_deref(), Some("\"t1\""));
-        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("again"), 0);
         assert_eq!(
             fake.doc("/1.0/profiles/default?project=proj").expect("doc")["devices"]["root"]["pool"],
             "default"
@@ -700,12 +715,15 @@ mod tests {
         let socket = fake.socket();
         let read =
             json!({ "socket": socket, "project": "proj", "name": "default", "timeout_ms": 5000 });
-        assert_eq!(profile_read(&read).expect("absent"), ProfileRead::Absent);
+        assert_eq!(
+            incus_fixture!(profile_read, &read).expect("absent"),
+            ProfileRead::Absent
+        );
         fake.insert(
             "/1.0/profiles/default?project=proj",
             json!({ "name": "default", "project": "proj", "description": "runtime", "config": config(), "devices": device(), "used_by": null }),
         );
-        let present = profile_read(&read).expect("present");
+        let present = incus_fixture!(profile_read, &read).expect("present");
         assert!(matches!(present, ProfileRead::Present { used_by, .. } if used_by.is_empty()));
         assert!(fake.calls().iter().all(|call| call.method == "GET"));
     }
@@ -727,7 +745,9 @@ mod tests {
                 &json!({ "devices": { "root": device } }),
             );
             assert_eq!(
-                profile_ensure(&body).expect_err("device").code,
+                incus_fixture!(profile_ensure, &body)
+                    .expect_err("device")
+                    .code,
                 "incus.input_invalid"
             );
         }
@@ -737,7 +757,9 @@ mod tests {
             &json!({ "config": { "environment.PATH": "relative" } }),
         );
         assert_eq!(
-            profile_ensure(&body).expect_err("path").code,
+            incus_fixture!(profile_ensure, &body)
+                .expect_err("path")
+                .code,
             "incus.input_invalid"
         );
         assert_eq!(fake.calls(), Vec::new());
@@ -747,7 +769,7 @@ mod tests {
             json!({ "name": "default", "project": "proj", "description": "", "config": {}, "devices": {}, "used_by": ["/1.0/instances/app"] }),
         );
         assert_eq!(
-            profile_ensure(&ensure(&socket, "absent", &json!({})))
+            incus_fixture!(profile_ensure, &ensure(&socket, "absent", &json!({})))
                 .expect_err("used")
                 .code,
             "incus.profile_in_use"
@@ -764,7 +786,7 @@ mod tests {
             json!({ "name": "other", "project": "proj", "description": "", "config": {}, "devices": {} }),
         );
         let socket = fake.socket();
-        let error = profile_ensure(&ensure(
+        let error = incus_fixture!(profile_ensure, &ensure(
             &socket,
             "present",
             &json!({ "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } } }),
@@ -772,7 +794,7 @@ mod tests {
         .expect_err("name");
         assert_eq!(error.code, "incus.api_failed");
         assert_eq!(
-            profile_read(&json!({ "socket": socket, "project": "proj", "name": "default", "timeout_ms": 5000 }))
+            incus_fixture!(profile_read, &json!({ "socket": socket, "project": "proj", "name": "default", "timeout_ms": 5000 }))
                 .expect_err("read")
                 .code,
             "incus.api_failed"
@@ -807,7 +829,7 @@ mod tests {
                 "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
             }),
         );
-        assert_eq!(profile_ensure(&body).expect("merge"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("merge"), 1);
         let put = fake
             .calls()
             .into_iter()
@@ -825,7 +847,7 @@ mod tests {
         assert_eq!(doc["devices"]["root"]["pool"], "default");
         assert_eq!(doc["devices"]["root"]["size"], "20GiB");
         assert_eq!(doc["devices"]["eth1"]["network"], "other");
-        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("again"), 0);
         assert_eq!(
             fake.calls()
                 .iter()
@@ -863,13 +885,13 @@ mod tests {
                 "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
             }),
         );
-        assert_eq!(profile_ensure(&body).expect("drop"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("drop"), 1);
         let doc = fake
             .doc("/1.0/profiles/default?project=proj")
             .expect("stored");
         assert!(doc["devices"].get("runtime").is_none(), "{doc}");
         assert_eq!(doc["devices"]["eth1"]["network"], "other");
-        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("again"), 0);
     }
 
     #[test]
@@ -899,24 +921,29 @@ mod tests {
             }),
         );
         assert_eq!(
-            profile_ensure(&present).expect_err("update").code,
+            incus_fixture!(profile_ensure, &present)
+                .expect_err("update")
+                .code,
             "incus.project_profiles_not_owned"
         );
         assert_eq!(
-            profile_ensure(&ensure(&socket, "absent", &json!({})))
+            incus_fixture!(profile_ensure, &ensure(&socket, "absent", &json!({})))
                 .expect_err("delete")
                 .code,
             "incus.project_profiles_not_owned"
         );
         assert_eq!(
-            profile_ensure(&ensure(
-                &socket,
-                "present",
-                &json!({
-                    "name": "other",
-                    "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
-                }),
-            ))
+            incus_fixture!(
+                profile_ensure,
+                &ensure(
+                    &socket,
+                    "present",
+                    &json!({
+                        "name": "other",
+                        "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
+                    }),
+                )
+            )
             .expect_err("create")
             .code,
             "incus.project_profiles_not_owned"
@@ -938,13 +965,18 @@ mod tests {
             json!({"name": "proj", "config": {"features.profiles": "true"}}),
         );
         assert_eq!(
-            profile_ensure(&present).expect_err("owner").code,
+            incus_fixture!(profile_ensure, &present)
+                .expect_err("owner")
+                .code,
             "incus.api_failed"
         );
         assert_eq!(
-            profile_read(&json!({
-                "socket": socket, "project": "proj", "name": "default", "timeout_ms": 5000
-            }))
+            incus_fixture!(
+                profile_read,
+                &json!({
+                    "socket": socket, "project": "proj", "name": "default", "timeout_ms": 5000
+                })
+            )
             .expect_err("read")
             .code,
             "incus.api_failed"
@@ -983,7 +1015,7 @@ mod tests {
             "timeout_ms": 5000,
             "config": { "environment.PATH": "/usr/bin:$PATH" }
         });
-        assert_eq!(profile_ensure(&body).expect("owned"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("owned"), 1);
         let doc = fake
             .doc("/1.0/profiles/local?project=default")
             .expect("stored");
@@ -1012,7 +1044,7 @@ mod tests {
             &json!({ "config": { "environment.PATH": "/usr/bin:$PATH" } }),
         );
         assert!(body.get("description").is_none());
-        assert_eq!(profile_ensure(&body).expect("merge"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("merge"), 1);
         let put = fake
             .calls()
             .into_iter()
@@ -1027,7 +1059,7 @@ mod tests {
         assert_eq!(doc["description"], "kept by the host");
         assert_eq!(doc["config"]["environment.PATH"], "/usr/bin:$PATH");
         assert_eq!(doc["config"]["limits.memory"], "2GiB");
-        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("again"), 0);
         assert_eq!(
             fake.calls()
                 .iter()
@@ -1053,7 +1085,7 @@ mod tests {
             }),
         );
         let body = ensure(&fake.socket(), "present", &json!({ "description": "" }));
-        assert_eq!(profile_ensure(&body).expect("clear"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("clear"), 1);
         let put = fake
             .calls()
             .into_iter()
@@ -1067,7 +1099,7 @@ mod tests {
             .expect("stored");
         assert_eq!(doc["description"], "");
         assert_eq!(doc["config"]["limits.memory"], "2GiB");
-        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("again"), 0);
         assert_eq!(
             fake.calls()
                 .iter()
@@ -1103,14 +1135,17 @@ mod tests {
                 "devices": {}
             }),
         );
-        let error = profile_ensure(&ensure(
-            &fake.socket(),
-            "present",
-            &json!({
-                "description": "runtime",
-                "config": { "environment.PATH": "/usr/bin:$PATH" }
-            }),
-        ))
+        let error = incus_fixture!(
+            profile_ensure,
+            &ensure(
+                &fake.socket(),
+                "present",
+                &json!({
+                    "description": "runtime",
+                    "config": { "environment.PATH": "/usr/bin:$PATH" }
+                }),
+            )
+        )
         .expect_err("owner");
         assert_eq!(error.code, "incus.api_failed");
         assert_eq!(error.detail, "the profile belongs to another project");
@@ -1148,7 +1183,7 @@ mod tests {
                 }
             }),
         );
-        assert_eq!(profile_ensure(&body).expect("create"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("create"), 1);
         let doc = fake
             .doc("/1.0/profiles/default?project=proj")
             .expect("stored");
@@ -1157,7 +1192,7 @@ mod tests {
         assert_eq!(doc["devices"]["agent"]["shift"], "false");
         assert_eq!(doc["devices"]["root"]["pool"], "default");
         assert!(doc["devices"]["root"].get("source").is_none());
-        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("again"), 0);
     }
 
     #[test]
@@ -1208,7 +1243,9 @@ mod tests {
                 &json!({ "host_sources": sources, "devices": { name: device } }),
             );
             assert_eq!(
-                profile_ensure(&body).expect_err("device").code,
+                incus_fixture!(profile_ensure, &body)
+                    .expect_err("device")
+                    .code,
                 "incus.input_invalid",
                 "{name}"
             );
@@ -1222,7 +1259,9 @@ mod tests {
             }),
         );
         assert_eq!(
-            profile_ensure(&relative).expect_err("source").code,
+            incus_fixture!(profile_ensure, &relative)
+                .expect_err("source")
+                .code,
             "incus.input_invalid"
         );
         assert_eq!(fake.calls(), Vec::new());

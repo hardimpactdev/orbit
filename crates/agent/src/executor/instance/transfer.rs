@@ -105,7 +105,7 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
     ready_for_export(
         &instance.status,
         || super::power::wake_headless(ctx, p.instance_id),
-        || incus::ensure(&project, &name, 120, json!({"state": "stopped"})).map(|_| ()),
+        || incus::ensure(&project, &name, 120, orbit_incus::InstanceState::Stopped).map(|_| ()),
         || incus::unpin_address(None, &project, &name),
     )?;
     power_discard(ctx, p.instance_id)?;
@@ -225,18 +225,21 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
             Err(e) => {
                 // What this import made goes, whichever step failed: the container (none existed before) and the
                 // Instance's ACL. The export stays in the in-bucket for a retry.
-                let _ = incus::ensure(
-                    &project,
-                    &name,
-                    120,
-                    json!({"state": "absent", "force": true}),
-                );
-                let _ = orbit_incus::acl_ensure(&json!({
-                    "project": "default",
-                    "name": super::super::roles::access::instance_acl(&ctx.roles, p.instance_id),
-                    "state": "absent",
-                    "timeout_ms": 60_000,
-                }));
+                let _ = orbit_incus::instance_ensure(&orbit_incus::InstanceRequest {
+                    project: project.to_string(),
+                    name: name.to_string(),
+                    timeout_seconds: 120,
+                    state: orbit_incus::InstanceState::Absent,
+                    force: true,
+                    ..orbit_incus::InstanceRequest::default()
+                });
+                let _ = orbit_incus::acl_ensure(&orbit_incus::AclRequest {
+                    project: "default".into(),
+                    name: super::super::roles::access::instance_acl(&ctx.roles, p.instance_id),
+                    state: orbit_incus::State::Absent,
+                    timeout_ms: 60_000,
+                    ..orbit_incus::AclRequest::default()
+                });
                 Err(e)
             }
         }
@@ -348,12 +351,14 @@ pub(super) fn import_seed_archive(
     let _ = fs::remove_file(&file);
     imported?;
     if let Err(e) = shape_seed(ctx, project, name) {
-        let _ = incus::ensure(
-            project,
-            name,
-            120,
-            json!({"state": "absent", "force": true}),
-        );
+        let _ = orbit_incus::instance_ensure(&orbit_incus::InstanceRequest {
+            project: project.to_string(),
+            name: name.to_string(),
+            timeout_seconds: 120,
+            state: orbit_incus::InstanceState::Absent,
+            force: true,
+            ..orbit_incus::InstanceRequest::default()
+        });
         return Err(e);
     }
     Ok("archive")
@@ -407,12 +412,11 @@ fn shape_seed(ctx: &Context, project: &str, name: &str) -> Result<(), String> {
         project.into(),
         name.into(),
     ];
-    if let Some(keys) = settings().as_object() {
-        set.extend(
-            keys.iter()
-                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())),
-        );
-    }
+    set.extend(
+        settings()
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
     let argv: Vec<&str> = set.iter().map(String::as_str).collect();
     incus::command(60, &argv)?;
     incus::remove_file(

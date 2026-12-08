@@ -13,29 +13,37 @@ use crate::{resources, Failure, NAME};
 /// The instance key that records the image alias a container was made from.
 pub(crate) const IMAGE_KEY: &str = "user.source_image";
 
-#[derive(Debug, Deserialize)]
+/// Create request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    name: String,
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus resource name.
+    pub name: String,
     /// A local image alias in `project`.
-    image: String,
+    pub image: String,
     /// Instance keys set in the create, from a closed list ([`admitted`]).
     #[serde(default)]
-    config: BTreeMap<String, String>,
+    pub config: BTreeMap<String, String>,
     /// A root disk on this pool with this size, in place of the profile's: only a pool that can bound it takes one.
     #[serde(default)]
-    root: Option<Root>,
-    timeout_seconds: u64,
+    pub root: Option<Root>,
+    /// Deadline budget in seconds.
+    pub timeout_seconds: u64,
 }
 
-#[derive(Debug, Deserialize)]
+/// Root disk settings for a newly created instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Root {
-    pool: String,
-    size: String,
+pub struct Root {
+    /// Incus storage pool name.
+    pub pool: String,
+    /// Root disk size understood by Incus.
+    pub size: String,
 }
 
 /// Makes the container from the image when it is missing and answers 1; a container that is there and records the same
@@ -47,9 +55,8 @@ struct Root {
 /// and was made from something else; `incus.operation_failed` for a create that fails; `incus.operation_timeout` past the
 /// budget; `incus.api_failed` for a request Incus refuses or answers unexpectedly; `incus.readback_mismatch` when the
 /// container does not read back with the alias.
-pub fn instance_create(raw: &Value) -> Result<u32, Failure> {
-    let input: Input = crate::input(raw)?;
-    validate(&input)?;
+pub fn instance_create(input: &Input) -> Result<u32, Failure> {
+    validate(input)?;
     let incus = client(input.socket.as_deref(), None, input.timeout_seconds)?;
     let url = format!("/1.0/instances/{}?project={}", input.name, input.project);
     if let Some(found) = incus.get(&url)? {
@@ -138,7 +145,7 @@ fn settle(incus: &NodeSystem, answer: Answer, url: &str) -> Result<(), Failure> 
             return Err(Failure::new(
                 API_FAILED,
                 format!("POST {url}: {code} {error}"),
-            ))
+            ));
         }
     };
     incus.finished(&operation).map(drop).map_err(|failure| {
@@ -164,7 +171,7 @@ mod tests {
     #[test]
     fn a_missing_container_is_made_from_the_alias_and_a_repeat_answers_zero() {
         let fake = Fake::new();
-        assert_eq!(instance_create(&order(&fake)), Ok(1));
+        assert_eq!(incus_fixture!(instance_create, &order(&fake)), Ok(1));
         let doc = fake
             .doc("/1.0/instances/instance-1?project=orbit-instances")
             .expect("the container");
@@ -175,7 +182,7 @@ mod tests {
         assert_eq!(doc["config"]["user.source_image"], "orbit-instance");
         assert_eq!(doc["config"]["security.idmap.isolated"], "true");
         assert!(doc.get("devices").is_none());
-        assert_eq!(instance_create(&order(&fake)), Ok(0));
+        assert_eq!(incus_fixture!(instance_create, &order(&fake)), Ok(0));
     }
 
     #[test]
@@ -183,7 +190,7 @@ mod tests {
         let fake = Fake::new();
         let mut input = order(&fake);
         input["root"] = json!({"pool": "orbit-instances", "size": "40GiB"});
-        assert_eq!(instance_create(&input), Ok(1));
+        assert_eq!(incus_fixture!(instance_create, &input), Ok(1));
         let doc = fake
             .doc("/1.0/instances/instance-1?project=orbit-instances")
             .expect("the container");
@@ -201,7 +208,7 @@ mod tests {
             json!({"name": "instance-1", "config": {"user.source_snapshot": "p/instance-0/seed-abc1234"}}),
         );
         assert_eq!(
-            instance_create(&order(&fake)).map_err(|failure| failure.code),
+            incus_fixture!(instance_create, &order(&fake)).map_err(|failure| failure.code),
             Err("incus.source_conflict")
         );
     }
@@ -222,7 +229,7 @@ mod tests {
             let mut input = order(&fake);
             input[field] = value.clone();
             assert_eq!(
-                instance_create(&input).map_err(|failure| failure.code),
+                incus_fixture!(instance_create, &input).map_err(|failure| failure.code),
                 Err("incus.input_invalid"),
                 "{field} {value}"
             );

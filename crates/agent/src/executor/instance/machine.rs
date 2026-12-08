@@ -648,7 +648,7 @@ impl Machine for Container<'_> {
             (None, Some(archive)) => {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
             }
-            (None, None) => create_from_image(&self.ctx.roles, FLAVOR, &self.name, &json!({}))?,
+            (None, None) => create_from_image(&self.ctx.roles, FLAVOR, &self.name)?,
             (Some(src), _) => copy_seed(
                 &self.ctx.roles,
                 self.id,
@@ -1252,7 +1252,7 @@ impl Machine for Container<'_> {
     }
 
     fn snapshot_create(&mut self, name: &str) -> Result<(), String> {
-        snapshot(&self.project, &self.name, name, "present").map(drop)
+        snapshot(&self.project, &self.name, name, orbit_incus::State::Present).map(drop)
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
@@ -1274,7 +1274,7 @@ impl Machine for Container<'_> {
     }
 
     fn snapshot_delete(&mut self, name: &str) -> Result<(), String> {
-        snapshot(&self.project, &self.name, name, "absent").map(drop)
+        snapshot(&self.project, &self.name, name, orbit_incus::State::Absent).map(drop)
     }
 }
 

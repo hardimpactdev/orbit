@@ -4,24 +4,31 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::read::encode;
-use crate::{connect, input, not_converged, resource, Failure, State, NAME};
+use crate::{connect, not_converged, resource, Failure, State, NAME};
 
-#[derive(Debug, Deserialize)]
+/// Snapshot request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    instance: String,
-    name: String,
-    state: State,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus instance name.
+    pub instance: String,
+    /// Incus resource name.
+    pub name: String,
+    /// Desired presence or running state.
+    pub state: State,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
     /// Present only. Whether the snapshot keeps the instance's running state.
     #[serde(default)]
-    stateful: Option<bool>,
+    pub stateful: Option<bool>,
     /// Absent only. The creation time observed for the snapshot that may be deleted.
     #[serde(default)]
-    created_at: Option<String>,
+    pub created_at: Option<String>,
 }
 
 /// Create one instance snapshot, or delete that snapshot.
@@ -36,9 +43,8 @@ struct Input {
 ///
 /// `incus.input_invalid`, `incus.instance_missing`, `incus.device_dependent`, `incus.snapshot_conflict`,
 /// `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
-pub fn snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
-    let input: Input = input(raw)?;
-    if !resource(&input.name) || !options_ok(&input) {
+pub fn snapshot_ensure(input: &Input) -> Result<u32, Failure> {
+    if !resource(&input.name) || !options_ok(input) {
         return Err(Failure::new(
             "incus.input_invalid",
             "the snapshot name or state-specific options are invalid",
@@ -51,79 +57,12 @@ pub fn snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
     )?;
     // Incus unescapes this segment twice (the router, then `QueryUnescape`), so one encoding of a literal `%` is a
     // different name. `release%candidate1` goes as `release%2525candidate1`.
-    let path = snapshot_path(&input);
+    let path = snapshot_path(input);
     let found = client.get(&path)?;
     match input.state {
-        State::Absent => remove(&client, &path, &input, found),
-        State::Present => apply(&client, &path, &input, found),
+        State::Absent => remove(&client, &path, input, found),
+        State::Present => apply(&client, &path, input, found),
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Rename {
-    #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    instance: String,
-    from: String,
-    to: String,
-    created_at: String,
-    timeout_ms: u64,
-}
-
-/// Rename one snapshot within its instance. The caller supplies the creation time from its read.
-/// Refuse an occupied destination and an expanded dependent disk before writing. When a retry finds
-/// the source gone and the original snapshot at the destination, report zero changes.
-///
-/// # Errors
-///
-/// Refuses invalid names, a conflicting source or destination, dependent disks, and failed or
-/// unconfirmed Incus changes.
-pub fn snapshot_rename(raw: &Value) -> Result<u32, Failure> {
-    let order: Rename = input(raw)?;
-    if !resource(&order.from)
-        || !resource(&order.to)
-        || order.from == order.to
-        || !valid_creation_time(&order.created_at)
-    {
-        return Err(Failure::new(
-            "incus.input_invalid",
-            "invalid snapshot rename names or creation time",
-        ));
-    }
-    let client = connect(
-        order.socket.as_deref(),
-        order.timeout_ms,
-        &[&order.project, &order.instance],
-    )?;
-    let from = named_path(&order.project, &order.instance, &order.from);
-    let to = named_path(&order.project, &order.instance, &order.to);
-    let source = client.get(&from)?;
-    let destination = client.get(&to)?;
-    let same = |snapshot: &Value, name: &str| {
-        owned(snapshot, name).is_ok() && snapshot["created_at"] == order.created_at
-    };
-    match (source, destination) {
-        (None, Some((snapshot, _))) if same(&snapshot, &order.to) => return Ok(0),
-        (Some((snapshot, _)), None) if same(&snapshot, &order.from) => {}
-        _ => {
-            return Err(Failure::new(
-                "incus.snapshot_conflict",
-                "snapshot identity or destination changed",
-            ));
-        }
-    }
-    refuse_dependent(&client, &order.project, &order.instance)?;
-    client.change("POST", &from, Some(&json!({"name": order.to})), None)?;
-    if client.get(&from)?.is_none()
-        && client
-            .get(&to)?
-            .is_some_and(|(snapshot, _)| same(&snapshot, &order.to))
-    {
-        return Ok(1);
-    }
-    Err(not_converged(&order.to))
 }
 
 fn valid_creation_time(value: &str) -> bool {
@@ -472,7 +411,7 @@ mod tests {
         body["created_at"] = json!("2026-11-28T13:00:00Z");
         fake.insert(&path(), json!({"name": NAME, "created_at": "later"}));
         assert_eq!(
-            snapshot_ensure(&body).unwrap_err().code,
+            incus_fixture!(snapshot_ensure, &body).unwrap_err().code,
             "incus.snapshot_conflict"
         );
 
@@ -480,88 +419,15 @@ mod tests {
             &path(),
             json!({"name": NAME, "created_at": body["created_at"]}),
         );
-        assert_eq!(snapshot_ensure(&body).unwrap(), 1);
-        assert_eq!(snapshot_ensure(&body).unwrap(), 0);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).unwrap(), 1);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).unwrap(), 0);
 
         body["state"] = json!("present");
         body["stateful"] = json!(false);
         assert_eq!(
-            snapshot_ensure(&body).unwrap_err().code,
+            incus_fixture!(snapshot_ensure, &body).unwrap_err().code,
             "incus.input_invalid"
         );
-    }
-
-    #[test]
-    fn rename_moves_only_the_expected_snapshot_and_repeats_read_only() {
-        let fake = Fake::new();
-        parent(&fake, &root_disk());
-        let created_at = "2026-11-28T13:00:00Z";
-        fake.insert(&path(), json!({"name": NAME, "created_at": created_at}));
-        let body = json!({
-            "socket": fake.socket(), "project": "default", "instance": "app",
-            "from": NAME, "to": "seed%next", "created_at": created_at, "timeout_ms": 5000
-        });
-        let destination = named_path("default", "app", "seed%next");
-        fake.insert(
-            &destination,
-            json!({"name": "seed%next", "created_at": "other"}),
-        );
-        assert_eq!(
-            snapshot_rename(&body).expect_err("occupied").code,
-            "incus.snapshot_conflict"
-        );
-        assert!(fake.calls().iter().all(|call| call.method == "GET"));
-        assert_eq!(
-            fake.doc(&path()).expect("source remains")["created_at"],
-            created_at
-        );
-
-        let mut open = body;
-        open["to"] = json!("seed%new");
-        let open_destination = named_path("default", "app", "seed%new");
-        assert_eq!(snapshot_rename(&open).expect("rename"), 1);
-        assert!(fake.doc(&path()).is_none());
-        assert_eq!(
-            fake.doc(&open_destination).expect("destination")["created_at"],
-            created_at
-        );
-        assert_eq!(snapshot_rename(&open).expect("repeat"), 0);
-        assert_eq!(
-            fake.calls()
-                .iter()
-                .filter(|call| call.method == "POST")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn rename_refuses_a_moved_source_or_a_dependent_disk_without_writing() {
-        let fake = Fake::new();
-        parent(
-            &fake,
-            &json!({
-                "root": {"type": "disk", "path": "/", "pool": "default"},
-                "data": {"type": "disk", "path": "/data", "pool": "default", "dependent": "true"}
-            }),
-        );
-        let created_at = "2026-11-28T13:00:00Z";
-        fake.insert(&path(), json!({"name": NAME, "created_at": created_at}));
-        let mut body = json!({
-            "socket": fake.socket(), "project": "default", "instance": "app",
-            "from": NAME, "to": "seed-next", "created_at": "2026-11-27T13:00:00Z", "timeout_ms": 5000
-        });
-
-        assert_eq!(
-            snapshot_rename(&body).expect_err("source changed").code,
-            "incus.snapshot_conflict"
-        );
-        body["created_at"] = json!(created_at);
-        assert_eq!(
-            snapshot_rename(&body).expect_err("dependent disk").code,
-            "incus.device_dependent"
-        );
-        assert!(fake.calls().iter().all(|call| call.method == "GET"));
     }
 
     #[test]
@@ -570,8 +436,8 @@ mod tests {
         parent(&fake, &root_disk());
         quiet(&fake);
         let body = order(&fake.socket(), "present", Some(false));
-        assert_eq!(snapshot_ensure(&body).expect("create"), 1);
-        assert_eq!(snapshot_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).expect("create"), 1);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).expect("again"), 0);
         let calls = fake.calls();
         assert_eq!(calls[0].target, path());
         let methods: Vec<_> = calls.into_iter().map(|call| call.method).collect();
@@ -589,8 +455,11 @@ mod tests {
             encode(&encode("keep"))
         );
         fake.insert(&other, json!({ "name": "keep", "stateful": false }));
-        let error =
-            snapshot_ensure(&order(&fake.socket(), "present", Some(false))).expect_err("conflict");
+        let error = incus_fixture!(
+            snapshot_ensure,
+            &order(&fake.socket(), "present", Some(false))
+        )
+        .expect_err("conflict");
         assert_eq!(error.code, "incus.snapshot_conflict");
         assert_eq!(fake.doc(&path()).expect("same")["stateful"], true);
         assert_eq!(fake.doc(&other).expect("other")["name"], "keep");
@@ -609,11 +478,11 @@ mod tests {
         );
         fake.insert(&other, json!({ "name": "keep" }));
         assert_eq!(
-            snapshot_ensure(&order(&socket, "absent", None)).expect("delete"),
+            incus_fixture!(snapshot_ensure, &order(&socket, "absent", None)).expect("delete"),
             1
         );
         assert_eq!(
-            snapshot_ensure(&order(&socket, "absent", None)).expect("again"),
+            incus_fixture!(snapshot_ensure, &order(&socket, "absent", None)).expect("again"),
             0
         );
         assert!(fake.doc(&path()).is_none());
@@ -624,7 +493,9 @@ mod tests {
             "state": "present", "stateful": false, "timeout_ms": 5000
         });
         assert_eq!(
-            snapshot_ensure(&bad).expect_err("name").code,
+            incus_fixture!(snapshot_ensure, &bad)
+                .expect_err("name")
+                .code,
             "incus.input_invalid"
         );
         let wrong = json!({
@@ -632,7 +503,9 @@ mod tests {
             "state": "absent", "stateful": true, "timeout_ms": 5000
         });
         assert_eq!(
-            snapshot_ensure(&wrong).expect_err("flag").code,
+            incus_fixture!(snapshot_ensure, &wrong)
+                .expect_err("flag")
+                .code,
             "incus.input_invalid"
         );
         assert_eq!(fake.calls().len(), calls);
@@ -649,7 +522,11 @@ mod tests {
             }),
         );
         assert_eq!(
-            snapshot_ensure(&order(&fake.socket(), "present", Some(false))).expect("create"),
+            incus_fixture!(
+                snapshot_ensure,
+                &order(&fake.socket(), "present", Some(false))
+            )
+            .expect("create"),
             1
         );
         assert!(fake.calls().iter().any(|call| call.method == "POST"));
@@ -668,11 +545,13 @@ mod tests {
                 "data": {"type": "disk", "path": "/srv", "pool": "pool1", "source": "inner", "dependent": "true"}
             }),
         );
-        let error = snapshot_ensure(&order(&socket, "present", Some(false))).expect_err("create");
+        let error = incus_fixture!(snapshot_ensure, &order(&socket, "present", Some(false)))
+            .expect_err("create");
         assert_eq!(error.code, "incus.device_dependent");
         assert!(fake.doc(&path()).is_none());
         fake.insert(&path(), json!({ "name": NAME, "stateful": false }));
-        let error = snapshot_ensure(&order(&socket, "absent", None)).expect_err("delete");
+        let error =
+            incus_fixture!(snapshot_ensure, &order(&socket, "absent", None)).expect_err("delete");
         assert_eq!(error.code, "incus.device_dependent");
         assert_eq!(fake.doc(&path()).expect("kept")["name"], NAME);
         assert!(fake.calls().iter().all(|call| call.method == "GET"));
@@ -694,7 +573,11 @@ mod tests {
             json!({"status_code": 200, "status": "Success", "err": ""}),
         );
         assert_eq!(
-            snapshot_ensure(&order(&fake.socket(), "present", Some(false))).expect("settled"),
+            incus_fixture!(
+                snapshot_ensure,
+                &order(&fake.socket(), "present", Some(false))
+            )
+            .expect("settled"),
             0
         );
         let targets: Vec<_> = fake
@@ -735,8 +618,11 @@ mod tests {
             "/1.0/operations/op1/wait",
             json!({"status_code": 400, "status": "Failure", "err": "snapshot failed"}),
         );
-        let error =
-            snapshot_ensure(&order(&fake.socket(), "present", Some(false))).expect_err("failed");
+        let error = incus_fixture!(
+            snapshot_ensure,
+            &order(&fake.socket(), "present", Some(false))
+        )
+        .expect_err("failed");
         assert_eq!(error.code, "incus.api_failed");
         let waits: Vec<_> = fake
             .calls()
@@ -761,7 +647,7 @@ mod tests {
         let name = "release%candidate1";
         let mut body = order(&fake.socket(), "present", Some(false));
         body["name"] = json!(name);
-        assert_eq!(snapshot_ensure(&body).expect("create"), 1);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).expect("create"), 1);
         let wire = format!(
             "/1.0/instances/app/snapshots/{}?project=default",
             encode(&encode(name))
@@ -787,7 +673,7 @@ mod tests {
                 .any(|call| call.method == "GET" && call.target == wire),
             "{calls:?}"
         );
-        assert_eq!(snapshot_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).expect("again"), 0);
     }
 
     #[test]
@@ -852,7 +738,7 @@ mod tests {
         );
         let mut body = order(&fake.socket(), "present", Some(false));
         body["name"] = json!(segment);
-        assert_eq!(snapshot_ensure(&body).expect("present"), 0);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).expect("present"), 0);
         assert!(
             fake.calls()
                 .iter()
@@ -870,7 +756,7 @@ mod tests {
         fake.insert(&plus, json!({ "name": segment, "stateful": false }));
         let mut body = order(&fake.socket(), "present", Some(false));
         body["name"] = json!(decoded);
-        let error = snapshot_ensure(&body).expect_err("another snapshot");
+        let error = incus_fixture!(snapshot_ensure, &body).expect_err("another snapshot");
         assert_eq!(error.code, "incus.api_failed");
         assert!(
             error.detail.contains("another snapshot"),
@@ -896,7 +782,7 @@ mod tests {
         let mut body = order(&fake.socket(), "present", Some(false));
         body["name"] = json!(name);
 
-        assert_eq!(snapshot_ensure(&body).expect("create"), 1);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).expect("create"), 1);
         let wire = format!(
             "/1.0/instances/app/snapshots/{}?project=default",
             encode(&encode(name))
@@ -935,7 +821,7 @@ mod tests {
             json!({"status_code": 200, "status": "Success", "err": ""}),
         );
 
-        assert_eq!(snapshot_ensure(&body).expect("settled"), 0);
+        assert_eq!(incus_fixture!(snapshot_ensure, &body).expect("settled"), 0);
         let calls = fake.calls();
         let waits: Vec<_> = calls
             .iter()

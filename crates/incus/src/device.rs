@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::{connect, input, not_converged, plain, Failure, State, NAME};
+use crate::{connect, not_converged, plain, Failure, State, NAME};
 
 /// The writable fields of an instance that a `PUT` carries back unchanged.
 const WRITABLE: [&str; 7] = [
@@ -18,42 +18,33 @@ const WRITABLE: [&str; 7] = [
     "description",
 ];
 
-#[derive(Debug, Deserialize)]
+/// Device request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    instance: String,
-    device: String,
-    state: State,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus instance name.
+    pub instance: String,
+    /// Name of the instance device.
+    pub device: String,
+    /// Desired presence or running state.
+    pub state: State,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
+    /// Configuration keys and their values.
     #[serde(default)]
-    config: Option<BTreeMap<String, String>>,
+    pub config: Option<BTreeMap<String, String>>,
+    /// Whether the disk size may only increase.
     #[serde(default)]
-    grow_only: bool,
+    pub grow_only: bool,
     /// Lay `config` over the device as the instance holds it (its own, or else its profiles'), so every other key stays:
     /// a NIC keeps its reserved `ipv4.address` when its ACLs change. One read and one conditional write.
     #[serde(default)]
-    merge: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BindGuard {
-    uuid: String,
-    config: BTreeMap<String, String>,
-}
-
-/// Attach or release a temporary bind in the named incarnation under the
-/// same `ETag` used to compare its identity and current device.
-///
-/// # Errors
-///
-/// Refuses invalid device or bind inputs, a missing instance, a changed incarnation or device,
-/// or a failed Incus request or read-back.
-pub fn device_bind_guarded(raw: &Value, guard: &Value) -> Result<u32, Failure> {
-    ensure(&input(raw)?, Some(&input(guard)?))
+    pub merge: bool,
 }
 
 /// Ensures one device of one instance.
@@ -66,15 +57,11 @@ pub fn device_bind_guarded(raw: &Value, guard: &Value) -> Result<u32, Failure> {
 ///
 /// `incus.input_invalid`, `incus.instance_missing`, `incus.operation_timeout`, `incus.api_failed` or
 /// `incus.not_converged`.
-pub fn device_ensure(raw: &Value) -> Result<u32, Failure> {
-    ensure(&input(raw)?, None)
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "The device checks and conditional write share one Incus revision"
 )]
-fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
+pub fn device_ensure(input: &Input) -> Result<u32, Failure> {
     let desired = match (input.state, &input.config) {
         (State::Present, Some(config))
             if config.get("type").is_some_and(|kind| !kind.is_empty()) =>
@@ -86,7 +73,7 @@ fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
             return Err(Failure::new(
                 "incus.input_invalid",
                 "present takes a config with a type; absent takes none",
-            ))
+            ));
         }
     };
     if let Some(config) = &input.config {
@@ -106,31 +93,10 @@ fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
             ));
         }
     }
-    if let Some(guard) = guard {
-        let config = &guard.config;
-        if guard.uuid.is_empty()
-            || config.len() != 4
-            || config.get("type").map(String::as_str) != Some("disk")
-            || config.get("readonly").map(String::as_str) != Some("true")
-            || !config
-                .get("source")
-                .is_some_and(|path| path.starts_with('/'))
-            || !config.get("path").is_some_and(|path| path.starts_with('/'))
-            || input
-                .config
-                .as_ref()
-                .is_some_and(|desired| desired != config)
-        {
-            return Err(Failure::new(
-                "incus.input_invalid",
-                "invalid temporary read-only bind",
-            ));
-        }
-    }
-    if input.merge && (input.state != State::Present || input.grow_only || guard.is_some()) {
+    if input.merge && (input.state != State::Present || input.grow_only) {
         return Err(Failure::new(
             "incus.input_invalid",
-            "merge takes a present device without grow_only or a guard",
+            "merge takes a present device without grow_only",
         ));
     }
     if input.grow_only
@@ -160,38 +126,7 @@ fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
             )
         })
     };
-    let verify = |instance: &Value| -> Result<(), Failure> {
-        let Some(guard) = guard else { return Ok(()) };
-        let invalid = || {
-            Failure::new(
-                "incus.device_guard_changed",
-                "temporary bind instance or device changed",
-            )
-        };
-        if instance["config"]["volatile.uuid"].as_str() != Some(&guard.uuid)
-            || instance["name"].as_str() != Some(&input.instance)
-            || !instance["devices"].is_object()
-            || !instance["expanded_devices"].is_object()
-        {
-            return Err(invalid());
-        }
-        let expected = json!(guard.config);
-        let own = instance["devices"].get(&input.device);
-        let effective = instance["expanded_devices"].get(&input.device);
-        match (own, effective) {
-            (None, None) => Ok(()),
-            (Some(own), Some(effective)) if own == &expected && effective == &expected => Ok(()),
-            _ => Err(invalid()),
-        }
-    };
     let (instance, etag) = read()?;
-    verify(&instance)?;
-    if guard.is_some() && etag.is_none() {
-        return Err(Failure::new(
-            "incus.device_guard_changed",
-            "temporary bind instance has no ETag",
-        ));
-    }
     let current = instance["devices"].get(&input.device);
     let desired = if input.merge {
         let mut base = current
@@ -218,8 +153,7 @@ fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
         }
         Ok(own >= want)
     };
-    if input.grow_only {
-        let desired = desired.as_ref().expect("validated root disk");
+    if let Some(desired) = desired.as_ref().filter(|_| input.grow_only) {
         if at_least(current, desired)? {
             return Ok(0);
         }
@@ -263,10 +197,9 @@ fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
     };
     client.change("PUT", &path, Some(&Value::Object(body)), etag.as_deref())?;
     let (instance, _) = read()?;
-    verify(&instance)?;
     let current = instance["devices"].get(&input.device);
-    let converged = if input.grow_only {
-        at_least(current, desired.as_ref().expect("validated root disk"))?
+    let converged = if let Some(desired) = desired.as_ref().filter(|_| input.grow_only) {
+        at_least(current, desired)?
     } else {
         current == desired.as_ref()
     };
@@ -288,55 +221,4 @@ fn size(device: &Value) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::device_bind_guarded;
-    use crate::fake::Fake;
-
-    #[test]
-    fn released_bind_checks_the_incarnation_and_device_under_an_etag() {
-        let target = "/1.0/instances/copy?project=p1";
-        let fake = Fake::new();
-        let disk = json!({"type": "disk", "path": "/run/helper", "readonly": "true", "source": "/bin/helper"});
-        let mut instance = json!({"name": "copy", "config": {"volatile.uuid": "expected"},
-            "devices": {"helper": disk}, "expanded_devices": {"helper": disk}});
-        let guard = json!({"uuid": "expected", "config": disk});
-        let order = json!({"socket": fake.socket(), "project": "p1", "instance": "copy", "device": "helper", "state": "absent", "timeout_ms": 2000});
-        for rejected in [
-            json!({"name": "copy", "config": {"volatile.uuid": "replacement"}, "devices": {"helper": disk}, "expanded_devices": {"helper": disk}}),
-            json!({"name": "copy", "config": {"volatile.uuid": "expected"}, "devices": {}, "expanded_devices": {"helper": disk}}),
-        ] {
-            fake.insert(target, rejected);
-            assert_eq!(
-                device_bind_guarded(&order, &guard).unwrap_err().code,
-                "incus.device_guard_changed"
-            );
-        }
-        fake.insert(target, instance.clone());
-        fake.hide_etag(target);
-        assert_eq!(
-            device_bind_guarded(&order, &guard).unwrap_err().code,
-            "incus.device_guard_changed"
-        );
-        assert!(fake.calls().iter().all(|call| call.method == "GET"));
-
-        fake.insert(target, instance.clone());
-        instance["devices"] = json!({});
-        instance["expanded_devices"] = json!({});
-        fake.answer_after_write(target, instance);
-        assert_eq!(device_bind_guarded(&order, &guard), Ok(1));
-        assert_eq!(
-            fake.calls()
-                .iter()
-                .find(|call| call.method == "PUT")
-                .unwrap()
-                .if_match
-                .as_deref(),
-            Some("\"t1\"")
-        );
-    }
 }

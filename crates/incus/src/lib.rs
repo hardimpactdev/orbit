@@ -13,9 +13,8 @@
 //! - [`pool_read`]: the driver and configuration of one storage pool, read only; [`pool_ensure`]: one pool that copies by
 //!   clone, made with `btrfs` in a folder when missing.
 //! - [`profile_ensure`], [`profile_read`]: one profile's description and admitted keys, or its absence.
-//! - [`project_ensure`], [`project_read`]: selected configuration of one project, or its absence.
-//! - [`snapshot_ensure`]: one snapshot of one instance, or its absence; [`snapshot_rename`]: one snapshot renamed.
-//! - [`image_read`]: one local image by fingerprint or alias, read only.
+//! - [`project_ensure`]: selected configuration of one project, or its absence.
+//! - [`snapshot_ensure`]: one snapshot of one instance, or its absence.
 //! - [`Local`]: the node's own Incus, for reads and for one command run in a container with its output held in memory only.
 //! - [`Inner`]: one command run inside one instance through the exec API, with its folder, user, group and environment
 //!   ([`Session`]); an instance's address and a network's address, read only.
@@ -23,6 +22,14 @@
 //! The caller sends every project, instance, snapshot and profile name. The socket is the Incus default unless the input
 //! names another one. `instance_ensure` and `instance_read` also take `socket_root`: the socket is then resolved inside
 //! that folder, so no link under it reaches a socket outside it.
+
+// Keep malformed-wire fixtures in the tests while calling the same typed operations as the agent.
+#[cfg(test)]
+macro_rules! incus_fixture {
+    ($run:path, $input:expr $(,)?) => {
+        $crate::input($input).and_then(|input| $run(&input))
+    };
+}
 
 mod acl;
 mod api;
@@ -35,7 +42,6 @@ mod exec_tests;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
 mod files;
-mod image;
 mod instance;
 mod local;
 mod network;
@@ -46,7 +52,6 @@ mod read;
 mod shift;
 mod snapshot;
 mod volume;
-mod volume_read;
 
 #[cfg(test)]
 mod local_tests;
@@ -63,27 +68,42 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+#[cfg(test)]
 use serde::de::DeserializeOwned;
+#[cfg(test)]
 use serde_json::Value;
 
 pub use acl::acl_ensure;
+pub use acl::{Input as AclRequest, Rule as AclRule};
 pub use api::NodeSystem;
 pub use config::config_ensure;
+pub use config::Input as ConfigRequest;
 pub use create::instance_create;
-pub use device::{device_bind_guarded, device_ensure};
+pub use create::{Input as CreateRequest, Root as RootDisk};
+pub use device::device_ensure;
+pub use device::Input as DeviceRequest;
 pub use exec::{plain_path, Executed, Inner, Session};
-pub use files::{FileOwner, FilePath};
-pub use image::{image_read, Image};
+pub use files::{FileInfo, FileKind, FileOwner, FilePath};
 pub use instance::instance_ensure;
+pub use instance::{
+    Input as InstanceRequest, Socket, Source as SnapshotSource, State as InstanceState,
+    Unshift as UnshiftSource,
+};
 pub use local::{Local, LocalCommand};
 pub use network::network_ensure;
+pub use network::Input as NetworkRequest;
 pub use pool::{pool_ensure, pool_read, PoolRead};
+pub use pool::{EnsureInput as PoolRequest, Input as PoolQuery};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
-pub use project::{project_ensure, project_read, ProjectRead};
+pub use profile::{EnsureInput as ProfileRequest, ReadInput as ProfileQuery};
+pub use project::project_ensure;
+pub use project::EnsureInput as ProjectRequest;
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
-pub use snapshot::{snapshot_ensure, snapshot_rename};
+pub use read::{Input as InstanceQuery, Readiness};
+pub use snapshot::snapshot_ensure;
+pub use snapshot::Input as SnapshotRequest;
 pub use volume::volume_ensure;
-pub use volume_read::{volume_read, VolumeRead};
+pub use volume::Input as VolumeRequest;
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +113,14 @@ pub struct Failure {
     /// What the executor logs, such as Incus's own error. Never sent to the Gateway.
     pub detail: String,
 }
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}: {}", self.code, self.detail)
+    }
+}
+
+impl std::error::Error for Failure {}
 
 impl Failure {
     pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
@@ -133,15 +161,20 @@ pub(crate) fn resources(names: &[&str]) -> Result<(), Failure> {
 }
 
 /// Whether the resource must exist or be gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum State {
+#[non_exhaustive]
+pub enum State {
+    /// Keep the resource present.
+    #[default]
     Present,
+    /// Remove the resource.
     Absent,
 }
 
 /// Parses an input into its typed shape; an unknown field or a wrong type refuses before any request.
-pub(crate) fn input<T: DeserializeOwned>(input: &Value) -> Result<T, Failure> {
+#[cfg(test)]
+fn input<T: DeserializeOwned>(input: &Value) -> Result<T, Failure> {
     serde_json::from_value(input.clone())
         .map_err(|error| Failure::new("incus.input_invalid", error.to_string()))
 }

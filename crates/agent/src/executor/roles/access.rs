@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
-use serde_json::{Value, json};
+use orbit_incus::{AclRequest, AclRule};
 
 use super::{Settings, egress, runtime::Flavor};
 
@@ -70,17 +70,30 @@ pub fn nic(bridge: &str, acls: &str) -> BTreeMap<String, String> {
     .collect()
 }
 
-fn rule(description: &str, fields: &[(&str, &str)]) -> Value {
-    let mut rule = json!({"action": "allow", "state": "enabled", "description": description});
-    for (k, v) in fields {
-        rule[*k] = json!(v);
+fn allow(description: &str) -> AclRule {
+    AclRule {
+        action: "allow".into(),
+        state: "enabled".into(),
+        description: description.into(),
+        ..AclRule::default()
     }
-    rule
+}
+
+fn allow_tcp(description: &str, destination: &str, port: u16) -> AclRule {
+    AclRule {
+        destination: destination.into(),
+        protocol: "tcp".into(),
+        destination_port: port.to_string(),
+        ..allow(description)
+    }
 }
 
 /// The guard ACL's rules: egress ONLY to `bridge_ports` on `gateway/32`, ingress ONLY from
 /// `gateway/32`. Everything else is rejected by the NIC's default reject policy.
-pub fn guard_rules(gateway: Ipv4Addr, bridge_ports: &BTreeSet<u16>) -> (Vec<Value>, Vec<Value>) {
+pub fn guard_rules(
+    gateway: Ipv4Addr,
+    bridge_ports: &BTreeSet<u16>,
+) -> (Vec<AclRule>, Vec<AclRule>) {
     let gw = format!("{gateway}/32");
     let egress = bridge_ports
         .iter()
@@ -90,17 +103,13 @@ pub fn guard_rules(gateway: Ipv4Addr, bridge_ports: &BTreeSet<u16>) -> (Vec<Valu
             } else {
                 "Orbit: a bridge service on the node"
             };
-            rule(
-                desc,
-                &[
-                    ("destination", &gw),
-                    ("protocol", "tcp"),
-                    ("destination_port", &port.to_string()),
-                ],
-            )
+            allow_tcp(desc, &gw, *port)
         })
         .collect();
-    let ingress = vec![rule("Orbit: the node over the bridge", &[("source", &gw)])];
+    let ingress = vec![AclRule {
+        source: gw,
+        ..allow("Orbit: the node over the bridge")
+    }];
     (egress, ingress)
 }
 
@@ -113,19 +122,10 @@ pub struct Endpoint {
 }
 
 /// The Instance ACL's egress rules: one per attached server.
-pub fn instance_rules(endpoints: &BTreeSet<Endpoint>) -> Vec<Value> {
+pub fn instance_rules(endpoints: &BTreeSet<Endpoint>) -> Vec<AclRule> {
     endpoints
         .iter()
-        .map(|e| {
-            rule(
-                "Orbit: an attached server",
-                &[
-                    ("destination", &e.address.to_string()),
-                    ("protocol", "tcp"),
-                    ("destination_port", &e.port.to_string()),
-                ],
-            )
-        })
+        .map(|e| allow_tcp("Orbit: an attached server", &e.address.to_string(), e.port))
         .collect()
 }
 
@@ -148,11 +148,15 @@ pub fn guard_ensure(
     gateway: Ipv4Addr,
 ) -> Result<u32, String> {
     let (egress, ingress) = guard_rules(gateway, bridge_ports);
-    orbit_incus::acl_ensure(&json!({
-        "project": "default", "name": name, "state": "present", "timeout_ms": 60_000,
-        "description": "Orbit: Instance proxy boundary",
-        "egress": egress, "ingress": ingress,
-    }))
+    orbit_incus::acl_ensure(&AclRequest {
+        project: "default".into(),
+        name: name.into(),
+        timeout_ms: 60_000,
+        description: "Orbit: Instance proxy boundary".into(),
+        egress,
+        ingress,
+        ..AclRequest::default()
+    })
     .map_err(|f| format!("{}: {}", f.code, f.detail))
 }
 
@@ -189,25 +193,26 @@ mod tests {
         let (egress, ingress) =
             guard_rules("10.253.2.1".parse().unwrap(), &BTreeSet::from([1125, 3128]));
         assert_eq!(egress.len(), 2);
-        assert_eq!(egress[0]["destination"], "10.253.2.1/32");
-        assert_eq!(egress[0]["destination_port"], "1125");
-        assert_eq!(egress[0]["protocol"], "tcp");
-        assert_eq!(egress[1]["destination"], "10.253.2.1/32");
-        assert_eq!(egress[1]["destination_port"], "3128");
-        assert_eq!(egress[1]["protocol"], "tcp");
-        assert!(egress.iter().all(|r| r["action"] == "allow"));
+        assert_eq!(egress[0].destination, "10.253.2.1/32");
+        assert_eq!(egress[0].destination_port, "1125");
+        assert_eq!(egress[0].protocol, "tcp");
+        assert_eq!(egress[1].destination, "10.253.2.1/32");
+        assert_eq!(egress[1].destination_port, "3128");
+        assert_eq!(egress[1].protocol, "tcp");
+        assert!(egress.iter().all(|r| r.action == "allow"));
         assert_eq!(
             ingress,
-            vec![json!({
-                "action": "allow",
-                "state": "enabled",
-                "description": "Orbit: the node over the bridge",
-                "source": "10.253.2.1/32",
-            })]
+            vec![AclRule {
+                action: "allow".into(),
+                state: "enabled".into(),
+                description: "Orbit: the node over the bridge".into(),
+                source: "10.253.2.1/32".into(),
+                ..AclRule::default()
+            }]
         );
         // No destination_port restriction on ingress: Caddy on the bridge gateway reaches FrankenPHP (8080), which
         // proxies the dev server on the container's loopback itself.
-        assert!(ingress[0].get("destination_port").is_none());
+        assert!(ingress[0].destination_port.is_empty());
     }
 
     #[test]
@@ -235,10 +240,10 @@ mod tests {
         ]);
         let rules = instance_rules(&endpoints);
         assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0]["destination"], "10.0.0.7");
-        assert_eq!(rules[0]["destination_port"], "8443");
-        assert_eq!(rules[1]["destination"], "10.253.0.1");
-        assert_eq!(rules[1]["protocol"], "tcp");
+        assert_eq!(rules[0].destination, "10.0.0.7");
+        assert_eq!(rules[0].destination_port, "8443");
+        assert_eq!(rules[1].destination, "10.253.0.1");
+        assert_eq!(rules[1].protocol, "tcp");
     }
 
     #[test]

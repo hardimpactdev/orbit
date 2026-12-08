@@ -34,64 +34,116 @@ static NAME: LazyLock<Regex> =
 static INSTANCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9-]{0,62}$").expect("a valid pattern"));
 
-#[derive(Debug, Deserialize)]
+/// Instance request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default, deserialize_with = "nullable")]
-    socket: Socket,
-    project: String,
-    name: String,
-    state: State,
+    pub socket: Socket,
+    /// Incus project name.
+    pub project: String,
+    /// Incus resource name.
+    pub name: String,
+    /// Desired presence or running state.
+    pub state: State,
+    /// Source of the resource or traffic.
     #[serde(default)]
-    source: Option<Source>,
+    pub source: Option<Source>,
+    /// Profiles to assign to the instance.
     #[serde(default)]
-    profiles: Option<Vec<String>>,
+    pub profiles: Option<Vec<String>>,
+    /// Whether to copy the snapshot settings.
     #[serde(default)]
-    inherit_snapshot_settings: bool,
+    pub inherit_snapshot_settings: bool,
+    /// Whether to stop or remove the instance forcibly.
     #[serde(default)]
-    force: bool,
-    timeout_seconds: u64,
+    pub force: bool,
+    /// Deadline budget in seconds.
+    pub timeout_seconds: u64,
     /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
     #[serde(default, deserialize_with = "given")]
-    socket_root: Option<String>,
+    pub socket_root: Option<String>,
     /// With `source`: instance keys set in the copy's create, and converged and read back on an existing copy.
     #[serde(default, deserialize_with = "map")]
-    config: Option<BTreeMap<String, String>>,
+    pub config: Option<BTreeMap<String, String>>,
     /// With `source`: whole devices set in the copy's create. Each replaces the snapshot's device of that name, so a copy
     /// never starts with its source's own NIC. An existing copy is left as it is.
     #[serde(default)]
-    devices: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    pub devices: Option<BTreeMap<String, BTreeMap<String, String>>>,
     /// The source whose recorded id map applies: a stopped copy's root is shifted back by it before its start.
     #[serde(default, deserialize_with = "given")]
-    unshift: Option<Unshift>,
+    pub unshift: Option<Unshift>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The instance whose ID map the copy still has on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Unshift {
-    project: String,
-    instance: String,
+pub struct Unshift {
+    /// Incus project name.
+    pub project: String,
+    /// Incus instance name.
+    pub instance: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// The desired lifecycle state of an instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum State {
+#[non_exhaustive]
+pub enum State {
+    /// Keep a running instance.
     Running,
+    /// Keep a stopped instance.
+    #[default]
     Stopped,
+    /// Remove the instance.
     Absent,
 }
 
-#[derive(Debug, Deserialize)]
+/// The snapshot an instance is copied from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Source {
-    project: String,
-    instance: String,
-    snapshot: String,
+pub struct Source {
+    /// Incus project name.
+    pub project: String,
+    /// Incus instance name.
+    pub instance: String,
+    /// Name of the source snapshot.
+    pub snapshot: String,
 }
 
 impl Source {
     fn marker(&self) -> String {
         format!("{}/{}/{}", self.project, self.instance, self.snapshot)
+    }
+}
+
+impl Input {
+    /// A change to a named instance on the node's Incus daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns `incus.input_invalid` for an invalid target or time budget.
+    pub fn new(
+        project: &str,
+        name: &str,
+        timeout_seconds: u64,
+        state: State,
+    ) -> Result<Self, Failure> {
+        validate_target(None, None, project, name, timeout_seconds)?;
+        Ok(Self {
+            project: project.into(),
+            name: name.into(),
+            state,
+            timeout_seconds,
+            ..Self::default()
+        })
+    }
+}
+
+impl From<Option<&str>> for Socket {
+    fn from(socket: Option<&str>) -> Self {
+        socket.map_or(Self::Omitted, |path| Self::Path(path.into()))
     }
 }
 
@@ -134,10 +186,8 @@ struct Found {
 /// one read it, a source, root disk or pool Incus lacks or answers unexpectedly, a recorded map that does not parse, or a
 /// root the walk cannot open or shift, a mount point inside it included, and no unshift failure deletes anything;
 /// `incus.readback_mismatch` when the instance does not read back as ordered.
-pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
-    let input: Input =
-        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
-    validate(&input)?;
+pub fn instance_ensure(input: &Input) -> Result<u32, Failure> {
+    validate(input)?;
     let incus = client(
         rooted_socket(&input.socket, input.socket_root.as_deref())?,
         input.socket_root.as_deref(),
@@ -162,7 +212,7 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
                     format!("{url} is {}", instance.status),
                 ));
             }
-            change(&incus, &input, Change::Kill)?;
+            change(&incus, input, Change::Kill)?;
             changes += 1;
         }
         // Stopping an ephemeral instance deletes it, so the delete runs only while the instance is still there.
@@ -187,10 +237,10 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
             return Err(Failure::new(
                 "incus.instance_missing",
                 format!("{url} is missing and the order names no source"),
-            ))
+            ));
         }
         (None, Some(source)) => {
-            copy(&incus, &input, source)?;
+            copy(&incus, input, source)?;
             changes += 1;
             found = read(&incus, &url)?;
         }
@@ -239,7 +289,7 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
             return Err(Failure::new(
                 "incus.instance_state_unsupported",
                 format!("{url} is {status}"),
-            ))
+            ));
         }
     };
     // Every refusal above reads only, so the configuration changes only once the order is known to proceed.
@@ -253,10 +303,10 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
     }
     // After the config, whose change carries the first read's ETag: the unshift reads the copy again to claim it.
     if let (Some(Change::Start), Some(source)) = (action, &input.unshift) {
-        changes += u32::from(unshift(&incus, &input, &url, source)?);
+        changes += u32::from(unshift(&incus, input, &url, source)?);
     }
     if let Some(action) = action {
-        change(&incus, &input, action)?;
+        change(&incus, input, action)?;
         changes += 1;
     }
     let want = if input.state == State::Running {
@@ -372,11 +422,15 @@ fn map<'de, D: serde::Deserializer<'de>>(
 }
 
 /// `socket` as the order gives it.
-#[derive(Debug, Default)]
-pub(crate) enum Socket {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Socket {
+    /// Use the default socket.
     #[default]
     Omitted,
+    /// An explicitly empty socket in a fixture.
     Null,
+    /// A named daemon socket.
     Path(String),
 }
 
@@ -705,7 +759,7 @@ fn unshift(
         (Answer::Error(412, _), _) => {
             return Err(failed(format!(
                 "{url} changed since its read: another walk claimed the copy"
-            )))
+            )));
         }
         (answer, _) => settle(incus, answer, url)?,
     }
@@ -838,7 +892,7 @@ fn change(incus: &NodeSystem, input: &Input, change: Change) -> Result<(), Failu
                 return Err(Failure::new(
                     API_FAILED,
                     format!("{url}: graceful shutdown failed and force is unsafe"),
-                ))
+                ));
             }
         }
     }

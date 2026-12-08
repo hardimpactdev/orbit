@@ -13,6 +13,7 @@ use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
@@ -65,17 +66,10 @@ impl Local {
     ///
     /// `incus.input_invalid` for a path outside `/1.0`, `incus.api_failed` for any other answer, `incus.operation_timeout`
     /// past the deadline.
-    pub fn query(&self, path: &str, deadline: Instant) -> Result<Value, Failure> {
-        if !(path == "/1.0" || path.starts_with("/1.0/") || path.starts_with("/1.0?"))
-            || path.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#')
-        {
-            return Err(Failure::new(
-                "incus.input_invalid",
-                "a query path outside /1.0",
-            ));
-        }
+    pub fn query<T: DeserializeOwned>(&self, path: &str, deadline: Instant) -> Result<T, Failure> {
+        query_path(path)?;
         match self.server.until(deadline).request("GET", path, None)? {
-            Answer::Sync(metadata) => Ok(metadata),
+            Answer::Sync(metadata) => decode(path, metadata),
             answer => Err(Failure::new(API_FAILED, format!("GET {path}: {answer:?}"))),
         }
     }
@@ -87,17 +81,14 @@ impl Local {
     ///
     /// `incus.input_invalid` for a path outside `/1.0`, `incus.api_failed` for any non-404 error
     /// answer, `incus.operation_timeout` past the deadline.
-    pub fn query_optional(&self, path: &str, deadline: Instant) -> Result<Option<Value>, Failure> {
-        if !(path == "/1.0" || path.starts_with("/1.0/") || path.starts_with("/1.0?"))
-            || path.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#')
-        {
-            return Err(Failure::new(
-                "incus.input_invalid",
-                "a query path outside /1.0",
-            ));
-        }
+    pub fn query_optional<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        deadline: Instant,
+    ) -> Result<Option<T>, Failure> {
+        query_path(path)?;
         match self.server.until(deadline).request("GET", path, None)? {
-            Answer::Sync(metadata) => Ok(Some(metadata)),
+            Answer::Sync(metadata) => decode(path, metadata).map(Some),
             Answer::Error(404, _) => Ok(None),
             answer => Err(Failure::new(API_FAILED, format!("GET {path}: {answer:?}"))),
         }
@@ -108,13 +99,17 @@ impl Local {
     /// # Errors
     ///
     /// As [`Local::query_optional`].
-    pub fn query_tagged(
+    pub fn query_tagged<T: DeserializeOwned>(
         &self,
         path: &str,
         deadline: Instant,
-    ) -> Result<Option<(Value, Option<String>)>, Failure> {
-        self.query_optional(path, deadline)?;
-        self.server.until(deadline).get(path)
+    ) -> Result<Option<(T, Option<String>)>, Failure> {
+        query_path(path)?;
+        self.server
+            .until(deadline)
+            .get(path)?
+            .map(|(metadata, etag)| decode(path, metadata).map(|metadata| (metadata, etag)))
+            .transpose()
     }
 
     /// Sends one change (`PUT`, `POST` or `DELETE`) to `path`, under `if_match` when given (the `ETag` of the read it
@@ -124,11 +119,11 @@ impl Local {
     ///
     /// `incus.input_invalid` for a path outside `/1.0` or another method, `incus.api_failed` for an answer that is not a
     /// success, `incus.operation_timeout` past the deadline.
-    pub fn change(
+    pub fn change<T: Serialize>(
         &self,
         method: &str,
         path: &str,
-        body: Option<&Value>,
+        body: Option<&T>,
         if_match: Option<&str>,
         deadline: Instant,
     ) -> Result<(), Failure> {
@@ -138,9 +133,13 @@ impl Local {
         {
             return Err(Failure::new("incus.input_invalid", "a change outside /1.0"));
         }
+        let body = body
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| Failure::new("incus.input_invalid", "cannot encode Incus request body"))?;
         self.server
             .until(deadline)
-            .change(method, path, body, if_match)
+            .change(method, path, body.as_ref(), if_match)
     }
 
     /// Runs `command` inside the instance `name` of `project` and answers how it ended, within `deadline`.
@@ -266,6 +265,23 @@ impl Local {
     }
 }
 
+fn query_path(path: &str) -> Result<(), Failure> {
+    if !(path == "/1.0" || path.starts_with("/1.0/") || path.starts_with("/1.0?"))
+        || path.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#')
+    {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "a query path outside /1.0",
+        ));
+    }
+    Ok(())
+}
+
+fn decode<T: DeserializeOwned>(path: &str, metadata: Value) -> Result<T, Failure> {
+    serde_json::from_value(metadata)
+        .map_err(|_| Failure::new(API_FAILED, format!("GET {path}: unexpected metadata")))
+}
+
 /// Opens the websocket `fd` of `operation`, its reads and writes bounded by the server's deadline.
 fn websocket(
     server: &NodeSystem,
@@ -364,13 +380,13 @@ fn drain(
             Err(tungstenite::Error::Io(error))
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
-                return Err(late())
+                return Err(late());
             }
             Err(error) => {
                 return Err(Failure::new(
                     API_FAILED,
                     format!("an output websocket: {error}"),
-                ))
+                ));
             }
         }
     }

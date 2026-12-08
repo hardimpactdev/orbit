@@ -150,10 +150,14 @@ pub fn prepare_copy(project: &str, name: &str, id: u64, conn: &Conn) -> Result<(
 pub fn publish(project: &str, name: &str, conn: &Conn) -> Result<(), String> {
     let config: std::collections::BTreeMap<String, String> =
         serde_json::from_value(conn.device()).map_err(|e| e.to_string())?;
-    orbit_incus::device_ensure(
-        &json!({"project": project, "instance": name, "device": DEVICE,
-        "state": "present", "config": config, "timeout_ms": 30_000}),
-    )
+    orbit_incus::device_ensure(&orbit_incus::DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: DEVICE.into(),
+        config: Some(config),
+        timeout_ms: 30_000,
+        ..orbit_incus::DeviceRequest::default()
+    })
     .map(drop)
     .map_err(incus::incus_error)
 }
@@ -615,8 +619,9 @@ fn revoke_each(at: SocketAddrV4, token: &str, ids: &[String]) -> Result<(), Stri
 /// Where the container's proxy device publishes the server on the node.
 fn published(project: &str, name: &str) -> Result<SocketAddrV4, String> {
     let read = incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
-    read["expanded_devices"][DEVICE]["listen"]
-        .as_str()
+    read.expanded_devices
+        .get(DEVICE)
+        .and_then(|device| device.get("listen"))
         .and_then(|l| l.strip_prefix("tcp:"))
         .and_then(|l| l.parse().ok())
         .ok_or_else(|| format!("conn.environment_missing: {name} publishes no Conn Server"))

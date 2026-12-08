@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::api::{Answer, API_FAILED};
-use crate::{connect, input, not_converged, plain, Failure, NodeSystem, State, NAME};
+use crate::{connect, not_converged, plain, Failure, NodeSystem, State, NAME};
 
 /// The fields of one ACL rule, as Incus keeps them: each a string, empty when unset.
 pub(crate) const RULE_FIELDS: [&str; 10] = [
@@ -22,48 +22,70 @@ pub(crate) const RULE_FIELDS: [&str; 10] = [
     "icmp_code",
 ];
 
-#[derive(Debug, Deserialize)]
+/// Acl request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    name: String,
-    state: State,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus resource name.
+    pub name: String,
+    /// Desired presence or running state.
+    pub state: State,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
+    /// Expected revision of the current resource.
     #[serde(default)]
-    etag: Option<String>,
+    pub etag: Option<String>,
+    /// Description stored on the resource.
     #[serde(default)]
-    description: String,
+    pub description: String,
+    /// Configuration keys and their values.
     #[serde(default)]
-    config: BTreeMap<String, String>,
+    pub config: BTreeMap<String, String>,
+    /// Network ingress rules.
     #[serde(default)]
-    ingress: Vec<Rule>,
+    pub ingress: Vec<Rule>,
+    /// Network egress rules.
     #[serde(default)]
-    egress: Vec<Rule>,
+    pub egress: Vec<Rule>,
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+/// One ingress or egress rule for an Incus network ACL.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Rule {
-    action: String,
-    state: String,
+pub struct Rule {
+    /// Action applied to matching traffic.
+    pub action: String,
+    /// Desired presence or running state.
+    pub state: String,
+    /// Description stored on the resource.
     #[serde(default)]
-    description: String,
+    pub description: String,
+    /// Source of the resource or traffic.
     #[serde(default)]
-    source: String,
+    pub source: String,
+    /// Destination of matching traffic.
     #[serde(default)]
-    destination: String,
+    pub destination: String,
+    /// Transport protocol of matching traffic.
     #[serde(default)]
-    protocol: String,
+    pub protocol: String,
+    /// Source ports of matching traffic.
     #[serde(default)]
-    source_port: String,
+    pub source_port: String,
+    /// Destination ports of matching traffic.
     #[serde(default)]
-    destination_port: String,
+    pub destination_port: String,
+    /// ICMP message type.
     #[serde(default)]
-    icmp_type: String,
+    pub icmp_type: String,
+    /// ICMP message code.
     #[serde(default)]
-    icmp_code: String,
+    pub icmp_code: String,
 }
 
 /// Ensures one network ACL.
@@ -78,8 +100,7 @@ struct Rule {
 ///
 /// `incus.input_invalid`, `incus.acl_in_use`, `incus.acl_changed`, `incus.operation_timeout`, `incus.api_failed` or
 /// `incus.not_converged`.
-pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
-    let input: Input = input(raw)?;
+pub fn acl_ensure(input: &Input) -> Result<u32, Failure> {
     for rule in input.ingress.iter().chain(&input.egress) {
         if !["allow", "allow-stateless", "drop", "reject"].contains(&rule.action.as_str())
             || !["enabled", "disabled", "logged"].contains(&rule.state.as_str())
@@ -166,7 +187,7 @@ pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
             }
         }
         State::Present => {
-            let desired = desired(&input);
+            let desired = desired(input);
             let change = match &found {
                 Some((acl, etag)) => {
                     if !same_version(input.etag.as_deref(), etag.as_deref()) {

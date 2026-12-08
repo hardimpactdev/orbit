@@ -261,7 +261,7 @@ fn wake_container(
             },
             || {
                 if let Err(error) =
-                    super::incus::ensure(&project, &name, 120, json!({"state": "stopped"}))
+                    super::incus::ensure(&project, &name, 120, orbit_incus::InstanceState::Stopped)
                 {
                     tracing::warn!(container = %name, %error, "stop after an address mismatch failed");
                 }

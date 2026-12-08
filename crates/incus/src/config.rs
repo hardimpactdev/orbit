@@ -8,17 +8,23 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{connect, input, not_converged, Failure};
+use crate::{connect, not_converged, Failure};
 
-#[derive(Debug, Deserialize)]
+/// Config request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub struct Input {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    project: String,
-    instance: String,
-    config: BTreeMap<String, String>,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus instance name.
+    pub instance: String,
+    /// Configuration keys and their values.
+    pub config: BTreeMap<String, String>,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
 }
 
 /// Set the given configuration keys of one instance that already exists.
@@ -31,8 +37,7 @@ struct Input {
 ///
 /// `incus.input_invalid`, `incus.instance_missing`, `incus.operation_timeout`, `incus.api_failed` or
 /// `incus.not_converged`.
-pub fn config_ensure(raw: &Value) -> Result<u32, Failure> {
-    let input: Input = input(raw)?;
+pub fn config_ensure(input: &Input) -> Result<u32, Failure> {
     if input.config.is_empty()
         || input
             .config
@@ -163,11 +168,15 @@ mod tests {
             &json!({ "environment.NO_PROXY": "127.0.0.1" }),
         );
         assert_eq!(
-            config_ensure(&body).expect_err("missing").code,
+            incus_fixture!(config_ensure, &body)
+                .expect_err("missing")
+                .code,
             "incus.instance_missing"
         );
         assert_eq!(
-            config_ensure(&body).expect_err("again").code,
+            incus_fixture!(config_ensure, &body)
+                .expect_err("again")
+                .code,
             "incus.instance_missing"
         );
         assert_eq!(
@@ -197,8 +206,8 @@ mod tests {
             &fake.socket(),
             &json!({ "environment.NO_PROXY": "127.0.0.1", "environment.no_proxy": "127.0.0.1" }),
         );
-        assert_eq!(config_ensure(&body).expect("first"), 0);
-        assert_eq!(config_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(config_ensure, &body).expect("first"), 0);
+        assert_eq!(incus_fixture!(config_ensure, &body).expect("again"), 0);
         assert_eq!(
             fake.calls()
                 .iter()
@@ -223,11 +232,11 @@ mod tests {
             &fake.socket(),
             &json!({ "environment.NO_PROXY": "127.0.0.1,localhost" }),
         );
-        assert_eq!(config_ensure(&body).expect("change"), 1);
+        assert_eq!(incus_fixture!(config_ensure, &body).expect("change"), 1);
         let calls = fake.calls();
         assert_eq!(calls[1].method, "PATCH");
         assert_eq!(calls[1].if_match.as_deref(), Some("\"t1\""));
-        assert_eq!(config_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(config_ensure, &body).expect("again"), 0);
         let config = &fake.doc("/1.0/instances/app?project=default").expect("doc")["config"];
         assert_eq!(config["environment.NO_PROXY"], "127.0.0.1,localhost");
         assert_eq!(config["volatile.uuid"], "keep");
@@ -260,13 +269,19 @@ mod tests {
                 "user.orbit.release.artifact": artifact,
             }),
         );
-        assert_eq!(config_ensure(&valid).expect("set release keys"), 1);
-        assert_eq!(config_ensure(&valid).expect("idempotent"), 0);
+        assert_eq!(
+            incus_fixture!(config_ensure, &valid).expect("set release keys"),
+            1
+        );
+        assert_eq!(
+            incus_fixture!(config_ensure, &valid).expect("idempotent"),
+            0
+        );
         let promote = order(
             &fake.socket(),
             &json!({ "user.orbit.release.role": "candidate" }),
         );
-        assert_eq!(config_ensure(&promote).expect("promote"), 1);
+        assert_eq!(incus_fixture!(config_ensure, &promote).expect("promote"), 1);
         let config = &fake.doc("/1.0/instances/app?project=default").expect("doc")["config"];
         assert_eq!(config["user.orbit.release.role"], "candidate");
         assert_eq!(config["user.orbit.release.target"], "instance-42");
@@ -286,7 +301,7 @@ mod tests {
             json!({ "user.seed_take": "1" }),
         ] {
             assert_eq!(
-                config_ensure(&order(&socket, &bad))
+                incus_fixture!(config_ensure, &order(&socket, &bad))
                     .expect_err("refused")
                     .code,
                 "incus.input_invalid",
@@ -311,7 +326,7 @@ mod tests {
             json!({ "user.orbit.release.role": "" }),
         ] {
             assert_eq!(
-                config_ensure(&order(&socket, &config))
+                incus_fixture!(config_ensure, &order(&socket, &config))
                     .expect_err("empty")
                     .code,
                 "incus.input_invalid"
@@ -331,7 +346,7 @@ mod tests {
             json!({ "environment.NO_PROXY": " 127.0.0.1" }),
         ] {
             assert_eq!(
-                config_ensure(&order(&socket, &config))
+                incus_fixture!(config_ensure, &order(&socket, &config))
                     .expect_err("refused")
                     .code,
                 "incus.input_invalid"
@@ -349,20 +364,26 @@ mod tests {
         );
         let socket = fake.socket();
         assert_eq!(
-            config_ensure(&order(&socket, &json!({ "boot.autostart": "true" })))
-                .expect_err("name")
-                .code,
+            incus_fixture!(
+                config_ensure,
+                &order(&socket, &json!({ "boot.autostart": "true" }))
+            )
+            .expect_err("name")
+            .code,
             "incus.api_failed"
         );
         assert!(fake.calls().iter().all(|call| call.method == "GET"));
-        let error = config_ensure(&json!({
-            "socket": socket,
-            "project": "default",
-            "instance": "app",
-            "config": { "limits.memory": "1GiB" },
-            "timeout_ms": 5000,
-            "extra": 1
-        }))
+        let error = incus_fixture!(
+            config_ensure,
+            &json!({
+                "socket": socket,
+                "project": "default",
+                "instance": "app",
+                "config": { "limits.memory": "1GiB" },
+                "timeout_ms": 5000,
+                "extra": 1
+            })
+        )
         .expect_err("field");
         assert_eq!(error.code, "incus.input_invalid");
     }

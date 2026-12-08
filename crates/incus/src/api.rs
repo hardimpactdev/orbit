@@ -33,6 +33,39 @@ pub struct NodeSystem {
     deadline: Instant,
 }
 
+/// A socket with one absolute deadline for headers and each fragment of a body.
+pub(crate) struct DeadlineStream {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl std::io::Read for DeadlineStream {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(data)
+    }
+}
+
+impl std::io::Write for DeadlineStream {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// One answer of the Incus API.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Answer {
@@ -203,7 +236,7 @@ impl NodeSystem {
             };
             Failure::new(code, format!("{method} {path}: {error}"))
         };
-        let mut stream = self.connect().map_err(io)?;
+        let mut stream = self.timed_stream().map_err(io)?;
         let content = body.map(Value::to_string).unwrap_or_default();
         let condition = if_match
             .map(|etag| format!("If-Match: {etag}\r\n"))
@@ -212,46 +245,28 @@ impl NodeSystem {
             "{method} {path} HTTP/1.0\r\nHost: incus\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{condition}\r\n{content}",
             content.len()
         );
-        let mut sent = 0;
-        while sent < request.len() {
-            stream
-                .set_write_timeout(Some(self.remaining().ok_or_else(late)?))
-                .map_err(io)?;
-            match stream.write(&request.as_bytes()[sent..]) {
-                Ok(0) => {
-                    return Err(Failure::new(
-                        API_FAILED,
-                        format!("{method} {path}: the socket closed"),
-                    ))
-                }
-                Ok(written) => sent += written,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(io(error)),
-            }
-        }
+        stream.write_all(request.as_bytes()).map_err(io)?;
         let mut raw = Vec::new();
-        let mut buffer = [0_u8; 8192];
-        loop {
-            stream
-                .set_read_timeout(Some(self.remaining().ok_or_else(late)?))
-                .map_err(io)?;
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => raw.extend_from_slice(&buffer[..read]),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(io(error)),
-            }
-            if raw.len() > MAX_ANSWER {
-                return Err(Failure::new(
-                    API_FAILED,
-                    format!("{method} {path}: an answer over {MAX_ANSWER} bytes"),
-                ));
-            }
+        let limit =
+            u64::try_from(MAX_ANSWER).map_err(|error| io(std::io::Error::other(error)))? + 1;
+        stream.take(limit).read_to_end(&mut raw).map_err(io)?;
+        if raw.len() > MAX_ANSWER {
+            return Err(Failure::new(
+                API_FAILED,
+                format!("{method} {path}: an answer over {MAX_ANSWER} bytes"),
+            ));
         }
         if self.remaining().is_none() {
             return Err(late());
         }
         Ok(raw)
+    }
+
+    pub(crate) fn timed_stream(&self) -> std::io::Result<DeadlineStream> {
+        Ok(DeadlineStream {
+            stream: self.connect()?,
+            deadline: self.deadline,
+        })
     }
 
     /// One connection to the server within the time left, for a websocket of an operation ([`crate::local`]).
@@ -490,7 +505,7 @@ impl NodeSystem {
                             metadata["status"].as_str().unwrap_or("failed"),
                             metadata["err"].as_str().unwrap_or("")
                         ),
-                    ))
+                    ));
                 }
             }
         }

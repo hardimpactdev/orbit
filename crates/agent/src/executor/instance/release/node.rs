@@ -10,6 +10,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use orbit_incus::{
+    AclRequest, ConfigRequest, DeviceRequest, InstanceQuery, InstanceRequest, InstanceState,
+    SnapshotSource, Socket, State, VolumeRequest,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -131,13 +135,6 @@ fn lock(path: &Path) -> Result<Lock, String> {
     })
 }
 
-fn with_socket(mut order: Value, socket: Option<&str>) -> Value {
-    if let Some(socket) = socket {
-        order["socket"] = json!(socket);
-    }
-    order
-}
-
 fn local(socket: Option<&str>) -> orbit_incus::Local {
     socket.map_or_else(orbit_incus::Local::default, orbit_incus::Local::at)
 }
@@ -145,15 +142,12 @@ fn local(socket: Option<&str>) -> orbit_incus::Local {
 /// Lists the container names in `project` through `GET /1.0/instances?project=<project>`.
 fn list_containers(socket: Option<&str>, project: &str) -> Result<Vec<String>, String> {
     let url = format!("/1.0/instances?project={project}");
-    let listed = local(socket)
+    let listed: Vec<String> = local(socket)
         .query(&url, Instant::now() + Duration::from_secs(60))
         .map_err(incus::incus_error)?;
     let suffix = format!("?project={project}");
     Ok(listed
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+        .iter()
         .filter_map(|entry| {
             let rest = entry.strip_prefix("/1.0/instances/")?;
             let name = if project == "default" {
@@ -183,19 +177,16 @@ fn config_ensure_pairs(
     name: &str,
     pairs: &[(&str, &str)],
 ) -> Result<(), String> {
-    let config: serde_json::Map<String, Value> = pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), json!(v)))
-        .collect();
-    let order = with_socket(
-        json!({
-            "project": project,
-            "instance": name,
-            "config": config,
-            "timeout_ms": 60_000,
-        }),
-        socket,
-    );
+    let order = ConfigRequest {
+        project: project.into(),
+        instance: name.into(),
+        timeout_ms: 60_000,
+        socket: socket.map(str::to_owned),
+        config: pairs
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect(),
+    };
     orbit_incus::config_ensure(&order)
         .map(drop)
         .map_err(incus::incus_error)
@@ -213,10 +204,10 @@ fn ensure_preparation_container(
     create_missing: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let prep = prep_name(id);
-    let read = orbit_incus::instance_read(&with_socket(
-        json!({"project": project, "name": prep, "timeout_seconds": 30}),
-        socket,
-    ))
+    let read = orbit_incus::instance_read(&InstanceQuery {
+        socket: Socket::from(socket),
+        ..InstanceQuery::new(project, &prep, 30).map_err(incus::incus_error)?
+    })
     .map_err(incus::incus_error)?;
     if matches!(read, orbit_incus::InstanceRead::Absent) {
         create_missing()?;
@@ -244,22 +235,25 @@ fn attach_shared(
     pool: &str,
     volume: &str,
 ) -> Result<(), String> {
-    let order = with_socket(
-        json!({
-            "project": project,
-            "instance": name,
-            "device": "shared",
-            "state": "present",
-            "timeout_ms": 60_000,
-            "config": {
-                "type": "disk",
-                "pool": pool,
-                "source": volume,
-                "path": SHARED,
-            },
-        }),
-        socket,
-    );
+    let order = DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: "shared".into(),
+        timeout_ms: 60_000,
+        socket: socket.map(str::to_owned),
+        config: Some(
+            [
+                ("type", "disk"),
+                ("pool", pool),
+                ("source", volume),
+                ("path", SHARED),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect(),
+        ),
+        ..DeviceRequest::default()
+    };
     orbit_incus::device_ensure(&order)
         .map(drop)
         .map_err(incus::incus_error)
@@ -277,15 +271,11 @@ fn pin_address(socket: Option<&str>, project: &str, name: &str, ip: &str) -> Res
 /// Gracefully stops `name`, falling back to a forced stop if the guest ignores shutdown, and verifies it reads back
 /// stopped ([`orbit_incus::instance_ensure`]).
 fn stop_release(socket: Option<&str>, project: &str, name: &str) -> Result<(), String> {
-    let order = with_socket(
-        json!({
-            "project": project,
-            "name": name,
-            "state": "stopped",
-            "timeout_seconds": 180,
-        }),
-        socket,
-    );
+    let order = InstanceRequest {
+        socket: Socket::from(socket),
+        ..InstanceRequest::new(project, name, 180, InstanceState::Stopped)
+            .map_err(incus::incus_error)?
+    };
     orbit_incus::instance_ensure(&order)
         .map(drop)
         .map_err(|f| match f.code {
@@ -297,48 +287,39 @@ fn stop_release(socket: Option<&str>, project: &str, name: &str) -> Result<(), S
 /// Deletes a release container through `orbit-incus`: stops it if running, detaches its `shared` volume device
 /// (`orbit-incus` refuses to delete an instance while a custom volume is attached), then deletes it.
 fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(), String> {
-    let read = orbit_incus::instance_read(&with_socket(
-        json!({"project": project, "name": name, "timeout_seconds": 30}),
-        socket,
-    ))
+    let read = orbit_incus::instance_read(&InstanceQuery {
+        socket: Socket::from(socket),
+        ..InstanceQuery::new(project, name, 30).map_err(incus::incus_error)?
+    })
     .map_err(incus::incus_error)?;
     let orbit_incus::InstanceRead::Present { status, .. } = read else {
         return Ok(());
     };
     if status != "Stopped" {
-        orbit_incus::instance_ensure(&with_socket(
-            json!({
-                "project": project,
-                "name": name,
-                "state": "stopped",
-                "force": true,
-                "timeout_seconds": 180,
-            }),
-            socket,
-        ))
+        orbit_incus::instance_ensure(&InstanceRequest {
+            socket: Socket::from(socket),
+            force: true,
+            ..InstanceRequest::new(project, name, 180, InstanceState::Stopped)
+                .map_err(incus::incus_error)?
+        })
         .map_err(incus::incus_error)?;
     }
-    orbit_incus::device_ensure(&with_socket(
-        json!({
-            "project": project,
-            "instance": name,
-            "device": "shared",
-            "state": "absent",
-            "timeout_ms": 60_000,
-        }),
-        socket,
-    ))
+    orbit_incus::device_ensure(&DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: "shared".into(),
+        state: State::Absent,
+        timeout_ms: 60_000,
+        socket: socket.map(str::to_owned),
+        ..DeviceRequest::default()
+    })
     .map_err(incus::incus_error)?;
-    orbit_incus::instance_ensure(&with_socket(
-        json!({
-            "project": project,
-            "name": name,
-            "state": "absent",
-            "force": true,
-            "timeout_seconds": 300,
-        }),
-        socket,
-    ))
+    orbit_incus::instance_ensure(&InstanceRequest {
+        socket: Socket::from(socket),
+        force: true,
+        ..InstanceRequest::new(project, name, 300, InstanceState::Absent)
+            .map_err(incus::incus_error)?
+    })
     .map(drop)
     .map_err(incus::incus_error)
 }
@@ -346,10 +327,13 @@ fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(
 /// Makes the Instance's custom volume on the releases pool, once. Answers its name.
 pub fn ensure_volume(s: &Settings, id: u64) -> Result<String, String> {
     let name = volume_name(id);
-    orbit_incus::volume_ensure(&json!({
-        "project": project(s), "pool": instances::pool(s, FLAVOR), "name": name, "state": "present",
-        "timeout_ms": 120_000,
-    }))
+    orbit_incus::volume_ensure(&VolumeRequest {
+        project: project(s),
+        pool: instances::pool(s, FLAVOR),
+        name: name.clone(),
+        timeout_ms: 120_000,
+        ..VolumeRequest::default()
+    })
     .map_err(incus::incus_error)?;
     Ok(name)
 }
@@ -370,16 +354,25 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
         }
     }
     // Every container that named the Instance's own ACL is gone, so it goes too.
-    orbit_incus::acl_ensure(&json!({
-        "project": "default", "name": access::instance_acl(s, id), "state": "absent", "timeout_ms": 60_000,
-    }))
+    orbit_incus::acl_ensure(&AclRequest {
+        project: "default".into(),
+        name: access::instance_acl(s, id),
+        state: State::Absent,
+        timeout_ms: 60_000,
+        ..AclRequest::default()
+    })
     .map_err(incus::incus_error)?;
     let pool = instances::pool(s, FLAVOR);
     let volume = volume_name(id);
     // Its data goes with the Instance; no snapshot or backup of it is ever taken.
-    orbit_incus::volume_ensure(&json!({
-        "project": project, "pool": pool, "name": volume, "state": "absent", "timeout_ms": 300_000,
-    }))
+    orbit_incus::volume_ensure(&VolumeRequest {
+        project,
+        pool,
+        name: volume.clone(),
+        state: State::Absent,
+        timeout_ms: 300_000,
+        ..VolumeRequest::default()
+    })
     .map_err(incus::incus_error)?;
     // Its sites answer 503 until the Gateway withdraws them; the node forgets the release.
     let caddy = crate::caddy::node(s);
@@ -426,10 +419,10 @@ pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
     let project = project(s);
 
     let measure = |name: &str| -> Result<Value, String> {
-        let Some(c) = incus::read(&project, name)? else {
+        let Some(c) = incus::instance(&project, name)? else {
             return Ok(Value::Null);
         };
-        if c["status"] == "Stopped" {
+        if c.status == "Stopped" {
             return Ok(json!({"status": "Stopped", "held": 0, "swap": 0}));
         }
         let group = format!("/sys/fs/cgroup/lxc.payload.{project}_{name}");
@@ -457,7 +450,7 @@ pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
         let held = current.saturating_sub(stat_of("active_file") + stat_of("inactive_file"));
-        Ok(json!({"status": c["status"], "held": held, "swap": swap}))
+        Ok(json!({"status": c.status, "held": held, "swap": swap}))
     };
     let live = match &inventory.live {
         Some(sha) => measure(&release_name(id, sha))?,
@@ -1049,7 +1042,7 @@ impl Releases for Node<'_> {
         let op = self.operation()?;
         let pool = instances::pool(self.s(), FLAVOR);
         ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
-            create_from_image(self.s(), FLAVOR, &prep, &json!({})).map(drop)
+            create_from_image(self.s(), FLAVOR, &prep).map(drop)
         })?;
         start_container(&self.project, &prep, None)
     }
@@ -1146,17 +1139,22 @@ impl Releases for Node<'_> {
                 let pairs: Vec<(&str, &str)> =
                     identity.iter().map(|(k, v)| (k.as_str(), *v)).collect();
                 self.config_set(&prep, &pairs)?;
-                snapshot(&self.project, &prep, &seal, "present")?;
+                snapshot(&self.project, &prep, &seal, orbit_incus::State::Present)?;
             }
             let mut config = super::super::release_settings();
-            config["boot.autostart"] = json!("false");
-            incus::ensure(
-                &self.project,
-                &name,
-                600,
-                json!({"state": "stopped", "profiles": ["default"], "config": config,
-                    "source": {"project": self.project, "instance": prep, "snapshot": seal}}),
-            )?;
+            config.insert("boot.autostart".into(), "false".into());
+            orbit_incus::instance_ensure(&InstanceRequest {
+                profiles: Some(vec!["default".into()]),
+                config: Some(config),
+                source: Some(SnapshotSource {
+                    project: self.project.clone(),
+                    instance: prep.clone(),
+                    snapshot: seal.clone(),
+                }),
+                ..InstanceRequest::new(&self.project, &name, 600, InstanceState::Stopped)
+                    .map_err(incus::incus_error)?
+            })
+            .map_err(incus::incus_error)?;
         }
         // The copy carries the seal's identity; it becomes the candidate here, also when a crash came between.
         let mut held = incus::instance(&self.project, &name)?.ok_or("the candidate is gone")?;
@@ -1185,7 +1183,7 @@ impl Releases for Node<'_> {
         }
         // The copy owns its root disk now: the seal goes, also on a resumed run.
         if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
-            snapshot(&self.project, &prep, &seal, "absent")?;
+            snapshot(&self.project, &prep, &seal, orbit_incus::State::Absent)?;
         }
         Ok(())
     }
@@ -1207,7 +1205,12 @@ impl Releases for Node<'_> {
         // power family (ADR 0265). Until then it stops, Orbit's swapless path.
         let prep = self.prep();
         if self.status(&prep)?.is_some_and(|s| s != "Stopped") {
-            incus::ensure(&self.project, &prep, 180, json!({"state": "stopped"}))?;
+            incus::ensure(
+                &self.project,
+                &prep,
+                180,
+                orbit_incus::InstanceState::Stopped,
+            )?;
         }
         Ok(())
     }
@@ -1566,7 +1569,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         let seal = format!("built-{operation}");
         let prep = self.prep();
         if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
-            snapshot(&self.project, &prep, &seal, "absent")?;
+            snapshot(&self.project, &prep, &seal, orbit_incus::State::Absent)?;
         }
         Ok(())
     }
@@ -1574,9 +1577,10 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
     fn address(&mut self, sha: &str) -> Result<String, String> {
         let read = incus::read(&self.project, &self.name(sha))?
             .ok_or("deployment.selection_invalid: the live release is gone")?;
-        read["expanded_devices"]["eth0"]["ipv4.address"]
-            .as_str()
-            .map(str::to_owned)
+        read.expanded_devices
+            .get("eth0")
+            .and_then(|nic| nic.get("ipv4.address"))
+            .cloned()
             .ok_or_else(|| {
                 "deployment.selection_invalid: the live release has no reserved address".into()
             })

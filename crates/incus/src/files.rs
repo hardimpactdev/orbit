@@ -1,12 +1,11 @@
 //! Stream instance files over the Incus HTTP connection.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
 use serde::Deserialize;
 
-use crate::api::{NodeSystem, API_FAILED, TIMEOUT};
+use crate::api::{DeadlineStream, NodeSystem, API_FAILED, TIMEOUT};
 use crate::exec::{encoded, names, plain_path};
 use crate::{Failure, Local};
 
@@ -60,7 +59,50 @@ pub struct FileOwner {
     pub mode: u32,
 }
 
+/// The type of entry reported by Incus for a guest path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// A symbolic link.
+    Symlink,
+}
+
+/// The kind, ownership and permissions of one guest path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileInfo {
+    /// The entry's kind without following its final symlink.
+    pub kind: FileKind,
+    /// The entry's owner and permissions.
+    pub owner: FileOwner,
+}
+
 impl Local {
+    /// Reads the metadata of a guest path without downloading its contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Incus cannot read the path or the deadline expires.
+    pub fn stat_file(
+        &self,
+        path: FilePath<'_>,
+        deadline: Instant,
+    ) -> Result<Option<FileInfo>, Failure> {
+        let server = self.server.until(deadline);
+        let url = path.url();
+        transfer("HEAD", &url, || {
+            let response = request(&server, "HEAD", &url, "", 0, io::empty())?;
+            if response.status == 404 {
+                return Ok(None);
+            }
+            response.success()?;
+            response.info().map(Some)
+        })
+    }
+
     /// Streams a regular file into `destination`, returning its owner or `None` for an absent path.
     ///
     /// # Errors
@@ -81,7 +123,10 @@ impl Local {
                 return Ok(None);
             }
             response.success()?;
-            let owner = response.owner("file")?;
+            let FileInfo { kind, owner } = response.info()?;
+            if kind != FileKind::File {
+                return Err(io::Error::other("expected an instance regular file"));
+            }
             let length = response
                 .header("Content-Length")
                 .map(str::parse::<u64>)
@@ -218,7 +263,7 @@ fn transfer<T>(method: &str, url: &str, run: impl FnOnce() -> io::Result<T>) -> 
 struct Response {
     status: u16,
     headers: Vec<(String, String)>,
-    body: BufReader<Socket>,
+    body: BufReader<DeadlineStream>,
 }
 
 impl Response {
@@ -237,19 +282,23 @@ impl Response {
         }
     }
 
-    fn owner(&self, kind: &str) -> io::Result<FileOwner> {
-        if self.header("X-Incus-type") != Some(kind) {
-            return Err(io::Error::other("expected an instance regular file"));
-        }
+    fn info(&self) -> io::Result<FileInfo> {
+        let kind = match self.header("X-Incus-type") {
+            Some("file") => FileKind::File,
+            Some("directory") => FileKind::Directory,
+            Some("symlink") => FileKind::Symlink,
+            _ => return Err(io::Error::other("unknown instance file type")),
+        };
         let required = |key| {
             self.header(key)
                 .ok_or_else(|| io::Error::other(format!("missing {key}")))
         };
-        Ok(FileOwner {
+        let owner = FileOwner {
             uid: required("X-Incus-uid")?.parse().map_err(io::Error::other)?,
             gid: required("X-Incus-gid")?.parse().map_err(io::Error::other)?,
             mode: u32::from_str_radix(required("X-Incus-mode")?, 8).map_err(io::Error::other)?,
-        })
+        };
+        Ok(FileInfo { kind, owner })
     }
 }
 
@@ -262,11 +311,11 @@ fn request(
     source: impl Read,
 ) -> io::Result<Response> {
     // HTTP/1.0 makes the response close-delimited when Incus omits Content-Length.
-    let mut socket = Socket {
-        stream: server.stream()?,
-        deadline: server.deadline(),
-    };
-    write!(socket, "{method} {url} HTTP/1.0\r\nHost: incus\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\n{headers}\r\n")?;
+    let mut socket = server.timed_stream()?;
+    write!(
+        socket,
+        "{method} {url} HTTP/1.0\r\nHost: incus\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\n{headers}\r\n"
+    )?;
     if io::copy(&mut source.take(length), &mut socket)? != length {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
@@ -299,36 +348,4 @@ fn request(
         headers,
         body,
     })
-}
-
-struct Socket {
-    stream: UnixStream,
-    deadline: Instant,
-}
-
-impl Socket {
-    fn remaining(&self) -> io::Result<std::time::Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| io::ErrorKind::TimedOut.into())
-    }
-}
-
-impl Read for Socket {
-    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(data)
-    }
-}
-
-impl Write for Socket {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(data)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
-    }
 }

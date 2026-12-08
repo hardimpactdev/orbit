@@ -1,56 +1,35 @@
-//! `incus.project.ensure` and `incus.project.read`: one Incus project.
+//! Converge the configuration of one Incus project.
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::instance::count;
 use crate::read::string_map;
-use crate::{connect, input, not_converged, Failure, NAME};
+use crate::{connect, not_converged, Failure, NAME};
 
 const UNSET_KEY: &str = "restricted.devices.disk.paths";
 
-/// What `incus.project.read` answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ProjectRead {
-    /// Incus holds no such project.
-    Absent,
-    /// The project as Incus holds it.
-    Present {
-        /// Its description.
-        description: String,
-        /// Its configuration, as a map of strings.
-        config: BTreeMap<String, String>,
-        /// The URL of each resource that uses it.
-        used_by: Vec<String>,
-    },
-}
-
-#[derive(Debug, Deserialize)]
+/// Project request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EnsureInput {
+pub struct EnsureInput {
+    /// Custom daemon socket path.
     #[serde(default)]
-    socket: Option<String>,
-    name: String,
-    state: crate::State,
-    timeout_ms: u64,
+    pub socket: Option<String>,
+    /// Incus resource name.
+    pub name: String,
+    /// Desired presence or running state.
+    pub state: crate::State,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
+    /// Configuration keys and their values.
     #[serde(default)]
-    config: BTreeMap<String, String>,
+    pub config: BTreeMap<String, String>,
     /// Keys that must be absent. Only `restricted.devices.disk.paths` is admitted.
     #[serde(default)]
-    unset: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadInput {
-    #[serde(default)]
-    socket: Option<String>,
-    name: String,
-    timeout_ms: u64,
+    pub unset: Vec<String>,
 }
 
 /// Converge selected configuration keys of one project, or remove the project when nothing uses it.
@@ -63,9 +42,8 @@ struct ReadInput {
 ///
 /// `incus.input_invalid`, `incus.project_in_use`, `incus.operation_timeout`, `incus.api_failed` or
 /// `incus.not_converged`.
-pub fn project_ensure(raw: &Value) -> Result<u32, Failure> {
-    let input: EnsureInput = input(raw)?;
-    if !wanted(&input) {
+pub fn project_ensure(input: &EnsureInput) -> Result<u32, Failure> {
+    if !wanted(input) {
         return Err(Failure::new(
             "incus.input_invalid",
             "the configuration is outside the closed list, or unset names another key",
@@ -75,24 +53,9 @@ pub fn project_ensure(raw: &Value) -> Result<u32, Failure> {
     let path = format!("/1.0/projects/{}", input.name);
     let found = client.get(&path)?;
     match input.state {
-        crate::State::Absent => remove(&client, &path, &input, found),
-        crate::State::Present => apply(&client, &path, &input, found),
+        crate::State::Absent => remove(&client, &path, input, found),
+        crate::State::Present => apply(&client, &path, input, found),
     }
-}
-
-/// Read one project. It never writes.
-///
-/// # Errors
-///
-/// `incus.input_invalid`, `incus.operation_timeout` or `incus.api_failed`.
-pub fn project_read(raw: &Value) -> Result<ProjectRead, Failure> {
-    let input: ReadInput = input(raw)?;
-    let client = connect(input.socket.as_deref(), input.timeout_ms, &[&input.name])?;
-    let path = format!("/1.0/projects/{}", input.name);
-    let Some((project, _)) = client.get(&path)? else {
-        return Ok(ProjectRead::Absent);
-    };
-    present(&project, &input.name, &path)
 }
 
 fn wanted(input: &EnsureInput) -> bool {
@@ -264,39 +227,6 @@ fn default_profile(name: &str) -> String {
     }
 }
 
-fn present(project: &Value, name: &str, path: &str) -> Result<ProjectRead, Failure> {
-    let malformed = |what: &str| Failure::new("incus.api_failed", format!("{path}: {what}"));
-    owned(project, name)?;
-    let description = project
-        .get("description")
-        .and_then(Value::as_str)
-        .ok_or_else(|| malformed("no description"))?
-        .to_owned();
-    let config = string_map(
-        project
-            .get("config")
-            .ok_or_else(|| malformed("no config"))?,
-    )
-    .ok_or_else(|| malformed("a config value that is not a string"))?;
-    let used_by = match project
-        .get("used_by")
-        .ok_or_else(|| malformed("no used_by"))?
-    {
-        Value::Null => Vec::new(),
-        Value::Array(users) => users
-            .iter()
-            .map(|user| user.as_str().map(str::to_owned))
-            .collect::<Option<_>>()
-            .ok_or_else(|| malformed("used_by is not a list of strings"))?,
-        _ => return Err(malformed("used_by is not a list of strings")),
-    };
-    Ok(ProjectRead::Present {
-        description,
-        config,
-        used_by,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,8 +256,8 @@ mod tests {
     fn a_missing_project_is_created_and_a_repeat_only_reads() {
         let fake = Fake::new();
         let body = order(&fake.socket(), "present", &config(), &json!([]));
-        assert_eq!(project_ensure(&body).expect("create"), 1);
-        assert_eq!(project_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(project_ensure, &body).expect("create"), 1);
+        assert_eq!(incus_fixture!(project_ensure, &body).expect("again"), 0);
         let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
         assert_eq!(methods, ["GET", "POST", "GET", "GET"]);
         assert_eq!(
@@ -355,7 +285,7 @@ mod tests {
             &config(),
             &json!(["restricted.devices.disk.paths"]),
         );
-        assert_eq!(project_ensure(&body).expect("put"), 1);
+        assert_eq!(incus_fixture!(project_ensure, &body).expect("put"), 1);
         assert_eq!(fake.calls()[1].method, "PUT");
         assert_eq!(fake.calls()[1].if_match.as_deref(), Some("\"t1\""));
         assert!(fake.calls()[1].body["config"]
@@ -364,7 +294,7 @@ mod tests {
         assert!(fake.doc("/1.0/projects/inst").expect("doc")["config"]
             .get("restricted.devices.disk.paths")
             .is_none());
-        assert_eq!(project_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(project_ensure, &body).expect("again"), 0);
         assert_eq!(
             fake.doc("/1.0/projects/other").expect("other")["config"]["restricted"],
             "false"
@@ -379,42 +309,15 @@ mod tests {
     }
 
     #[test]
-    fn a_read_answers_config_and_a_bad_input_writes_nothing() {
-        let fake = Fake::new();
-        let socket = fake.socket();
-        fake.insert(
-            "/1.0/projects/inst",
-            json!({ "name": "inst", "description": "", "config": config(), "used_by": null }),
-        );
-        let read = project_read(&json!({ "socket": socket, "name": "inst", "timeout_ms": 5000 }))
-            .expect("read");
-        assert!(matches!(read, ProjectRead::Present { used_by, .. } if used_by.is_empty()));
-        for body in [
-            order(
-                &socket,
-                "present",
-                &json!({ "security.privileged": "true" }),
-                &json!([]),
-            ),
-            order(&socket, "present", &config(), &json!(["restricted"])),
-            json!({ "socket": socket, "name": "inst", "state": "absent", "timeout_ms": 5000, "extra": 1 }),
-        ] {
-            assert_eq!(
-                project_ensure(&body).expect_err("input").code,
-                "incus.input_invalid"
-            );
-        }
-        assert!(fake.calls().iter().all(|call| call.method == "GET"));
-    }
-
-    #[test]
     fn absence_deletes_only_an_unused_project() {
         let fake = Fake::new();
         let socket = fake.socket();
         fake.insert("/1.0/projects/inst", json!({ "name": "inst", "description": "", "config": {}, "used_by": ["/1.0/instances/app"] }));
         let absent = order(&socket, "absent", &json!({}), &json!([]));
         assert_eq!(
-            project_ensure(&absent).expect_err("used").code,
+            incus_fixture!(project_ensure, &absent)
+                .expect_err("used")
+                .code,
             "incus.project_in_use"
         );
         fake.insert(
@@ -422,15 +325,17 @@ mod tests {
             json!({ "name": "other", "description": "", "config": {}, "used_by": [] }),
         );
         assert_eq!(
-            project_ensure(&absent).expect_err("name").code,
+            incus_fixture!(project_ensure, &absent)
+                .expect_err("name")
+                .code,
             "incus.api_failed"
         );
         fake.insert(
             "/1.0/projects/inst",
             json!({ "name": "inst", "description": "", "config": {}, "used_by": [] }),
         );
-        assert_eq!(project_ensure(&absent).expect("delete"), 1);
-        assert_eq!(project_ensure(&absent).expect("again"), 0);
+        assert_eq!(incus_fixture!(project_ensure, &absent).expect("delete"), 1);
+        assert_eq!(incus_fixture!(project_ensure, &absent).expect("again"), 0);
         assert!(fake.doc("/1.0/projects/inst").is_none());
     }
 
@@ -458,7 +363,7 @@ mod tests {
             &json!({ "features.images": "false" }),
             &json!([]),
         );
-        assert_eq!(project_ensure(&body).expect("put"), 1);
+        assert_eq!(incus_fixture!(project_ensure, &body).expect("put"), 1);
         let put = &fake.calls()[1];
         assert_eq!(put.method, "PUT");
         assert_eq!(put.if_match.as_deref(), Some("\"t1\""));
@@ -474,7 +379,7 @@ mod tests {
         assert_eq!(stored["config"]["restricted.snapshots"], "block");
         assert_eq!(stored["config"]["limits.cpu"], "2");
         assert_eq!(stored["config"]["features.images"], "false");
-        assert_eq!(project_ensure(&body).expect("again"), 0);
+        assert_eq!(incus_fixture!(project_ensure, &body).expect("again"), 0);
         assert_eq!(
             fake.calls()
                 .iter()
@@ -498,7 +403,10 @@ mod tests {
                 "used_by": ["/1.0/profiles/default?project=inst"]
             }),
         );
-        assert_eq!(project_ensure(&absent).expect("own default profile"), 1);
+        assert_eq!(
+            incus_fixture!(project_ensure, &absent).expect("own default profile"),
+            1
+        );
         assert!(fake.doc("/1.0/projects/inst").is_none());
 
         for used_by in [
@@ -517,7 +425,9 @@ mod tests {
                 }),
             );
             assert_eq!(
-                project_ensure(&absent).expect_err("other user").code,
+                incus_fixture!(project_ensure, &absent)
+                    .expect_err("other user")
+                    .code,
                 "incus.project_in_use"
             );
             assert!(fake.doc("/1.0/projects/inst").is_some());
@@ -539,7 +449,7 @@ mod tests {
             "timeout_ms": 5000
         });
         assert_eq!(
-            project_ensure(&default_project).expect("default project"),
+            incus_fixture!(project_ensure, &default_project).expect("default project"),
             1
         );
         fake.insert(
@@ -552,7 +462,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            project_ensure(&default_project)
+            incus_fixture!(project_ensure, &default_project)
                 .expect_err("queried default")
                 .code,
             "incus.project_in_use"
@@ -583,7 +493,9 @@ mod tests {
         ] {
             let body = order(&socket, "present", &json!({ key: value }), &json!([]));
             assert_eq!(
-                project_ensure(&body).expect_err("value").code,
+                incus_fixture!(project_ensure, &body)
+                    .expect_err("value")
+                    .code,
                 "incus.input_invalid",
                 "{key}={value}"
             );
@@ -601,7 +513,10 @@ mod tests {
             }),
             &json!([]),
         );
-        assert_eq!(project_ensure(&admitted).expect("per-key values"), 1);
+        assert_eq!(
+            incus_fixture!(project_ensure, &admitted).expect("per-key values"),
+            1
+        );
         let stored = fake.doc("/1.0/projects/inst").expect("created");
         assert_eq!(stored["config"]["restricted.devices.disk"], "managed");
         assert_eq!(stored["config"]["restricted.snapshots"], "block");

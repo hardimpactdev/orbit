@@ -538,7 +538,10 @@ fn answer(
 #[test]
 fn copies_a_snapshot_and_starts_it_then_a_repeat_changes_nothing() {
     let fake = Fake::new();
-    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running")),
+        Ok(2)
+    );
     assert_eq!(
         fake.status("throwaway", "copy-1").as_deref(),
         Some("Running")
@@ -562,19 +565,28 @@ fn copies_a_snapshot_and_starts_it_then_a_repeat_changes_nothing() {
         "{changing:?}"
     );
 
-    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(0));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running")),
+        Ok(0)
+    );
     assert_eq!(fake.changing().len(), 2, "a repeat sends no change");
 }
 
 #[test]
 fn copies_a_snapshot_stopped() {
     let fake = Fake::new();
-    assert_eq!(instance_ensure(&copy_order(&fake, "stopped")), Ok(1));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "stopped")),
+        Ok(1)
+    );
     assert_eq!(
         fake.status("throwaway", "copy-1").as_deref(),
         Some("Stopped")
     );
-    assert_eq!(instance_ensure(&copy_order(&fake, "stopped")), Ok(0));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "stopped")),
+        Ok(0)
+    );
 }
 
 #[test]
@@ -582,7 +594,7 @@ fn starts_and_stops_an_existing_instance() {
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Stopped", None);
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "running"}))),
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "running"}))),
         Ok(1)
     );
     assert_eq!(
@@ -590,11 +602,11 @@ fn starts_and_stops_an_existing_instance() {
         Some("Running")
     );
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "running"}))),
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "running"}))),
         Ok(0)
     );
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "stopped"}))),
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "stopped"}))),
         Ok(1)
     );
     assert_eq!(
@@ -602,7 +614,7 @@ fn starts_and_stops_an_existing_instance() {
         Some("Stopped")
     );
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "stopped"}))),
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "stopped"}))),
         Ok(0)
     );
     let changing = fake.changing();
@@ -620,7 +632,7 @@ fn a_graceful_stop_timeout_forces_the_instance_off() {
     fake.with("throwaway", "copy-1", "Running", None);
     fake.state.lock().expect("state").transition_fault = TransitionFault::GracefulStopTimesOut;
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "stopped"}))),
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "stopped"}))),
         Ok(1)
     );
     assert_eq!(
@@ -640,7 +652,7 @@ fn removes_exactly_the_named_instance() {
     fake.with("throwaway", "copy-2", "Stopped", None);
     fake.with("other", "copy-1", "Stopped", None);
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "absent"}))),
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "absent"}))),
         Ok(1)
     );
     assert_eq!(fake.status("throwaway", "copy-1"), None);
@@ -654,7 +666,7 @@ fn removes_exactly_the_named_instance() {
         vec!["DELETE /1.0/instances/copy-1?project=throwaway null".to_owned()]
     );
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "absent"}))),
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "absent"}))),
         Ok(0)
     );
 }
@@ -663,12 +675,15 @@ fn removes_exactly_the_named_instance() {
 fn removes_a_running_instance_only_with_force() {
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Running", None);
-    let refused = instance_ensure(&fake.order(&json!({"state": "absent"})))
+    let refused = incus_fixture!(instance_ensure, &fake.order(&json!({"state": "absent"})))
         .expect_err("a running instance needs force");
     assert_eq!(refused.code, "incus.instance_running");
     assert!(fake.changing().is_empty(), "a refusal changes nothing");
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "absent", "force": true}))),
+        incus_fixture!(
+            instance_ensure,
+            &fake.order(&json!({"state": "absent", "force": true}))
+        ),
         Ok(2)
     );
     assert_eq!(fake.status("throwaway", "copy-1"), None);
@@ -683,11 +698,12 @@ fn removes_a_running_instance_only_with_force() {
 fn refuses_an_existing_instance_from_another_source() {
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Running", Some("seeds/seed/older"));
-    let refused = instance_ensure(&copy_order(&fake, "running")).expect_err("another source");
+    let refused =
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running")).expect_err("another source");
     assert_eq!(refused.code, "incus.source_conflict");
     fake.with("throwaway", "copy-1", "Running", None);
     assert_eq!(
-        instance_ensure(&copy_order(&fake, "running"))
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running"))
             .expect_err("no recorded source")
             .code,
         "incus.source_conflict"
@@ -699,14 +715,16 @@ fn refuses_an_existing_instance_from_another_source() {
 fn refuses_a_missing_instance_or_snapshot() {
     let fake = Fake::new();
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "running"})))
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "running"})))
             .expect_err("no source")
             .code,
         "incus.instance_missing"
     );
     let order = fake.order(&json!({"state": "running", "source": {"project": "seeds", "instance": "seed", "snapshot": "gone"}, "profiles": ["default"]}));
     assert_eq!(
-        instance_ensure(&order).expect_err("no snapshot").code,
+        incus_fixture!(instance_ensure, &order)
+            .expect_err("no snapshot")
+            .code,
         "incus.source_missing"
     );
     assert!(fake.changing().is_empty(), "a refusal changes nothing");
@@ -717,14 +735,14 @@ fn fails_on_api_errors_and_failed_operations() {
     let fake = Fake::new();
     fake.state.lock().expect("state").refuse = Some("POST /1.0/instances".to_owned());
     assert_eq!(
-        instance_ensure(&copy_order(&fake, "running"))
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running"))
             .expect_err("refused")
             .code,
         "incus.api_failed"
     );
     fake.state.lock().expect("state").refuse = Some("GET /1.0/instances/copy-1".to_owned());
     assert_eq!(
-        instance_ensure(&copy_order(&fake, "running"))
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running"))
             .expect_err("refused read")
             .code,
         "incus.api_failed"
@@ -734,12 +752,13 @@ fn fails_on_api_errors_and_failed_operations() {
     state.ops = Ops::Fail;
     drop(state);
     assert_eq!(
-        instance_ensure(&copy_order(&fake, "running"))
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running"))
             .expect_err("failed")
             .code,
         "incus.operation_failed"
     );
-    let missing = instance_ensure(
+    let missing = incus_fixture!(
+        instance_ensure,
         &json!({"socket": "/nonexistent/unix.socket", "project": "p", "name": "c", "state": "running", "timeout_seconds": 1}),
     );
     assert_eq!(missing.expect_err("no socket").code, "incus.api_failed");
@@ -751,8 +770,11 @@ fn fails_an_operation_that_outlasts_the_budget() {
     fake.with("throwaway", "copy-1", "Stopped", None);
     fake.state.lock().expect("state").ops = Ops::Hang;
     let started = Instant::now();
-    let failed = instance_ensure(&fake.order(&json!({"state": "running", "timeout_seconds": 1})))
-        .expect_err("timeout");
+    let failed = incus_fixture!(
+        instance_ensure,
+        &fake.order(&json!({"state": "running", "timeout_seconds": 1}))
+    )
+    .expect_err("timeout");
     assert_eq!(failed.code, "incus.operation_timeout");
     assert!(started.elapsed().as_secs() < 5, "bounded by the budget");
     let wait = fake
@@ -777,7 +799,9 @@ fn fails_a_socket_that_never_answers_within_the_budget() {
     let started = Instant::now();
     let order = json!({"socket": socket.display().to_string(), "project": "p", "name": "c", "state": "running", "timeout_seconds": 1});
     assert_eq!(
-        instance_ensure(&order).expect_err("silent").code,
+        incus_fixture!(instance_ensure, &order)
+            .expect_err("silent")
+            .code,
         "incus.operation_timeout"
     );
     assert!(started.elapsed().as_secs() < 5, "bounded by the budget");
@@ -814,7 +838,9 @@ fn refuses_input_outside_its_shape() {
             order[key] = value.clone();
         }
         assert_eq!(
-            instance_ensure(&order).expect_err("refused").code,
+            incus_fixture!(instance_ensure, &order)
+                .expect_err("refused")
+                .code,
             "incus.input_invalid",
             "{case}"
         );
@@ -840,8 +866,11 @@ fn refuses_to_remove_an_instance_that_attaches_a_custom_volume() {
             .devices
             .insert("copy-1".to_owned(), devices.clone());
         for force in [false, true] {
-            let refused = instance_ensure(&fake.order(&json!({"state": "absent", "force": force})))
-                .expect_err("a volume is attached");
+            let refused = incus_fixture!(
+                instance_ensure,
+                &fake.order(&json!({"state": "absent", "force": force}))
+            )
+            .expect_err("a volume is attached");
             assert_eq!(
                 refused.code, "incus.instance_volumes_attached",
                 "{status} force={force}"
@@ -867,7 +896,10 @@ fn refuses_to_remove_an_instance_that_attaches_a_custom_volume() {
     );
     drop(state);
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "absent", "force": true}))),
+        incus_fixture!(
+            instance_ensure,
+            &fake.order(&json!({"state": "absent", "force": true}))
+        ),
         Ok(2)
     );
 }
@@ -882,8 +914,11 @@ fn refuses_to_stop_an_ephemeral_instance() {
         .ephemeral
         .insert("copy-1".to_owned());
     for force in [false, true] {
-        let refused = instance_ensure(&fake.order(&json!({"state": "stopped", "force": force})))
-            .expect_err("ephemeral");
+        let refused = incus_fixture!(
+            instance_ensure,
+            &fake.order(&json!({"state": "stopped", "force": force}))
+        )
+        .expect_err("ephemeral");
         assert_eq!(refused.code, "incus.instance_ephemeral");
     }
     assert!(
@@ -907,7 +942,10 @@ fn removes_an_ephemeral_instance_whose_stop_deleted_it() {
         .ephemeral
         .insert("copy-1".to_owned());
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "absent", "force": true}))),
+        incus_fixture!(
+            instance_ensure,
+            &fake.order(&json!({"state": "absent", "force": true}))
+        ),
         Ok(1)
     );
     assert_eq!(fake.status("throwaway", "copy-1"), None);
@@ -918,7 +956,10 @@ fn removes_an_ephemeral_instance_whose_stop_deleted_it() {
         "the stop removed it, so no delete runs: {changing:?}"
     );
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "absent", "force": true}))),
+        incus_fixture!(
+            instance_ensure,
+            &fake.order(&json!({"state": "absent", "force": true}))
+        ),
         Ok(0)
     );
 }
@@ -930,7 +971,7 @@ fn a_delete_that_finds_the_instance_gone_is_absent() {
     // Something else removes the instance between the read and the delete: Incus answers the delete 404.
     fake.state.lock().expect("state").gone_on_delete = true;
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "absent"}))),
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "absent"}))),
         Ok(1)
     );
     assert_eq!(fake.status("throwaway", "copy-1"), None);
@@ -942,8 +983,11 @@ fn a_slow_fragmented_operation_wait_fails_at_the_deadline() {
     fake.with("throwaway", "copy-1", "Stopped", None);
     fake.state.lock().expect("state").slow = Some("GET /1.0/operations/".to_owned());
     let started = Instant::now();
-    let failed = instance_ensure(&fake.order(&json!({"state": "running", "timeout_seconds": 1})))
-        .expect_err("past the deadline");
+    let failed = incus_fixture!(
+        instance_ensure,
+        &fake.order(&json!({"state": "running", "timeout_seconds": 1}))
+    )
+    .expect_err("past the deadline");
     assert_eq!(failed.code, "incus.operation_timeout");
     assert!(
         started.elapsed().as_millis() < 1400,
@@ -957,8 +1001,11 @@ fn a_slow_fragmented_absence_read_fails_at_the_deadline() {
     let fake = Fake::new();
     fake.state.lock().expect("state").slow = Some("GET /1.0/instances/copy-1".to_owned());
     let started = Instant::now();
-    let failed = instance_ensure(&fake.order(&json!({"state": "absent", "timeout_seconds": 1})))
-        .expect_err("past the deadline");
+    let failed = incus_fixture!(
+        instance_ensure,
+        &fake.order(&json!({"state": "absent", "timeout_seconds": 1}))
+    )
+    .expect_err("past the deadline");
     assert_eq!(failed.code, "incus.operation_timeout");
     assert!(
         started.elapsed().as_millis() < 1400,
@@ -977,7 +1024,7 @@ fn a_forced_stop_stops_a_frozen_instance_and_nothing_else_leaves_frozen() {
         json!({"state": "running"}),
         json!({"state": "running", "force": true}),
     ] {
-        let refused = instance_ensure(&fake.order(&order)).expect_err("frozen");
+        let refused = incus_fixture!(instance_ensure, &fake.order(&order)).expect_err("frozen");
         assert_eq!(refused.code, "incus.instance_state_unsupported", "{order}");
     }
     assert!(
@@ -986,7 +1033,10 @@ fn a_forced_stop_stops_a_frozen_instance_and_nothing_else_leaves_frozen() {
         fake.changing()
     );
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "stopped", "force": true}))),
+        incus_fixture!(
+            instance_ensure,
+            &fake.order(&json!({"state": "stopped", "force": true}))
+        ),
         Ok(1)
     );
     assert_eq!(
@@ -1001,7 +1051,10 @@ fn a_forced_stop_stops_a_frozen_instance_and_nothing_else_leaves_frozen() {
         ]
     );
     assert_eq!(
-        instance_ensure(&fake.order(&json!({"state": "stopped", "force": true}))),
+        incus_fixture!(
+            instance_ensure,
+            &fake.order(&json!({"state": "stopped", "force": true}))
+        ),
         Ok(0)
     );
 }
@@ -1015,11 +1068,15 @@ fn refuses_a_forced_stop_of_a_frozen_ephemeral_instance() {
         .expect("state")
         .ephemeral
         .insert("copy-1".to_owned());
-    let refused = instance_ensure(&fake.order(&json!({"state": "stopped", "force": true})))
-        .expect_err("ephemeral");
+    let refused = incus_fixture!(
+        instance_ensure,
+        &fake.order(&json!({"state": "stopped", "force": true}))
+    )
+    .expect_err("ephemeral");
     assert_eq!(refused.code, "incus.instance_ephemeral");
     // Without force it stays the refusal it was.
-    let refused = instance_ensure(&fake.order(&json!({"state": "stopped"}))).expect_err("frozen");
+    let refused = incus_fixture!(instance_ensure, &fake.order(&json!({"state": "stopped"})))
+        .expect_err("frozen");
     assert_eq!(refused.code, "incus.instance_state_unsupported");
     assert!(
         fake.changing().is_empty(),
@@ -1046,14 +1103,14 @@ fn socket_root_converges_through_the_socket_inside_the_root_as_a_plain_socket_do
     let plain = Fake::new();
     plain.with("throwaway", "copy-1", "Stopped", None);
     assert_eq!(
-        instance_ensure(&plain.order(&json!({"state": "running"}))),
+        incus_fixture!(instance_ensure, &plain.order(&json!({"state": "running"}))),
         Ok(1)
     );
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Stopped", None);
     let root = socket_into_root(&fake);
     let order = fake.order(&json!({"state": "running", "socket_root": root.path().display().to_string(), "socket": "/var/lib/incus/unix.socket"}));
-    assert_eq!(instance_ensure(&order), Ok(1));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(1));
     assert_eq!(
         fake.status("throwaway", "copy-1").as_deref(),
         Some("Running")
@@ -1063,7 +1120,7 @@ fn socket_root_converges_through_the_socket_inside_the_root_as_a_plain_socket_do
         parsed(&plain),
         "the same requests as through a plain socket"
     );
-    assert_eq!(instance_ensure(&order), Ok(0));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(0));
 }
 
 /// Each request the fake received as its method, its target and its body as JSON.
@@ -1088,7 +1145,7 @@ fn socket_root_without_socket_takes_the_default_socket_inside_the_root() {
     let plain = Fake::new();
     plain.with("throwaway", "copy-1", "Stopped", None);
     assert_eq!(
-        instance_ensure(&plain.order(&json!({"state": "running"}))),
+        incus_fixture!(instance_ensure, &plain.order(&json!({"state": "running"}))),
         Ok(1)
     );
     let fake = Fake::new();
@@ -1097,7 +1154,7 @@ fn socket_root_without_socket_takes_the_default_socket_inside_the_root() {
     let mut order =
         fake.order(&json!({"state": "running", "socket_root": root.path().display().to_string()}));
     order.as_object_mut().expect("an object").remove("socket");
-    assert_eq!(instance_ensure(&order), Ok(1));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(1));
     assert_eq!(
         fake.status("throwaway", "copy-1").as_deref(),
         Some("Running")
@@ -1110,7 +1167,7 @@ fn a_null_socket_without_socket_root_is_still_the_default_socket() {
     // Main took `"socket": null` as the default socket; only a root makes it a refusal. Nothing connects: the order passes its
     // socket check and stops at a budget of 0, and the selection is read from the client without a request.
     let order = json!({"socket": null, "project": "throwaway", "name": "copy-1", "state": "running", "timeout_seconds": 0});
-    let failure = instance_ensure(&order).expect_err("the budget refuses");
+    let failure = incus_fixture!(instance_ensure, &order).expect_err("the budget refuses");
     assert_eq!(
         (failure.code, failure.detail.as_str()),
         ("incus.input_invalid", "timeout_seconds")
@@ -1142,7 +1199,9 @@ fn socket_root_never_follows_a_link_out_of_the_root() {
     .expect("the link");
     let order = fake.order(&json!({"state": "running", "socket_root": root.path().display().to_string(), "socket": "/var/lib/incus/unix.socket"}));
     assert_eq!(
-        instance_ensure(&order).expect_err("refused").code,
+        incus_fixture!(instance_ensure, &order)
+            .expect_err("refused")
+            .code,
         "incus.api_failed"
     );
     assert!(
@@ -1174,7 +1233,9 @@ fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
             order[key] = value.clone();
         }
         assert_eq!(
-            instance_ensure(&order).expect_err("refused").code,
+            incus_fixture!(instance_ensure, &order)
+                .expect_err("refused")
+                .code,
             "incus.input_invalid",
             "{case}"
         );
@@ -1182,7 +1243,9 @@ fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
     let mut order = base;
     order["socket_root"] = json!("/nonexistent-root-of-this-test");
     assert_eq!(
-        instance_ensure(&order).expect_err("refused").code,
+        incus_fixture!(instance_ensure, &order)
+            .expect_err("refused")
+            .code,
         "incus.api_failed"
     );
     assert!(
@@ -1232,7 +1295,7 @@ fn a_copy_takes_its_own_devices_in_its_create() {
     let nic = json!({"type": "nic", "network": "br0", "security.acls": "guard,own"});
     let mut order = copy_order(&fake, "stopped");
     order["devices"] = json!({"eth0": nic});
-    assert_eq!(instance_ensure(&order), Ok(1));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(1));
     let post = bodies(&requests(&fake))
         .into_iter()
         .find(|r| r.0.starts_with("POST /1.0/instances?"))
@@ -1248,14 +1311,14 @@ fn a_copy_takes_its_own_devices_in_its_create() {
         let mut bad = copy_order(&fake, "stopped");
         bad["devices"] = devices;
         assert_eq!(
-            instance_ensure(&bad).map_err(|f| f.code),
+            incus_fixture!(instance_ensure, &bad).map_err(|f| f.code),
             Err("incus.input_invalid")
         );
     }
     let mut sourceless = fake.order(&json!({"state": "stopped", "devices": {"eth0": nic}}));
     sourceless["profiles"] = json!(["default"]);
     assert_eq!(
-        instance_ensure(&sourceless).map_err(|f| f.code),
+        incus_fixture!(instance_ensure, &sourceless).map_err(|f| f.code),
         Err("incus.input_invalid")
     );
 }
@@ -1263,7 +1326,10 @@ fn a_copy_takes_its_own_devices_in_its_create() {
 #[test]
 fn without_config_a_copy_sends_the_same_requests_as_before() {
     let fake = Fake::new();
-    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running")),
+        Ok(2)
+    );
     let post = json!({"name": "copy-1", "type": "container", "profiles": ["default"], "config": {SOURCE_KEY: "seeds/seed/base"},
         "source": {"type": "copy", "source": "seed/base", "project": "seeds"}});
     assert_eq!(
@@ -1291,7 +1357,10 @@ fn without_config_a_copy_sends_the_same_requests_as_before() {
         "copy-1".to_owned(),
         BTreeMap::from([("limits.memory".to_owned(), "1GiB".to_owned())]),
     );
-    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(0));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running")),
+        Ok(0)
+    );
     assert!(
         fake.changing()
             .iter()
@@ -1308,7 +1377,7 @@ fn copy_inherits_exact_snapshot_profiles_and_isolation() {
     order.as_object_mut().unwrap().remove("profiles");
     order["inherit_snapshot_settings"] = json!(true);
 
-    assert_eq!(instance_ensure(&order), Ok(1));
+    assert_eq!(incus_fixture!(instance_ensure, &order), Ok(1));
     let requests = fake.requests();
     let copy = requests
         .iter()
@@ -1324,7 +1393,7 @@ fn config_is_set_in_the_copys_create_and_a_repeat_changes_nothing() {
     let fake = Fake::new();
     let config = json!({"limits.cpu": "2", "limits.memory": "4GiB", "boot.autostart": "false"});
     assert_eq!(
-        instance_ensure(&config_order(&fake, "running", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "running", &config)),
         Ok(2)
     );
     let changing = fake.changing();
@@ -1345,7 +1414,7 @@ fn config_is_set_in_the_copys_create_and_a_repeat_changes_nothing() {
     );
     let before = fake.changing().len();
     assert_eq!(
-        instance_ensure(&config_order(&fake, "running", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "running", &config)),
         Ok(0)
     );
     assert_eq!(fake.changing().len(), before, "a repeat writes nothing");
@@ -1366,7 +1435,7 @@ fn config_converges_an_existing_copy_with_one_patch_under_the_etag_it_read() {
     );
     let config = json!({"limits.memory": "4GiB", "limits.processes": "4096"});
     assert_eq!(
-        instance_ensure(&config_order(&fake, "running", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "running", &config)),
         Ok(2),
         "the PATCH and the start"
     );
@@ -1396,7 +1465,7 @@ fn config_converges_an_existing_copy_with_one_patch_under_the_etag_it_read() {
         ])
     );
     assert_eq!(
-        instance_ensure(&config_order(&fake, "running", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "running", &config)),
         Ok(0)
     );
     assert_eq!(fake.changing().len(), 2, "a repeat writes nothing");
@@ -1408,8 +1477,11 @@ fn config_that_does_not_read_back_fails_readback_mismatch() {
     fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
     fake.state.lock().expect("state").patch_ignored = true;
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &json!({"limits.cpu": "2"})))
-            .map_err(|failure| failure.code),
+        incus_fixture!(
+            instance_ensure,
+            &config_order(&fake, "stopped", &json!({"limits.cpu": "2"}))
+        )
+        .map_err(|failure| failure.code),
         Err("incus.readback_mismatch")
     );
 }
@@ -1419,8 +1491,11 @@ fn config_on_a_copy_from_another_source_refuses_before_any_write() {
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/other"));
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &json!({"limits.cpu": "2"})))
-            .map_err(|failure| failure.code),
+        incus_fixture!(
+            instance_ensure,
+            &config_order(&fake, "stopped", &json!({"limits.cpu": "2"}))
+        )
+        .map_err(|failure| failure.code),
         Err("incus.source_conflict")
     );
     assert!(fake.changing().is_empty(), "a refusal changes nothing");
@@ -1452,7 +1527,7 @@ fn config_refuses_its_input_before_any_request() {
         json!({"environment.no_proxy": "a\nb"}),
     ] {
         assert_eq!(
-            instance_ensure(&config_order(&fake, "running", &config))
+            incus_fixture!(instance_ensure, &config_order(&fake, "running", &config))
                 .map_err(|failure| failure.code),
             Err("incus.input_invalid"),
             "{config}"
@@ -1462,7 +1537,7 @@ fn config_refuses_its_input_before_any_request() {
     for state in ["running", "stopped", "absent"] {
         let order = fake.order(&json!({"state": state, "config": {"limits.cpu": "2"}}));
         assert_eq!(
-            instance_ensure(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_ensure, &order).map_err(|failure| failure.code),
             Err("incus.input_invalid"),
             "{state}"
         );
@@ -1513,7 +1588,7 @@ fn config_changes_nothing_when_the_order_refuses_its_state() {
         let mut order = config_order(&fake, state, &config);
         order["force"] = json!(force);
         assert_eq!(
-            instance_ensure(&order).map_err(|failure| failure.code),
+            incus_fixture!(instance_ensure, &order).map_err(|failure| failure.code),
             Err(code),
             "{status} {state}"
         );
@@ -1533,7 +1608,7 @@ fn config_takes_each_admitted_key_with_its_grammar_and_reads_it_back() {
     });
     let fake = Fake::new();
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "stopped", &config)),
         Ok(1)
     );
     let post: Value =
@@ -1543,7 +1618,7 @@ fn config_takes_each_admitted_key_with_its_grammar_and_reads_it_back() {
         assert_eq!(&post["config"][key], value, "{key} goes as given");
     }
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "stopped", &config)),
         Ok(0),
         "each reads back exactly"
     );
@@ -1551,7 +1626,7 @@ fn config_takes_each_admitted_key_with_its_grammar_and_reads_it_back() {
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "stopped", &config)),
         Ok(1)
     );
     assert_eq!(
@@ -1562,7 +1637,7 @@ fn config_takes_each_admitted_key_with_its_grammar_and_reads_it_back() {
         )]
     );
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "stopped", &config)),
         Ok(0)
     );
 }
@@ -1574,8 +1649,11 @@ fn refuses_key(key: &str, value: &str) {
     let mut config = serde_json::Map::new();
     config.insert(key.to_owned(), json!(value));
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &Value::Object(config)))
-            .map_err(|failure| failure.code),
+        incus_fixture!(
+            instance_ensure,
+            &config_order(&fake, "stopped", &Value::Object(config))
+        )
+        .map_err(|failure| failure.code),
         Err("incus.input_invalid"),
         "{key}={value}"
     );
@@ -1666,14 +1744,20 @@ fn config_lost_by_the_start_fails_the_final_read_back() {
     let fake = Fake::new();
     fake.state.lock().expect("state").transition_fault = TransitionFault::StartDropsConfig;
     assert_eq!(
-        instance_ensure(&config_order(&fake, "running", &json!({"limits.cpu": "2"})))
-            .map_err(|failure| failure.code),
+        incus_fixture!(
+            instance_ensure,
+            &config_order(&fake, "running", &json!({"limits.cpu": "2"}))
+        )
+        .map_err(|failure| failure.code),
         Err("incus.readback_mismatch")
     );
     // Without config the same start reads back as ordered.
     let fake = Fake::new();
     fake.state.lock().expect("state").transition_fault = TransitionFault::StartDropsConfig;
-    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));
+    assert_eq!(
+        incus_fixture!(instance_ensure, &copy_order(&fake, "running")),
+        Ok(2)
+    );
 }
 
 #[test]
@@ -1681,7 +1765,7 @@ fn a_copy_takes_an_isolated_id_map_in_its_create() {
     let fake = Fake::new();
     let config = json!({"security.idmap.isolated": "true"});
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &config)),
+        incus_fixture!(instance_ensure, &config_order(&fake, "stopped", &config)),
         Ok(1)
     );
     let changing = fake.changing();

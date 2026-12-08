@@ -3,12 +3,17 @@
 
 use std::time::{Duration, Instant};
 
-use orbit_incus::{Inner, InstanceRead, Session};
-use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+use orbit_incus::{
+    DeviceRequest, Inner, InstanceQuery, InstanceRead, InstanceRequest, InstanceState, Session,
+    Socket,
+};
+use serde_json::json;
 
 /// An `orbit-incus` failure as an action error.
 pub fn incus_error(failure: orbit_incus::Failure) -> String {
-    format!("{}: {}", failure.code, failure.detail)
+    failure.to_string()
 }
 
 /// An `orbit-host` failure as an action error.
@@ -27,10 +32,9 @@ fn after(secs: u64) -> Instant {
 
 /// The container as Incus holds it: status, own configuration and snapshots; `None` when it is not there.
 pub fn instance(project: &str, name: &str) -> Result<Option<Present>, String> {
-    let read = orbit_incus::instance_read(&json!({
-        "project": project, "name": name, "timeout_seconds": 30,
-    }))
-    .map_err(incus_error)?;
+    let read =
+        orbit_incus::instance_read(&InstanceQuery::new(project, name, 30).map_err(incus_error)?)
+            .map_err(incus_error)?;
     Ok(match read {
         InstanceRead::Present {
             status,
@@ -59,15 +63,35 @@ pub fn exists(project: &str, name: &str) -> Result<bool, String> {
     instance(project, name).map(|found| found.is_some())
 }
 
-/// The container as Incus holds it, with its expanded configuration and devices: `status`, `config` (`volatile.*` keys
-/// included), `expanded_devices`; `None` when it is not there.
-pub fn read(project: &str, name: &str) -> Result<Option<Value>, String> {
-    let read = orbit_incus::instance_read(&json!({
-        "project": project, "name": name, "timeout_seconds": 30, "devices": true,
-    }))
+/// The status and configuration used to locate an Instance's mounted files.
+#[derive(Debug)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[cfg_attr(test, serde(default))]
+#[cfg_attr(test, derive(Default))]
+pub struct ExpandedInstance {
+    pub config: BTreeMap<String, String>,
+    pub expanded_devices: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// The container and its effective devices, including devices inherited from its profiles.
+pub fn read(project: &str, name: &str) -> Result<Option<ExpandedInstance>, String> {
+    let read = orbit_incus::instance_read(&InstanceQuery {
+        devices: true,
+        ..InstanceQuery::new(project, name, 30).map_err(incus_error)?
+    })
     .map_err(incus_error)?;
-    let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
-    Ok((read["state"] == "present").then_some(read))
+    let InstanceRead::Present {
+        config,
+        devices: Some(devices),
+        ..
+    } = read
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ExpandedInstance {
+        config,
+        expanded_devices: devices.expanded_devices,
+    }))
 }
 
 /// Runs the `incus` command under `timeout <secs>` and answers its standard output. Only for what `orbit-incus` has no
@@ -134,25 +158,24 @@ pub fn exec_in(
     ))
 }
 
-fn with_socket(mut order: Value, socket: Option<&str>) -> Value {
-    if let Some(socket) = socket {
-        order["socket"] = json!(socket);
-    }
-    order
-}
-
 /// `eth0` of the container as Incus expands it (its own, or else its profile's).
-fn nic(socket: Option<&str>, project: &str, name: &str) -> Result<Value, String> {
-    let read = orbit_incus::instance_read(&with_socket(
-        json!({"project": project, "name": name, "timeout_seconds": 30, "devices": true}),
-        socket,
-    ))
+fn nic(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let read = orbit_incus::instance_read(&InstanceQuery {
+        devices: true,
+        socket: Socket::from(socket),
+        ..InstanceQuery::new(project, name, 30).map_err(incus_error)?
+    })
     .map_err(incus_error)?;
-    let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
-    if read["state"] != "present" {
-        return Err(format!("container {name} not found"));
+    match read {
+        InstanceRead::Present { devices, .. } => Ok(devices
+            .and_then(|mut devices| devices.expanded_devices.remove("eth0"))
+            .unwrap_or_default()),
+        _ => Err(format!("container {name} not found")),
     }
-    Ok(read["expanded_devices"]["eth0"].clone())
 }
 
 /// Reserves `ip` on the container's `eth0` (Orbit pins each container's address on its NIC): the bridge then gives the
@@ -167,17 +190,23 @@ pub fn pin_address(
     ip: &str,
 ) -> Result<Option<String>, String> {
     let eth0 = nic(socket, project, name)?;
-    match eth0["ipv4.address"].as_str() {
+    match eth0.get("ipv4.address").map(String::as_str) {
         Some(pinned) if pinned == ip => Ok(None),
         Some(other) => Ok(Some(other.to_owned())),
         None => {
-            let order = with_socket(
-                json!({
-                    "project": project, "instance": name, "device": "eth0", "state": "present", "merge": true,
-                    "timeout_ms": 60_000, "config": {"type": "nic", "ipv4.address": ip},
-                }),
-                socket,
-            );
+            let order = DeviceRequest {
+                project: project.into(),
+                instance: name.into(),
+                device: "eth0".into(),
+                socket: socket.map(str::to_owned),
+                merge: true,
+                timeout_ms: 60_000,
+                config: Some(BTreeMap::from([
+                    ("type".into(), "nic".into()),
+                    ("ipv4.address".into(), ip.into()),
+                ])),
+                ..DeviceRequest::default()
+            };
             orbit_incus::device_ensure(&order).map_err(incus_error)?;
             Ok(None)
         }
@@ -188,22 +217,19 @@ pub fn pin_address(
 /// reserves an address of that node's bridge. Only the container's own `eth0` reserves one ([`pin_address`] makes it
 /// its own), so it is written back as Incus expands it, without the address. A repeat changes nothing.
 pub fn unpin_address(socket: Option<&str>, project: &str, name: &str) -> Result<(), String> {
-    let eth0 = nic(socket, project, name)?;
-    let Some(nic) = eth0
-        .as_object()
-        .filter(|nic| nic.contains_key("ipv4.address"))
-    else {
+    let mut config = nic(socket, project, name)?;
+    if config.remove("ipv4.address").is_none() {
         return Ok(());
+    }
+    let order = DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: "eth0".into(),
+        socket: socket.map(str::to_owned),
+        timeout_ms: 60_000,
+        config: Some(config),
+        ..DeviceRequest::default()
     };
-    let mut config = nic.clone();
-    config.remove("ipv4.address");
-    let order = with_socket(
-        json!({
-            "project": project, "instance": name, "device": "eth0", "state": "present",
-            "timeout_ms": 60_000, "config": config,
-        }),
-        socket,
-    );
     orbit_incus::device_ensure(&order)
         .map(drop)
         .map_err(incus_error)
@@ -401,12 +427,11 @@ pub fn pull_file(
 }
 
 /// Converges the container with `orbit_incus::instance_ensure` (`state`, and any of `source`, `unshift`, `force`).
-pub fn ensure(project: &str, name: &str, secs: u64, order: Value) -> Result<u32, String> {
-    let mut input = json!({"project": project, "name": name, "timeout_seconds": secs});
-    if let (Some(input), Some(order)) = (input.as_object_mut(), order.as_object()) {
-        input.extend(order.clone());
-    }
-    orbit_incus::instance_ensure(&input).map_err(incus_error)
+pub fn ensure(project: &str, name: &str, secs: u64, state: InstanceState) -> Result<u32, String> {
+    orbit_incus::instance_ensure(
+        &InstanceRequest::new(project, name, secs, state).map_err(incus_error)?,
+    )
+    .map_err(incus_error)
 }
 
 /// Redacts `text` with [`orbit_redact::redact_credentials`], then keeps its last `lines` non-empty
@@ -439,10 +464,7 @@ mod tests {
 
     #[test]
     fn errors_carry_the_code_and_detail() {
-        let failure = orbit_incus::instance_read(
-            &json!({"project": "p", "name": "../x", "timeout_seconds": 1}),
-        )
-        .expect_err("a bad name");
+        let failure = InstanceQuery::new("p", "../x", 1).expect_err("a bad name");
         assert!(incus_error(failure).starts_with("incus.input_invalid: "));
     }
 
