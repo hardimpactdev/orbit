@@ -54,7 +54,6 @@ pub mod kind {
     pub const REGISTER: &str = "database.register";
     pub const DESTROY: &str = "database.destroy";
     pub const USER_CREATE: &str = "database_user.create";
-    pub const UPDATE: &str = "database.update";
     pub const SERVER_DESTROY: &str = "database_server.destroy";
     pub const WRITE: &str = "database.write";
     pub const IMPORT: &str = "database.import";
@@ -393,6 +392,7 @@ fn reserved_error(name: &str) -> ApiError {
 
 async fn server_view(s: Server) -> crate::db::Result<Value> {
     let mut v = json!(s);
+    v["default_open"] = json!(false);
     v["databases_count"] = json!(ddb::count_databases(s.id).await?);
     Ok(v)
 }
@@ -592,23 +592,12 @@ fn generated_password() -> ApiResult<String> {
     })
 }
 
-/// Formats recorded Valkey ACL users on `server_id` for the agent's sealed action payload: only
-/// `active` connections, plus `include_id` (for `database.create`), excluding `exclude_id` (for
-/// `database.destroy`).
-async fn valkey_users_param(
-    server_id: i64,
-    include_id: Option<i64>,
-    exclude_id: Option<i64>,
-) -> Result<Vec<Value>, String> {
-    let users = ddb::valkey_acl_users(server_id, include_id, exclude_id)
-        .await
-        .map_err(db_err)?;
-    Ok(users
-        .into_iter()
-        .map(|(username, password, rules)| {
-            json!({"username": username, "password": password.as_str(), "rules": rules})
-        })
-        .collect())
+/// Formats the active ACL users a fresh Valkey container needs.
+async fn valkey_users_param(server_id: i64) -> Result<Vec<Value>, String> {
+    let users = ddb::valkey_acl_users(server_id).await.map_err(db_err)?;
+    Ok(users.into_iter().map(|(username, password, rules)| {
+        json!({"username": username, "password": password.as_str(), "rules": rules})
+    }).collect())
 }
 
 /// The admin password comes from the server's encrypted column.
@@ -649,8 +638,7 @@ async fn server_create_params(
     let mut params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
         "address": address, "password": password});
     if server.driver == "redis" {
-        params["default_open"] = json!(server.default_open);
-        params["users"] = json!(valkey_users_param(server.id, None, None).await?);
+        params["users"] = json!(valkey_users_param(server.id).await?);
     }
     Ok(params)
 }
@@ -850,19 +838,13 @@ async fn server_close_job(state: AppState, node: String, slug: String) -> JobRes
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
-    let users = valkey_users_param(server.id, None, None).await?;
     let params = json!({
         "slug": server.slug,
         "address": address,
         "port": server.port,
         "password": password.as_str(),
-        "default_open": server.default_open,
-        "users": users,
     });
     let out = operations::send_action(&state, &node, action::DATABASE_SERVER_CLOSE, params).await?;
-    ddb::set_server_default_open(server.id, false, Utc::now())
-        .await
-        .map_err(db_err)?;
     Ok(out)
 }
 
@@ -1117,7 +1099,6 @@ async fn create(
                             "owner_instance_id": existing.owner_instance_id,
                             "test_database": existing.test_database,
                             "test_processes": existing.test_processes,
-                            "adopt_owner": true,
                             "repair": true,
                             "reserved": false,
                         });
@@ -1130,7 +1111,6 @@ async fn create(
                         let node = server.node.clone();
                         move |s| async move {
                             let run = CreateRun {
-                                adopt_owner: true,
                                 reserved: false,
                                 repair: true,
                             };
@@ -1265,8 +1245,7 @@ async fn create(
         let claim = claim_server(&state, server.id)?;
         ensure_no_running_server_op(server.id).await?;
         // The identical request after a failed create runs it again on the same record (Orbit's
-        // RetryDatabaseCreateAction): its names, password and create attempt, so whatever the failed run made is
-        // still provably Orbit's. The per-server fence keeps any other run of the record out.
+        // RetryDatabaseCreateAction): its database names and recorded credentials. The per-server fence keeps any other run of the record out.
         if let Some(existing) = ddb::get_database(&body.slug).await?
             && existing.status == "failed"
             && existing.updated_at >= Utc::now() - chrono::TimeDelta::hours(RETRY_HOURS)
@@ -1280,7 +1259,6 @@ async fn create(
             && existing.acl_rules == acl_rules
         {
             let run = CreateRun {
-                adopt_owner: ddb::owner_adopted(existing.id).await?,
                 reserved: false,
                 repair: false,
             };
@@ -1296,7 +1274,6 @@ async fn create(
                 "owner_instance_id": existing.owner_instance_id,
                 "test_database": existing.test_database,
                 "test_processes": existing.test_processes,
-                "adopt_owner": run.adopt_owner,
                 "reserved": false,
                 "retry": true,
             });
@@ -1363,12 +1340,10 @@ async fn create(
             "owner_instance_id": owner_instance.as_ref().map(|(i, _)| i.id),
             "test_database": test_database,
             "test_processes": test_processes,
-            "adopt_owner": shared_owner,
             "reserved": true,
         });
         let op = operations::record(&server.node, kind::CREATE, input).await?;
         let run = CreateRun {
-            adopt_owner: shared_owner,
             reserved: true,
             repair: false,
         };
@@ -1393,8 +1368,6 @@ const RETRY_HOURS: i64 = 24;
 /// How one `database.create` run treats its record, from the Operation's input.
 #[derive(Clone, Copy, Debug)]
 struct CreateRun {
-    /// The owner login is an Instance's shared owner that an earlier, succeeded create proved.
-    adopt_owner: bool,
     /// This run reserved the record (a fresh create, not a retry or repair). A `database.name_conflict` then gives the
     /// record back: the agent refuses a foreign name before it changes anything.
     reserved: bool,
@@ -1404,35 +1377,27 @@ struct CreateRun {
 }
 
 /// The owner's password comes from the database's encrypted column and the server's admin password from the server's.
-/// SQL creates tag the owner login with the record's create attempt (or adopt a shared Instance owner) and create any
-/// recorded test database pool; Valkey creates reconcile the server's ACL file and live users.
+/// SQL creates provision the recorded database and its test pool. Valkey creates save the new ACL user.
 ///
 /// A fresh create refused with `database.name_conflict` deletes its record (Orbit's `releases_reservation`), so a
 /// foreign login or database never stays recorded as Orbit's. A failed repair fails its Operation and keeps the
 /// database `active`.
 async fn create_job(state: AppState, node: String, slug: String, run: CreateRun) -> JobResult {
-    let adopt_owner = run.adopt_owner;
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
     let params = if d.driver == "redis" {
-        let users = valkey_users_param(server.id, Some(d.id), None).await?;
         json!({
             "driver": "redis",
             "server_slug": server.slug,
             "address": address,
             "port": server.port,
             "root_password": root_password.as_str(),
-            "default_open": server.default_open,
-            "database": d.database,
+                "database": d.database,
             "username": d.username,
             "password": d.password.as_str(),
-            "users": users,
+            "users": [{"username": d.username, "password": d.password.as_str(), "rules": d.acl_rules}],
         })
     } else {
-        let attempt = d
-            .create_attempt
-            .as_deref()
-            .ok_or("the database has no create attempt")?;
         let databases = ddb::all_database_names(&d);
         let test_prefix = (d.driver == "mysql")
             .then_some(d.test_database.as_deref())
@@ -1447,8 +1412,6 @@ async fn create_job(state: AppState, node: String, slug: String, run: CreateRun)
             "username": d.username,
             "password": d.password.as_str(),
             "locale": d.locale,
-            "attempt": attempt,
-            "adopt_owner": adopt_owner,
             "test_prefix": test_prefix,
         })
     };
@@ -1488,7 +1451,6 @@ struct RegisterSpec {
     server: String,
     database: String,
     username: String,
-    attempt: String,
 }
 
 fn valid_database_name_for(driver: &str, name: &str) -> bool {
@@ -1572,7 +1534,6 @@ async fn register(
         ));
     }
     database_node(&state, &server.node).await?;
-    let attempt = uuid::Uuid::new_v4().simple().to_string();
     // No record holds the password: only the Operation's task does, until the node registered the database.
     let password = body.password.clone();
     let (op, claim) = super::transaction(async || {
@@ -1613,7 +1574,6 @@ async fn register(
             "driver": server.driver,
             "database": body.database,
             "username": body.username,
-            "attempt": attempt,
         });
         let op = operations::record(&server.node, kind::REGISTER, input).await?;
         Ok((op, claim))
@@ -1624,7 +1584,6 @@ async fn register(
         server: server.slug,
         database: body.database,
         username: body.username,
-        attempt,
     };
     let node = server.node.clone();
     operations::run(&state, op.clone(), move |s| async move {
@@ -1654,7 +1613,6 @@ async fn register_job(
         "database": spec.database,
         "username": spec.username,
         "password": password,
-        "attempt": spec.attempt,
     });
     let out = operations::send_action(&state, &node, action::DATABASE_REGISTER, params).await?;
     let locale = out["locale"].as_str();
@@ -1669,7 +1627,6 @@ async fn register_job(
             password: &password,
             acl_rules: None,
         },
-        &spec.attempt,
         Utc::now(),
     )
     .await
@@ -1726,10 +1683,7 @@ async fn show(Path(slug): Path<String>) -> ApiResult {
 /// connection holds: `node` names the server's node).
 const UPDATE_FIELDS: [&str; 6] = ["driver", "node", "port", "database", "username", "password"];
 
-/// Orbit's `database:update` on a managed connection (`UpdateDatabaseConnectionAction` with
-/// `ManagedSqlConnectionUpdateHook`). Every Omega database lives on a managed PostgreSQL server, so its identity and
-/// credentials cannot change: a field that differs answers `database.server_connection_managed`. Fields that match
-/// what is stored record a succeeded `database.update` without a run, as Orbit does.
+/// Managed connection settings are immutable. Valid requests receive the managed connection error.
 async fn update(
     state: Inject<AppState>,
     Path(slug): Path<String>,
@@ -1771,34 +1725,10 @@ async fn update(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
     ensure_no_running_server_op(server.id).await?;
-    let current = |key: &str| match key {
-        "driver" => json!(d.driver),
-        "node" => json!(server.node),
-        "port" => json!(server.port),
-        "database" => json!(d.database),
-        "username" => json!(d.username),
-        _ => json!(d.password.as_str()),
-    };
-    if fields.iter().any(|(key, value)| *value != current(key)) {
-        return Err(ApiError::conflict(
-            "database.server_connection_managed",
-            "Create a new managed connection and move its consumers instead of changing its identity or credentials.",
-        ));
-    }
-    let fields: Vec<&String> = fields.keys().collect();
-    let op = crate::db::Operation {
-        id: uuid::Uuid::new_v4(),
-        node: server.node,
-        kind: kind::UPDATE.into(),
-        input: json!({"slug": d.slug, "fields": fields}),
-        status: crate::db::Status::Succeeded,
-        result: Some(json!({"backend": "active"})),
-        error: None,
-        created_at: Utc::now(),
-        finished_at: Some(Utc::now()),
-    };
-    crate::db::insert_operation(&op).await?;
-    Ok(accepted(op))
+    Err(ApiError::conflict(
+        "database.server_connection_managed",
+        "Managed connection settings are fixed.",
+    ))
 }
 
 /// Orbit's `database:user:list` (`ListDatabaseUsersAction`): the users Orbit created, by username.
@@ -1917,25 +1847,18 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
     Ok(logins)
 }
 
-/// On failure the database gets back the status it had before. The node drops only what it proves Orbit made: the owner
-/// carrying the record's create tag (kept if another connection on the server shares it), the database and any recorded
-/// test pool that owner holds, and the recorded users. An untagged owner counts as Orbit's only while another record on
-/// the server shares it or this record's create adopted it, never just because an Instance owns the record. A database whose create succeeded is strict: any other holder of
-/// its names refuses the removal (`database.ownership_unproven`). One whose create failed keeps foreign names and goes.
+/// Restores the database's previous status on failure. Shared owners stay on the server.
 async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
     let params = if d.driver == "redis" {
-        let remaining = valkey_users_param(server.id, None, Some(d.id)).await?;
         json!({
             "driver": "redis",
             "server_slug": server.slug,
             "address": address,
             "port": server.port,
             "root_password": root_password.as_str(),
-            "default_open": server.default_open,
-            "owner": d.username,
-            "users": remaining,
+                "owner": d.username,
         })
     } else {
         let users: Vec<Value> = ddb::list_users(d.id)
@@ -1947,7 +1870,6 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
         let owner_shared = ddb::owner_shared_elsewhere(server.id, d.id, &d.username)
             .await
             .map_err(db_err)?;
-        let owner_adopted = ddb::owner_adopted(d.id).await.map_err(db_err)?;
         let databases = ddb::all_database_names(&d);
         let test_prefix = (d.driver == "mysql")
             .then_some(d.test_database.as_deref())
@@ -1961,11 +1883,8 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
             "databases": databases,
             "owner": d.username,
             "drop_owner": !owner_shared,
-            "adopt_owner": owner_shared || owner_adopted,
             "test_prefix": test_prefix,
             "users": users,
-            "attempt": d.create_attempt,
-            "strict": previous != "failed",
         })
     };
     let res = operations::send_action(&state, &node, action::DATABASE_DESTROY, params).await;
@@ -2055,7 +1974,7 @@ async fn user_create(
     let read_only = body.read_only();
     // No record holds the password until the node made the login: only the Operation's task does.
     let password = body.password.clone();
-    let (op, claim, attempt) = super::transaction(async || {
+    let (op, claim) = super::transaction(async || {
         let d = find(&slug).await?;
         if d.status != "active" || import::busy(&state, &d) {
             return Err(ApiError::conflict(
@@ -2074,33 +1993,21 @@ async fn user_create(
                 ),
             ));
         }
-        let known = ddb::list_users(d.id)
-            .await?
-            .iter()
-            .any(|u| u.username == body.username);
-        let attempt = if known {
-            None
-        } else {
-            ddb::last_failed_user_attempt(&slug, &body.username).await?
-        }
-        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let input = json!({
             "server_id": server.id,
             "database": slug,
             "username": body.username,
             "read_only": read_only,
             "replication": body.replication,
-            "attempt": attempt,
         });
         let op = operations::record(&server.node, kind::USER_CREATE, input).await?;
-        Ok((op, claim, attempt))
+        Ok((op, claim))
     })
     .await?;
     let user = NewUser {
         username: body.username,
         read_only,
         replication: body.replication,
-        attempt,
     };
     let node = server.node.clone();
     operations::run(&state, op.clone(), move |s| async move {
@@ -2116,7 +2023,6 @@ struct NewUser {
     username: String,
     read_only: bool,
     replication: bool,
-    attempt: String,
 }
 
 /// The password comes from the Operation's encrypted secret; once the node made the login, the user's own encrypted
@@ -2146,9 +2052,7 @@ async fn user_create_job(
         "password": password,
         "read_only": user.read_only,
         "replication": user.replication,
-        "known_user": recorded.is_some(),
         "recorded_read_only": recorded.as_ref().map(|u| u.read_only),
-        "attempt": user.attempt,
     });
     let out = operations::send_action(&state, &node, action::DATABASE_USER_CREATE, params).await?;
     let user = User {
@@ -2219,7 +2123,7 @@ mod tests {
     }
 
     /// Every database Operation kind that changes a server holds its fence. A read does not, and
-    /// neither does the instant `database.update` (recorded already finished).
+    /// and rejected connection updates never record an Operation.
     #[test]
     fn every_server_operation_kind_is_fenced() {
         let every = [
@@ -2665,7 +2569,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn update_only_records_what_a_managed_connection_already_holds(app: Application) {
+    async fn managed_connection_updates_return_conflict(app: Application) {
         let s = state(&app).await;
         let server = active_server(&s).await;
         let id = ddb::insert_database(
@@ -2721,10 +2625,8 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        assert_eq!(res["data"]["kind"], "database.update");
-        assert_eq!(res["data"]["status"], "succeeded");
-        assert_eq!(res["data"]["result"], json!({"backend": "active"}));
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "database.server_connection_managed");
         assert!(!res.to_string().contains("stored-secret"));
         crate::api::tests::assert_operations_hold_none_of(&["stored-secret", "rotated-secret"])
             .await;
@@ -3278,7 +3180,6 @@ mod tests {
         assert_eq!(rec.database, "existing_app");
         assert_eq!(rec.username, "existing_user");
         assert_eq!(rec.password.as_str(), "existing-owner-secret");
-        assert_eq!(rec.create_attempt.as_deref().map(str::len), Some(32));
         crate::api::tests::assert_operations_hold_none_of(&[
             "existing-owner-secret",
             "pg-admin-secret",
@@ -3409,7 +3310,6 @@ mod tests {
                 "shop_main_test_test_2"
             ])
         );
-        assert_eq!(create1.params["adopt_owner"], false);
 
         // PG pool repair retry on active Instance-owned DB succeeds instead of 409 slug_conflict.
         let (status, res) = call(
@@ -3447,13 +3347,6 @@ mod tests {
         let db2 = ddb::get_database("shop-billing").await.unwrap().unwrap();
         assert_eq!(db2.username, db1.username);
         assert_eq!(db2.password.as_str(), db1.password.as_str());
-        let create2 = agent
-            .runs()
-            .into_iter()
-            .rfind(|r| r.kind == action::DATABASE_CREATE)
-            .unwrap();
-        assert_eq!(create2.params["adopt_owner"], true);
-
         // Inspect pool, lease slots 1 & 2, verify bridge DB_HOST, no password, and 3rd lease -> 409 exhausted.
         let (status, pool_view) = call(
             &s,
@@ -3606,7 +3499,7 @@ mod tests {
     }
 
     #[laravel::test(app = ok_db_agent_app)]
-    async fn valkey_destroy_sends_owner_param_and_excludes_destroyed_user(app: Application) {
+    async fn valkey_destroy_sends_only_the_owner_to_delete(app: Application) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap().clone();
         let _pg_server = active_agent_pg_server(&agent).await;
@@ -3660,9 +3553,7 @@ mod tests {
         assert_eq!(destroy.params["server_slug"], "vk");
         assert_eq!(destroy.params["owner"], "vk-drop");
         assert!(destroy.params.get("username").is_none());
-        let users = destroy.params["users"].as_array().unwrap();
-        assert_eq!(users.len(), 1, "remaining users: {users:?}");
-        assert_eq!(users[0]["username"], "vk-keep");
+        assert!(destroy.params.get("users").is_none());
     }
 
     #[laravel::test(app = ok_db_agent_app)]
@@ -3716,9 +3607,7 @@ mod tests {
     }
 
     #[laravel::test(app = ok_db_agent_app)]
-    async fn mysql_user_create_reuses_failed_attempt_and_sends_recorded_grants_on_rotation(
-        app: Application,
-    ) {
+    async fn mysql_user_create_retries_and_sends_recorded_grants_on_rotation(app: Application) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap().clone();
         let _pg = active_agent_pg_server(&agent).await;
@@ -3762,18 +3651,7 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{res1}");
         let done1 = crate::api::tests::finished(&s, res1["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done1["status"], "failed", "{done1}");
-        let attempt1 = agent
-            .runs()
-            .into_iter()
-            .rfind(|r| r.kind == action::DATABASE_USER_CREATE)
-            .unwrap()
-            .params["attempt"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert_eq!(attempt1.len(), 32);
-
-        // Retry of the failed unrecorded user must reuse the exact same attempt tag.
+        // A retry can complete the account without an attempt marker.
         let (status, res2) = call(
             &s,
             Method::POST,
@@ -3789,8 +3667,6 @@ mod tests {
             .into_iter()
             .rfind(|r| r.kind == action::DATABASE_USER_CREATE)
             .unwrap();
-        assert_eq!(run2.params["attempt"], attempt1);
-        assert_eq!(run2.params["known_user"], false);
         assert!(run2.params["recorded_read_only"].is_null());
 
         // Rotating the now-recorded read_only=true user to read_only=false sends recorded_read_only=true.
@@ -3809,15 +3685,12 @@ mod tests {
             .into_iter()
             .rfind(|r| r.kind == action::DATABASE_USER_CREATE)
             .unwrap();
-        assert_eq!(run3.params["known_user"], true);
         assert_eq!(run3.params["recorded_read_only"], true);
         assert_eq!(run3.params["read_only"], false);
     }
 
     #[laravel::test(app = ok_db_agent_app)]
-    async fn valkey_acl_users_publishes_only_active_plus_current_create_and_excludes_pending(
-        app: Application,
-    ) {
+    async fn valkey_server_initialization_uses_only_active_acl_users(app: Application) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap();
         let _pg = active_agent_pg_server(agent).await;
@@ -3828,9 +3701,6 @@ mod tests {
             .unwrap();
         ddb::root_password(vk, "vk-root-pw").await.unwrap();
         ddb::set_server_active(vk, "10.0.0.5", None, Utc::now())
-            .await
-            .unwrap();
-        ddb::set_server_default_open(vk, true, Utc::now())
             .await
             .unwrap();
 
@@ -3855,7 +3725,7 @@ mod tests {
             .await
             .unwrap();
 
-        let pending_id = ddb::insert_database(
+        ddb::insert_database(
             &ddb::NewDatabase {
                 slug: "vk-pending",
                 driver: "redis",
@@ -3892,54 +3762,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Active-only snapshot excludes pending and failed connections.
-        let names = |rows: Vec<(String, _, _)>| -> Vec<String> {
-            rows.into_iter().map(|(u, _, _)| u).collect()
-        };
-        assert_eq!(
-            names(ddb::valkey_acl_users(vk, None, None).await.unwrap()),
-            vec!["vk-active"]
-        );
-        // Including the pending connection being created publishes it alongside active users.
-        assert_eq!(
-            names(
-                ddb::valkey_acl_users(vk, Some(pending_id), None)
-                    .await
-                    .unwrap()
-            ),
-            vec!["vk-active", "vk-pending"]
-        );
-        // Excluding the active connection being destroyed removes it without leaking pending users.
-        assert!(
-            ddb::valkey_acl_users(vk, None, Some(active_id))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        // Server close sends only active users, never the pending one.
-        let (status, res) = call(
-            &s,
-            Method::PATCH,
-            "/api/v1/database-servers/vk",
-            Some(json!({"require_password": true})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        let run = agent
-            .runs()
-            .into_iter()
-            .rfind(|r| r.kind == action::DATABASE_SERVER_CLOSE)
-            .unwrap();
-        let sent_users: Vec<&str> = run.params["users"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|u| u["username"].as_str().unwrap())
-            .collect();
-        assert_eq!(sent_users, vec!["vk-active"]);
+        let users = valkey_users_param(vk).await.unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["username"], "vk-active");
     }
 
     #[laravel::test(app = ok_db_agent_app)]
@@ -3956,9 +3781,6 @@ mod tests {
             .unwrap();
         ddb::root_password(vk, "vk-root-pw").await.unwrap();
         ddb::set_server_active(vk, "10.0.0.5", None, Utc::now())
-            .await
-            .unwrap();
-        ddb::set_server_default_open(vk, true, Utc::now())
             .await
             .unwrap();
 
@@ -4040,6 +3862,5 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{close_res}");
         let done = crate::api::tests::finished(&s, close_res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
-        assert!(!ddb::get_server("vk").await.unwrap().unwrap().default_open);
     }
 }

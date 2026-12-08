@@ -230,12 +230,6 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "database.register",
         &["password"],
     ),
-    secret_endpoint(
-        "PATCH",
-        "/api/v1/database-connections/{}",
-        "database.update",
-        &["password"],
-    ),
     endpoint(
         "DELETE",
         "/api/v1/database-connections/{}",

@@ -264,11 +264,10 @@ pub mod action {
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).
     pub const DATABASE_CREATE: &str = "database.create";
-    /// Params `{"driver", "address", "port", "root_password", "database", "username", "password", "attempt"}`.
-    /// Proves ownership of an existing SQL database and plain login on a managed server without re-creating it,
-    /// refuses foreign or elevated roles, and tags the owner role with `attempt`.
+    /// Params `{"driver", "address", "port", "root_password", "database", "username", "password"}`.
+    /// Verifies the owner and privileges of an existing SQL database and proves its login.
     pub const DATABASE_REGISTER: &str = "database.register";
-    /// Params `{"driver", "address", "port", "root_password", "owner", "databases", "attempt"}`.
+    /// Params `{"driver", "address", "port", "root_password", "owner", "databases"}`.
     /// Resets one or more databases in a connection's recorded test pool so they are clean for the next test run.
     pub const DATABASE_TEST_CLEAN: &str = "database.test_clean";
     /// Params `{"driver", "database", "users", ...}`. Drops a database and its logins (SQL) or ACL user (Valkey).
@@ -277,7 +276,7 @@ pub mod action {
     pub const DATABASE_USER_CREATE: &str = "database_user.create";
     /// Params `{"driver", "slug"}`. Removes the server container; its data volume stays.
     pub const DATABASE_SERVER_DESTROY: &str = "database_server.destroy";
-    /// Params `{"slug", "address", "port", "password", "default_open", "users"}`. Closes a Valkey server's default user to require its password.
+    /// Params `{"slug", "address", "port", "password"}`. Closes a Valkey server's default user to require its password.
     pub const DATABASE_SERVER_CLOSE: &str = "database_server.close";
     /// Params `{"import", "driver", "address", "port", "database", "username", "password", "dump": {"bucket", "name",
     /// "size", "sha256"}}`. Loads a PostgreSQL or MySQL dump from the node's in-bucket into an empty database, as its

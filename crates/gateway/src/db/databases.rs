@@ -23,8 +23,6 @@ pub struct Server {
     pub address: Option<String>,
     /// The Instance bridge's address the server also publishes on, when its node has the bridge.
     pub bridge_address: Option<String>,
-    /// Whether a Valkey server's `default` user accepts passwordless connections.
-    pub default_open: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -40,9 +38,8 @@ fn server_row(r: &AnyRow) -> Result<Server> {
         status: r.try_get(6)?,
         address: r.try_get(7)?,
         bridge_address: r.try_get(8)?,
-        default_open: r.try_get(9)?,
-        created_at: time(r, 10)?,
-        updated_at: time(r, 11)?,
+        created_at: time(r, 9)?,
+        updated_at: time(r, 10)?,
     })
 }
 
@@ -167,8 +164,8 @@ pub async fn upsert_server_in_tx(
     if let Some(owner) = port_owner(node, port).await? {
         return Ok(Err(ServerTaken::Port(owner)));
     }
-    let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, default_open, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6) RETURNING id")?
+    let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6) RETURNING id")?
         .bind(slug)
         .bind(driver)
         .bind(node)
@@ -182,21 +179,21 @@ pub async fn upsert_server_in_tx(
 }
 
 pub async fn get_server(slug: &str) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 pub async fn get_server_by_id(id: i64) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 /// Servers by slug, after `after`.
 pub async fn list_servers(after: Option<&str>, limit: usize) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
 }
 
 /// All non-removing database servers recorded on `node`, ordered by slug (for `node:converge`).
 pub async fn list_servers_on_node(node: &str) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE node = ?1 AND status <> 'removing' ORDER BY slug")?
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE node = ?1 AND status <> 'removing' ORDER BY slug")?
         .bind(node)
         .select()
         .await?
@@ -256,21 +253,6 @@ pub async fn set_server_status(
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql("UPDATE database_servers SET status = ?2, port = COALESCE(?3, port), updated_at = ?4 WHERE id = ?1")?.bind(id).bind(status).bind(port).bind(ts(now)).update().await?;
-    Ok(())
-}
-
-/// Records whether a Valkey server's `default` user accepts passwordless connections.
-pub async fn set_server_default_open(
-    id: i64,
-    default_open: bool,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    sql("UPDATE database_servers SET default_open = ?2, updated_at = ?3 WHERE id = ?1")?
-        .bind(id)
-        .bind(default_open)
-        .bind(ts(now))
-        .update()
-        .await?;
     Ok(())
 }
 
@@ -338,10 +320,6 @@ pub struct Database {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// The tag (32 lower-case hex digits) the create or register puts on the owner login; destroy
-    /// drops only an owner with this tag (or a shared adopted owner).
-    #[serde(skip)]
-    pub create_attempt: Option<String>,
     /// The rendered Valkey ACL rule string (`on ~... resetchannels -@all +...`) for `driver = "redis"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acl_rules: Option<String>,
@@ -365,10 +343,9 @@ fn database_row(r: &AnyRow) -> Result<Database> {
         status: r.try_get(9)?,
         created_at: time(r, 10)?,
         updated_at: time(r, 11)?,
-        create_attempt: r.try_get(12)?,
-        acl_rules: r.try_get(13)?,
-        test_database: r.try_get(14)?,
-        test_processes: r.try_get(15)?,
+        acl_rules: r.try_get(12)?,
+        test_database: r.try_get(13)?,
+        test_processes: r.try_get(14)?,
     })
 }
 
@@ -531,14 +508,11 @@ pub async fn insert_database_with_pool_in_tx(
     if name_taken {
         return Ok(Err(DatabaseTaken::Name));
     }
-    let id = sql(
-        "INSERT INTO database_connections
+    let id = sql("INSERT INTO database_connections
             (slug, driver, server_id, owner_instance_id, database, locale, username, password,
-             status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes,
-             owner_adopted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13, ?14)
-         RETURNING id",
-    )?
+             status, created_at, updated_at, acl_rules, test_database, test_processes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12)
+         RETURNING id")?
     .bind(d.slug)
     .bind(d.driver)
     .bind(d.server_id)
@@ -548,11 +522,9 @@ pub async fn insert_database_with_pool_in_tx(
     .bind(d.username)
     .bind(&encrypt(d.password.to_owned()).await?)
     .bind(ts(now))
-    .bind(uuid::Uuid::new_v4().simple().to_string())
     .bind(d.acl_rules)
     .bind(pool.map(|p| p.test_database))
     .bind(pool.map(|p| p.test_processes))
-    .bind(pool.is_some_and(|p| p.shared_owner))
     .insert_returning_id()
     .await?
     .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
@@ -577,37 +549,33 @@ pub async fn check_registration_free(
     Ok(Ok(()))
 }
 
-/// Records a verified existing database on a managed server as `active` with `attempt` as its
-/// ownership tag. Idempotent on resume when the row with the same `slug` and `attempt` already
-/// exists.
+/// Records a verified existing database on a managed server as active.
 pub async fn insert_registered_database(
     d: &NewDatabase<'_>,
-    attempt: &str,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<i64, DatabaseTaken>> {
     crate::db::transaction(async |_| {
-        if let Some(existing) = get_database(d.slug).await? {
-            if existing.server_id == d.server_id
-                && existing.database == d.database
-                && existing.username == d.username
-                && existing.create_attempt.as_deref() == Some(attempt)
-            {
-                return Ok(Ok(existing.id));
-            }
+        if get_database(d.slug).await?.is_some() {
             return Ok(Err(DatabaseTaken::Slug));
         }
-        if sql_name_conflicts(d.server_id, d.driver, d.database, None, None, d.username, true)
-            .await?
+        if sql_name_conflicts(
+            d.server_id,
+            d.driver,
+            d.database,
+            None,
+            None,
+            d.username,
+            true,
+        )
+        .await?
         {
             return Ok(Err(DatabaseTaken::Name));
         }
-        let id = sql(
-            "INSERT INTO database_connections
+        let id = sql("INSERT INTO database_connections
                 (slug, driver, server_id, owner_instance_id, database, locale, username, password,
-                 status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?9, NULL, NULL, NULL)
-             RETURNING id",
-        )?
+                 status, created_at, updated_at, acl_rules, test_database, test_processes)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 'active', ?8, ?8, NULL, NULL, NULL)
+             RETURNING id")?
         .bind(d.slug)
         .bind(d.driver)
         .bind(d.server_id)
@@ -616,7 +584,6 @@ pub async fn insert_registered_database(
         .bind(d.username)
         .bind(&encrypt(d.password.to_owned()).await?)
         .bind(ts(now))
-        .bind(attempt)
         .insert_returning_id()
         .await?
         .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
@@ -663,18 +630,6 @@ pub async fn owner_shared_elsewhere(
     .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
-/// Whether the database's create adopted its owner (an Instance's shared owner an earlier create proved) instead of
-/// making and tagging it. Only then may destroy treat an untagged owner as Orbit's.
-pub async fn owner_adopted(id: i64) -> Result<bool> {
-    Ok(
-        sql("SELECT owner_adopted FROM database_connections WHERE id = ?1")?
-            .bind(id)
-            .scalar::<bool>()
-            .await?
-            .unwrap_or(false),
-    )
-}
-
 /// Gives back the row a create reserved when the create ended before it changed anything on the server (Orbit's
 /// `releases_reservation`): the name belongs to someone else, so nothing of it is Orbit's to keep or destroy. A row an
 /// Instance attaches or that holds users stays. Answers whether the row went.
@@ -699,7 +654,7 @@ pub async fn release_reserved(id: i64) -> Result<bool> {
 
 pub async fn get_database(slug: &str) -> Result<Option<Database>> {
     sql(
-        "SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes
+        "SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, acl_rules, test_database, test_processes
          FROM database_connections WHERE slug = ?1",
     )?
     .bind(slug)
@@ -716,7 +671,7 @@ pub async fn list_databases(
     limit: usize,
 ) -> Result<Vec<Database>> {
     sql(
-        "SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes
+        "SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, acl_rules, test_database, test_processes
          FROM database_connections
          WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3",
     )?
@@ -730,25 +685,15 @@ pub async fn list_databases(
     .collect()
 }
 
-/// Recorded Valkey ACL users on `server_id`: only `active` connections plus an optional
-/// `include_id` (the connection the current `database.create` Operation is publishing), excluding
-/// an optional `exclude_id` (the connection being destroyed), ordered by username for deterministic
-/// `users.acl` publication. Never publishes unrelated `pending` connections.
-pub async fn valkey_acl_users(
-    server_id: i64,
-    include_id: Option<i64>,
-    exclude_id: Option<i64>,
-) -> Result<Vec<(String, Encrypted<String>, String)>> {
+/// Lists the active ACL users a new Valkey container needs.
+pub async fn valkey_acl_users(server_id: i64) -> Result<Vec<(String, Encrypted<String>, String)>> {
     sql(
         "SELECT username, password, acl_rules FROM database_connections
          WHERE server_id = ?1 AND driver = 'redis' AND acl_rules IS NOT NULL
-           AND (status = 'active' OR (?2 IS NOT NULL AND id = ?2))
-           AND (?3 IS NULL OR id <> ?3)
+           AND status = 'active'
          ORDER BY username",
     )?
     .bind(server_id)
-    .bind(include_id)
-    .bind(exclude_id)
     .select()
     .await?
     .iter()
@@ -825,7 +770,7 @@ pub struct Target {
 pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     // The prefix comes last, so the database's columns keep the indices `database_row` reads.
     sql("SELECT c.id, c.slug, c.driver, c.server_id, c.owner_instance_id, c.database, c.locale, c.username,
-                c.password, c.status, c.created_at, c.updated_at, c.create_attempt, c.acl_rules,
+                c.password, c.status, c.created_at, c.updated_at, c.acl_rules,
                 c.test_database, c.test_processes, t.prefix
          FROM database_connection_targets t
          JOIN database_connections c ON c.id = t.database_connection_id
@@ -836,7 +781,7 @@ pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     .iter()
     .map(|r| {
         Ok(Target {
-            prefix: r.try_get(16)?,
+            prefix: r.try_get(15)?,
             database: database_row(r)?,
         })
     })
@@ -929,34 +874,7 @@ pub async fn username_elsewhere(
                         WHERE c.server_id = ?1 AND c.id <> ?2 AND u.username = ?3)")?.bind(server_id).bind(connection_id).bind(username).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
-/// Records a user, or updates its password and privileges.
-/// The `attempt` tag of the most recent `database_user.create` Operation for `(database_slug, username)`
-/// when that Operation ended `failed`, so a caller retry reuses the same MySQL `ATTRIBUTE` attempt
-/// tag (ported from Orbit `user_public.rs:483-492`).
-pub async fn last_failed_user_attempt(
-    database_slug: &str,
-    username: &str,
-) -> Result<Option<String>> {
-    let row = sql(
-        "SELECT CASE WHEN status = 'failed' THEN json_extract(params, '$.attempt') END
-         FROM operations
-         WHERE kind = 'database_user.create'
-           AND json_extract(params, '$.database') = ?1
-           AND json_extract(params, '$.username') = ?2
-           AND json_type(params, '$.attempt') = 'text'
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT 1",
-    )?
-    .bind(database_slug)
-    .bind(username)
-    .select_one()
-    .await?;
-    Ok(match row {
-        Some(r) => r.try_get::<Option<String>>(0)?,
-        None => None,
-    })
-}
-
+/// Records a user or updates its password and privileges.
 pub async fn upsert_user(connection_id: i64, user: &User) -> Result<()> {
     sql("INSERT INTO database_users (connection_id, username, password, read_only, replication, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1235,10 +1153,6 @@ mod tests {
             .unwrap();
         assert_ne!(pg_id, my_id);
         assert_ne!(my_id, vk_id);
-        set_server_default_open(vk_id, true, now).await.unwrap();
-        assert!(get_server("vk").await.unwrap().unwrap().default_open);
-        set_server_default_open(vk_id, false, now).await.unwrap();
-        assert!(!get_server("vk").await.unwrap().unwrap().default_open);
 
         // Failed server retries with identical node, driver, tag and port, and refuses changing any of them.
         set_server_status(pg_id, "failed", None, now).await.unwrap();
@@ -1312,25 +1226,17 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_ne!(c1, c2);
-        // Pending connections are never published unless explicitly included as the current create.
-        assert!(
-            valkey_acl_users(vk_id, None, None)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let only_c1 = valkey_acl_users(vk_id, Some(c1), None).await.unwrap();
-        assert_eq!(only_c1.len(), 1);
-        assert_eq!(only_c1[0].0, "cache-a");
+        assert!(valkey_acl_users(vk_id).await.unwrap().is_empty());
         set_database_status(c1, "active", now).await.unwrap();
         set_database_status(c2, "active", now).await.unwrap();
-        let acl_users = valkey_acl_users(vk_id, None, None).await.unwrap();
+        let acl_users = valkey_acl_users(vk_id).await.unwrap();
         assert_eq!(acl_users.len(), 2);
         assert_eq!(acl_users[0].0, "cache-a");
         assert_eq!(acl_users[1].0, "cache-b");
-        let after_drop = valkey_acl_users(vk_id, None, Some(c1)).await.unwrap();
-        assert_eq!(after_drop.len(), 1);
-        assert_eq!(after_drop[0].0, "cache-b");
+        set_database_status(c1, "removing", now).await.unwrap();
+        let active = valkey_acl_users(vk_id).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].0, "cache-b");
     }
 
     #[laravel::test(app = crate::app::testing)]

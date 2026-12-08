@@ -495,6 +495,9 @@ mod tests {
             "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite_known INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE processes ADD COLUMN rendered_projection TEXT".to_owned(),
+            "ALTER TABLE database_connections ADD COLUMN create_attempt TEXT".to_owned(),
+            "ALTER TABLE database_connections ADD COLUMN owner_adopted INTEGER NOT NULL DEFAULT 0".to_owned(),
+            "ALTER TABLE database_servers ADD COLUMN default_open INTEGER NOT NULL DEFAULT 0".to_owned(),
             "CREATE TABLE record_events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,
                 record_id TEXT NOT NULL, snapshot TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
                 .to_owned(),

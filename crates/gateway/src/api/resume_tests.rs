@@ -1841,10 +1841,6 @@ fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
         assert_eq!(runs[0]["database"], "blog");
         assert_eq!(runs[0]["username"], "blog");
         assert_eq!(runs[0]["password"], d.password.as_str());
-        assert_eq!(
-            runs[0]["attempt"],
-            d.create_attempt.as_deref().expect("a create attempt")
-        );
         assert_operations_hold_none_of(&[d.password.as_str(), "admin-secret"]).await;
     }));
     std::fs::remove_dir_all(&dir).unwrap();

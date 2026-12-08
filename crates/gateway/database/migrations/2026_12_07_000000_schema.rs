@@ -88,6 +88,9 @@ const LEFT_OUT: &[&str] = &[
     "ALTER TABLE routes DROP COLUMN published_vite",
     "ALTER TABLE routes DROP COLUMN published_vite_known",
     "ALTER TABLE processes DROP COLUMN rendered_projection",
+    "ALTER TABLE database_connections DROP COLUMN create_attempt",
+    "ALTER TABLE database_connections DROP COLUMN owner_adopted",
+    "ALTER TABLE database_servers DROP COLUMN default_open",
 ];
 
 /// What the schema has that the earlier chain did not make: the Fleet Root CA and the node intermediates. It runs after
@@ -582,7 +585,6 @@ const SCHEMA: &[&str] = &[
         root_password TEXT,
         address TEXT,
         bridge_address TEXT,
-        default_open INTEGER NOT NULL DEFAULT 0,
         UNIQUE (node, port)
     )"#,
     r#"CREATE TABLE database_connections (
@@ -598,11 +600,9 @@ const SCHEMA: &[&str] = &[
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        create_attempt TEXT,
         acl_rules TEXT,
         test_database TEXT,
-        test_processes INTEGER,
-        owner_adopted INTEGER NOT NULL DEFAULT 0
+        test_processes INTEGER
     )"#,
     r#"CREATE UNIQUE INDEX database_connections_sql_database ON database_connections (server_id, database) WHERE driver <> 'redis'"#,
     r#"CREATE UNIQUE INDEX database_connections_redis_username ON database_connections (server_id, username) WHERE driver = 'redis'"#,

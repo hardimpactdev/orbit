@@ -12,6 +12,7 @@ use crate::api::tests::{TestState, call, finished, state};
 
 /// Answers by database name: `taken` is someone else's (`database.name_conflict`), `broken` fails after the name
 /// check, `unrepairable` fails every repair, `flaky` fails its first run. Everything else succeeds.
+static UNREPAIRABLE_CREATED: AtomicBool = AtomicBool::new(false);
 static FLAKY_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn answer(kind: &str, params: &Value) -> Result<Value, String> {
@@ -30,7 +31,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
                 return Err("database.owner_login_failed: owner identity query failed".into());
             }
             // Its first create makes the owner; a repair adopts it and fails.
-            Some("unrepairable") if params["adopt_owner"] == true => {
+            Some("unrepairable") if UNREPAIRABLE_CREATED.swap(true, Ordering::SeqCst) => {
                 return Err("database.query_failed: failed to create database".into());
             }
             _ => {}
@@ -85,7 +86,7 @@ fn last(s: &TestState, kind: &str) -> Value {
 /// A foreign name gives the reserved record back, and an Instance-owned record whose create did not adopt its owner
 /// never lets destroy take an untagged owner as Orbit's.
 #[laravel::test(app = scripted_app)]
-async fn instance_owned_failed_create_never_adopts_a_foreign_owner(app: Application) {
+async fn failed_create_releases_a_conflicting_database_reservation(app: Application) {
     let s = state(&app).await;
     let inst = pg_with_instance(&s).await;
 
@@ -114,9 +115,6 @@ async fn instance_owned_failed_create_never_adopts_a_foreign_owner(app: Applicat
     );
     let done = destroy(&s, "broken").await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    let params = last(&s, action::DATABASE_DESTROY);
-    assert_eq!(params["adopt_owner"], false, "{params}");
-    assert_eq!(params["strict"], false, "{params}");
 
     // A shared owner stays adopted for the record that adopted it, even after the first record is gone.
     for slug in ["shop-main", "shop-billing"] {
@@ -127,21 +125,14 @@ async fn instance_owned_failed_create_never_adopts_a_foreign_owner(app: Applicat
         .await;
         assert_eq!(done["status"], "succeeded", "{done}");
     }
-    assert_eq!(last(&s, action::DATABASE_CREATE)["adopt_owner"], true);
     let done = destroy(&s, "shop-main").await;
     assert_eq!(done["status"], "succeeded", "{done}");
     let params = last(&s, action::DATABASE_DESTROY);
-    assert_eq!(
-        (params["adopt_owner"].clone(), params["drop_owner"].clone()),
-        (json!(true), json!(false))
-    );
+    assert_eq!(params["drop_owner"], false);
     let done = destroy(&s, "shop-billing").await;
     assert_eq!(done["status"], "succeeded", "{done}");
     let params = last(&s, action::DATABASE_DESTROY);
-    assert_eq!(
-        (params["adopt_owner"].clone(), params["drop_owner"].clone()),
-        (json!(true), json!(true))
-    );
+    assert_eq!(params["drop_owner"], true);
 }
 
 /// Only an active database of the Instance lends its owner: a failed one may hold a login Orbit did not make, so a
@@ -197,7 +188,6 @@ async fn a_failed_instance_database_never_lends_its_owner(app: Application) {
     )
     .await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    assert_eq!(last(&s, action::DATABASE_CREATE)["adopt_owner"], false);
     let fresh = ddb::get_database("shop-next").await.unwrap().unwrap();
     assert_ne!(fresh.password.as_str(), failed.password.as_str());
 }
@@ -262,13 +252,7 @@ async fn the_identical_request_retries_a_failed_create(app: Application) {
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(done["input"]["retry"], true, "{done}");
     let retried = last(&s, action::DATABASE_CREATE);
-    for key in [
-        "attempt",
-        "password",
-        "username",
-        "databases",
-        "adopt_owner",
-    ] {
+    for key in ["password", "username", "databases"] {
         assert_eq!(retried[key], first[key], "{key}");
     }
     let active = ddb::get_database("flaky").await.unwrap().unwrap();
@@ -331,7 +315,7 @@ async fn an_instance_destroy_lets_go_of_its_databases(app: Application) {
 /// A pool database that adopted its Instance's shared owner keeps adopting it on release and cleanup after the
 /// Instance and the database that made the owner are gone.
 #[laravel::test(app = scripted_app)]
-async fn an_adopted_pool_owner_stays_adopted_after_its_instance_is_destroyed(app: Application) {
+async fn shared_database_test_pool_survives_instance_and_first_database_removal(app: Application) {
     let s = state(&app).await;
     let inst = pg_with_instance(&s).await;
     let main =
@@ -340,7 +324,6 @@ async fn an_adopted_pool_owner_stays_adopted_after_its_instance_is_destroyed(app
     let billing =
         json!({"slug": "shop-billing", "server": "pg", "instance_id": inst, "test_processes": 2});
     assert_eq!(create(&s, billing).await["status"], "succeeded");
-    assert_eq!(last(&s, action::DATABASE_CREATE)["adopt_owner"], true);
 
     let (status, res) = call(
         &s,
@@ -375,7 +358,6 @@ async fn an_adopted_pool_owner_stays_adopted_after_its_instance_is_destroyed(app
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    assert_eq!(last(&s, action::DATABASE_TEST_CLEAN)["adopt_owner"], true);
 
     let (status, lease) = call(
         &s,
@@ -395,5 +377,4 @@ async fn an_adopted_pool_owner_stays_adopted_after_its_instance_is_destroyed(app
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    assert_eq!(last(&s, action::DATABASE_TEST_CLEAN)["adopt_owner"], true);
 }
