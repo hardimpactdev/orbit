@@ -182,6 +182,156 @@ fn a_domain_change_writes_the_new_app_url() {
     }));
 }
 
+/// A domain change while the Instance sleeps renders nothing; its wake renders again every active unit rendered for
+/// the old domain, non-preset Processes included, and a failed Process renders again on its next start.
+#[test]
+fn a_wake_or_start_renders_units_left_stale_by_a_domain_change_while_asleep() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, _| {
+        Ok(match kind {
+            action::PROCESS_CREATE | action::PROCESS_START => json!({"state": "active"}),
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, r) = dev_instance_with_route(&agent).await;
+        let now = Utc::now();
+        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (name, spec, status) in [
+            (
+                "vp-dev",
+                json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
+                                   "--base=/__orbit/vite/"],
+                       "preset": "vp-dev", "preset_version": 1}),
+                "active",
+            ),
+            (
+                "queue",
+                json!({"command": ["/usr/bin/php", "artisan", "queue:work"]}),
+                "active",
+            ),
+            (
+                "horizon",
+                json!({"command": ["/usr/bin/php", "artisan", "horizon"]}),
+                "failed",
+            ),
+        ] {
+            let p = db::processes::insert_process(
+                &db::processes::NewProcess {
+                    node: "prod".into(),
+                    instance_id: Some(i),
+                    project_process_id: None,
+                    name: name.into(),
+                    runtime: "systemd".into(),
+                    spec: spec.as_object().unwrap().clone(),
+                    desired_state: "running".into(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            db::processes::set_state(p.id, status, Some("running"), None, now)
+                .await
+                .unwrap();
+            ids.push(p.id);
+        }
+        idb::set_power(i, idb::power::ASLEEP, now).await.unwrap();
+
+        let creates = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == action::PROCESS_CREATE)
+                .collect::<Vec<_>>()
+        };
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/routes/{r}"),
+            Some(json!({"domain": "store.orbit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(creates().is_empty(), "a sleeping Instance renders nothing");
+
+        let wake = async || {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/instances/{i}/wake"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        };
+        wake().await;
+        let rendered = creates();
+        let mut rendered_ids: Vec<_> = rendered
+            .iter()
+            .map(|r| r.params["process_id"].as_i64().unwrap())
+            .collect();
+        rendered_ids.sort();
+        assert_eq!(rendered_ids, ids[..2], "the wake renders both active units");
+        for r in &rendered {
+            assert_eq!(r.params["start"], true);
+            assert_eq!(
+                r.params["environment"]["ORBIT_DEV_SERVER_HOST"], "store.orbit",
+                "{}",
+                r.params
+            );
+        }
+        let vp = rendered
+            .iter()
+            .find(|r| r.params["process_id"] == ids[0])
+            .unwrap();
+        assert_eq!(
+            vp.params["environment"]["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
+            "store.orbit"
+        );
+
+        // A second wake finds nothing stale.
+        idb::set_power(i, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        wake().await;
+        assert_eq!(creates().len(), 2);
+
+        // The failed Process renders on its next start, then a later start only starts it.
+        for expected in [action::PROCESS_CREATE, action::PROCESS_START] {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/processes/{}/start", ids[2]),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            let last = agent.runs().last().unwrap().clone();
+            assert_eq!(last.kind, expected);
+            assert_eq!(last.params["process_id"], ids[2]);
+            if expected == action::PROCESS_CREATE {
+                assert_eq!(
+                    last.params["environment"]["ORBIT_DEV_SERVER_HOST"],
+                    "store.orbit"
+                );
+            }
+        }
+    }));
+}
+
 /// A failed APP_URL write puts the Route, the Instance's domain and its APP_URL back, and serves the old name again.
 #[test]
 fn a_failed_app_url_write_puts_the_route_back() {

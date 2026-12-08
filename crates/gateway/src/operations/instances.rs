@@ -526,9 +526,7 @@ async fn create_phases(
                     .await?
                     .map(|t| t.token);
             let conn = conn_params(&i, &p).await?;
-            let target = process_target(&i, &p).await?;
-            let plan = jobs::plan_instance_processes(&target).await?;
-            let dev = jobs::DevProjection::planned(&target, &plan.records);
+            let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
             let params = json!({
                 "instance_id": i.id,
                 "instance_name": i.name,
@@ -540,7 +538,7 @@ async fn create_phases(
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
                 "steps": steps,
                 "web": web(&i, &p),
-                "processes": jobs::instance_params(&plan.records, Some(&dev)),
+                "processes": jobs::instance_params(&plan.records, plan.dev.as_ref()),
                 "seed": i.is_default(),
                 "seed_archive": seed_archive,
                 "conn": conn,
@@ -891,9 +889,7 @@ async fn deploy_default(
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
                     .await?
                     .map(|t| t.token);
-            let target = process_target(&i, &p).await?;
-            let plan = jobs::plan_instance_processes(&target).await?;
-            let dev = jobs::DevProjection::planned(&target, &plan.records);
+            let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
             let params = json!({
                 "instance_id": i.id,
                 "instance_name": i.name,
@@ -904,7 +900,7 @@ async fn deploy_default(
                 "application": application(&i, &p),
                 "steps": steps,
                 "web": web(&i, &p),
-                "processes": jobs::instance_params(&plan.records, Some(&dev)),
+                "processes": jobs::instance_params(&plan.records, plan.dev.as_ref()),
             });
             let answer = async {
                 let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;

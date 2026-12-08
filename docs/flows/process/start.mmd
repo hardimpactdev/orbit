@@ -35,10 +35,17 @@ sequenceDiagram
     %%> Next:
     %%> - follow the Operation with `operation:show`
     %% deviation: whole-action process.start order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and Ansible
-    GW->>A: Publish process.start order<br/>&lt;op&gt;.process.start.0 on orbit.agent.{node}.orders
-    %%> What it does:
-    %%> - checks the node is online and publishes a sealed `process.start` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
-    %%> - agent checks its results journal first so a resent order never runs twice
+    %% deviation: a development Instance's unit rendered for another domain (or never rendered) is rendered again with process.create, as the domain change could not reach it while the Instance slept or the Process had failed
+    alt unit rendered for the current domain
+      GW->>A: Publish process.start order<br/>&lt;op&gt;.process.start.0 on orbit.agent.{node}.orders
+      %%> What it does:
+      %%> - checks the node is online and publishes a sealed `process.start` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
+      %%> - agent checks its results journal first so a resent order never runs twice
+    else development unit rendered for another domain
+      GW->>A: Publish process.create order<br/>&lt;op&gt;.process.create.0 · start: true
+      %%> What it does:
+      %%> - renders the unit with the Instance's current development-server environment and starts it
+    end
     opt Vite dev Process (not built yet)
       %% not built yet: Vite dev Process preset dev route publication
       A->>N: Publish the dev route<br/>not built yet

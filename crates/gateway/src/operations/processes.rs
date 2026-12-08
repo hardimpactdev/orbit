@@ -114,7 +114,7 @@ async fn set_state(
 /// (`SystemdProcessRenderer::environmentProjection`): the Instance's Route domains and whether it runs a dev-server
 /// preset. A stored spec never holds the projected keys; [`create_params`] adds them when the unit renders, so a
 /// domain change needs only a new render.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct DevProjection {
     /// The Instance's primary Route domain, when it has one.
     pub route_domain: Option<String>,
@@ -135,6 +135,26 @@ impl DevProjection {
                 .any(|p| presets::preset_of(&p.spec).is_some()),
         }
     }
+
+    /// How `rendered_projection` records it.
+    fn key(&self) -> String {
+        serde_json::to_string(self).expect("a projection serializes")
+    }
+}
+
+/// Records that `p`'s unit now renders with `dev`.
+async fn mark_rendered(p: &Process, dev: Option<&DevProjection>) -> Result<(), String> {
+    if p.instance_id.is_none() {
+        return Ok(());
+    }
+    pdb::set_rendered_projection(p.id, dev.map(DevProjection::key).as_deref())
+        .await
+        .map_err(db_err)
+}
+
+/// Whether `p`'s unit was rendered with another projection than `dev`, the one it renders with now.
+async fn render_stale(p: &Process, dev: &DevProjection) -> Result<bool, String> {
+    Ok(pdb::rendered_projection(p.id).await.map_err(db_err)? != Some(dev.key()))
 }
 
 /// The projection Instance `instance_id`'s Processes render with now: `None` for a production Instance or one that
@@ -243,13 +263,13 @@ pub async fn create(state: AppState, id: i64, start: bool) -> JobResult {
 }
 
 async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
+    let dev = instance_projection(p).await?;
     let res = match (placement(p).await, require_online(state, &p.node).await) {
         (Ok(Placement::Pending), _) => Ok(pending()),
         (Ok(at), Ok(())) => {
             let params = if p.runtime == "docker" {
                 docker_params(p)
             } else {
-                let dev = instance_projection(p).await?;
                 placed(create_params(p, start, dev.as_ref()), at)
             };
             send_action(state, &p.node, action::PROCESS_CREATE, params).await
@@ -258,7 +278,10 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
     };
     let desired = if start { RUNNING } else { STOPPED };
     match &res {
-        Ok(out) => set_state(p.id, "active", Some(desired), out["state"].as_str()).await?,
+        Ok(out) => {
+            mark_rendered(p, dev.as_ref()).await?;
+            set_state(p.id, "active", Some(desired), out["state"].as_str()).await?
+        }
         Err(_) => set_state(p.id, "failed", None, None).await?,
     }
     res.map_err(|e| format!("process {}: {e}", p.name))
@@ -266,6 +289,9 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
 
 /// process.start, process.stop and process.restart: the agent changes the unit; the Process
 /// becomes `active` and its desired state follows on success.
+///
+/// A start or restart of a development Instance's Process whose unit was rendered for another projection (its domain
+/// changed while the Instance slept or the Process had failed) renders the unit again and starts it.
 pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult {
     let p = load(id).await?;
     let at = placement(&p).await?;
@@ -273,7 +299,25 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
         pending()
     } else {
         require_online(&state, &p.node).await?;
-        send_action(&state, &p.node, kind, placed(target(&p), at)).await?
+        let dev = match kind {
+            action::PROCESS_STOP => None,
+            _ if p.runtime == "docker" => None,
+            _ => instance_projection(&p).await?,
+        };
+        match dev {
+            Some(dev) if render_stale(&p, &dev).await? => {
+                let out = send_action(
+                    &state,
+                    &p.node,
+                    action::PROCESS_CREATE,
+                    placed(create_params(&p, true, Some(&dev)), at),
+                )
+                .await?;
+                mark_rendered(&p, Some(&dev)).await?;
+                out
+            }
+            _ => send_action(&state, &p.node, kind, placed(target(&p), at)).await?,
+        }
     };
     let desired = if kind == action::PROCESS_STOP {
         STOPPED
@@ -394,7 +438,10 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
         )
         .await;
         match &res {
-            Ok(out) => apply_update(id, &spec, tool, out["state"].as_str()).await?,
+            Ok(out) => {
+                mark_rendered(&p, dev.as_ref()).await?;
+                apply_update(id, &spec, tool, out["state"].as_str()).await?
+            }
             Err(_) => set_state(id, "failed", None, None).await?,
         }
         return res.map_err(|e| format!("process {}: {e}", p.name));
@@ -538,10 +585,11 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     Ok(out)
 }
 
-/// Renders Instance `instance_id`'s Processes again after a Route domain change (`route:create`, `route:update`,
-/// `route:target:set`, `instance:rename`), so `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`, `DEV_SERVER_ORIGIN`,
-/// `VITE_APP_URL` and `ORBIT_DEV_SERVER_*` follow the new domain. Only an active, awake development Instance has
-/// units to render; the agent rewrites and restarts each active Process's unit.
+/// Renders again each active Process of Instance `instance_id` whose unit was rendered for another projection: after
+/// a Route domain change (`route:create`, `route:update`, `route:target:set`, `instance:rename`) and after a wake, so
+/// `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`, `DEV_SERVER_ORIGIN`, `VITE_APP_URL` and `ORBIT_DEV_SERVER_*` follow the
+/// Instance's domain. Only an active, awake development Instance has units to render; the agent rewrites and
+/// restarts each stale unit. A sleeping Instance renders on its wake, a failed Process on its next start.
 pub async fn sync_dev_server_environment(
     state: &AppState,
     instance_id: i64,
@@ -564,6 +612,9 @@ pub async fn sync_dev_server_environment(
         .iter()
         .filter(|p| p.status == "active" && p.runtime != "docker")
     {
+        if !render_stale(p, &dev).await? {
+            continue;
+        }
         require_online(state, &i.node).await?;
         let out = super::send_step(
             state,
@@ -573,6 +624,7 @@ pub async fn sync_dev_server_environment(
             create_params(p, p.desired_state == RUNNING, Some(&dev)),
         )
         .await?;
+        mark_rendered(p, Some(&dev)).await?;
         pdb::set_state(p.id, "active", None, out["state"].as_str(), Utc::now())
             .await
             .map_err(db_err)?;
@@ -777,6 +829,8 @@ pub struct InstancePlan {
     pub records: Vec<Process>,
     /// Records whose Project process went or no longer matches: their units go with the action, then the records.
     pub removing: Vec<Process>,
+    /// The development-server projection the records render with; none on a production Instance.
+    pub dev: Option<DevProjection>,
 }
 
 /// Plans an Instance's Processes from its Project processes, as Orbit's deploy does
@@ -899,7 +953,13 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
                 records.push(p);
             }
         }
-        Ok(Ok(InstancePlan { records, removing }))
+        let dev = (target.role != InstanceRole::Production)
+            .then(|| DevProjection::planned(target, &records));
+        Ok(Ok(InstancePlan {
+            records,
+            removing,
+            dev,
+        }))
     })
     .await
     .map_err(db_err)?
@@ -981,6 +1041,8 @@ pub async fn apply_instance_plan(
         });
         pdb::set_planned(p, now).await?;
         pdb::set_state(p.id, "active", None, Some(observed), now).await?;
+        pdb::set_rendered_projection(p.id, plan.dev.as_ref().map(DevProjection::key).as_deref())
+            .await?;
     }
     Ok(names)
 }

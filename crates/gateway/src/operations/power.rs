@@ -154,7 +154,8 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
     Err(error)
 }
 
-/// instance.wake: resumes or boots the container and waits for the web.
+/// instance.wake: resumes or boots the container and waits for the web. Then each Process unit rendered for another
+/// projection (the Instance's domain changed while it slept) renders again.
 pub async fn wake(state: AppState, id: i64) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
@@ -168,6 +169,7 @@ pub async fn wake(state: AppState, id: i64) -> JobResult {
     idb::set_power(id, power::AWAKE, Utc::now())
         .await
         .map_err(db_err)?;
+    super::processes::sync_dev_server_environment(&state, id, "wake-dev-env").await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
 }
 

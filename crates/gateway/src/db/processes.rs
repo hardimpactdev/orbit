@@ -229,6 +229,29 @@ pub async fn set_planned(p: &Process, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Records the development-server projection Process `id`'s unit was rendered with (`None`: none).
+pub async fn set_rendered_projection(id: i64, projection: Option<&str>) -> Result<()> {
+    sql("UPDATE processes SET rendered_projection = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(projection)
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// The development-server projection Process `id`'s unit was last rendered with, if any.
+pub async fn rendered_projection(id: i64) -> Result<Option<String>> {
+    Ok(
+        sql("SELECT rendered_projection FROM processes WHERE id = ?1")?
+            .bind(id)
+            .select_one()
+            .await?
+            .map(|r| r.try_get::<Option<String>>(0))
+            .transpose()?
+            .flatten(),
+    )
+}
+
 pub async fn delete_process(id: i64) -> Result<()> {
     sql("DELETE FROM processes WHERE id = ?1")?
         .bind(id)
