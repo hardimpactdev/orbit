@@ -754,6 +754,7 @@ fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, Strin
             )
         },
         |name| egress::refresh_container_units(&host.egress.prefix, &host.project, name).map(drop),
+        |name| crate::executor::instance::conn::refresh_proxy(&host.project, name).map(drop),
     )
 }
 
@@ -802,7 +803,7 @@ fn converge_container_no_dns(
     clippy::too_many_arguments,
     reason = "test seam injecting Incus and guest I/O"
 )]
-fn converge_existing_instances_with<FNoDns, FAcl, FHosts, FApply, FRefresh>(
+fn converge_existing_instances_with<FNoDns, FAcl, FHosts, FApply, FRefresh, FConn>(
     items: &[serde_json::Value],
     host: &Host,
     gateway: &str,
@@ -811,6 +812,7 @@ fn converge_existing_instances_with<FNoDns, FAcl, FHosts, FApply, FRefresh>(
     mut read_hosts: FHosts,
     mut apply_proxy: FApply,
     mut refresh_units: FRefresh,
+    mut refresh_conn: FConn,
 ) -> Result<bool, String>
 where
     FNoDns: FnMut(&str, bool) -> Result<bool, String>,
@@ -818,6 +820,7 @@ where
     FHosts: FnMut(&str) -> Result<Option<Vec<u8>>, String>,
     FApply: FnMut(&str, &str, bool) -> Result<bool, String>,
     FRefresh: FnMut(&str) -> Result<(), String>,
+    FConn: FnMut(&str) -> Result<(), String>,
 {
     let mut changed = false;
     let mut failures = Vec::new();
@@ -891,7 +894,15 @@ where
                     failures.push(format!("{}/{name}: refresh units: {err}", host.project));
                 }
             }
-            Ok(false) => {}
+            // The bypass is current, but a Conn Server restart an attach deferred may be due now.
+            Ok(false) => {
+                if running && let Err(err) = refresh_conn(name) {
+                    failures.push(format!(
+                        "{}/{name}: refresh conn-server: {err}",
+                        host.project
+                    ));
+                }
+            }
             Err(err) => {
                 failures.push(format!("{}/{name}: {err}", host.project));
             }
@@ -2707,6 +2718,7 @@ esac
                 refreshed.push(name.to_owned());
                 Ok(())
             },
+            |name| panic!("{name}'s bypass changed: its unit refresh covers conn-server"),
         )
         .expect_err("read errors must fail the converge");
 
@@ -2765,6 +2777,7 @@ esac
                 refreshed.push(name.to_owned());
                 Ok(())
             },
+            |name| panic!("{name} is stopped: no conn-server to refresh"),
         )
         .expect("explicit missing ACL and /etc/hosts count as empty");
 
@@ -2779,6 +2792,51 @@ esac
             )]
         );
         assert!(refreshed.is_empty());
+    }
+
+    #[test]
+    fn converge_retries_a_deferred_conn_server_refresh_when_the_bypass_is_current() {
+        let s = settings("orbit-omega");
+        let host = install(&s, Flavor::Development)
+            .into_iter()
+            .find_map(|st| match st {
+                Step::InstanceHost(h) => Some(*h),
+                _ => None,
+            })
+            .expect("instance host step");
+        let item = |name: &str, status: &str| {
+            json!({"name": name, "type": "container", "status": status,
+                "expanded_devices": {"eth0": {"security.acls": host.guard_acl}}})
+        };
+        let items = vec![
+            item("instance-7", "Running"),
+            item("instance-8", "Stopped"),
+            item("instance-9", "Running"),
+        ];
+        let mut conn = Vec::new();
+        let err = converge_existing_instances_with(
+            &items,
+            &host,
+            "10.253.2.1",
+            |_, _| Ok(false),
+            |_| Ok(None),
+            |_| Ok(None),
+            |_, _, _| Ok(false),
+            |name| panic!("{name}'s bypass did not change: its units keep running"),
+            |name| {
+                conn.push(name.to_owned());
+                if name == "instance-9" {
+                    Err("incus.exec_failed: exit 1".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("a failed conn-server refresh fails the converge");
+
+        assert_eq!(conn, ["instance-7", "instance-9"]);
+        assert!(err.contains("instance-9: refresh conn-server"), "{err}");
+        assert!(!err.contains("instance-7"), "{err}");
     }
 
     #[test]
@@ -2839,6 +2897,7 @@ esac
                 Ok(true)
             },
             |_| panic!("a frozen container's units are not refreshed at converge"),
+            |_| panic!("a frozen container's conn-server is not refreshed at converge"),
         )
         .unwrap();
         assert!(changed);

@@ -153,7 +153,12 @@ fn wake_container(
                 Ok(true) => {
                     tracing::info!(container = %name, "egress NO_PROXY refreshed after wake")
                 }
-                Ok(false) => {}
+                // The manager is current, but a restart an earlier attach or converge deferred may still be due.
+                Ok(false) => {
+                    if let Err(error) = super::conn::refresh_proxy(&project(s), &name) {
+                        tracing::warn!(container = %name, %error, "conn-server NO_PROXY refresh after wake failed");
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(container = %name, %error, "egress NO_PROXY refresh after wake failed");
                 }

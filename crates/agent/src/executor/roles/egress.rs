@@ -287,13 +287,14 @@ pub(crate) fn manager_env_matches(show_environment: &str, no_proxy: &str) -> boo
 }
 
 /// Try-restarts every active `<prefix>-*.service` unit in a running container so units pick up
-/// updated environment or proxy settings. Answers the restarted unit names.
+/// updated environment or proxy settings, and the Conn Server when its `NO_PROXY` is stale and no session runs in it
+/// ([`crate::executor::instance::conn::refresh_proxy`]). Answers the restarted unit names.
 pub fn refresh_container_units(
     prefix: &str,
     project: &str,
     name: &str,
 ) -> Result<Vec<String>, String> {
-    use crate::executor::instance::incus;
+    use crate::executor::instance::{conn, incus};
 
     let pattern = format!("{prefix}-*.service");
     let listed = incus::exec(
@@ -310,7 +311,7 @@ pub fn refresh_container_units(
             &pattern,
         ],
     )?;
-    let units: Vec<String> = listed
+    let mut units: Vec<String> = listed
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .map(str::to_owned)
@@ -319,6 +320,9 @@ pub fn refresh_container_units(
         let mut argv = vec!["systemctl", "try-restart", "--"];
         argv.extend(units.iter().map(String::as_str));
         incus::exec(project, name, 120, &argv)?;
+    }
+    if conn::refresh_proxy(project, name)? == conn::ProxyRefresh::Restarted {
+        units.push(conn::UNIT.to_owned());
     }
     Ok(units)
 }

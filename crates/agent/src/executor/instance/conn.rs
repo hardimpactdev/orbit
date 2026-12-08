@@ -32,7 +32,7 @@ use crate::executor::roles::{self, pins};
 pub const PORT: u16 = 3773;
 /// The Incus proxy device that publishes the server on the node.
 pub const DEVICE: &str = "conn";
-const UNIT: &str = "conn-server.service";
+pub(crate) const UNIT: &str = "conn-server.service";
 const UNIT_PATH: &str = "/etc/systemd/system/conn-server.service";
 const ROOT: &str = "/opt/conn-server";
 const BINARY: &str = "/opt/conn-server/current/conn-server";
@@ -216,6 +216,121 @@ pub fn start(
         )?;
     }
     Ok(json!({"environment_id": environment, "version": pins::CONN_SERVER_VERSION}))
+}
+
+/// What [`refresh_proxy`] did to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProxyRefresh {
+    /// The server does not run.
+    NotRunning,
+    /// The server already has the manager's `NO_PROXY` / `no_proxy`.
+    Current,
+    /// The server had a stale value and nothing else ran in its unit: restarted.
+    Restarted,
+    /// The server had a stale value, but a session's tool or terminal runs in its unit: a restart would kill it.
+    Deferred,
+}
+
+/// What [`PROBE`] read from the running server.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Probe {
+    /// The server's own `NO_PROXY` and `no_proxy`.
+    pub env: ProxyEnv,
+    /// The processes in the server's unit besides the server: what Conn sessions run.
+    pub others: usize,
+}
+
+/// A `NO_PROXY` / `no_proxy` pair, as a process or systemd's manager environment holds it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProxyEnv {
+    pub upper: Option<String>,
+    pub lower: Option<String>,
+}
+
+impl ProxyEnv {
+    /// The pair from `NAME=value` lines (`systemctl show-environment`, or `/proc/<pid>/environ` split on NUL).
+    pub(crate) fn from_lines(text: &str) -> Self {
+        let mut env = Self::default();
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("NO_PROXY=") {
+                env.upper = Some(v.to_owned());
+            } else if let Some(v) = line.strip_prefix("no_proxy=") {
+                env.lower = Some(v.to_owned());
+            }
+        }
+        env
+    }
+}
+
+/// Takes the unit as `$1`. Reads the running server's main pid, the count of other processes in its unit, and its own `NO_PROXY` /
+/// `no_proxy`. Prints nothing when the server does not run. It prints only those two variables of the server's
+/// environment.
+const PROBE: &str = r#"pid=$(systemctl show -p MainPID --value -- "$1") || exit 1
+[ "${pid:-0}" -gt 0 ] || exit 0
+cg=$(systemctl show -p ControlGroup --value -- "$1") || exit 1
+procs=$(cat "/sys/fs/cgroup$cg/cgroup.procs") || exit 1
+echo "others=$(printf '%s\n' "$procs" | grep -cvx -- "$pid")"
+tr '\0' '\n' < "/proc/$pid/environ" | grep -E '^(NO_PROXY|no_proxy)=' || true
+"#;
+
+/// Parses [`PROBE`]'s output: `None` when the server does not run.
+pub(crate) fn parse_probe(out: &str) -> Result<Option<Probe>, String> {
+    if out.trim().is_empty() {
+        return Ok(None);
+    }
+    let others = out
+        .lines()
+        .find_map(|l| l.strip_prefix("others="))
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .ok_or_else(|| format!("conn.probe_unreadable: no process count for {UNIT}"))?;
+    Ok(Some(Probe {
+        env: ProxyEnv::from_lines(out),
+        others,
+    }))
+}
+
+/// [`refresh_proxy`] over its reads and its restart, for tests.
+pub(crate) fn refresh_proxy_with(
+    probe: impl FnOnce() -> Result<Option<Probe>, String>,
+    show_environment: impl FnOnce() -> Result<String, String>,
+    restart: impl FnOnce() -> Result<(), String>,
+) -> Result<ProxyRefresh, String> {
+    let Some(probe) = probe()? else {
+        return Ok(ProxyRefresh::NotRunning);
+    };
+    if probe.env == ProxyEnv::from_lines(&show_environment()?) {
+        return Ok(ProxyRefresh::Current);
+    }
+    if probe.others > 0 {
+        return Ok(ProxyRefresh::Deferred);
+    }
+    restart()?;
+    Ok(ProxyRefresh::Restarted)
+}
+
+/// Brings the running server to systemd's manager `NO_PROXY` / `no_proxy`. The server reads its environment once at
+/// start, and every session's tools, terminals and agents start from it, so an attachment that changes the bypass
+/// reaches them only after a restart. A restart ends everything in the unit, so it waits while a session runs anything
+/// there: the next attach, converge or wake retries it. Call it after the manager environment is current.
+pub(crate) fn refresh_proxy(project: &str, name: &str) -> Result<ProxyRefresh, String> {
+    let outcome = refresh_proxy_with(
+        || parse_probe(&exec(project, name, 30, &["sh", "-c", PROBE, "sh", UNIT])?),
+        || exec(project, name, 30, &["systemctl", "show-environment"]),
+        || exec(project, name, 60, &["systemctl", "try-restart", "--", UNIT]).map(drop),
+    )?;
+    match outcome {
+        ProxyRefresh::Restarted => {
+            tracing::info!(container = %name, "conn-server restarted for its new NO_PROXY");
+        }
+        ProxyRefresh::Deferred => {
+            tracing::info!(
+                container = %name,
+                "conn-server NO_PROXY is stale; restart deferred while a session runs in it"
+            );
+        }
+        ProxyRefresh::NotRunning | ProxyRefresh::Current => {}
+    }
+    Ok(outcome)
 }
 
 /// The pinned server in the container: unpacked once per version from the node's cached release, `current` pointing at
@@ -636,6 +751,91 @@ mod tests {
             label: "feature.shop".into(),
             title: "Shop".into(),
         }
+    }
+
+    const MANAGER: &str =
+        "PATH=/usr/bin\nNO_PROXY=localhost,10.44.0.9\nno_proxy=localhost,10.44.0.9\n";
+
+    fn probe(no_proxy: &str, others: usize) -> Probe {
+        Probe {
+            env: ProxyEnv {
+                upper: Some(no_proxy.into()),
+                lower: Some(no_proxy.into()),
+            },
+            others,
+        }
+    }
+
+    #[test]
+    fn a_stale_idle_conn_server_restarts_with_the_managers_no_proxy() {
+        let mut restarted = false;
+        let outcome = refresh_proxy_with(
+            || Ok(Some(probe("localhost", 0))),
+            || Ok(MANAGER.into()),
+            || {
+                restarted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, ProxyRefresh::Restarted);
+        assert!(restarted);
+    }
+
+    #[test]
+    fn a_stale_conn_server_waits_while_a_session_runs_in_it() {
+        let outcome = refresh_proxy_with(
+            || Ok(Some(probe("localhost", 2))),
+            || Ok(MANAGER.into()),
+            || panic!("a restart would end the session's processes"),
+        )
+        .unwrap();
+        assert_eq!(outcome, ProxyRefresh::Deferred);
+    }
+
+    #[test]
+    fn a_current_or_stopped_conn_server_is_left_alone() {
+        let current = refresh_proxy_with(
+            || Ok(Some(probe("localhost,10.44.0.9", 0))),
+            || Ok(MANAGER.into()),
+            || panic!("the server is current"),
+        );
+        assert_eq!(current, Ok(ProxyRefresh::Current));
+        let stopped = refresh_proxy_with(
+            || Ok(None),
+            || panic!("nothing to compare"),
+            || panic!("the server does not run"),
+        );
+        assert_eq!(stopped, Ok(ProxyRefresh::NotRunning));
+    }
+
+    #[test]
+    fn a_conn_server_without_the_lowercase_variable_is_stale() {
+        let outcome = refresh_proxy_with(
+            || {
+                Ok(Some(Probe {
+                    env: ProxyEnv {
+                        upper: Some("localhost,10.44.0.9".into()),
+                        lower: None,
+                    },
+                    others: 0,
+                }))
+            },
+            || Ok(MANAGER.into()),
+            || Ok(()),
+        );
+        assert_eq!(outcome, Ok(ProxyRefresh::Restarted));
+    }
+
+    #[test]
+    fn the_probe_reads_the_process_count_and_only_the_bypass() {
+        assert_eq!(parse_probe("").unwrap(), None);
+        assert_eq!(
+            parse_probe("others=1\nNO_PROXY=localhost\nno_proxy=localhost\n").unwrap(),
+            Some(probe("localhost", 1))
+        );
+        let err = parse_probe("NO_PROXY=localhost\n").unwrap_err();
+        assert!(err.starts_with("conn.probe_unreadable"), "{err}");
     }
 
     #[test]
