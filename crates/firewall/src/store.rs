@@ -2,7 +2,7 @@
 //!
 //! The rules file (`rules.json` in a root-only folder) is the node's record of its operator rules: nftables forgets
 //! every table at reboot, so the agent loads the table again when it starts before connecting to NATS
-//! ([`Firewall::restore`]). Each action reads the file, changes the set, renders the whole table (including the host
+//! ([`Firewall::sync`]). Each action reads the file, changes the set, renders the whole table (including the host
 //! floor and role ports in [`policy::PolicyMode::Enforce`]), replaces it in one atomic netlink batch, reads it back,
 //! and only then writes the file. A repeat finds the table already right and changes nothing.
 //!
@@ -10,7 +10,6 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -68,21 +67,6 @@ pub trait Netfilter {
     fn read(&self, table: &str) -> Result<Live, Failure>;
 }
 
-/// The Gateway's transport ports, also persisted with the operator rules for boot restore.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransportPorts {
-    pub nats: Option<NonZeroU16>,
-    pub agent_nats: NonZeroU16,
-    pub wireguard: Option<NonZeroU16>,
-}
-
-/// A rule mutation and the transport settings from the same Gateway configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Mutation<T> {
-    pub rule: T,
-    pub ports: TransportPorts,
-}
-
 /// The firewall state reported by the node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
@@ -95,10 +79,7 @@ pub struct Report {
 
 /// The rules file's content.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Stored {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ports: Option<TransportPorts>,
     rules: Vec<FirewallRule>,
 }
 
@@ -113,8 +94,6 @@ pub struct Firewall<N> {
     pub dir: PathBuf,
     /// The node's host policy (default-drop on pure Orbit nodes, coexistence on hosts with an external active `ufw`).
     pub policy: policy::HostPolicy,
-    /// Gateway transport settings supplied with this mutation.
-    pub ports: Option<TransportPorts>,
 }
 
 impl<N: Netfilter> Firewall<N> {
@@ -149,7 +128,7 @@ impl<N: Netfilter> Firewall<N> {
             rules::admit(&stored.rules, rule)?
         };
         let changed = self.converge(&next)?;
-        self.save(&next, self.ports.or(stored.ports))?;
+        self.save(&next)?;
         let mut result = json!({"table": self.table, "changed": changed, "rules": next.len()});
         if protected {
             result["protected"] = true.into();
@@ -175,7 +154,7 @@ impl<N: Netfilter> Firewall<N> {
             .collect();
         let removed = next.len() != before;
         let changed = self.converge(&next)?;
-        self.save(&next, self.ports.or(stored.ports))?;
+        self.save(&next)?;
         Ok(
             json!({"table": self.table, "removed": removed, "changed": changed, "rules": next.len()}),
         )
@@ -209,25 +188,6 @@ impl<N: Netfilter> Firewall<N> {
             rules: rules::order(&stored.rules),
             live: described,
         })
-    }
-
-    /// At agent start (before connecting to NATS): restores the node's table in the kernel.
-    ///
-    /// In [`policy::PolicyMode::Enforce`], always converges the table even when no `rules.json` exists yet, so a pure
-    /// Orbit node enforces default-drop from boot. In [`policy::PolicyMode::Coexist`], answers `None` when no
-    /// `rules.json` exists so shared hosts without operator rules are left untouched.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Firewall::converge`].
-    pub fn restore(&self) -> Result<Option<bool>, Failure> {
-        match (self.policy.mode, load(&self.dir)?) {
-            (policy::PolicyMode::Coexist, None) => Ok(None),
-            (_, stored) => {
-                let rules = stored.map(|s| s.rules).unwrap_or_default();
-                self.converge(&rules).map(Some)
-            }
-        }
     }
 
     /// Re-converges the live table against the current [`Self::policy`] and stored operator rules (for example after a
@@ -295,9 +255,8 @@ impl<N: Netfilter> Firewall<N> {
         }
     }
 
-    fn save(&self, rules: &[FirewallRule], ports: Option<TransportPorts>) -> Result<(), Failure> {
+    fn save(&self, rules: &[FirewallRule]) -> Result<(), Failure> {
         let stored = Stored {
-            ports,
             rules: rules.to_vec(),
         };
         let bytes = serde_json::to_vec_pretty(&stored).expect("rules serialise");
@@ -308,13 +267,6 @@ impl<N: Netfilter> Firewall<N> {
             )
         })
     }
-}
-
-/// Reads the last transport settings that were applied successfully.
-/// # Errors
-/// Returns an error when the rules file cannot be read or decoded.
-pub fn stored_ports(dir: &Path) -> Result<Option<TransportPorts>, Failure> {
-    Ok(load(dir)?.and_then(|stored| stored.ports))
 }
 
 /// The rules file; `None` when it does not exist.

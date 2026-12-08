@@ -27,8 +27,8 @@ use orbit_proto::{
 use sha2::{Digest, Sha256};
 
 use crate::executor::agent_install::runtime;
-use crate::executor::role;
 use crate::executor::roles::{self, Settings, check};
+use crate::executor::{firewall, role};
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
 const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
@@ -57,8 +57,7 @@ impl SessionKey {
     }
 }
 
-/// Reads the node's state. Every read is local and starts at most one program
-/// (`systemctl show`, for the units the installed roles run).
+/// Reads local role facts and checks the host firewall against its persisted mode.
 pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
     let effective = s.effective();
     let s = &effective;
@@ -98,6 +97,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         role_settings: Some(s.role_settings_digest()),
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         bridge_address: bridge_address(s),
+        firewall: firewall::observe(s),
     }
 }
 
@@ -170,6 +170,7 @@ fn content(state: &NodeState) -> String {
         &state.settings,
         &state.reserved,
         &state.role_settings,
+        &state.firewall,
     ))
     .expect("state serializes");
     check::hex(&Sha256::digest(body))
@@ -231,12 +232,19 @@ pub async fn run(
         last_stamp = Some(now_stamp);
         let (s, n, k) = (settings.clone(), node.clone(), key.clone());
         let state = tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await?;
-        if !sender.due(&state, read_at) {
-            continue;
+        if state.firewall.is_some_and(|state| state.needs_reconcile()) {
+            let settings = settings.clone();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || firewall::reconcile(&settings, None)).await?
+            {
+                tracing::warn!(%error, "firewall reconciliation failed");
+            }
         }
-        match orbit_proto::kv::put(&js, subject.clone(), serde_json::to_vec(&state)?).await {
-            Ok(()) => sender.sent(&state, read_at),
-            Err(err) => tracing::warn!(%err, "state put failed"),
+        if sender.due(&state, read_at) {
+            match orbit_proto::kv::put(&js, subject.clone(), serde_json::to_vec(&state)?).await {
+                Ok(()) => sender.sent(&state, read_at),
+                Err(err) => tracing::warn!(%err, "state put failed"),
+            }
         }
     }
 }

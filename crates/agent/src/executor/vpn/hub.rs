@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     net::Ipv4Addr,
+    num::NonZeroU16,
 };
 
 use serde::Deserialize;
@@ -34,7 +35,7 @@ pub struct Peer {
 pub struct Input {
     /// The hub's own address with the VPN subnet, such as `10.6.0.1/24`.
     pub address: Cidr,
-    pub listen_port: u16,
+    pub listen_port: NonZeroU16,
     pub peers: Vec<Peer>,
 }
 
@@ -44,9 +45,6 @@ const MAX_PEERS: usize = 4096;
 impl Input {
     pub fn validate(&self) -> Result<(), String> {
         let invalid = |what: &str| format!("vpn.input_invalid: {what}");
-        if self.listen_port == 0 {
-            return Err(invalid("listen_port"));
-        }
         if self.peers.len() > MAX_PEERS {
             return Err(invalid("too many peers"));
         }
@@ -97,8 +95,12 @@ fn forwarding_file(host: &Host) -> std::path::PathBuf {
 
 const FORWARDING: &[u8] = b"net.ipv4.ip_forward=1\n";
 
-/// `vpn.converge`'s WireGuard part.
-pub fn converge(host: &Host, input: &Input) -> Result<Value, String> {
+/// Applies the WireGuard hub and updates the firewall once the configured listener is live.
+pub fn converge(
+    host: &Host,
+    input: &Input,
+    listener_ready: impl FnOnce() -> Result<(), String>,
+) -> Result<Value, String> {
     input.validate()?;
     let (public_key, key_created) = host::ensure_key(host).map_err(String::from)?;
     if input.peers.iter().any(|p| p.public_key == public_key) {
@@ -151,6 +153,7 @@ pub fn converge(host: &Host, input: &Input) -> Result<Value, String> {
         }
     };
     let _ = host::remove(&backup);
+    listener_ready()?;
 
     // Every recorded peer must be loaded (`node-converge-hub-peers.yml`: `vpn.hub_peer_missing`).
     let loaded: BTreeSet<String> = host

@@ -21,21 +21,23 @@ mod zone;
 
 use std::{net::IpAddr, path::Path};
 
+use orbit_proto::firewall::TransportPorts;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::Context;
+use super::{Context, firewall, role, roles};
 pub use host::Host;
 use zone::Zone;
 
 /// `vpn.converge` params.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HubInput {
     #[serde(flatten)]
     wireguard: hub::Input,
     /// The private DNS zone; the agent serves it on the hub's WireGuard address.
     dns: Zone,
+    /// Gateway configuration also applied to the host firewall after the hub changes its listener.
+    transport_ports: TransportPorts,
 }
 
 fn host(ctx: &Context) -> Result<Host, String> {
@@ -67,20 +69,38 @@ fn locked<T>(host: &Host, run: impl FnOnce() -> Result<T, String>) -> Result<T, 
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: HubInput = parse(params, "vpn.input_invalid")?;
     input.wireguard.validate()?;
+    if input.transport_ports.wireguard != Some(input.wireguard.listen_port) {
+        return Err("vpn.input_invalid: transport_ports.wireguard must match listen_port".into());
+    }
+    let _role_lock = role::lock(&ctx.roles)?;
     input.dns.validate()?;
     if !has_role(ctx, "vpn") {
         return Err("vpn.role_missing: add the vpn role first".into());
     }
     let host = host(ctx)?;
     if host.is_system() {
-        super::roles::run(&[super::roles::Step::Packages(vec!["wireguard-tools".into()])])?;
+        roles::run(&[roles::Step::Packages(vec!["wireguard-tools".into()])])?;
     }
-    let wireguard = locked(&host, || hub::converge(&host, &input.wireguard))?;
+    let wireguard = converge_hub(&host, &input, |ports| {
+        firewall::sync(&ctx.roles, Some(ports))
+    })?;
     let dns = ctx.dns.apply(dns::Published {
         listen: IpAddr::V4(input.wireguard.address.ip),
         zone: input.dns,
     })?;
     Ok(json!({"wireguard": wireguard, "dns": dns}))
+}
+
+fn converge_hub(
+    host: &Host,
+    input: &HubInput,
+    configure_firewall: impl FnOnce(TransportPorts) -> Result<(), String>,
+) -> Result<Value, String> {
+    locked(host, || {
+        hub::converge(host, &input.wireguard, || {
+            configure_firewall(input.transport_ports)
+        })
+    })
 }
 
 /// `node.wireguard_converge`: this node's tunnel to the hub and its split DNS.
@@ -94,7 +114,7 @@ pub fn node_converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let host = host(ctx)?;
     if host.is_system() {
-        super::roles::run(&[super::roles::Step::Packages(vec!["wireguard-tools".into()])])?;
+        roles::run(&[roles::Step::Packages(vec!["wireguard-tools".into()])])?;
     }
     locked(&host, || peer::converge(&host, &input))
 }
@@ -105,4 +125,48 @@ pub fn role_removed(ctx: &Context, purge: bool) -> Result<Value, String> {
     let stopped = locked(&host, || Ok(hub::remove(&host, purge)))?;
     let dns = ctx.dns.withdraw()?;
     Ok(json!({"hub_stopped": stopped, "dns_withdrawn": dns}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::firewall::tests::TestKernel;
+    use orbit_proto::firewall::PolicyMode;
+
+    #[test]
+    fn vpn_converge_changes_the_listener_and_firewall_without_a_rule_mutation() {
+        let fixture = fixture::Fixture::new("orbit");
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = roles::tests::settings("orbit");
+        roles.state = dir.path().to_str().unwrap().into();
+        let kernel = TestKernel::default();
+        kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
+
+        let run = |port| {
+            let input: HubInput = parse(
+                &json!({
+                    "address": "10.6.0.1/24", "listen_port": port, "peers": [], "dns": {},
+                    "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": port},
+                }),
+                "vpn.input_invalid",
+            )
+            .unwrap();
+            converge_hub(&fixture.host, &input, |ports| {
+                let config = std::fs::read_to_string(fixture.host.config()).unwrap();
+                assert!(config.contains(&format!("ListenPort = {port}\n")));
+                kernel.configure(&roles, Some(ports))
+            })
+            .unwrap();
+            let table = kernel.ruleset();
+            let wireguard: Vec<_> = table
+                .rules
+                .into_iter()
+                .filter(|rule| rule.chain == "input" && rule.comment == "floor:wireguard")
+                .collect();
+            assert_eq!(wireguard.len(), 1);
+            wireguard
+        };
+        assert_ne!(run(51821), run(51822));
+        assert!(!dir.path().join("firewall/rules.json").exists());
+    }
 }

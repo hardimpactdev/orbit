@@ -318,6 +318,10 @@ fn role_add_and_converge_deliver_the_pki_sealed() {
                     "roles": {"app-dev": {"planned": "p", "applied": "p", "drift": []}},
                     "tools": {}, "settings": "s", "reserved": {},
                     "role_settings": orbit_proto::RoleSettings::default().digest(),
+                    "firewall": {
+                        "mode": "enforce", "detected_mode": "enforce", "in_sync": true,
+                        "transport_ports": params["transport_ports"],
+                    },
                     "pki": pki,
                 }
             }),

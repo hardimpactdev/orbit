@@ -196,11 +196,9 @@ pub(crate) mod tests {
             nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
             journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
-                firewall_ports: orbit_proto::firewall::TransportPorts {
-                    nats: None,
-                    agent_nats: std::num::NonZeroU16::new(4253).unwrap(),
-                    wireguard: None,
-                },
+                firewall_ports: orbit_proto::firewall::TransportPorts::bootstrap(
+                    std::num::NonZeroU16::new(4253).unwrap(),
+                ),
                 prefix: "orbit".into(),
                 http_port: 80,
                 https_port: 443,
@@ -391,7 +389,10 @@ pub(crate) mod tests {
                 .starts_with("vpn.input_invalid: "),
             "{res:?}"
         );
-        let hub = json!({"address": "10.6.0.1/24", "listen_port": 51820, "peers": [], "dns": {}});
+        let hub = json!({
+            "address": "10.6.0.1/24", "listen_port": 51820, "peers": [], "dns": {},
+            "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51820},
+        });
         let res = dispatch(&ctx, &req_with("vpn.converge", hub));
         assert_eq!(
             res.error.as_deref(),

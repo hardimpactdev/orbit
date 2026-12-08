@@ -264,6 +264,12 @@ mod tests {
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,
                 bridge_address: None,
+                firewall: Some(orbit_proto::firewall::FirewallState {
+                    mode: orbit_proto::firewall::PolicyMode::Enforce,
+                    detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
+                    transport_ports: Some(state.firewall_ports.transport()),
+                    in_sync: Some(true),
+                }),
                 reserved: BTreeMap::new(),
             },
             Utc::now(),

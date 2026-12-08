@@ -73,7 +73,6 @@ fn firewall(kernel: &Kernel) -> Firewall<&Kernel> {
         table: "orbit_firewall".into(),
         dir: dir().join("firewall"),
         policy: policy::HostPolicy::coexist(),
-        ports: None,
     }
 }
 
@@ -83,7 +82,6 @@ fn enforce_firewall(kernel: &Kernel, policy: policy::HostPolicy) -> Firewall<&Ke
         table: "orbit_firewall".into(),
         dir: dir().join("firewall"),
         policy,
-        ports: None,
     }
 }
 
@@ -248,13 +246,13 @@ fn remove_takes_one_rule_and_the_last_takes_the_table() {
 fn restore_loads_the_file_and_touches_nothing_without_one() {
     let kernel = Kernel::default();
     let fw = firewall(&kernel);
-    assert_eq!(fw.restore().unwrap(), None);
+    assert!(!fw.sync().unwrap());
     assert_eq!((kernel.replaces.get(), kernel.removes.get()), (0, 0));
     fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
     // A reboot: the kernel forgets the table, the file stays.
     kernel.tables.borrow_mut().clear();
-    assert_eq!(fw.restore().unwrap(), Some(true));
-    assert_eq!(fw.restore().unwrap(), Some(false));
+    assert!(fw.sync().unwrap());
+    assert!(!fw.sync().unwrap());
     assert_eq!(comments(&kernel, "input").last().unwrap(), "orbit:rule-1");
     let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
 }
@@ -322,8 +320,8 @@ fn enforce_mode_keeps_default_drop_table_without_rules_and_syncs_policy_changes(
     let mut fw = enforce_firewall(&kernel, pol.clone());
 
     // Even with no rules.json on disk, restore loads the default-drop table.
-    assert_eq!(fw.restore().unwrap(), Some(true));
-    assert_eq!(fw.restore().unwrap(), Some(false));
+    assert!(fw.sync().unwrap());
+    assert!(!fw.sync().unwrap());
     assert_eq!(kernel.tables.borrow().len(), 1);
     assert_eq!(
         kernel.tables.borrow()[0].chains[0].base,
@@ -412,30 +410,22 @@ fn allows_repeat_only_ports_and_transports_open_to_any_source() {
 }
 
 #[test]
-fn transport_ports_follow_only_successful_mutations_into_the_rules_file() {
-    use std::num::NonZeroU16;
-
+fn existing_rules_with_embedded_ports_are_kept_without_the_ports() {
     let kernel = Kernel::default();
-    let mut fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
-    let ports = TransportPorts {
-        nats: NonZeroU16::new(4252),
-        agent_nats: NonZeroU16::new(4253).unwrap(),
-        wireguard: NonZeroU16::new(51821),
-    };
+    let fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
+    let saved = smtp(Verdict::Deny, 1);
     fs::create_dir_all(&fw.dir).unwrap();
-    fs::write(fw.dir.join(RULES_FILE), br#"{"rules":[]}"#).unwrap();
-    assert_eq!(stored_ports(&fw.dir).unwrap(), None);
+    let path = fw.dir.join(RULES_FILE);
+    fs::write(
+        &path,
+        json!({"rules": [saved], "ports": {"nats": 4252, "agent_nats": 4253}}).to_string(),
+    )
+    .unwrap();
 
-    fw.ports = Some(ports);
-    fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    assert_eq!(stored_ports(&fw.dir).unwrap(), Some(ports));
-
-    fw.ports = Some(TransportPorts {
-        wireguard: NonZeroU16::new(51822),
-        ..ports
-    });
-    kernel.refuse.set(true);
-    assert!(fw.remove(identity("25", "tcp", "any")).is_err());
-    assert_eq!(stored_ports(&fw.dir).unwrap(), Some(ports));
+    fw.sync().unwrap();
+    assert_eq!(fw.list().unwrap().rules, std::slice::from_ref(&saved));
+    fw.ensure(saved).unwrap();
+    let recorded: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(recorded.get("ports").is_none());
     fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
 }

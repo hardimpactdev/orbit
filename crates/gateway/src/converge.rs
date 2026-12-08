@@ -295,6 +295,7 @@ mod tests {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             bridge_address: None,
+            firewall: None,
             reserved: BTreeMap::new(),
         }
     }

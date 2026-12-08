@@ -38,6 +38,12 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             bridge_address: None,
+            firewall: Some(orbit_proto::firewall::FirewallState {
+                mode: orbit_proto::firewall::PolicyMode::Enforce,
+                detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
+                transport_ports: Some(state.firewall_ports.transport()),
+                in_sync: Some(true),
+            }),
             reserved: [
                 ("caddy", "tool.package_role_owned"),
                 ("openssh-server", "tool.package_protected"),

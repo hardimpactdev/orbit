@@ -5,18 +5,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod docker;
+pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;
 pub mod kv;
 pub mod object;
 pub mod pki;
 pub mod role_settings;
-/// The typed payloads of firewall mutation orders and reads.
-pub mod firewall {
-    pub use orbit_firewall::rules::{IdentityInput, RuleInput};
-    pub use orbit_firewall::store::{Mutation, Report, TransportPorts};
-}
-
 pub mod rpc;
 pub mod seal;
 pub mod state;

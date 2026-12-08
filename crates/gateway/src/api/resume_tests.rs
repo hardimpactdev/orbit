@@ -370,6 +370,12 @@ async fn report(state: &TestState, installed: &[&str]) {
             pki: crate::pki::reported("n").await,
             // The bridge its websocket record and database server bind ([`fleet`]).
             bridge_address: Some("10.253.0.1".into()),
+            firewall: Some(orbit_proto::firewall::FirewallState {
+                mode: orbit_proto::firewall::PolicyMode::Enforce,
+                detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
+                transport_ports: Some(state.firewall_ports.transport()),
+                in_sync: Some(true),
+            }),
             reserved: Default::default(),
         },
         Utc::now(),
@@ -1066,6 +1072,7 @@ fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_no
         assert!(db::list_roles("n").await.unwrap().is_empty());
 
         let runs = agent.runs();
+        let ports = state.firewall_ports.transport();
         let summary: Vec<(&str, &str, Value)> = runs
             .iter()
             .map(|r| (r.kind.as_str(), r.order.as_str(), r.params.clone()))
@@ -1076,17 +1083,17 @@ fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_no
                 (
                     action::ROLE_REMOVE,
                     format!("{id}.role.remove.app-dev").as_str(),
-                    json!({"role": "app-dev", "purge": false}),
+                    json!({"role": "app-dev", "purge": false, "transport_ports": ports}),
                 ),
                 (
                     action::ROLE_REMOVE,
                     format!("{id}.role.remove.database").as_str(),
-                    json!({"role": "database", "purge": false}),
+                    json!({"role": "database", "purge": false, "transport_ports": ports}),
                 ),
                 (
                     action::ROLE_REMOVE,
                     format!("{id}.role.remove.websocket").as_str(),
-                    json!({"role": "websocket", "purge": false}),
+                    json!({"role": "websocket", "purge": false, "transport_ports": ports}),
                 ),
                 (
                     action::NODE_REMOVE,
@@ -1584,6 +1591,7 @@ fn online_node_remove_removes_active_and_failed_roles_together() {
         assert!(db::get_node("n").await.unwrap().is_none());
 
         let runs = agent.runs();
+        let ports = state.firewall_ports.transport();
         let summary: Vec<(&str, Value)> = runs
             .iter()
             .map(|r| (r.kind.as_str(), r.params.clone()))
@@ -1593,11 +1601,11 @@ fn online_node_remove_removes_active_and_failed_roles_together() {
             vec![
                 (
                     action::ROLE_REMOVE,
-                    json!({"role": "app-dev", "purge": false})
+                    json!({"role": "app-dev", "purge": false, "transport_ports": ports})
                 ),
                 (
                     action::ROLE_REMOVE,
-                    json!({"role": "websocket", "purge": false})
+                    json!({"role": "websocket", "purge": false, "transport_ports": ports})
                 ),
                 (action::NODE_REMOVE, json!({})),
             ]
@@ -1875,6 +1883,7 @@ fn every_order_kind_sent_by_the_gateway_seals_all_secret_fields_on_the_wire() {
         for (field, value) in secret_fields {
             params.insert(field.into(), json!(value));
         }
+        params.insert("listen_port".into(), json!(51820));
         let params = Value::Object(params);
         let forbidden: Vec<&str> = secret_fields.iter().map(|(_, v)| *v).collect();
 
@@ -1893,7 +1902,17 @@ fn every_order_kind_sent_by_the_gateway_seals_all_secret_fields_on_the_wire() {
         assert_eq!(runs.len(), action::ALL.len());
         for (kind, run) in action::ALL.iter().zip(runs.iter()) {
             assert_eq!(run.kind, *kind);
-            assert_eq!(run.params, params);
+            let mut expected = params.clone();
+            if matches!(
+                *kind,
+                action::NODE_CONVERGE
+                    | action::ROLE_ADD
+                    | action::ROLE_REMOVE
+                    | action::VPN_CONVERGE
+            ) {
+                expected["transport_ports"] = json!(state.firewall_ports.transport());
+            }
+            assert_eq!(run.params, expected);
         }
     }));
     std::fs::remove_dir_all(&dir).unwrap();

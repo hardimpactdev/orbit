@@ -578,11 +578,9 @@ pub(crate) mod tests {
 
     pub fn settings(prefix: &str) -> Settings {
         Settings {
-            firewall_ports: orbit_proto::firewall::TransportPorts {
-                nats: None,
-                agent_nats: std::num::NonZeroU16::new(4253).unwrap(),
-                wireguard: None,
-            },
+            firewall_ports: orbit_proto::firewall::TransportPorts::bootstrap(
+                std::num::NonZeroU16::new(4253).unwrap(),
+            ),
             prefix: prefix.into(),
             http_port: 80,
             https_port: 443,

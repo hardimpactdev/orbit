@@ -20,7 +20,7 @@ use orbit_proto::role_settings::{
     DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
     DEFAULT_MAILPIT_UI_PORT,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::db::firewall::{Rule, drift};
@@ -141,13 +141,36 @@ pub struct GatewayPorts {
 }
 
 impl GatewayPorts {
-    /// The transport configuration sent with firewall mutations.
+    /// The transport floor sent with node configuration.
     pub fn transport(self) -> TransportPorts {
         TransportPorts {
-            nats: Some(self.nats),
+            nats: self.nats,
             agent_nats: self.agent_nats,
+            realtime: self.realtime,
             wireguard: Some(self.wireguard),
         }
+    }
+
+    /// Attaches transport configuration to orders that configure the node.
+    pub(crate) fn configure_order(self, kind: &str, params: &mut Value) -> Result<(), String> {
+        use orbit_proto::action;
+
+        let mut ports = self.transport();
+        match kind {
+            action::NODE_CONVERGE | action::ROLE_ADD | action::ROLE_REMOVE => {}
+            action::VPN_CONVERGE => {
+                // Use the same Gateway-owned port the order will set on the hub interface.
+                let port = NonZeroU16::deserialize(&params["listen_port"])
+                    .map_err(|err| format!("vpn.input_invalid: listen_port: {err}"))?;
+                ports.wireguard = Some(port);
+            }
+            _ => return Ok(()),
+        }
+        let params = params
+            .as_object_mut()
+            .ok_or("node configuration params must be an object")?;
+        params.insert("transport_ports".into(), serde_json::json!(ports));
+        Ok(())
     }
 
     /// Reads the API and transport ports using the same address parsers as their clients.
@@ -509,6 +532,47 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
+
+    #[test]
+    fn transport_settings_follow_node_orders_and_the_hub_listen_port() {
+        use orbit_proto::action;
+
+        let gateway = GatewayPorts::from_config(
+            "127.0.0.1:8080",
+            "nats://127.0.0.1:4252",
+            "nats://127.0.0.1:4253",
+            Some("wss://127.0.0.1:4254"),
+            51821,
+        )
+        .unwrap();
+
+        for kind in [
+            action::NODE_CONVERGE,
+            action::ROLE_ADD,
+            action::ROLE_REMOVE,
+            action::VPN_CONVERGE,
+        ] {
+            let mut params = json!({"listen_port": 51822});
+            gateway.configure_order(kind, &mut params).unwrap();
+            let ports: TransportPorts =
+                TransportPorts::deserialize(&params["transport_ports"]).unwrap();
+            assert_eq!(ports.nats.get(), 4252);
+            assert_eq!(ports.agent_nats.get(), 4253);
+            assert_eq!(ports.realtime.unwrap().get(), 4254);
+            let wireguard = if kind == action::VPN_CONVERGE {
+                51822
+            } else {
+                51821
+            };
+            assert_eq!(ports.wireguard.unwrap().get(), wireguard);
+        }
+
+        let mut params = json!({"rule": {}});
+        gateway
+            .configure_order(action::FIREWALL_DENY, &mut params)
+            .unwrap();
+        assert_eq!(params, json!({"rule": {}}));
+    }
 
     #[test]
     fn ports_normalize_to_the_agents_form() {

@@ -1194,7 +1194,7 @@ pub(crate) async fn send_order(
     state: &AppState,
     node: &str,
     kind: &str,
-    params: Value,
+    mut params: Value,
     id: String,
 ) -> JobResult {
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
@@ -1203,6 +1203,7 @@ pub(crate) async fn send_order(
             "operation.order_id_invalid: order id {id} is not 1 to 100 letters, digits, '-' or '.'"
         ));
     }
+    state.firewall_ports.configure_order(kind, &mut params)?;
     let timeout = order_timeout(kind, &params);
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
     let recipient = match db::node_seal_key(node).await.map_err(db_err)? {

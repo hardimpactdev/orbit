@@ -167,6 +167,7 @@ pub fn seed_role_settings_if_missing(
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
     let requested = parse_settings(params)?;
+    let ports = super::firewall::parse_ports(params)?;
     let pki = parse_pki(params)?;
     let _lock = lock(&ctx.roles)?;
     let s = resolve_settings(&ctx.roles, requested)?.with_pki(pki)?;
@@ -176,7 +177,7 @@ pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
         &roles::install(role, &s),
         &mut roles::Run::default(),
     )?;
-    super::firewall::sync(&s)?;
+    super::firewall::sync(&s, ports)?;
     Ok(report(role, "installed", steps))
 }
 
@@ -233,6 +234,7 @@ fn write_mark(mark: &str, digest: &str) -> Result<(), String> {
 /// role keeps (the PostgreSQL volume and password) goes only with `purge: true`.
 pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
+    let ports = super::firewall::parse_ports(params)?;
     let purge = match &params["purge"] {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -256,7 +258,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     } else {
         None
     };
-    super::firewall::sync(s)?;
+    super::firewall::sync(s, ports)?;
     let mut out = report(role, "removed", steps);
     if let Some(vpn) = vpn {
         out["vpn"] = vpn;

@@ -21,14 +21,16 @@ use std::sync::Mutex;
 use orbit_firewall::kernel::NodeNetfilter;
 use orbit_firewall::policy::{HostPolicy, PolicyMode, Protocol, ServicePort};
 use orbit_firewall::rules::{self, Verdict};
-use orbit_firewall::store::{self, Firewall};
-use orbit_proto::firewall::{IdentityInput, Mutation, Report, RuleInput, TransportPorts};
-use serde::Deserialize as _;
+use orbit_firewall::store::{Firewall, Netfilter};
+use orbit_proto::firewall::{
+    FirewallState, IdentityInput, Mutation, Report, RuleInput, TransportPorts,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Context, role, roles};
 
-// Includes mode detection and reading the last transport settings in the same critical section as the action.
+// Serializes node configuration and whole-table updates with rule mutations and observation.
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// The `inet` table the agent owns for this name prefix.
@@ -86,7 +88,7 @@ fn ssh_ports_from_disk(etc_ssh: &Path) -> Vec<u16> {
     ports.into_iter().collect()
 }
 
-/// Computes the node's [`HostPolicy`] from its effective role settings, installed role marks, and detected mode.
+/// Computes the node's [`HostPolicy`] from its effective role settings, installed role marks, and persisted mode.
 pub fn host_policy_for(
     settings: &roles::Settings,
     mode: PolicyMode,
@@ -113,8 +115,11 @@ pub fn host_policy_for(
     for installed in role::installed_roles(&effective.role_marks()) {
         match installed.as_str() {
             "gateway" => {
-                for (label, port) in [("nats", ports.nats), ("nats-agent", Some(ports.agent_nats))]
-                {
+                for (label, port) in [
+                    ("nats", Some(ports.nats)),
+                    ("nats-agent", Some(ports.agent_nats)),
+                    ("nats-realtime", ports.realtime),
+                ] {
                     if let Some(port) = port {
                         role_ports.push(ServicePort {
                             label: label.into(),
@@ -157,86 +162,230 @@ pub fn host_policy_for(
     }
 }
 
-fn detected_mode(status: io::Result<bool>) -> Result<PolicyMode, String> {
-    match status {
-        Ok(true) => Ok(PolicyMode::Coexist),
-        Ok(false) => Ok(PolicyMode::Enforce),
-        Err(err) => Err(format!("firewall.mode_unknown: {err}")),
+fn probe_mode() -> io::Result<PolicyMode> {
+    orbit_firewall::ufw_shim::is_active().map(|active| {
+        if active {
+            PolicyMode::Coexist
+        } else {
+            PolicyMode::Enforce
+        }
+    })
+}
+
+fn check_mode(probe: impl FnOnce() -> io::Result<PolicyMode>) -> Option<PolicyMode> {
+    match probe() {
+        Ok(mode) => Some(mode),
+        Err(error) => {
+            tracing::warn!(%error, "firewall.mode_unknown: cannot check external firewall");
+            None
+        }
     }
 }
 
-/// Before the first firewall order, use the node's installed transport configuration.
-fn initial_ports(settings: &roles::Settings, wg_config: &Path) -> Result<TransportPorts, String> {
+/// Before the first node configuration order, honor the local WireGuard ListenPort.
+fn initial_ports(settings: &roles::Settings, wg_config: &Path) -> TransportPorts {
     let ports = settings.firewall_ports;
-    if ports.wireguard.is_some() {
-        return Ok(ports);
+    match wireguard_listen_port(wg_config) {
+        Ok(Some(wireguard)) => TransportPorts {
+            wireguard: Some(wireguard),
+            ..ports
+        },
+        Ok(None) => ports,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the local WireGuard ListenPort");
+            ports
+        }
     }
-    let wireguard = match fs::read_to_string(wg_config) {
-        Ok(config) => {
-            let config = zeroize::Zeroizing::new(config);
-            let listen = config
-                .lines()
-                .map(|line| line.split('#').next().unwrap_or("").trim())
-                .skip_while(|line| *line != "[Interface]")
-                .skip(1)
-                .take_while(|line| !line.starts_with('['))
-                .filter_map(|line| line.split_once('='))
-                .filter(|(key, _)| key.trim() == "ListenPort")
-                .map(|(_, value)| value.trim().parse::<NonZeroU16>());
-            listen
-                .last()
-                .transpose()
-                .map_err(|_| "firewall.input_invalid: invalid WireGuard ListenPort")?
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(format!(
-                "firewall.store_failed: cannot read WireGuard listen port: {err}"
-            ));
-        }
+}
+
+fn wireguard_listen_port(path: &Path) -> io::Result<Option<NonZeroU16>> {
+    let config = match fs::read_to_string(path) {
+        Ok(config) => zeroize::Zeroizing::new(config),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
-    Ok(TransportPorts { wireguard, ..ports })
+    config
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .skip_while(|line| *line != "[Interface]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "ListenPort")
+        .map(|(_, value)| {
+            value
+                .trim()
+                .parse::<NonZeroU16>()
+                .map_err(|_| io::Error::other("invalid WireGuard ListenPort"))
+        })
+        .last()
+        .transpose()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Configuration {
+    mode: PolicyMode,
+    transport_ports: Option<TransportPorts>,
+}
+
+/// Joins the node's persisted configuration with its rules and netlink table.
+struct HostFirewall<'a, N> {
+    roles: &'a roles::Settings,
+    netfilter: N,
+    wg_config: PathBuf,
+}
+
+impl<'a> HostFirewall<'a, NodeNetfilter> {
+    fn system(roles: &'a roles::Settings) -> Self {
+        Self {
+            roles,
+            netfilter: NodeNetfilter,
+            wg_config: super::vpn::Host::system(&roles.prefix).config(),
+        }
+    }
+}
+
+impl<N: Netfilter + Copy> HostFirewall<'_, N> {
+    fn config_path(&self) -> PathBuf {
+        Path::new(&self.roles.state).join("firewall.json")
+    }
+
+    fn load(&self) -> Result<Option<Configuration>, String> {
+        let path = self.config_path();
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("firewall.store_failed: {}: {err}", path.display())),
+        }
+    }
+
+    fn save(&self, config: Configuration) -> Result<(), String> {
+        fs::create_dir_all(&self.roles.state)
+            .map_err(|err| format!("firewall.store_failed: create {}: {err}", self.roles.state))?;
+        let path = self.config_path();
+        let data = serde_json::to_vec(&config).expect("firewall configuration serializes");
+        orbit_host::file_publish(
+            &path,
+            &data,
+            orbit_host::FileMode {
+                owner: None,
+                mode: 0o600,
+            },
+        )
+        .map_err(|err| format!("firewall.store_failed: {}: {err}", path.display()))
+    }
+
+    fn configured(&self) -> Result<Configuration, String> {
+        self.load()?
+            .ok_or_else(|| "firewall.store_failed: firewall was not restored".into())
+    }
+
+    fn ports(&self, config: Configuration) -> TransportPorts {
+        config
+            .transport_ports
+            .unwrap_or_else(|| initial_ports(self.roles, &self.wg_config))
+    }
+
+    fn firewall(&self, mode: PolicyMode, ports: TransportPorts) -> Firewall<N> {
+        Firewall {
+            netfilter: self.netfilter,
+            table: table(&self.roles.prefix),
+            dir: Path::new(&self.roles.state).join("firewall"),
+            policy: host_policy_for(
+                self.roles,
+                mode,
+                ssh_ports_from_disk(Path::new("/etc/ssh")),
+                ports,
+            ),
+        }
+    }
+
+    fn restore(&self, probe: impl FnOnce() -> io::Result<PolicyMode>) -> Result<bool, String> {
+        let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let config = match self.load()? {
+            Some(config) => config,
+            None => {
+                let config = Configuration {
+                    mode: check_mode(probe).unwrap_or(PolicyMode::Enforce),
+                    transport_ports: None,
+                };
+                self.save(config)?;
+                config
+            }
+        };
+        self.firewall(config.mode, self.ports(config))
+            .sync()
+            .map_err(|err| err.to_string())
+    }
+
+    fn configure(
+        &self,
+        ports: Option<TransportPorts>,
+        probe: impl FnOnce() -> Option<PolicyMode>,
+    ) -> Result<(), String> {
+        let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let current = self.configured()?;
+        let next = Configuration {
+            mode: probe().unwrap_or(current.mode),
+            transport_ports: ports.or(current.transport_ports),
+        };
+        if next != current {
+            self.save(next)?;
+        }
+        self.firewall(next.mode, self.ports(next))
+            .sync()
+            .map(drop)
+            .map_err(|err| err.to_string())
+    }
+
+    fn observe(
+        &self,
+        probe: impl FnOnce() -> io::Result<PolicyMode>,
+    ) -> Result<Option<FirewallState>, String> {
+        let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let Some(config) = self.load()? else {
+            return Ok(None);
+        };
+        let observed = check_mode(probe);
+        let ports = self.ports(config);
+        let in_sync = match self.firewall(config.mode, ports).list() {
+            Ok(report) => Some(report.in_sync),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read firewall table");
+                None
+            }
+        };
+        Ok(Some(FirewallState {
+            mode: config.mode,
+            detected_mode: observed,
+            transport_ports: config.transport_ports,
+            in_sync,
+        }))
+    }
 }
 
 fn with_firewall<T>(
     roles: &roles::Settings,
-    ports: Option<TransportPorts>,
     run: impl FnOnce(Firewall<NodeNetfilter>) -> Result<T, orbit_firewall::Failure>,
 ) -> Result<T, String> {
     let _guard = LOCK.lock().expect("firewall lock is poisoned");
-    let mode = detected_mode(orbit_firewall::ufw_shim::is_active())?;
-    let dir = PathBuf::from(&roles.state).join("firewall");
-    let policy = if mode == PolicyMode::Coexist {
-        HostPolicy::coexist()
-    } else {
-        let effective_ports = match ports {
-            Some(ports) => ports,
-            None => match store::stored_ports(&dir).map_err(|err| err.to_string())? {
-                Some(ports) => ports,
-                None => initial_ports(roles, &super::vpn::Host::system(&roles.prefix).config())?,
-            },
-        };
-        host_policy_for(
-            roles,
-            mode,
-            ssh_ports_from_disk(Path::new("/etc/ssh")),
-            effective_ports,
-        )
-    };
-    run(Firewall {
-        netfilter: NodeNetfilter,
-        table: table(&roles.prefix),
-        dir,
-        policy,
-        ports,
-    })
-    .map_err(|err| err.to_string())
+    let host = HostFirewall::system(roles);
+    let config = host.configured()?;
+    run(host.firewall(config.mode, host.ports(config))).map_err(|err| err.to_string())
+}
+
+/// Parses Gateway transport configuration on role changes.
+pub(super) fn parse_ports(params: &Value) -> Result<Option<TransportPorts>, String> {
+    Option::<TransportPorts>::deserialize(&params["transport_ports"])
+        .map_err(|err| format!("invalid transport_ports: {err}"))
 }
 
 fn ensure(ctx: &Context, action: Verdict, params: &Value) -> Result<Value, String> {
     let input = Mutation::<RuleInput>::deserialize(params).map_err(|_| "firewall.input_invalid")?;
     let rule = rules::rule_input(action, input.rule)?;
-    with_firewall(&ctx.roles, Some(input.ports), |fw| fw.ensure(rule))
+    with_firewall(&ctx.roles, |fw| fw.ensure(rule))
 }
 
 /// `firewall.allow`.
@@ -254,58 +403,267 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input =
         Mutation::<IdentityInput>::deserialize(params).map_err(|_| "firewall.input_invalid")?;
     let identity = rules::identity_input(input.rule)?;
-    with_firewall(&ctx.roles, Some(input.ports), |fw| fw.remove(identity))
+    with_firewall(&ctx.roles, |fw| fw.remove(identity))
 }
 
 /// `firewall.list`.
 pub fn list(ctx: &Context) -> Result<Report, String> {
-    with_firewall(&ctx.roles, None, |fw| fw.list())
+    with_firewall(&ctx.roles, |fw| fw.list())
 }
 
-/// Loads the node's table and saved operator rules before connecting to NATS.
-pub fn restore(roles: &roles::Settings) {
-    match with_firewall(roles, None, |fw| fw.restore()) {
-        Ok(None) => {}
-        Ok(Some(changed)) => tracing::info!(changed, "firewall rules restored"),
-        Err(err) => tracing::error!(%err, "firewall restore failed"),
-    }
+/// Loads the persisted policy and rules before connecting to NATS.
+pub fn restore(roles: &roles::Settings) -> Result<(), String> {
+    let changed = HostFirewall::system(roles).restore(probe_mode)?;
+    tracing::info!(changed, "firewall rules restored");
+    Ok(())
 }
 
-/// Re-converges pure-node host policy after a role or settings change.
-pub fn sync(roles: &roles::Settings) -> Result<(), String> {
+/// Persists Gateway transport configuration and projects it with the current role marks and rules.
+pub(super) fn sync(roles: &roles::Settings, ports: Option<TransportPorts>) -> Result<(), String> {
+    configure(roles, ports, || None)
+}
+
+/// Rechecks the external firewall and projects the confirmed mode, transport configuration and rules.
+pub(crate) fn reconcile(
+    roles: &roles::Settings,
+    ports: Option<TransportPorts>,
+) -> Result<(), String> {
+    configure(roles, ports, || check_mode(probe_mode))
+}
+
+fn configure(
+    roles: &roles::Settings,
+    ports: Option<TransportPorts>,
+    probe: impl FnOnce() -> Option<PolicyMode>,
+) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } != 0 {
         tracing::debug!("skipping firewall sync without root privileges");
         return Ok(());
     }
-    with_firewall(roles, None, |fw| {
-        if fw.policy.mode == PolicyMode::Coexist {
-            return Ok(());
+    HostFirewall::system(roles).configure(ports, probe)
+}
+
+/// Checks for mode and table drift on the existing node-state observation cadence.
+pub(crate) fn observe(roles: &roles::Settings) -> Option<FirewallState> {
+    match HostFirewall::system(roles).observe(probe_mode) {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read firewall configuration");
+            None
         }
-        fw.sync().map(drop)
-    })
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use orbit_firewall::Failure;
+    use orbit_firewall::nft::{Expr, Ruleset, Verdict as NftVerdict};
+    use orbit_firewall::store::{Live, LiveRule};
+
     use super::*;
 
-    fn test_ports() -> TransportPorts {
-        TransportPorts {
-            nats: NonZeroU16::new(4252),
-            agent_nats: NonZeroU16::new(4253).unwrap(),
-            wireguard: NonZeroU16::new(51821),
+    #[derive(Default)]
+    pub(crate) struct TestKernel {
+        table: RefCell<Option<Ruleset>>,
+        fail_replace: Cell<bool>,
+    }
+
+    impl Netfilter for &TestKernel {
+        fn replace(&self, ruleset: &Ruleset) -> Result<(), Failure> {
+            if self.fail_replace.get() {
+                return Err(Failure::from("firewall.apply_failed"));
+            }
+            self.table.replace(Some(ruleset.clone()));
+            Ok(())
+        }
+
+        fn remove(&self, _: &str) -> Result<(), Failure> {
+            self.reboot();
+            Ok(())
+        }
+
+        fn read(&self, _: &str) -> Result<Live, Failure> {
+            Ok(self
+                .table
+                .borrow()
+                .as_ref()
+                .map(|table| Live {
+                    present: true,
+                    comment: Some(table.comment.clone()),
+                    rules: table
+                        .rules
+                        .iter()
+                        .map(|r| LiveRule {
+                            chain: r.chain.clone(),
+                            comment: r.comment.clone(),
+                            exprs: r.exprs.clone(),
+                        })
+                        .collect(),
+                })
+                .unwrap_or_default())
         }
     }
 
+    impl TestKernel {
+        fn host<'a>(&'a self, roles: &'a roles::Settings) -> HostFirewall<'a, &'a Self> {
+            HostFirewall {
+                roles,
+                netfilter: self,
+                wg_config: Path::new(&roles.state).join("wireguard.conf"),
+            }
+        }
+
+        pub(crate) fn restore(
+            &self,
+            roles: &roles::Settings,
+            probe: impl FnOnce() -> io::Result<PolicyMode>,
+        ) -> Result<(), String> {
+            self.host(roles).restore(probe).map(drop)
+        }
+
+        pub(crate) fn configure(
+            &self,
+            roles: &roles::Settings,
+            ports: Option<TransportPorts>,
+        ) -> Result<(), String> {
+            self.host(roles).configure(ports, || None)
+        }
+
+        pub(crate) fn reboot(&self) {
+            self.table.replace(None);
+        }
+
+        pub(crate) fn ruleset(&self) -> Ruleset {
+            self.table.borrow().clone().expect("firewall table loaded")
+        }
+
+        pub(crate) fn save_deny(&self, roles: &roles::Settings) {
+            let host = self.host(roles);
+            let config = host.configured().unwrap();
+            let rule = rules::rule_input(
+                Verdict::Deny,
+                RuleInput {
+                    id: 1,
+                    port: "5432".into(),
+                    protocol: "tcp".into(),
+                    source: "any".into(),
+                },
+            )
+            .unwrap();
+            host.firewall(config.mode, host.ports(config))
+                .ensure(rule)
+                .unwrap();
+        }
+
+        pub(crate) fn assert_deny(&self) {
+            assert!(self.ruleset().rules.iter().any(|rule| {
+                rule.chain == "input"
+                    && rule.comment == "orbit:rule-1"
+                    && rule.exprs.last() == Some(&Expr::Verdict(NftVerdict::Drop))
+            }));
+        }
+    }
+
+    fn assert_default_drop(ruleset: &Ruleset, drop: bool) {
+        for name in ["input", "forward"] {
+            assert!(
+                ruleset.chains.iter().any(|chain| {
+                    chain.name == name && chain.base.is_some_and(|(_, _, policy)| policy == drop)
+                }),
+                "chain {name} has the wrong policy"
+            );
+        }
+    }
+
+    fn settings(dir: &tempfile::TempDir) -> roles::Settings {
+        let mut settings = roles::tests::settings("orbit");
+        settings.state = dir.path().to_str().unwrap().into();
+        settings
+    }
+
+    fn failing_probe() -> io::Result<PolicyMode> {
+        Err(io::Error::other("ufw status failed"))
+    }
+
     #[test]
-    fn ufw_status_error_has_no_policy_mode() {
-        assert_eq!(detected_mode(Ok(false)).unwrap(), PolicyMode::Enforce);
-        assert_eq!(detected_mode(Ok(true)).unwrap(), PolicyMode::Coexist);
-        assert_eq!(
-            detected_mode(Err(io::Error::other("ufw exited with exit status: 4"))).unwrap_err(),
-            "firewall.mode_unknown: ufw exited with exit status: 4"
-        );
+    fn first_boot_with_failed_probe_enforces_default_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        assert!(host.restore(failing_probe).unwrap());
+        assert_default_drop(&kernel.ruleset(), true);
+        let observed = host.observe(failing_probe).unwrap().unwrap();
+        assert_eq!(observed.mode, PolicyMode::Enforce);
+        assert_eq!(observed.detected_mode, None);
+        assert_eq!(observed.in_sync, Some(true));
+    }
+
+    #[test]
+    fn boot_restores_coexistence_and_saved_denies_without_probing() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        kernel
+            .restore(&settings, || Ok(PolicyMode::Coexist))
+            .unwrap();
+        kernel.save_deny(&settings);
+        kernel.reboot();
+
+        let probes = Cell::new(0);
+        kernel
+            .restore(&settings, || {
+                probes.set(probes.get() + 1);
+                failing_probe()
+            })
+            .unwrap();
+        assert_eq!(probes.get(), 0);
+        assert_default_drop(&kernel.ruleset(), false);
+        kernel.assert_deny();
+    }
+
+    #[test]
+    fn mode_drift_is_observed_and_retried_without_removing_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        kernel.save_deny(&settings);
+        let probe = || Ok(PolicyMode::Enforce);
+        let observed = host.observe(probe).unwrap().unwrap();
+        assert_eq!(observed.mode, PolicyMode::Coexist);
+        assert_eq!(observed.detected_mode, Some(PolicyMode::Enforce));
+        assert!(observed.needs_reconcile());
+
+        kernel.fail_replace.set(true);
+        assert!(host.configure(None, || check_mode(probe)).is_err());
+        assert_default_drop(&kernel.ruleset(), false);
+        kernel.assert_deny();
+        assert!(host.observe(probe).unwrap().unwrap().needs_reconcile());
+
+        kernel.fail_replace.set(false);
+        host.configure(None, || check_mode(probe)).unwrap();
+        assert_default_drop(&kernel.ruleset(), true);
+        kernel.assert_deny();
+        assert!(!host.observe(probe).unwrap().unwrap().needs_reconcile());
+
+        kernel.reboot();
+        host.restore(failing_probe).unwrap();
+        assert_default_drop(&kernel.ruleset(), true);
+        kernel.assert_deny();
+    }
+
+    fn test_ports() -> TransportPorts {
+        TransportPorts {
+            nats: NonZeroU16::new(4252).unwrap(),
+            agent_nats: NonZeroU16::new(4253).unwrap(),
+            realtime: NonZeroU16::new(4254),
+            wireguard: NonZeroU16::new(51821),
+        }
     }
 
     #[test]
@@ -314,13 +672,13 @@ mod tests {
         settings.firewall_ports.agent_nats = NonZeroU16::new(4253).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("orbit.conf");
-        assert_eq!(initial_ports(&settings, &config).unwrap().wireguard, None);
+        assert_eq!(initial_ports(&settings, &config).wireguard, None);
         fs::write(
             &config,
             "[Interface]\nListenPort = 51821 # configured\n[Peer]\n",
         )
         .unwrap();
-        let ports = initial_ports(&settings, &config).unwrap();
+        let ports = initial_ports(&settings, &config);
         assert_eq!(ports.agent_nats.get(), 4253);
         assert_eq!(ports.wireguard.unwrap().get(), 51821);
     }
@@ -422,6 +780,11 @@ Port invalid
                     label: "nats-agent".into(),
                     protocol: Protocol::Tcp,
                     port: 4253,
+                },
+                ServicePort {
+                    label: "nats-realtime".into(),
+                    protocol: Protocol::Tcp,
+                    port: 4254,
                 },
             ]
         );

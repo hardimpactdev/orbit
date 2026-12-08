@@ -41,6 +41,9 @@ pub struct NodeState {
     /// it with the bridge address the websocket listener and each database server last bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_address: Option<String>,
+    /// The host firewall policy, its external owner probe, and its transport floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<crate::firewall::FirewallState>,
 }
 
 /// The refusal of a Tool write to a package a node role installs.
@@ -115,6 +118,7 @@ mod tests {
             role_settings: None,
             pki: None,
             bridge_address: None,
+            firewall: None,
         }
     }
 

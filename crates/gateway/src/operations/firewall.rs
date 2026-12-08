@@ -78,7 +78,6 @@ async fn ensure(state: AppState, node: String, id: i64) -> JobResult {
             protocol: rule.protocol.clone(),
             source: rule.source.clone(),
         },
-        ports: state.firewall_ports.transport(),
     };
     let out = send(&state, &rule, kind, json!(input)).await?;
     if out["protected"] == true {
@@ -109,7 +108,6 @@ async fn remove(state: AppState, node: String, id: i64) -> JobResult {
             protocol: rule.protocol.clone(),
             source: rule.source.clone(),
         },
-        ports: state.firewall_ports.transport(),
     };
     let out = send(&state, &rule, action::FIREWALL_REMOVE, json!(input)).await?;
     fdb::delete(rule.id).await.map_err(db_err)?;

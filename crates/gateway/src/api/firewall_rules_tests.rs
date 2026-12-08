@@ -536,10 +536,8 @@ async fn an_allow_inside_orbits_own_access_records_no_rule(app: Application) {
         .collect();
     assert_eq!(orders.len(), 6);
     for order in orders {
-        assert_eq!(
-            order.params["ports"],
-            json!({"nats": 4252, "agent_nats": 4253, "wireguard": 51821})
-        );
+        assert!(order.params.get("ports").is_none());
+        assert!(order.params.get("transport_ports").is_none());
     }
 
     // A range past SSH is an ordinary allow: no skip and no refusal (proof case range-beyond-protected-port).

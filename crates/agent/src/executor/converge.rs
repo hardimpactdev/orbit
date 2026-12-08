@@ -16,7 +16,7 @@
 
 use std::time::Instant;
 
-use orbit_proto::is_role;
+use orbit_proto::{firewall::TransportPorts, is_role};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -45,6 +45,8 @@ struct Params {
     #[serde(default)]
     settings: Option<orbit_proto::RoleSettings>,
     #[serde(default)]
+    transport_ports: Option<TransportPorts>,
+    #[serde(default)]
     database_servers: Option<Vec<DatabaseServer>>,
     /// The node's development Instances with a recorded address. With them, the app-dev instance-host step pins each
     /// running container's unpinned NIC to its address, or reports the Instance when the container holds another.
@@ -58,6 +60,14 @@ struct Params {
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
+    converge_with(ctx, params, super::firewall::reconcile)
+}
+
+fn converge_with(
+    ctx: &Context,
+    params: &Value,
+    configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
+) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
         return Err(format!("unknown role: {bad}"));
@@ -92,7 +102,6 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .collect(),
         );
     }
-    let mut any_failed = false;
     for name in &p.roles {
         if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
             outcomes.insert(name.clone(), json!({"status": "unchanged"}));
@@ -130,13 +139,10 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
         let failed = outcome["status"] == "failed";
         outcomes.insert(name.clone(), outcome);
         if failed {
-            any_failed = true;
             break;
         }
     }
-    if !any_failed {
-        super::firewall::sync(&s)?;
-    }
+    configure_firewall(&s, p.transport_ports)?;
     let state = observe(&s, &ctx.node, &ctx.session_key);
     Ok(json!({"roles": outcomes, "state": state}))
 }
@@ -145,6 +151,79 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::executor::tests::ctx;
+
+    #[test]
+    fn transport_changes_replace_the_floor_on_an_empty_role_converge() {
+        use std::{fs, path::Path};
+
+        use orbit_proto::firewall::PolicyMode;
+
+        use crate::executor::firewall::tests::TestKernel;
+
+        let mut ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        ctx.roles.state = dir.path().to_str().unwrap().into();
+        let marks = ctx.roles.role_marks();
+        fs::create_dir_all(&marks).unwrap();
+        fs::write(Path::new(&marks).join("gateway"), "installed").unwrap();
+
+        let kernel = TestKernel::default();
+        kernel
+            .restore(&ctx.roles, || Ok(PolicyMode::Enforce))
+            .unwrap();
+        let rules = dir.path().join("firewall/rules.json");
+        fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        let old_rules =
+            br#"{"rules":[],"ports":{"nats":4222,"agent_nats":4222,"wireguard":51820}}"#;
+        fs::write(&rules, old_rules).unwrap();
+
+        let run = |nats, agent, realtime, wireguard| {
+            converge_with(&ctx, &json!({
+                "roles": [],
+                "transport_ports": {
+                    "nats": nats, "agent_nats": agent, "realtime": realtime, "wireguard": wireguard,
+                },
+            }), |roles, ports| kernel.configure(roles, ports)).unwrap()
+        };
+        run(4252, 4253, 4254, 51821);
+        let before = kernel.ruleset();
+        run(4352, 4353, 4354, 51822);
+        let after = kernel.ruleset();
+        for label in [
+            "floor:role-nats",
+            "floor:role-nats-agent",
+            "floor:role-nats-realtime",
+            "floor:wireguard",
+        ] {
+            let exprs = |ruleset: &orbit_firewall::nft::Ruleset| {
+                ruleset
+                    .rules
+                    .iter()
+                    .find(|r| r.chain == "input" && r.comment == label)
+                    .unwrap()
+                    .exprs
+                    .clone()
+            };
+            assert_ne!(exprs(&before), exprs(&after), "{label} did not change");
+        }
+        let stored: TransportPorts =
+            serde_json::from_slice::<Value>(&fs::read(dir.path().join("firewall.json")).unwrap())
+                .and_then(|v| serde_json::from_value(v["transport_ports"].clone()))
+                .unwrap();
+        assert_eq!(stored.nats.get(), 4352);
+        assert_eq!(stored.agent_nats.get(), 4353);
+        assert_eq!(stored.realtime.unwrap().get(), 4354);
+        assert_eq!(stored.wireguard.unwrap().get(), 51822);
+        assert_eq!(fs::read(rules).unwrap(), old_rules);
+
+        kernel.reboot();
+        kernel
+            .restore(&ctx.roles, || {
+                panic!("boot must use the persisted mode and ports")
+            })
+            .unwrap();
+        assert_eq!(kernel.ruleset(), after);
+    }
 
     #[test]
     fn params_carry_the_recorded_development_addresses() {

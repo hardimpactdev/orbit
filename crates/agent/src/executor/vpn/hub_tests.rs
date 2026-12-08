@@ -5,6 +5,10 @@
 use super::super::fixture::{Fixture, OTHER_PRIVATE, OTHER_PUBLIC, PUBLIC};
 use super::*;
 
+fn converge(host: &Host, input: &Input) -> Result<Value, String> {
+    super::converge(host, input, || Ok(()))
+}
+
 fn key(c: char) -> String {
     format!("{}=", c.to_string().repeat(43))
 }
@@ -20,7 +24,7 @@ fn peer(name: &str, c: char, ip: &str) -> Peer {
 fn input(peers: Vec<Peer>) -> Input {
     Input {
         address: "10.6.0.1/24".parse().unwrap(),
-        listen_port: 51820,
+        listen_port: NonZeroU16::new(51820).unwrap(),
         peers,
     }
 }
