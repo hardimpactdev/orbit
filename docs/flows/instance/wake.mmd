@@ -42,7 +42,7 @@ sequenceDiagram
       A-->>GW: Journaled receipt<br/>resumed or booted · restore
       opt units rendered for another domain
         GW->>A: process.create order per stale unit<br/><op>.wake-dev-env-<process> · start
-        %%> - renders the unit with the Instance's current development-server environment and restarts it
+        %%> - renders the unit with the Instance's current development-server environment and cycles it
         %%> - a failed render fails the Operation before the Gateway records `awake`, so the next visit wakes and renders again
       end
       Note over GW: Record power: awake<br/>Operation succeeded
