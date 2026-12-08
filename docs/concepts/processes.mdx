@@ -75,16 +75,29 @@ Values inside `spec.environment` are stored encrypted in the Gateway:
 
 A development-only `systemd` Project process can declare one of two presets, each with its canonical command: `vite` (`preset: "vite"`, `preset_version: 1`, command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`) or `vp-dev` (`preset: "vp-dev"`, `preset_version: 1`, command `["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"]`). An edit keeps the preset, its version and its command. Presets refuse `required_mount_paths` because the preset owns that configuration.
 
-In the Instance container a preset runs its own command and receives Orbit's development-server environment projection:
+In the Instance container a preset runs its own command, and the container's FrankenPHP serves it at `https://<domain>/__orbit/vite`:
 
-- `vite` runs the Project's `<application>/node_modules/.bin/vite --host=0.0.0.0 --port=5173 --strictPort --base=/__orbit/vite/` on non-default development Instances only. Container defaults skip the `vite` preset (and deploys remove any earlier `vite` copy on a default) so `public/hot` never breaks the default's own site. When the Instance has a Route, Orbit supplies `VITE_APP_URL=https://<domain>` (unless the Process sets its own `VITE_APP_URL`), `ORBIT_DEV_SERVER_ORIGIN`, `ORBIT_DEV_SERVER_HOST`, `ORBIT_DEV_SERVER_PATH`, and `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`.
-- `vp-dev` runs `vp dev --host=0.0.0.0 --port=5173 --strictPort --base=/__orbit/vite/` on both default and non-default development Instances, with `vp` from the runtime folder's `current/bin`. It works without a Project install because Node.js and Vite+ ship in that folder. Orbit supplies `ORBIT_DEV_SERVER_PORT=5173` and, when the Instance has a Route, `DEV_SERVER_ORIGIN=https://<domain>/__orbit/vite` (unless the Process sets its own `DEV_SERVER_ORIGIN`), `ORBIT_DEV_SERVER_ORIGIN`, `ORBIT_DEV_SERVER_HOST`, `ORBIT_DEV_SERVER_PATH`, and `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`.
-- Both presets are served at `/__orbit/vite`. A container runs at most one development server: another preset, or any Process on port 5173 (a `PORT=5173` environment value or a `--port 5173` argument), is refused with `409 process.container_port_conflict`. Preset Processes cannot be changed with [`process:update`](/api/process/update) (`422 process.option_invalid`).
-- Presets do not load the app's `.env` through systemd, and they unset `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY`.
-- Orbit adds these variables, and `ORBIT_DEV_SERVER_ORIGIN`, `ORBIT_DEV_SERVER_HOST`, `ORBIT_DEV_SERVER_PATH` and `ORBIT_DEV_SERVER_PORT` for every other Process of a development Instance, when it renders the unit. A Process's stored spec never holds them: a preset Process's own `DEV_SERVER_ORIGIN` or `VITE_APP_URL` comes only from its Project process definition, and the Gateway removes from older stored specs the values that planning once wrote there, so their units render again with the Instance's current domain. Orbit ignores a value a Process sets for a reserved key (`PATH`, `NODE_USE_SYSTEM_CA`, `VITE_DEV_SERVER_CERT`, `VITE_DEV_SERVER_KEY`, `ORBIT_DEV_SERVER_*` and `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`).
-- The development-server environment follows the Instance's domain. Renaming the Instance or changing its Route renders its active Processes again and cycles them. A sleeping Instance renders them on every wake (also the wake before a deploy, setup, clone, rename, destroy or transfer) before it is recorded `awake`, and a failed Process renders on its next [`process:start`](/api/process/start) or [`process:restart`](/api/process/restart). A restart always cycles the Process, also when its render left the unit unchanged.
+- `vite` runs the Project's `<application>/node_modules/.bin/vite --host=0.0.0.0 --port=5173 --strictPort --base=/__orbit/vite/` on non-default development Instances only. Container defaults skip the `vite` preset (and deploys remove any earlier `vite` copy on a default) so `public/hot` never breaks the default's own site.
+- `vp-dev` runs `vp dev --host=0.0.0.0 --port=5173 --strictPort --base=/__orbit/vite/` on both default and non-default development Instances, with `vp` from the runtime folder's `current/bin`. It works without a Project install because Node.js and Vite+ ship in that folder.
+- A container runs at most one development server: another preset, or any Process on port 5173 (a `PORT=5173` environment value or a `--port 5173` argument), is refused with `409 process.container_port_conflict`. Preset Processes cannot be changed with [`process:update`](/api/process/update) (`422 process.option_invalid`).
+- Presets do not load the app's `.env` through systemd; every other Instance Process does. Orbit ignores a value a Process sets for `PATH` or `NODE_USE_SYSTEM_CA`, which its unit sets itself.
 
-When a development Instance runs a `vp-dev` or `vite` preset Process, its [Route](/concepts/routes) proxies `/__orbit/vite` and `/__orbit/vite/*` to port `5173` inside the container while sending every other request to FrankenPHP on port `8080`. A preset Process does not read the application's `.env`; every other Instance Process does, and Orbit's projected variables take precedence over it. A preset template with any non-canonical command fails the create or deploy with `process.container_command_unsupported`.
+A preset template with any non-canonical command fails the create or deploy with `process.container_command_unsupported`.
+
+#### The dev server's origin
+
+Every development container has one file that names its domain, `/etc/orbit/instance.env`:
+
+```ini
+APP_URL=https://shop.orbit
+ORBIT_DEV_SERVER_ORIGIN=https://shop.orbit/__orbit/vite
+```
+
+Every Process unit of a development Instance reads it last, so these two values win over the Process's own environment and the app's `.env`. Point Vite's `server.origin` at `ORBIT_DEV_SERVER_ORIGIN`, so the asset tags Laravel renders load through the Instance's own domain.
+
+The container's FrankenPHP proxies `/__orbit/vite` and every path below it to `127.0.0.1:5173`, with `Host: localhost:5173`, so Vite accepts every request whatever domain the Route has and needs no allowed-hosts setting. Every other path goes to PHP. A development Instance without a web root (a frontend app) sends every path to its dev server.
+
+When the Instance's domain changes ([`instance:rename`](/api/instance/rename), [`route:create`](/api/route/create), [`route:update`](/api/route/update) or [`route:target:set`](/api/route/target-set)), Orbit rewrites the file and restarts the running `vite` or `vp-dev` Process. No unit is rendered again. A sleeping Instance gets the file on its next wake, before visitors reach it.
 
 ### Project process endpoints
 

@@ -34,6 +34,7 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
+    %% deviation: the container's FrankenPHP serves /__orbit/vite from the dev server on its loopback, so a dev-server stop changes no Route
     %% deviation: whole-action process.stop order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and Ansible
     GW->>A: Publish process.stop order<br/>&lt;op&gt;.process.stop.0 on orbit.agent.{node}.orders
     %%> What it does:
@@ -58,11 +59,6 @@ sequenceDiagram
       %%> Result:
       %%> - sets Process `status` to `active`, `desired_state` to `stopped`, and `runtime_status` to the reported state
       %%> - marks `process.stop` as `succeeded`
-      opt dev server differs from what Caddy serves
-        %% deviation: the Gateway converges the node's Routes (route.caddy_converge under the per-node Route publication hold) instead of the agent publishing the dev route
-        GW->>A: Converge the node's Routes<br/>&lt;op&gt;.route-dev-server · route.caddy_converge
-        %%> When a dev-server preset left `running`, `/__orbit/vite` is published or withdrawn; another running Route publication on the node fails the Operation with `route.publication_held`.
-      end
     else node offline, stop fails, or timeout
       N--xA: Step failed
       %%> When:

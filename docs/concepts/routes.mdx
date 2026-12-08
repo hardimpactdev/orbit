@@ -11,11 +11,11 @@ Each Route owns one unique domain in your fleet and carries a kind, publication 
 
 | Kind | Serves | Status |
 | --- | --- | --- |
-| `app` | An Instance (forwarded to FrankenPHP on port `8080`, plus `/__orbit/vite` and `/__orbit/vite/*` to port `5173` when a development Instance has an active, running `vp-dev` or `vite` preset Process, or via `upstream.caddy` for a production Instance). Created automatically for web-serving Projects when an Instance has a domain. | Built (single target; multi-target production pools are being built) |
+| `app` | An Instance (forwarded to FrankenPHP on port `8080`, or via `upstream.caddy` for a production Instance). Created automatically for web-serving Projects when an Instance has a domain. | Built (single target; multi-target production pools are being built) |
 | `custom_proxy` | An explicit upstream URL or node service without creating a Project. | Built for explicit upstream URLs (node Process and public Process hostnames are being built) |
 | `analytics_tracking` | Tracking script and event paths for one Instance. | Being built |
 
-When a development Instance has an active, running `vp-dev` or `vite` preset Process (at most one per container, placed with `--base=/__orbit/vite/` and projected dev-server origin and allowed hosts that follow Route domain changes), its `app` Route handles `/__orbit/vite` and `/__orbit/vite/*` by proxying directly to port `5173` inside the container (still waking a sleeping Instance first) while forwarding all other paths to FrankenPHP on port `8080`. Container NIC ingress from the node's bridge gateway admits both ports.
+An `app` Route of a development Instance sends every path, `/__orbit/vite` included, to the container's FrankenPHP on port `8080` (still waking a sleeping Instance first). FrankenPHP proxies `/__orbit/vite` to the dev server inside the container; see [the dev server's origin](/concepts/processes#the-dev-servers-origin).
 
 An `app` Route for a production Instance whose first release has not been deployed yet answers HTTP `503` with `Orbit Route unavailable` and serves no file.
 

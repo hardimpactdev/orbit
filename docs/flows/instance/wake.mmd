@@ -30,26 +30,18 @@ sequenceDiagram
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
   else admitted
     GW-->>C: 202 Accepted<br/>instance.wake Operation · poll_after_seconds
-    GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · <op>.instance.wake.0 · hold_marker
+    GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · <op>.instance.wake.0 · dev_env
     A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · wait for systemd · keep marker
     %%> What it does:
     %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores pages through the restore pool, unfreezes, and closes swap limits
     %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake; a boot first reserves the recorded `address` on `eth0`
     %%> - a resumed or booted container that holds another address than `address` is stopped again, keeps its asleep marker, and fails with `instance.address_changed`; a running container at `address` whose `eth0` reserves none gets it reserved
-    %%> - with `hold_marker`, waits for systemd and keeps the asleep marker, so visits still go to the wake handler while the Gateway renders stale units
+    %%> - with `dev_env`, waits for systemd and keeps the asleep marker while it writes the container's `instance.env`; when the file changed (the domain changed while the Instance slept), restarts the running `vite` or `vp-dev` unit
+    %%> - then closes swap limits, waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), and removes the asleep marker
     %%> Not built yet:
     %%> - `ldconfig -X`, `update-ca-certificates`, and waiting up to 30 s for T3 (`instance.t3_unready`)
     alt awake
       A-->>GW: Journaled receipt<br/>resumed or booted · restore
-      opt units rendered for another domain
-        GW->>A: process.create order per stale unit<br/><op>.wake-dev-env-<process> · start
-        %%> - renders the unit with the Instance's current development-server environment and cycles it
-        %%> - a failed render fails the Operation with the asleep marker in place, before the Gateway records `awake`, so the next visit wakes and renders again
-      end
-      GW->>A: instance.wake order<br/><op>.instance.wake.1 · release
-      A->>N: Probe web · drop marker
-      %%> - the container runs, so this wake only closes swap limits, waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), and removes the asleep marker
-      A-->>GW: Journaled receipt
       Note over GW: Record power: awake<br/>Operation succeeded
       %% not built yet: post-wake Conn session renewal, held session renewals/revokes, and dated session extension
       opt Conn session renewal and extension (not built yet)

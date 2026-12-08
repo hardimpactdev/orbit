@@ -54,9 +54,6 @@ sequenceDiagram
     GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
     D-->>GW: Receipt · ready
     Note over GW: Move records<br/>Instance · Processes · Routes to destination
-    opt units rendered for another domain
-      GW->>D: process.create order per stale unit<br/><op>.forward-dev-env-<process> · start
-    end
     GW->>D: route.caddy_converge<br/><op>.route.caddy-converge.0 · publish on destination
     D-->>GW: Receipt
     GW->>S: route.caddy_converge<br/><op>.route.caddy-converge.1 · withdraw on source
@@ -70,19 +67,14 @@ sequenceDiagram
         Note over GW: Restore Schedule triggers on destination
       end
     else a step before cleanup failed
-      Note over GW: Move records back<br/>forget rendered projections · render both nodes' Routes
-      %%> - forgets which domain each Process unit was rendered for: a forward render may have recorded them current for the destination
+      Note over GW: Move records back<br/>render both nodes' Routes
       opt the import made a container
         GW->>D: instance.destroy order
       end
       GW->>S: instance.transfer_restore order<br/><op>.instance.transfer-restore.0 · wake or start source container
       %%> What it does:
       %%> - wakes a frozen source or boots a stopped one through the power path, reserving its recorded `address` before a boot (`instance.address_changed` when it comes up with another)
-      GW->>S: instance.wake order<br/><op>.instance.wake.rollback-wake · hold_marker
-      opt units rendered for another domain
-        GW->>S: process.create order per stale unit<br/><op>.rollback-dev-env-<process> · start
-      end
-      GW->>S: instance.wake order<br/><op>.instance.wake.rollback-wake-release · wait until source serves
+      GW->>S: instance.wake order<br/><op>.instance.wake.rollback-wake · dev_env · wait until source serves
       Note over GW: Record power: awake
       Note over GW: Operation failed<br/>Instance stays on source
     else only cleanup failed

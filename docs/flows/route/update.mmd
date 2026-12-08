@@ -61,6 +61,12 @@ sequenceDiagram
         %%> - stores `APP_URL=https://{domain}` with the new domain, then writes it: the line on an active, awake development Instance, or the whole `.env` of a production Instance's live release
         %%> - skipped when the Instance is asleep, not active, or has no live release (`app_url_written: false`); its next deploy or `env:sync` writes the stored value
         %%> - a failed write restores the Route, the Instance's `domain` and the `APP_URL` it stored before (saved with the forward record), renders the old domain again, and fails the Operation (`route.app_url_failed`)
+        opt an active, awake development Instance
+          GW->>A: instance.dev_env order<br/>domain · dev_servers
+          A->>N: Rewrite /etc/orbit/instance.env<br/>restart running vite or vp-dev
+          %%> - the container's `APP_URL` and `ORBIT_DEV_SERVER_ORIGIN` follow the new domain; no unit is rendered again
+          %%> - a sleeping Instance gets the file on its next wake
+        end
       end
       Note over GW: Mark Operation succeeded<br/>Route keeps new values
     else converge fails or times out

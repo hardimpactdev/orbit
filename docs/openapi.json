@@ -13493,7 +13493,7 @@
               "vite",
               "vp-dev"
             ],
-            "description": "Optional development preset (`vite` on create, keeping an existing `vite` or `vp-dev` preset on update with its canonical command and `preset_version`). `vite` installs only on non-default development Instances (skipped on defaults); `vp-dev` runs on both defaults and copies. Both receive dev-server environment projection and `/__orbit/vite` Route proxying."
+            "description": "Optional development preset (`vite` on create, keeping an existing `vite` or `vp-dev` preset on update with its canonical command and `preset_version`). `vite` installs only on non-default development Instances (skipped on defaults); `vp-dev` runs on both defaults and copies. Both run under `--base=/__orbit/vite/`, which the container's FrankenPHP proxies to them, and read the Instance's domain from the container's `instance.env`."
           },
           "preset_version": {
             "type": "integer",
