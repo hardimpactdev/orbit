@@ -40,6 +40,7 @@ description: "Remove a development or production Instance along with its contain
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `instance.clone_in_progress` | A running [`instance:clone`](/api/instance/clone) uses the Instance as its candidate. Wait until it ends. |
 | `409` | `operation.target_busy` | The Instance is `creating`, `destroying`, or held by another running Operation. A change of one of its Processes is waited for up to 30 seconds first. |
 | `409` | `instance.default_has_copies` | Destroy the Instances copied from this `default` Instance first. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.destroy` request. |

@@ -1099,3 +1099,54 @@ async fn sleep_asks_for_the_wake_check_only_with_an_active_app_route(_app: Appli
         .unwrap();
     assert_eq!(route(&inst).await["route"], true);
 }
+
+/// A running clone holds its candidate: destroy answers Orbit's `instance.clone_in_progress`, and sleep, wake and
+/// transfer are refused. A clone is refused while another Operation holds the candidate.
+#[laravel::test(app = crate::app::testing)]
+async fn a_running_clone_holds_its_candidate(app: Application) {
+    let s = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    idb::set_container(id, "instance-1", "10.240.0.2", "main", "abc", Utc::now())
+        .await
+        .unwrap();
+
+    // Another Operation holds the candidate: the clone is refused.
+    let held = operations::record("a", "instance.sleep", json!({"instance_id": id}))
+        .await
+        .unwrap();
+    let clone = json!({"node": "b", "name": "live", "domain": "shop-live.orbit"});
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/clone"), Some(clone)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.lifecycle_busy");
+    let mut done = held;
+    done.status = db::Status::Failed;
+    done.finished_at = Some(Utc::now());
+    db::finish_operation(&done).await.unwrap();
+
+    // A clone of the candidate runs.
+    operations::record(
+        "b",
+        "instance.clone",
+        json!({"instance_id": id + 100, "candidate_instance_id": id, "name": "live"}),
+    )
+    .await
+    .unwrap();
+    let (status, res) = call(&s, Method::DELETE, &format!("/api/v1/instances/{id}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.clone_in_progress");
+    for verb in ["sleep", "wake"] {
+        let (status, res) = post(&s, &format!("/api/v1/instances/{id}/{verb}"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{verb}: {res}");
+        assert_eq!(code(&res), "instance.lifecycle_busy", "{verb}");
+    }
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert!(idb::busy(id, &operations::instances::busy_kinds()).await.unwrap());
+}

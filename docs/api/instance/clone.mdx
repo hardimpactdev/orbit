@@ -28,8 +28,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 - **`.env`**: The production Instance gets `APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` from the domain and, for a Laravel app, its own new `APP_KEY`. The values are stored encrypted and never show in the API.
 - **Execution**:
-  1. Checks in one transaction that the numeric candidate is an `active` development Instance of a Project that serves web pages, that the target node exists and has an active `app-prod` role, that the Project has no production Instance on that node, and that `name` and `domain` are free.
-  2. Records the Instance as `creating` (`kind: "production"`, linked to `candidate_instance_id`) with its Route reserved (`pending`), starts an `instance.clone` Operation, and returns HTTP `202 Accepted`.
+  1. Checks in one transaction that the numeric candidate is an `active` development Instance of a Project that serves web pages and no other Operation holds it, that the target node exists and has an active `app-prod` role, that the Project has no production Instance on that node, and that `name` and `domain` are free.
+  2. Records the Instance as `creating` (`kind: "production"`, linked to `candidate_instance_id`) with its Route reserved (`pending`), starts an `instance.clone` Operation, and returns HTTP `202 Accepted`. Until the clone ends it holds the candidate: a destroy of the candidate answers `409 instance.clone_in_progress`, and other changes, such as a sleep or a transfer, are refused as busy.
   3. If the candidate is asleep, wakes it through the power path (`instance.wake` with `web: false`) and updates its `power` to `awake`. Then sends a sealed `instance.source_read` order (order ID `<operation>.instance.source-read.0`) on NATS JetStream (`orbit.agent.{candidate_node}.orders`) to read the candidate's workspace: its branch, its `HEAD` commit, and whether the working tree is clean. Uncommitted changes, a detached `HEAD`, or an empty repository fail the clone.
   4. Sends a sealed `instance.create` (`flavor: "production"`, order ID `<operation>.instance.create.0`) on NATS JetStream (`orbit.agent.{node}.orders`) to the `app-prod` node. `orbit-agent` creates the empty custom filesystem volume `instance-<id>-shared` and writes `/var/lib/orbit/production/<id>/upstream.caddy` with `respond "Orbit Route unavailable" 503`.
   5. Publishes the Route via `route.caddy_converge` (order ID `<operation>.route.caddy-converge.0`) so the Caddy site imports `upstream.caddy`, and marks the Route and Instance `active` with no release yet.
@@ -56,6 +56,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance matches this numeric candidate ID. |
 | `409` | `instance.candidate_unavailable` | The candidate is not an active development Instance, or its Project serves no web pages. |
+| `409` | `instance.lifecycle_busy` | Another Operation holds the candidate, such as a deploy, sleep, transfer or another clone. |
 | `409` | `instance.host_unavailable` | The node has no active `app-prod` role. |
 | `409` | `instance.production_exists` | The Project already has a production Instance on the node. |
 | `409` | `instance.exists` | The Project already has an Instance with this name. |

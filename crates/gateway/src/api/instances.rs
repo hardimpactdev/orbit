@@ -866,6 +866,12 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
     wait_for_processes(&state, find(&id).await?.id).await?;
     let (i, op, claim) = crate::api::transaction(async || {
         let i = find(&id).await?;
+        if idb::clone_candidate(i.id).await? {
+            return Err(ApiError::conflict(
+                "instance.clone_in_progress",
+                format!("instance {} is the candidate of a running clone", i.id),
+            ));
+        }
         if i.status == status::CREATING
             || i.status == status::DESTROYING
             || idb::busy(i.id, &ops::busy_kinds()).await?

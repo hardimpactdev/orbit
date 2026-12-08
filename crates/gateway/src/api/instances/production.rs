@@ -251,6 +251,13 @@ async fn clone(
                 format!("instance {} is not an active development Instance", c.id),
             ));
         }
+        // The clone reads the candidate's workspace and wakes it: no other change of the candidate may run beside it.
+        if idb::busy(c.id, &super::ops::busy_kinds()).await? {
+            return Err(ApiError::conflict(
+                "instance.lifecycle_busy",
+                format!("instance {} is busy with another operation", c.id),
+            ));
+        }
         let p = project_of(&c).await?;
         if !super::ops::serves_web(&p) {
             return Err(ApiError::conflict(

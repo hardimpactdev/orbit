@@ -25,6 +25,7 @@ sequenceDiagram
     Note over G: Authenticate and check guards<br/>bearer token · busy · copies
     %%> Requirements:
     %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
+    %%> - Instance is not the candidate of a running `instance.clone` (`409 instance.clone_in_progress`)
     %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`, after waiting up to 30 s for Process changes)
     %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`); if the Instance has a `pending`, `active`, or `removing` Route, no other Route publication runs on the node (`409 route.publication_held`)
     opt Not built yet (Orbit destroy admission and cleanup)
