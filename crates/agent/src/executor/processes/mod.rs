@@ -58,19 +58,31 @@ fn node_with<P, F>(ctx: &Context, programs: P, files: F) -> Node<P, F> {
     }
 }
 
-/// The Instance's container, which must exist.
+/// Checks that an Instance's container exists and is running; missing containers report
+/// `process.target_unavailable` and frozen or stopped containers report `process.target_inactive`.
+fn check_container_running(status: Option<&str>) -> Result<(), ProcessError> {
+    match status {
+        None => Err(ProcessError::TargetUnavailable {}),
+        Some("Running") => Ok(()),
+        Some(other) => Err(ProcessError::TargetInactive {
+            status: other.to_owned(),
+        }),
+    }
+}
+
+/// The Instance's container, which must exist and be running.
 fn in_container(ctx: &Context, instance_id: u64) -> Result<Node<Container, Container>, String> {
     let project = instance::project(&ctx.roles);
     let name = instance::container_name(instance_id);
-    if !incus::exists(&project, &name)? {
-        return Err(ProcessError::TargetUnavailable {}.to_string());
-    }
+    let found = incus::instance(&project, &name)?;
+    check_container_running(found.as_ref().map(|p| p.status.as_str()))
+        .map_err(|e| e.to_string())?;
     let c = Container { project, name };
     Ok(node_with(ctx, c.clone(), c))
 }
 
-/// The production Instance's live release container, held under its release lock while the
-/// returned guard lives.
+/// The production Instance's live release container, which must exist and be running, held under
+/// its release lock while the returned guard lives.
 fn in_release(
     ctx: &Context,
     instance_id: u64,
@@ -81,9 +93,9 @@ fn in_release(
         project: live.project.clone(),
         name: live.name.clone(),
     };
-    if !incus::exists(&c.project, &c.name)? {
-        return Err(ProcessError::TargetUnavailable {}.to_string());
-    }
+    let found = incus::instance(&c.project, &c.name)?;
+    check_container_running(found.as_ref().map(|p| p.status.as_str()))
+        .map_err(|e| e.to_string())?;
     Ok((node_with(ctx, c.clone(), c), live))
 }
 
@@ -1202,6 +1214,20 @@ mod tests {
             "active unit with start=false must stop: {:?}",
             s.node.programs.calls
         );
+    }
+
+    #[test]
+    fn check_container_running_refuses_missing_and_inactive_containers() {
+        assert_eq!(check_container_running(Some("Running")), Ok(()));
+        assert_eq!(
+            check_container_running(None).unwrap_err().code(),
+            "process.target_unavailable"
+        );
+        for inactive in ["Frozen", "Stopped", "Error"] {
+            let err = check_container_running(Some(inactive)).unwrap_err();
+            assert_eq!(err.code(), "process.target_inactive", "{inactive}: {err}");
+            assert!(err.to_string().contains(inactive), "{inactive}: {err}");
+        }
     }
 
     #[test]

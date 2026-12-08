@@ -170,6 +170,28 @@ async fn instance_free(instance_id: i64) -> ApiResult<()> {
     Ok(())
 }
 
+/// Checks that Instance `id` is active and awake so its container can run Process actions
+/// (Orbit's `ProcessTargetResolver::ensureActiveInstance`). A sleeping (frozen) development
+/// Instance or an Instance not in `active` status refuses with `409 process.target_inactive`.
+async fn require_active_instance(id: i64) -> ApiResult<()> {
+    let instance = db::instances::target_state(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("instance {id} not found")))?;
+    if instance.status != db::instances::status::ACTIVE {
+        return Err(ApiError::conflict(
+            "process.target_inactive",
+            format!("instance {id} is {}, not active", instance.status),
+        ));
+    }
+    if !instance.is_production() && instance.power != db::instances::power::AWAKE {
+        return Err(ApiError::conflict(
+            "process.target_inactive",
+            format!("instance {id} is asleep; wake it before running Process actions"),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves an owner to its node; an unknown owner is 404.
 async fn owner_node(owner: &Owner) -> ApiResult<String> {
     match owner {
@@ -490,6 +512,7 @@ async fn create(
         let node = owner_node(&body.owner).await?;
         if let Owner::Instance(i) = body.owner {
             instance_free(i).await?;
+            require_active_instance(i).await?;
             let app = operations::instances::application_of(i)
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("instance {i} not found")))?;
@@ -741,6 +764,7 @@ async fn update(
         let p = find(id).await?;
         if let Some(i) = p.instance_id {
             instance_free(i).await?;
+            require_active_instance(i).await?;
         }
         // Ported from Orbit's UpdateProcessAction::record (line 74-76): preset Processes keep
         // their preset command and routing identity and cannot be modified through process:update.
@@ -866,6 +890,7 @@ async fn begin(
         }
         if let Some(i) = p.instance_id {
             instance_free(i).await?;
+            require_active_instance(i).await?;
         }
         let op = operations::record(
             &p.node,
@@ -986,6 +1011,9 @@ async fn logs(
             ),
         ));
     }
+    if let Some(i) = p.instance_id {
+        require_active_instance(i).await?;
+    }
     super::require_named_node_online(&state, &p.node, "node.unavailable").await?;
     let instance = match p.instance_id {
         Some(id) => db::instances::get(id).await?.map(|i| i.environment),
@@ -1021,7 +1049,13 @@ async fn logs(
         params
     })
     .await
-    .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "process.logs_failed", m))?;
+    .map_err(|m| {
+        if m.starts_with("process.target_inactive") {
+            ApiError::conflict("process.target_inactive", m)
+        } else {
+            ApiError::new(StatusCode::BAD_GATEWAY, "process.logs_failed", m)
+        }
+    })?;
     let text = redact::log_text(out["output"].as_str().unwrap_or_default(), &values);
     Ok(data(json!({"id": p.id, "name": p.name, "lines": lines, "logs": text})).into_response())
 }

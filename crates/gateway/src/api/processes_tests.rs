@@ -842,7 +842,9 @@ async fn metadata_only_process_update_records_without_contacting_agent(app: Appl
         &s,
         Method::PATCH,
         &format!("{P}/{docker_id}"),
-        Some(json!({"restart_on_deploy": false, "health_check": {"command": ["redis-cli", "ping"]}})),
+        Some(
+            json!({"restart_on_deploy": false, "health_check": {"command": ["redis-cli", "ping"]}}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
@@ -853,7 +855,10 @@ async fn metadata_only_process_update_records_without_contacting_agent(app: Appl
         "docker metadata-only PATCH must not contact the node: {:?}",
         agent.runs()
     );
-    let dp = db::processes::get_process(docker_id).await.unwrap().unwrap();
+    let dp = db::processes::get_process(docker_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(dp.spec.get("restart_on_deploy"), Some(&json!(false)));
     assert_eq!(
         dp.spec.get("health_check"),
@@ -873,6 +878,89 @@ async fn metadata_only_process_update_records_without_contacting_agent(app: Appl
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(agent.runs().len(), 1, "{:?}", agent.runs());
     assert_eq!(agent.runs()[0].kind, orbit_proto::action::PROCESS_CREATE);
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn sleeping_or_inactive_instance_refuses_process_actions_with_target_inactive(
+    app: Application,
+) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    with_instance().await;
+
+    // Create a Process while Instance 5 is active and awake.
+    let mut create_body = body();
+    create_body["target_type"] = json!("instance");
+    create_body["target_id"] = json!(5);
+    create_body["name"] = json!("queue");
+    create_body["command"] = json!(["php", "artisan", "queue:work"]);
+    let (status, res) = call(&s, Method::POST, P, Some(create_body.clone())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let pid = res["data"]["input"]["process"].as_i64().unwrap();
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    let runs_before = s.bus.agent().unwrap().runs().len();
+
+    // Put Instance 5 to sleep: every Process action on it must refuse with 409 process.target_inactive.
+    db::instances::set_power(5, db::instances::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+
+    create_body["name"] = json!("second");
+    let cases = [
+        (Method::POST, P.to_owned(), Some(create_body.clone())),
+        (
+            Method::PATCH,
+            format!("{P}/{pid}"),
+            Some(json!({"command": ["php", "artisan", "horizon"]})),
+        ),
+        (Method::POST, format!("{P}/{pid}/start"), None),
+        (Method::POST, format!("{P}/{pid}/stop"), None),
+        (Method::POST, format!("{P}/{pid}/restart"), None),
+        (
+            Method::DELETE,
+            format!("{P}/{pid}"),
+            Some(json!({"instance_id": 5})),
+        ),
+        (Method::GET, format!("{P}/{pid}/logs"), None),
+    ];
+    for (method, uri, payload) in cases {
+        let (status, res) = call(&s, method.clone(), &uri, payload).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {res}");
+        assert_eq!(
+            code(&res),
+            "process.target_inactive",
+            "{method} {uri}: {res}"
+        );
+    }
+    assert_eq!(
+        s.bus.agent().unwrap().runs().len(),
+        runs_before,
+        "refused actions on a sleeping Instance must not contact the node"
+    );
+
+    // An Instance that is not active (e.g. failed) also refuses with 409 process.target_inactive.
+    db::instances::set_power(5, db::instances::power::AWAKE, Utc::now())
+        .await
+        .unwrap();
+    db::sql("UPDATE instances SET status = 'failed' WHERE id = 5")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    let (status, res) = call(&s, Method::POST, P, Some(create_body.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "process.target_inactive", "{res}");
+
+    // Once active and awake again, actions succeed.
+    db::sql("UPDATE instances SET status = 'active' WHERE id = 5")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    let (status, res) = call(&s, Method::POST, &format!("{P}/{pid}/restart"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
 }
 
 #[laravel::test(app = with_online_agent)]

@@ -5,10 +5,21 @@
 //! `newest_cut`, `next_line`, `EntryCut`). The live follow in `executor/logs/journal.rs` shares
 //! [`EntryCut`].
 
-use std::{io::BufRead, process::Stdio};
+use std::{
+    io::BufRead,
+    process::Stdio,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 /// systemd's `journalctl`, present on every supported Ubuntu node.
 pub const JOURNALCTL: &str = "/usr/bin/journalctl";
+/// How long one `journalctl` read may take before the agent kills it and fails the read.
+/// Stays below the Gateway's 30-second `process.logs` order timeout.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(25);
 /// One text format for bounded journal reads.
 pub const TEXT_FORMAT: [&str; 2] = ["--output=short-iso", "--utc"];
 /// The most bytes of lines one entry makes, indent included.
@@ -20,15 +31,27 @@ pub const MAX_LINE_READ: usize = 2 * MAX_ENTRY_TEXT_BYTES;
 const READ_BUFFER: usize = 64 * 1024;
 
 /// The unit's newest `lines` entries, newest first, each cut by [`EntryCut`], and stopped after
-/// `max_bytes` bytes. `command` starts `journalctl` (on the node, or in a container through
-/// `incus exec`); this adds the read's own arguments. `journalctl` is stopped at the limit, so
-/// the node does bounded work however long an entry is. Its exit status does not count: a read
-/// that stopped early killed it.
+/// `max_bytes` bytes or [`READ_TIMEOUT`]. `command` starts `journalctl` (on the node, or in a
+/// container through `incus exec`); this adds the read's own arguments. `journalctl` is stopped at
+/// the limit, so the node does bounded work however long an entry is. Its exit status does not
+/// count: a read that stopped early killed it.
 pub fn read_newest_with(
+    command: std::process::Command,
+    unit: &str,
+    lines: usize,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    read_newest_within(command, unit, lines, max_bytes, READ_TIMEOUT)
+}
+
+/// [`read_newest_with`] with an explicit wall-clock `timeout`. If `journalctl` (or `incus exec`)
+/// does not finish within `timeout`, the child is killed and `ErrorKind::TimedOut` is returned.
+pub fn read_newest_within(
     mut command: std::process::Command,
     unit: &str,
     lines: usize,
     max_bytes: usize,
+    timeout: Duration,
 ) -> std::io::Result<Vec<u8>> {
     let mut child = command
         .args(["--no-pager", "--quiet"])
@@ -47,12 +70,61 @@ pub fn read_newest_with(
         .stdout
         .take()
         .ok_or_else(|| std::io::Error::other("journalctl has no output pipe"))?;
+    let child = Arc::new(Mutex::new(Some(child)));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let child = Arc::clone(&child);
+        let done = Arc::clone(&done);
+        let timed_out = Arc::clone(&timed_out);
+        std::thread::spawn(move || {
+            let (lock, cv) = &*done;
+            let mut finished = lock.lock().expect("journalctl watchdog lock poisoned");
+            let deadline = Instant::now() + timeout;
+            while !*finished {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (guard, wait) = cv
+                    .wait_timeout(finished, rem)
+                    .expect("journalctl watchdog lock poisoned");
+                finished = guard;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+            if !*finished {
+                timed_out.store(true, Ordering::SeqCst);
+                if let Some(c) = child
+                    .lock()
+                    .expect("journalctl child lock poisoned")
+                    .as_mut()
+                {
+                    let _ = c.kill();
+                }
+            }
+        })
+    };
     let output = newest_cut(
         std::io::BufReader::with_capacity(READ_BUFFER, stdout),
         max_bytes,
     );
-    let _ = child.kill();
-    let _ = child.wait();
+    {
+        let (lock, cv) = &*done;
+        *lock.lock().expect("journalctl watchdog lock poisoned") = true;
+        cv.notify_one();
+    }
+    let _ = watchdog.join();
+    if let Some(mut c) = child.lock().expect("journalctl child lock poisoned").take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if timed_out.load(Ordering::SeqCst) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("journalctl did not finish within {}s", timeout.as_secs()),
+        ));
+    }
     output
 }
 
@@ -312,6 +384,37 @@ mod tests {
                 format!("{indent}{MESSAGE_CUT}"),
                 after.to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn hanging_journalctl_times_out_and_kills_child() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 60", "--"]);
+        let started = Instant::now();
+        let err = read_newest_within(cmd, "test.service", 10, 4096, Duration::from_millis(150))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hanging journalctl took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn fast_journalctl_returns_output_before_timeout() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '2026-12-08T00:00:00+00:00 host web[1]: ok\\n'",
+            "--",
+        ]);
+        let out =
+            read_newest_within(cmd, "test.service", 10, 4096, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "2026-12-08T00:00:00+00:00 host web[1]: ok\n"
         );
     }
 }

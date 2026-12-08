@@ -167,6 +167,37 @@ async fn load(r: &AnyRow) -> Result<Instance> {
 }
 
 /// The Instance's `.env` values, one row per key.
+/// Lightweight lifecycle and power state of an Instance for Process admission checks, without
+/// loading or decrypting `instance_environment`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetState {
+    pub status: String,
+    pub kind: String,
+    pub power: String,
+}
+
+impl TargetState {
+    pub fn is_production(&self) -> bool {
+        self.kind == kind::PRODUCTION
+    }
+}
+
+/// Reads the lifecycle status, kind, and power state of Instance `id`.
+pub async fn target_state(id: i64) -> Result<Option<TargetState>> {
+    sql("SELECT status, kind, power FROM instances WHERE id = ?1")?
+        .bind(id)
+        .select_one()
+        .await?
+        .map(|r| {
+            Ok(TargetState {
+                status: r.try_get(0)?,
+                kind: r.try_get(1)?,
+                power: r.try_get(2)?,
+            })
+        })
+        .transpose()
+}
+
 pub async fn environment(id: i64) -> Result<Map<String, Value>> {
     let rows =
         sql("SELECT key, value FROM instance_environment WHERE instance_id = ?1 ORDER BY key")?

@@ -58,6 +58,10 @@ pub enum ProcessError {
     },
     /// The Instance named has no container on this node.
     TargetUnavailable {},
+    /// The Instance's container exists on this node, but is not running (e.g., frozen or stopped).
+    TargetInactive {
+        status: String,
+    },
     StartFailed {
         step: String,
         restored: bool,
@@ -121,6 +125,7 @@ impl ProcessError {
             Self::NameCollision { .. } => "process.name_collision",
             Self::NotFound { .. } => "process.not_found",
             Self::TargetUnavailable {} => "process.target_unavailable",
+            Self::TargetInactive { .. } => "process.target_inactive",
             Self::StartFailed { .. } => "process.start_failed",
             Self::StopFailed { .. } => "process.stop_failed",
             Self::RestartFailed { .. } => "process.restart_failed",
@@ -142,6 +147,7 @@ impl ProcessError {
             Self::NameCollision { .. } => "a unit with the Process's name is not the Process's own",
             Self::NotFound { .. } => "the Process has no unit",
             Self::TargetUnavailable {} => "the Instance has no container on this node",
+            Self::TargetInactive { .. } => "the Instance container is not running",
             Self::StartFailed { .. } => "the Process did not start",
             Self::StopFailed { .. } => "the Process did not stop",
             Self::RestartFailed { .. } => "the Process did not restart",
@@ -173,6 +179,7 @@ impl fmt::Display for ProcessError {
             Self::NotFound { step } => return write!(f, " (step {step})"),
             Self::UpgradeRolledBack { detail } => return write!(f, " ({detail})"),
             Self::TargetUnavailable {} => return Ok(()),
+            Self::TargetInactive { status } => return write!(f, " ({status})"),
             Self::StartFailed {
                 step,
                 restored,

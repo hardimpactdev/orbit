@@ -96,8 +96,9 @@ impl Programs for Container {
         })
     }
 
-    /// `journalctl` streams through the `incus` command, as a Schedule's journal does: the bounded read stops it once
-    /// it has enough.
+    /// `journalctl` streams through the `incus` command, as a Schedule's journal does: the bounded
+    /// read (`journal::read_newest_with`) stops it once it has enough or after
+    /// `journal::READ_TIMEOUT`.
     fn journalctl(&self) -> Command {
         let mut command = Command::new("incus");
         command.args([
