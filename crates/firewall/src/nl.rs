@@ -308,6 +308,74 @@ mod socket {
             Ok(Self(owned))
         }
 
+        /// Reserves room for the atomic datagram and for the ACKs the kernel queues during sendto.
+        pub(crate) fn reserve_batch(&self, bytes: usize, acknowledgements: u32) -> io::Result<()> {
+            // netlink_sendmsg reserves 32 bytes from sk_sndbuf for overhead.
+            let send = bytes
+                .checked_add(32)
+                .and_then(|len| i32::try_from(len).ok())
+                .ok_or_else(|| io::Error::other("netlink batch exceeds socket buffer range"))?;
+            // Each ACK is a separate skb. Budget for its kernel overhead as well as its payload.
+            let receive = i32::try_from(acknowledgements)
+                .ok()
+                .and_then(|count| count.checked_mul(2048))
+                .ok_or_else(|| io::Error::other("netlink ACKs exceed socket buffer range"))?;
+            self.reserve_buffer(libc::SO_SNDBUF, libc::SO_SNDBUFFORCE, send)
+                .map_err(|err| io::Error::other(format!("reserving netlink send buffer: {err}")))?;
+            self.reserve_buffer(libc::SO_RCVBUF, libc::SO_RCVBUFFORCE, receive)
+                .map_err(|err| io::Error::other(format!("reserving netlink ACK buffer: {err}")))
+        }
+
+        fn reserve_buffer(&self, option: i32, force: i32, needed: i32) -> io::Result<()> {
+            let option_len = size_of::<i32>() as libc::socklen_t;
+            let current = || {
+                let mut size = 0i32;
+                let mut len = option_len;
+                // SAFETY: size and len are writable and len is the size of the output buffer.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        self.0.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        std::ptr::from_mut(&mut size).cast(),
+                        &mut len,
+                    )
+                };
+                if rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(size)
+                }
+            };
+            if current()? >= needed {
+                return Ok(());
+            }
+            // Linux doubles the requested buffer size for bookkeeping.
+            let requested = needed.div_euclid(2) + needed.rem_euclid(2);
+            let set = |option| {
+                // SAFETY: requested is a live i32 of option_len bytes.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        self.0.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        std::ptr::from_ref(&requested).cast(),
+                        option_len,
+                    )
+                };
+                if rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            };
+            set(option)?;
+            if current()? < needed {
+                set(force)?;
+            }
+            Ok(())
+        }
+
         /// Sends one buffer to the kernel.
         ///
         /// # Panics

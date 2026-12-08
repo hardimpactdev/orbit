@@ -33,7 +33,8 @@ impl NodeNetfilter {
         let socket =
             Socket::open(NETLINK_NETFILTER).map_err(|e| failed("firewall.apply_failed", e))?;
         socket
-            .send(&buf)
+            .reserve_batch(buf.len(), last - first - 1)
+            .and_then(|()| socket.send(&buf))
             .map_err(|e| failed("firewall.apply_failed", e))?;
         // Begin and end carry no ACK flag: every message between them is acknowledged.
         let mut waiting: std::collections::BTreeSet<u32> = (first + 1..last).collect();
@@ -141,5 +142,40 @@ impl Netfilter for NodeNetfilter {
             }
         }
         Ok(live)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{policy, rules};
+
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN in a disposable network namespace"]
+    fn max_rules_fit_in_one_atomic_batch() {
+        let table = "orbit_firewall_capacity_test";
+        let kernel = NodeNetfilter;
+        let operator_rules: Vec<_> = (0..rules::MAX_RULES)
+            .map(|index| rules::FirewallRule {
+                id: index as u64 + 1,
+                action: rules::Verdict::Allow,
+                port: format!("{}:{}", 20000 + index, 21000 + index),
+                protocol: rules::Transport::Any,
+                source: "2001:db8:abcd::/64".into(),
+            })
+            .collect();
+        let (input, forward) = rules::table_rules(&operator_rules);
+        let policy = policy::HostPolicy::enforce();
+        // Keep the test table's drops off the namespace's live packet path.
+        let mut ruleset = policy::render_with_policy(table, &input, &forward, &policy).unwrap();
+        for chain in &mut ruleset.chains {
+            chain.base = None;
+        }
+        let result = kernel.replace(&ruleset).and_then(|()| kernel.read(table));
+        let cleanup = kernel.remove(table);
+        let live = result.unwrap();
+        cleanup.unwrap();
+        assert_eq!(live.rules.len(), ruleset.rules.len());
+        assert_eq!(live.comment.as_deref(), Some(ruleset.comment.as_str()));
     }
 }
