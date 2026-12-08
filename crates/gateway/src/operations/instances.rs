@@ -134,12 +134,14 @@ pub fn render_env(values: &Map<String, Value>) -> String {
     out
 }
 
-/// One value as its `.env` line holds it after `=`: bare, or double-quoted with `\` and `"` escaped where phpdotenv
-/// would otherwise read it differently. A secret.
+/// One literal value as its `.env` line holds it after `=`, with quoting and escapes for phpdotenv. A secret.
 pub fn render_value(v: &Value) -> String {
     let v = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
-    if v.contains([' ', '#', '"', '\'', '$', '\\', '\n']) {
-        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+    if v.contains(|c| matches!(c, '\t'..='\r' | ' ' | '#' | '"' | '\'' | '$' | '\\')) {
+        let escaped = v
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$");
         format!("\"{escaped}\"")
     } else {
         v
@@ -1207,6 +1209,22 @@ mod tests {
         assert_eq!(application(&instance(None), &p), "/srv/workspace");
         assert_eq!(web_root(&instance(None), &p), None);
         assert!(!serves_web(&p));
+    }
+
+    #[test]
+    fn env_values_render_as_literal_dotenv_values() {
+        // These encodings round-trip through Dotenv::parse with APP_KEY already defined.
+        for (value, encoded) in [
+            ("pw${APP_KEY}x", r#""pw\${APP_KEY}x""#),
+            ("$1", r#""\$1""#),
+            ("a\tb", "\"a\tb\""),
+            ("a\u{b}b", "\"a\u{b}b\""),
+            ("a\u{c}b", "\"a\u{c}b\""),
+            (r#"a#"'\"#, r#""a#\"'\\""#),
+            (r"\${APP_KEY}", r#""\\\${APP_KEY}""#),
+        ] {
+            assert_eq!(render_value(&json!(value)), encoded, "input {value:?}");
+        }
     }
 
     #[test]

@@ -307,10 +307,15 @@ fn referenced(lines: &[Vec<u8>], span: &Span) -> bool {
         }
         joined.extend_from_slice(&lines[index]);
     }
-    joined
-        .windows(2)
-        .enumerate()
-        .any(|(index, pair)| pair == b"${" && (index == 0 || joined[index - 1] != b'\\'))
+    joined.windows(2).enumerate().any(|(index, pair)| {
+        pair == b"${"
+            && joined[..index]
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte == b'\\')
+                .count()
+                .is_multiple_of(2)
+    })
 }
 
 /// Each key's assignment spans. An unclosed multiline value fails with its opening line.
@@ -512,6 +517,39 @@ mod edit_tests {
 mod report_tests {
     use super::{dotenv_check, dotenv_edit, Pair, Written};
     use crate::sha256 as sha256_hex;
+
+    #[test]
+    fn a_rendered_literal_round_trips_and_can_be_updated_again() {
+        let file = b"APP_KEY=actual-key\nAPI_SECRET=old\n";
+        let rendered = "\"pw\\${APP_KEY}x \\$1\t# \\\"' \\\\\\${APP_KEY}\\\\\"";
+        let literal = pairs(&[("API_SECRET", rendered)]);
+        let (out, report) = dotenv_edit(file, &literal, &[]).unwrap();
+        let out = out.unwrap();
+        assert_eq!(
+            out,
+            format!("APP_KEY=actual-key\nAPI_SECRET={rendered}\n").into_bytes()
+        );
+        assert_eq!(report.written, ["API_SECRET"]);
+
+        let (again, report) = dotenv_edit(&out, &literal, &[]).unwrap();
+        assert!(again.is_none());
+        assert_eq!(report.unchanged, ["API_SECRET"]);
+
+        let (next, report) = dotenv_edit(&out, &pairs(&[("API_SECRET", "new")]), &[]).unwrap();
+        assert_eq!(
+            next.as_deref(),
+            Some(&b"APP_KEY=actual-key\nAPI_SECRET=new\n"[..])
+        );
+        assert_eq!(report.written, ["API_SECRET"]);
+    }
+
+    #[test]
+    fn a_reference_after_an_escaped_backslash_is_kept() {
+        let file = b"APP_KEY=actual-key\nAPI_SECRET=\"\\\\${APP_KEY}\"\n";
+        let (out, report) = dotenv_edit(file, &pairs(&[("API_SECRET", "new")]), &[]).unwrap();
+        assert!(out.is_none());
+        assert_eq!(report.kept, ["API_SECRET"]);
+    }
 
     fn pairs(values: &[(&str, &str)]) -> Vec<Pair> {
         values
