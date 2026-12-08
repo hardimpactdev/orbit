@@ -1025,7 +1025,6 @@ async fn create(
 
     let mut test_database: Option<String> = None;
     let mut test_processes: Option<i64> = None;
-    let mut shared_owner = false;
 
     let (database, username, password, acl_rules): (String, String, String, Option<String>) =
         match server.driver.as_str() {
@@ -1115,18 +1114,13 @@ async fn create(
                     });
                     return Ok(accepted(op));
                 }
+                // An Instance's own owner; the admission transaction swaps in its active shared owner if it has one.
                 let (username, password) = if let Some((inst, proj)) = &owner_instance {
-                    if let Some((u, pw)) = ddb::owner_for_instance(server.id, inst.id).await? {
-                        shared_owner = true;
-                        (u, pw.as_str().to_owned())
-                    } else {
-                        let u =
-                            limited_name(&format!("{}_{}", proj.slug, inst.name), USER_MAX_LENGTH);
-                        if reserved_for("pgsql", &u) {
-                            return Err(reserved_error(&u));
-                        }
-                        (u, generated_password()?)
+                    let u = limited_name(&format!("{}_{}", proj.slug, inst.name), USER_MAX_LENGTH);
+                    if reserved_for("pgsql", &u) {
+                        return Err(reserved_error(&u));
                     }
+                    (u, generated_password()?)
                 } else {
                     let u = limited_name(&body.slug, USER_MAX_LENGTH);
                     if reserved_for("pgsql", &u) {
@@ -1174,18 +1168,13 @@ async fn create(
                         format!("{database} is a system database"),
                     ));
                 }
+                // An Instance's own owner; the admission transaction swaps in its active shared owner if it has one.
                 let (username, password) = if let Some((inst, proj)) = &owner_instance {
-                    if let Some((u, pw)) = ddb::owner_for_instance(server.id, inst.id).await? {
-                        shared_owner = true;
-                        (u, pw.as_str().to_owned())
-                    } else {
-                        let u =
-                            limited_name(&format!("{}_{}", proj.slug, inst.name), USER_MAX_LENGTH);
-                        if reserved_for("mysql", &u) {
-                            return Err(reserved_error(&u));
-                        }
-                        (u, generated_password()?)
+                    let u = limited_name(&format!("{}_{}", proj.slug, inst.name), USER_MAX_LENGTH);
+                    if reserved_for("mysql", &u) {
+                        return Err(reserved_error(&u));
                     }
+                    (u, generated_password()?)
                 } else {
                     let u = limited_name(&body.slug, USER_MAX_LENGTH);
                     if reserved_for("mysql", &u) {
@@ -1242,18 +1231,7 @@ async fn create(
             }
         };
 
-    let pool_spec = owner_instance.as_ref().and_then(|(inst, _)| {
-        test_database
-            .as_deref()
-            .zip(test_processes)
-            .map(|(td, tp)| PoolSpec {
-                owner_instance_id: inst.id,
-                test_database: td,
-                test_processes: tp,
-                shared_owner,
-            })
-    });
-    let (op, claim) = super::transaction(async || {
+    let (op, claim, shared_owner) = super::transaction(async || {
         let current = find_server(&server.slug).await?;
         if current.status != "active" {
             return Err(ApiError::conflict(
@@ -1263,6 +1241,27 @@ async fn create(
         }
         let claim = claim_server(&state, server.id)?;
         ensure_no_running_server_op(server.id).await?;
+        // One owner per Instance per server (Orbit's `credentials`): an active database of the Instance proved it.
+        let shared = match &owner_instance {
+            Some((inst, _)) => ddb::owner_for_instance(server.id, inst.id).await?,
+            None => None,
+        };
+        let shared_owner = shared.is_some();
+        let (username, password) = shared.map_or_else(
+            || (username.clone(), password.clone()),
+            |(u, pw)| (u, pw.as_str().to_owned()),
+        );
+        let pool_spec = owner_instance.as_ref().and_then(|(inst, _)| {
+            test_database
+                .as_deref()
+                .zip(test_processes)
+                .map(|(td, tp)| PoolSpec {
+                    owner_instance_id: inst.id,
+                    test_database: td,
+                    test_processes: tp,
+                    shared_owner,
+                })
+        });
         ddb::insert_database_with_pool_in_tx(
             &NewDatabase {
                 slug: &body.slug,
@@ -1306,7 +1305,7 @@ async fn create(
             "reserved": true,
         });
         let op = operations::record(&server.node, kind::CREATE, input).await?;
-        Ok((op, claim))
+        Ok((op, claim, shared_owner))
     })
     .await?;
     operations::run(&state, op.clone(), {

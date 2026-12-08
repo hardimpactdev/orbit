@@ -131,3 +131,61 @@ async fn instance_owned_failed_create_never_adopts_a_foreign_owner(app: Applicat
         (json!(true), json!(true))
     );
 }
+
+/// Only an active database of the Instance lends its owner: a failed one may hold a login Orbit did not make, so a
+/// second create never adopts it or overwrites its password.
+#[laravel::test(app = scripted_app)]
+async fn a_failed_instance_database_never_lends_its_owner(app: Application) {
+    let s = state(&app).await;
+    let inst = pg_with_instance(&s).await;
+    let done = create(
+        &s,
+        json!({"slug": "broken", "server": "pg", "instance_id": inst}),
+    )
+    .await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let failed = ddb::get_database("broken").await.unwrap().unwrap();
+    let creates = |s: &TestState| {
+        let agent = s.bus.agent().unwrap().clone();
+        agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::DATABASE_CREATE)
+            .count()
+    };
+    let before = creates(&s);
+
+    // The failed record still holds the owner name, so the next create refuses instead of taking the login over.
+    let (status, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections",
+        Some(json!({"slug": "shop-next", "server": "pg", "instance_id": inst})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "database.name_conflict");
+    assert_eq!(creates(&s), before, "no create reaches the node");
+    assert!(ddb::get_database("shop-next").await.unwrap().is_none());
+    assert_eq!(
+        ddb::get_database("broken")
+            .await
+            .unwrap()
+            .unwrap()
+            .password
+            .as_str(),
+        failed.password.as_str()
+    );
+
+    // Once the failed record is gone, the Instance gets a fresh owner of its own.
+    assert_eq!(destroy(&s, "broken").await["status"], "succeeded");
+    let done = create(
+        &s,
+        json!({"slug": "shop-next", "server": "pg", "instance_id": inst}),
+    )
+    .await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(last(&s, action::DATABASE_CREATE)["adopt_owner"], false);
+    let fresh = ddb::get_database("shop-next").await.unwrap().unwrap();
+    assert_ne!(fresh.password.as_str(), failed.password.as_str());
+}

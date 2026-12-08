@@ -627,14 +627,15 @@ pub async fn insert_registered_database(
     .await
 }
 
-/// The existing owner credentials for `instance_id` on `server_id`, if it already owns a database
-/// there (Orbit's `credentials`: one shared owner per Instance per server).
+/// The owner credentials of `instance_id` on `server_id`, if an `active` database of the Instance there proved them
+/// (Orbit's `credentials`: one shared owner per Instance per server). A pending, failed or removing database never
+/// lends its owner: its create may have met a login Orbit did not make. Call it inside the admission transaction.
 pub async fn owner_for_instance(
     server_id: i64,
     instance_id: i64,
 ) -> Result<Option<(String, Encrypted<String>)>> {
     sql("SELECT username, password FROM database_connections
-         WHERE server_id = ?1 AND owner_instance_id = ?2 AND driver <> 'redis'
+         WHERE server_id = ?1 AND owner_instance_id = ?2 AND driver <> 'redis' AND status = 'active'
          ORDER BY id LIMIT 1")?
     .bind(server_id)
     .bind(instance_id)
