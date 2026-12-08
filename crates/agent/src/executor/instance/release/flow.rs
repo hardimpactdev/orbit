@@ -192,8 +192,8 @@ pub trait Releases {
     fn retire(&mut self, sha: &str) -> Result<(), String>;
     /// Deletes a release that does not autostart, and its record.
     fn discard(&mut self, sha: &str) -> Result<(), String>;
-    /// Deletes this Operation's `built-<operation>` snapshot.
-    fn discard_seal(&mut self) -> Result<(), String>;
+    /// Deletes the `built-<operation>` snapshot that `operation` left in preparation.
+    fn discard_seal(&mut self, operation: &str) -> Result<(), String>;
     fn address(&mut self, sha: &str) -> Result<String, String>;
     fn artifact(&mut self, sha: &str) -> Result<String, String>;
 }
@@ -694,7 +694,8 @@ fn release_unused(
                     drain(m, j, &sha)?;
                 }
                 m.discard(&sha)?;
-                m.discard_seal()?;
+                // Recovery cleans up an earlier Operation: its seal carries that Operation's id.
+                m.discard_seal(&j.operation)?;
             }
         }
     }

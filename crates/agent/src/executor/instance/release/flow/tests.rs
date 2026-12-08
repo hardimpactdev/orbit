@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
@@ -53,7 +53,9 @@ struct Fake {
     releases: BTreeMap<String, Box_>,
     prep: Option<bool>,
     prep_tree: String,
-    seal: bool,
+    /// The `built-<operation>` snapshots preparation holds.
+    seals: BTreeSet<String>,
+    operation: String,
     sha: String,
     public_down: bool,
     crash_at: Option<String>,
@@ -149,7 +151,7 @@ impl Releases for Fake {
     }
     fn clone_candidate(&mut self, artifact: &str) -> Result<(), String> {
         self.call("clone_candidate")?;
-        self.seal = true;
+        self.seals.insert(format!("built-{}", self.operation));
         let sha = self.sha.clone();
         self.releases.insert(
             sha,
@@ -161,7 +163,7 @@ impl Releases for Fake {
             },
         );
         self.call("seal_deleted")?;
-        self.seal = false;
+        self.seals.remove(&format!("built-{}", self.operation));
         Ok(())
     }
     fn candidate_access(&mut self, sha: &str) -> Result<(), String> {
@@ -323,9 +325,9 @@ impl Releases for Fake {
         self.records.remove(sha);
         Ok(())
     }
-    fn discard_seal(&mut self) -> Result<(), String> {
+    fn discard_seal(&mut self, operation: &str) -> Result<(), String> {
         self.call("discard_seal")?;
-        self.seal = false;
+        self.seals.remove(&format!("built-{operation}"));
         Ok(())
     }
     fn address(&mut self, sha: &str) -> Result<String, String> {
@@ -354,6 +356,7 @@ fn steps() -> Vec<Step> {
 
 fn plan(m: &mut Fake, op: &str, sha: &str, action: Action) -> Plan {
     m.sha = sha.into();
+    m.operation = op.into();
     Plan {
         operation: op.into(),
         action,
@@ -668,6 +671,21 @@ fn a_new_operation_recovers_an_abandoned_one_first() {
     assert!(m.did("discard:c2"));
     assert_eq!(m.inventory.live.as_deref(), Some("c3"));
     assert_eq!(m.inventory.old.as_deref(), Some("c1"));
+}
+
+/// An agent that died after the candidate clone left that Operation's `built-<operation>` seal: the next Operation's
+/// recovery removes that seal, not one named after itself.
+#[test]
+fn recovery_discards_the_abandoned_operations_seal() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.crash_at = Some("seal_deleted".into());
+    let p = plan(&mut m, "op2", "c2", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    assert!(m.seals.contains("built-op2"));
+    let out = deploy(&mut m, "op3", "c3").unwrap();
+    assert_eq!(out["phases"]["recover"]["state"], "done");
+    assert!(m.seals.is_empty(), "{:?}", m.seals);
 }
 
 #[test]

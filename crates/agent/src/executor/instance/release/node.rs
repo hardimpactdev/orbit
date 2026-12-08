@@ -1630,8 +1630,8 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         }
     }
 
-    fn discard_seal(&mut self) -> Result<(), String> {
-        let seal = format!("built-{}", self.operation()?);
+    fn discard_seal(&mut self, operation: &str) -> Result<(), String> {
+        let seal = format!("built-{operation}");
         let prep = self.prep();
         if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
             snapshot(&self.project, &prep, &seal, "absent")?;
