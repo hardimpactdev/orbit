@@ -968,11 +968,10 @@ async fn update_job(
     };
     let app_url = route.instance_id.filter(|_| domain != route.domain);
     if let Some(rollback) = operations::load_step(STEP_ROLLBACK_START).await? {
-        return finish_update_rollback(&state, &route, &domain, own, app_url, &rollback).await;
+        return finish_update_rollback(&state, &route, &domain, app_url, &rollback).await;
     }
     if operations::load_step(STEP_RECORD).await?.is_none() {
         record_route_update(route.id, own, app_url, &domain, &publication).await?;
-        operations::record_step(STEP_RECORD, &json!({})).await?;
     }
     let caddy = match operations::load_step(STEP_CONVERGE).await? {
         Some(done) => done,
@@ -984,8 +983,7 @@ async fn update_job(
             Err(e) => {
                 let rollback = json!({"error": e, "converge": false});
                 operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
-                return finish_update_rollback(&state, &route, &domain, own, app_url, &rollback)
-                    .await;
+                return finish_update_rollback(&state, &route, &domain, app_url, &rollback).await;
             }
         },
     };
@@ -1003,10 +1001,8 @@ async fn update_job(
                         "converge": true,
                     });
                     operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
-                    return finish_update_rollback(
-                        &state, &route, &domain, own, app_url, &rollback,
-                    )
-                    .await;
+                    return finish_update_rollback(&state, &route, &domain, app_url, &rollback)
+                        .await;
                 }
             },
         },
@@ -1016,6 +1012,9 @@ async fn update_job(
     Ok(json!({"route": route, "caddy": caddy, "app_url_written": written}))
 }
 
+/// Records the new domain and publication, the own Instance's domain and the target Instance's new `APP_URL`, with
+/// `forward.record` in one transaction. The step keeps a snapshot of the target Instance's `domain` and `APP_URL`
+/// from before, so a rollback (also after a Gateway restart) restores a customized `APP_URL` verbatim.
 async fn record_route_update(
     route_id: i64,
     own: Option<i64>,
@@ -1023,32 +1022,70 @@ async fn record_route_update(
     domain: &str,
     publication: &str,
 ) -> Result<(), String> {
-    if !rdb::update(route_id, domain, publication, None, Utc::now())
-        .await
-        .map_err(db_err)?
-    {
-        return Err(format!(
+    let recorded = laravel::db::transaction(async |_| {
+        let now = Utc::now();
+        let snapshot = match app_url {
+            Some(i) => capture_instance_url(i).await?,
+            None => InstanceUrlSnapshot::default(),
+        };
+        if !rdb::update(route_id, domain, publication, None, now).await? {
+            return Ok(false);
+        }
+        if let Some(i) = own {
+            crate::db::instances::rename(i, None, Some(domain), now).await?;
+        }
+        if let Some(i) = app_url {
+            let url = json!(format!("https://{domain}"));
+            crate::db::instances::put_environment(i, "APP_URL", &url).await?;
+        }
+        record_step_in_tx(STEP_RECORD, &json!({"snapshot": snapshot}), now).await?;
+        Ok(true)
+    })
+    .await
+    .map_err(db_err)?;
+    if recorded {
+        Ok(())
+    } else {
+        Err(format!(
             "route.domain_conflict: another Route already serves {domain}"
-        ));
+        ))
     }
-    if let Some(i) = own {
-        crate::db::instances::rename(i, None, Some(domain), Utc::now())
-            .await
-            .map_err(db_err)?;
+}
+
+/// Puts the previous domain and publication back on the Route and restores the target Instance's `domain` and
+/// `APP_URL` from `forward.record`'s snapshot (an own Instance's domain is in it), with `rollback.record`. The running
+/// update reserved the previous domain, so no other Route took it meanwhile.
+async fn restore_route_update(route: &Route, app_url: Option<i64>) -> Result<(), String> {
+    let snapshot: Option<InstanceUrlSnapshot> = operations::load_step(STEP_RECORD)
+        .await?
+        .map(|v| serde_json::from_value(v["snapshot"].clone()).unwrap_or_default());
+    let restored = laravel::db::transaction(async |_| {
+        let now = Utc::now();
+        if !rdb::update(route.id, &route.domain, &route.publication, None, now).await? {
+            return Ok(false);
+        }
+        if let (Some(i), Some(snapshot)) = (app_url, &snapshot) {
+            restore_instance_url(i, snapshot, now).await?;
+        }
+        record_step_in_tx(STEP_ROLLBACK_RECORD, &json!({}), now).await?;
+        Ok(true)
+    })
+    .await
+    .map_err(db_err)?;
+    if restored {
+        Ok(())
+    } else {
+        Err(format!(
+            "route.domain_conflict: another Route already serves {}",
+            route.domain
+        ))
     }
-    if let Some(i) = app_url {
-        crate::db::instances::put_environment(i, "APP_URL", &json!(format!("https://{domain}")))
-            .await
-            .map_err(db_err)?;
-    }
-    Ok(())
 }
 
 async fn finish_update_rollback(
     state: &AppState,
     route: &Route,
     withdrawn: &str,
-    own: Option<i64>,
     app_url: Option<i64>,
     rollback: &Value,
 ) -> JobResult {
@@ -1058,8 +1095,7 @@ async fn finish_update_rollback(
         .to_owned();
     let revert_caddy = rollback["converge"].as_bool().unwrap_or(false);
     if operations::load_step(STEP_ROLLBACK_RECORD).await?.is_none() {
-        record_route_update(route.id, own, app_url, &route.domain, &route.publication).await?;
-        operations::record_step(STEP_ROLLBACK_RECORD, &json!({})).await?;
+        restore_route_update(route, app_url).await?;
     }
     if revert_caddy
         && operations::load_step(STEP_ROLLBACK_CONVERGE)

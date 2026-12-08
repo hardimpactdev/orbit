@@ -616,6 +616,55 @@ fn a_failed_app_url_write_puts_the_route_back() {
     }));
 }
 
+/// A failed route:update restores the APP_URL the Instance stored before, not `https://<old domain>`: a customized
+/// value comes back verbatim, and an Instance that stored none loses the line the forward write added.
+#[test]
+fn a_failed_update_restores_the_previous_app_url() {
+    for before in [Some("https://shop.orbit/app"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(failing_env_write);
+        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            let (i, r) = dev_instance_with_route(&agent).await;
+            match before {
+                Some(url) => idb::put_environment(i, "APP_URL", &json!(url))
+                    .await
+                    .unwrap(),
+                None => idb::delete_environment(i, "APP_URL").await.unwrap(),
+            }
+            let (status, res) = call(
+                &s,
+                Method::PATCH,
+                &format!("/api/v1/routes/{r}"),
+                Some(json!({"domain": "store.orbit"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+
+            let instance = idb::get(i).await.unwrap().unwrap();
+            assert_eq!(instance.domain.as_deref(), Some("shop.orbit"));
+            assert_eq!(
+                instance.environment.get("APP_URL").and_then(Value::as_str),
+                before
+            );
+            let rollback = &agent.runs()[3];
+            assert_eq!(rollback.kind, action::INSTANCE_SYNC_ENVIRONMENT);
+            match before {
+                Some(url) => assert_eq!(
+                    rollback.params["set"],
+                    json!([{"key": "APP_URL", "value": url}])
+                ),
+                None => assert_eq!(rollback.params["remove"][0]["key"], "APP_URL"),
+            }
+        }));
+    }
+}
+
 /// When the `.env` write succeeds but a unit fails to render for the new domain, the rollback writes the restored
 /// APP_URL to the `.env` again, so it never names a domain without a Route; a rollback that runs again after a
 /// Gateway restart does the same.
