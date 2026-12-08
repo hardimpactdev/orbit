@@ -9,10 +9,8 @@
 //! the `database_state`. The dump is never held whole in memory or written to the Gateway's disk.
 
 use std::{
-    collections::HashSet,
     io,
     pin::Pin,
-    sync::{LazyLock, Mutex},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -23,7 +21,6 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt as _};
 use laravel::container::Inject;
 pub(super) use laravel::http::middleware::LimitBody;
@@ -34,6 +31,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::{claim_server, ensure_no_running_server_op, find, kind, settled};
+use crate::locks::{Claim, Key, ResourceKind};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted},
@@ -53,38 +51,18 @@ pub(super) fn upload_timeout() -> Timeout {
     Timeout::after(Duration::from_secs(3600))
 }
 
-/// One database record: its id and when it was made, so a record made again under the same id is another one.
-type Key = (i64, DateTime<Utc>);
-
-/// The databases an import holds. Another import, a destroy, an update or a user change waits until it ends.
-static IMPORTING: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Mutex::default);
-
+/// The lock of one database record: its id and when it was made, so a record made again under the same id is another
+/// one. An import holds it; another import, a destroy, an update or a user change is refused while it does.
 fn key(d: &Database) -> Key {
-    (d.id, d.created_at)
+    Key::new(
+        ResourceKind::DatabaseImport,
+        format!("{}@{}", d.id, d.created_at.to_rfc3339()),
+    )
 }
 
 /// Whether an import holds the database.
-pub(super) fn busy(d: &Database) -> bool {
-    IMPORTING.lock().expect("importing").contains(&key(d))
-}
-
-/// Holds a database for one import; dropping it lets the database go.
-struct Hold(Key);
-
-impl Hold {
-    fn take(d: &Database) -> Option<Self> {
-        IMPORTING
-            .lock()
-            .expect("importing")
-            .insert(key(d))
-            .then_some(Self(key(d)))
-    }
-}
-
-impl Drop for Hold {
-    fn drop(&mut self) {
-        IMPORTING.lock().expect("importing").remove(&self.0);
-    }
+pub(super) fn busy(state: &AppState, d: &Database) -> bool {
+    state.locks.held(&key(d))
 }
 
 /// The request body as a reader that counts and hashes every byte it hands out and stops past [`DUMP_MAX`].
@@ -207,7 +185,7 @@ pub(super) async fn import(
     let mut params = serde_json::to_value(super::sql::login(&d, &server)?)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
     ensure_no_running_server_op(server.id).await?;
-    let hold = Hold::take(&d).ok_or_else(|| {
+    let hold = state.locks.try_claim([key(&d)]).map_err(|_| {
         ApiError::conflict(
             "operation.target_busy",
             format!("database {slug} is importing"),
@@ -284,7 +262,7 @@ fn store_unavailable(err: String) -> ApiError {
 async fn job(
     state: AppState,
     node: String,
-    hold: Hold,
+    hold: Claim,
     object: String,
     import: String,
     params: Value,
@@ -392,6 +370,7 @@ mod tests {
 
     use super::*;
     use crate::{api::tests::state, db::databases as ddb};
+    use chrono::Utc;
 
     fn hex(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
@@ -522,9 +501,9 @@ mod tests {
         let res = send(b"").await;
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(res.text().contains("database.import_too_large"));
-        assert!(!busy(&d().await));
+        assert!(!busy(&s, &d().await));
         // A second import waits for the first.
-        let first = Hold::take(&d().await).unwrap();
+        let first = s.locks.try_claim([key(&d().await)]).unwrap();
         let res = send(b"SELECT 1;").await;
         assert_eq!(res.status(), StatusCode::CONFLICT);
         assert!(res.text().contains("operation.target_busy"));

@@ -11,6 +11,7 @@ mod firewall;
 mod github;
 mod heartbeats;
 mod import;
+mod locks;
 mod logs;
 mod mcp;
 mod nats_auth;
@@ -186,12 +187,9 @@ pub struct AppState {
     pub conn_ports: (u16, u16),
     /// The newest state each node reported.
     pub node_states: converge::NodeStates,
-    /// Nodes a converge, role change or Tool change holds.
-    pub node_locks: converge::NodeLocks,
-    /// Nodes a Route publication or withdrawal holds (`409 route.publication_held`).
-    pub route_locks: converge::NodeLocks,
-    /// Database servers an Operation holds (`409 operation.target_busy`, key `database_server:{id}`).
-    pub database_server_locks: converge::NodeLocks,
+    /// Every lock an admission or a running job holds: nodes, Route publication, database servers, imports, Instances
+    /// running Operations hold, the capacity check and idempotency keys.
+    pub locks: locks::Locks,
     /// node:add's SSH step.
     pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
     /// The Gateway's NATS user and the auth callout's issuer.
@@ -235,9 +233,7 @@ impl AppState {
             domain_suffix: config.domain_suffix.as_str().into(),
             conn_ports: config.conn_ports,
             node_states: converge::NodeStates::default(),
-            node_locks: converge::NodeLocks::default(),
-            route_locks: converge::NodeLocks::default(),
-            database_server_locks: converge::NodeLocks::default(),
+            locks: locks::Locks::default(),
             bootstrap: Arc::new(ssh),
             agents: heartbeats::Agents::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
@@ -273,9 +269,7 @@ impl AppState {
             domain_suffix: "orbit".into(),
             conn_ports: (3800, 3999),
             node_states: converge::NodeStates::default(),
-            node_locks: converge::NodeLocks::default(),
-            route_locks: converge::NodeLocks::default(),
-            database_server_locks: converge::NodeLocks::default(),
+            locks: locks::Locks::default(),
             bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),
             nats_keys: Arc::new(
                 nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")

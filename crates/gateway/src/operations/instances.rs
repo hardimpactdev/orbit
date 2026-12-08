@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 
 use super::attach;
 use super::processes as jobs;
+use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
     db::{
@@ -584,7 +585,7 @@ async fn create_phases(
                 crate::objects::delete(state, crate::objects::Place::SeedArchives, name).await;
             }
             let units = &made["started"];
-            laravel::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
+            crate::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
                 .await
                 .map_err(db_err)?;
             let field = |k: &str| {
@@ -697,7 +698,7 @@ impl Attachments {
         if self.targets.is_empty() {
             return Ok(());
         }
-        laravel::db::transaction(async |_| {
+        crate::db::transaction(async |_| {
             let now = Utc::now();
             for (prefix, connection_id) in &self.targets {
                 ddb::set_target(id, prefix, *connection_id, now).await?;
@@ -914,27 +915,47 @@ pub fn busy_kinds() -> Vec<&'static str> {
     kinds
 }
 
-/// How often a held request reads the running Operations again.
-pub(crate) const HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// The lock key of Instance `id`, which running Operations of [`busy_kinds`] hold.
+pub fn instance_key(id: i64) -> Key {
+    Key::new(ResourceKind::Instance, id.to_string())
+}
 
-/// Orbit's Process admission lock: waits while a running Operation of `kinds` holds Instance `id`, up to `wait`.
-/// Answers whether the Instance came free. The caller checks again inside the transaction that records its Operation.
+/// The Instances an Operation of `kind` holds while it runs, from its input: the Instance it works on, a production
+/// Instance's candidate (an `instance.clone` holds it until it ends), and the Instance a Route moves away from
+/// (`route.target_set` rewrites its domain, `APP_URL` and units). None for a kind that holds no Instance.
+pub fn held_instances(kind: &str, input: &Value) -> Vec<Key> {
+    if !busy_kinds().contains(&kind) {
+        return Vec::new();
+    }
+    [
+        "instance_id",
+        "candidate_instance_id",
+        "previous_instance_id",
+    ]
+    .iter()
+    .filter_map(|field| input[*field].as_i64())
+    .map(instance_key)
+    .collect()
+}
+
+/// Whether a running Operation of `kinds` holds Instance `id`, for code that has no [`AppState`] at hand. Inside an
+/// admission transaction it answers with the holds of every Operation recorded before.
+pub async fn busy(id: i64, kinds: &[&str]) -> bool {
+    laravel::container::resolve::<AppState>()
+        .await
+        .is_ok_and(|state| state.locks.held_by(&instance_key(id), kinds))
+}
+
+/// Orbit's Process admission lock: waits while a running Operation of `kinds` holds Instance `id`, up to `wait`, on the
+/// lock map itself. Answers whether the Instance came free. The caller checks again inside the transaction that
+/// records its Operation.
 pub async fn wait_until_free(
+    state: &AppState,
     id: i64,
     kinds: &[&str],
     wait: std::time::Duration,
-) -> crate::db::Result<bool> {
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        if !idb::busy(id, kinds).await? {
-            return Ok(true);
-        }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Ok(false);
-        }
-        tokio::time::sleep(HOLD_POLL.min(deadline - now)).await;
-    }
+) -> bool {
+    state.locks.wait_free(&instance_key(id), kinds, wait).await
 }
 
 const STEP_DEPLOY_COMMITTED: &str = "deploy.committed";
@@ -1005,7 +1026,7 @@ async fn deploy_default(
             // Commit the seed, Processes, and whether Caddy needs a dev-server converge atomically
             // so a Gateway restart before the converge finishes still converges on resume.
             let now = Utc::now();
-            laravel::db::transaction(async |_| {
+            crate::db::transaction(async |_| {
                 idb::set_seed(id, &seed, &commit, now).await?;
                 let removed =
                     jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"])).await?;
@@ -1081,7 +1102,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     match res {
         Ok(out) => {
             // The Instance's leases and database ownership go with it, in the same transaction.
-            laravel::db::transaction(async |_| {
+            crate::db::transaction(async |_| {
                 ddb::forget_instance(id, Utc::now()).await?;
                 idb::delete(id).await
             })

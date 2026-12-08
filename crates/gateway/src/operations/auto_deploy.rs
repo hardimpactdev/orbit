@@ -322,7 +322,7 @@ async fn tick_one(state: &AppState, i: &Instance) -> Result<(), String> {
     let Some(live) = i.release_live.clone() else {
         return store(i, result("not_deployed", None, None)).await;
     };
-    if let Some(running) = running_deploy(i.id).await? {
+    if let Some(running) = running_deploy(state, i.id).await? {
         let r = if running == origin::AUTOMATIC {
             "deploying"
         } else {
@@ -374,11 +374,11 @@ async fn tick_one(state: &AppState, i: &Instance) -> Result<(), String> {
 }
 
 /// The origin of a deploy or rollback that holds the Instance now.
-async fn running_deploy(instance_id: i64) -> Result<Option<String>, String> {
-    let busy = idb::busy(instance_id, &ops::holding_kinds())
-        .await
-        .map_err(db_err)?;
-    if !busy {
+async fn running_deploy(state: &AppState, instance_id: i64) -> Result<Option<String>, String> {
+    if !state
+        .locks
+        .held_by(&ops::instance_key(instance_id), &ops::holding_kinds())
+    {
         return Ok(None);
     }
     let running = ddb::for_instance(instance_id)
@@ -399,7 +399,7 @@ pub async fn admit(
     commit: &str,
 ) -> Result<db::Operation, (&'static str, String)> {
     let internal = |e: laravel::Error| ("internal", e.to_string());
-    let checked = laravel::db::transaction(async |_| {
+    let checked = crate::db::transaction(async |_| {
         let Some(i) = idb::get(id).await? else {
             return Ok(Err((
                 "deployment.paused",
@@ -430,7 +430,10 @@ pub async fn admit(
                 format!("{commit} is blocked"),
             )));
         }
-        if idb::busy(id, &ops::busy_kinds()).await? {
+        if state
+            .locks
+            .held_by(&ops::instance_key(id), &ops::busy_kinds())
+        {
             return Ok(Err((
                 "operation.target_busy",
                 format!("instance {id} is busy"),

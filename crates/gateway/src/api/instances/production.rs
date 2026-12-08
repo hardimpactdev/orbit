@@ -252,7 +252,7 @@ async fn clone(
             ));
         }
         // The clone reads the candidate's workspace and wakes it: no other change of the candidate may run beside it.
-        if idb::busy(c.id, &super::ops::busy_kinds()).await? {
+        if crate::operations::instances::busy(c.id, &super::ops::busy_kinds()).await {
             return Err(ApiError::conflict(
                 "instance.lifecycle_busy",
                 format!("instance {} is busy with another operation", c.id),
@@ -339,7 +339,7 @@ async fn clone(
         if rdb::insert(&route, Utc::now()).await?.is_none() {
             return Err(crate::api::routes::domain_conflict(&domain));
         }
-        // The candidate holds until the clone ends: idb::busy and idb::clone_candidate match this id.
+        // The candidate holds until the clone ends: its lock map hold and idb::clone_candidate match this id.
         let input = json!({"instance_id": i.id, "candidate_instance_id": c.id, "name": i.name});
         let op = operations::record(&i.node, ops::CLONE, input).await?;
         Ok((i, op, claim))
@@ -367,7 +367,8 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
             ));
         }
         if i.status != status::ACTIVE
-            || idb::busy(i.id, &crate::operations::instances::busy_kinds()).await?
+            || crate::operations::instances::busy(i.id, &crate::operations::instances::busy_kinds())
+                .await
         {
             return Err(ApiError::conflict(
                 "operation.target_busy",

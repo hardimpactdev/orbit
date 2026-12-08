@@ -11,8 +11,8 @@
 //! show both, so drift is visible whenever a report arrives, not only during a converge. See
 //! `dev/converge-contract.md`.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
@@ -92,45 +92,6 @@ pub async fn listen(state: AppState) -> anyhow::Result<()> {
         state.node_states.record(observed, Utc::now());
     }
     anyhow::bail!("node state subscription ended")
-}
-
-/// Nodes a converge or a role change is working on. One node change at a time.
-#[derive(Clone, Default)]
-pub struct NodeLocks(Arc<Mutex<HashSet<String>>>);
-
-impl NodeLocks {
-    /// Holds every node in `nodes`, or none: the first busy node is the error.
-    pub fn claim(&self, nodes: &[String]) -> Result<Claim, String> {
-        let mut held = self.0.lock().unwrap();
-        if let Some(busy) = nodes.iter().find(|n| held.contains(*n)) {
-            return Err(busy.clone());
-        }
-        held.extend(nodes.iter().cloned());
-        Ok(Claim {
-            locks: self.clone(),
-            nodes: nodes.to_vec(),
-        })
-    }
-
-    /// Whether a claim holds `node` now.
-    pub fn held(&self, node: &str) -> bool {
-        self.0.lock().unwrap().contains(node)
-    }
-}
-
-/// Held nodes; dropping it frees them.
-pub struct Claim {
-    locks: NodeLocks,
-    nodes: Vec<String>,
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        let mut held = self.locks.0.lock().unwrap();
-        for n in &self.nodes {
-            held.remove(n);
-        }
-    }
 }
 
 /// What a node should have.
@@ -551,19 +512,5 @@ mod tests {
         states.record(observed(), now - TimeDelta::seconds(5));
         assert!(states.fresh("n1", now).is_some());
         assert!(states.fresh("n2", now).is_none());
-    }
-
-    #[test]
-    fn claims_are_all_or_nothing_and_free_on_drop() {
-        let locks = NodeLocks::default();
-        let a = locks.claim(&["n1".into(), "n2".into()]).unwrap();
-        assert_eq!(
-            locks.claim(&["n3".into(), "n2".into()]).err(),
-            Some("n2".into())
-        );
-        // n3 was not taken by the refused claim.
-        drop(locks.claim(&["n3".into()]).unwrap());
-        drop(a);
-        assert!(locks.claim(&["n1".into(), "n2".into()]).is_ok());
     }
 }

@@ -1280,6 +1280,67 @@ async fn operation_list_filters_and_pages(app: Application) {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Recording an Operation holds its Instance at once, so the next admission sees it; a rollback of the transaction that
+/// recorded it lets the Instance go again.
+#[laravel::test(app = crate::app::testing)]
+async fn a_rolled_back_admission_leaves_no_instance_hold(app: Application) {
+    let state = state(&app).await;
+    let held = crate::operations::instances::instance_key(7);
+    let kinds = crate::operations::instances::busy_kinds();
+    let refused: crate::db::Result<()> = crate::db::transaction(async |_| {
+        crate::operations::record(
+            "n",
+            crate::operations::instances::DEPLOY,
+            json!({"instance_id": 7}),
+        )
+        .await?;
+        assert!(state.locks.held_by(&held, &kinds));
+        Err(laravel::Error::msg("rollback"))
+    })
+    .await;
+    assert!(refused.is_err());
+    assert!(!state.locks.held(&held));
+}
+
+/// An Instance a running Operation held before a Gateway restart is held again once resume rebuilds the Operation: the
+/// lock map starts empty, and resume takes every running Operation's holds from its stored input before any job runs.
+#[laravel::test(app = crate::app::testing)]
+async fn resume_takes_back_the_instances_running_operations_hold(app: Application) {
+    let state = state(&app).await;
+    let held = crate::operations::instances::instance_key(42);
+    let deploy = db::Operation {
+        id: uuid::Uuid::new_v4(),
+        node: "n".into(),
+        kind: crate::operations::instances::DEPLOY.into(),
+        input: json!({"instance_id": 42}),
+        status: db::Status::Running,
+        result: None,
+        error: None,
+        created_at: Utc::now(),
+        finished_at: None,
+    };
+    db::insert_operation(&deploy).await.unwrap();
+    assert!(
+        state
+            .locks
+            .held_by(&held, &[crate::operations::instances::DEPLOY])
+    );
+
+    // The restarted Gateway's lock map holds nothing until resume.
+    let mut restarted = (*state).clone();
+    restarted.locks = crate::locks::Locks::default();
+    assert!(!restarted.locks.held(&held));
+    crate::operations::resume(&restarted).await.unwrap();
+    assert!(
+        restarted
+            .locks
+            .held_by(&held, &crate::operations::instances::busy_kinds())
+    );
+    // Its end releases the hold (here on the Gateway the end reaches).
+    finished(&state, &deploy.id.to_string()).await;
+    assert!(!state.locks.held(&held));
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Application) {
     let state = state(&app).await;
@@ -1302,9 +1363,9 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
         finished_at: None,
     };
     db::insert_operation(&stale).await.unwrap();
-    // Simulate a Gateway restart with a fresh in-memory node_locks table.
+    // Simulate a Gateway restart with a fresh in-memory lock map.
     let mut restarted = (*state).clone();
-    restarted.node_locks = crate::converge::NodeLocks::default();
+    restarted.locks = crate::locks::Locks::default();
     crate::operations::resume(&restarted).await.unwrap();
     let done = finished(&state, &stale.id.to_string()).await;
     assert_eq!(done["error"], crate::operations::interrupt::ERROR);
@@ -1317,7 +1378,12 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
     .await;
     assert_eq!(adds["data"][0]["status"], "running");
     // The resumed node.add reclaimed the per-node lock on the restarted Gateway.
-    assert!(restarted.node_locks.claim(&["n".into()]).is_err());
+    assert!(
+        restarted
+            .locks
+            .try_claim_all(crate::locks::ResourceKind::Node, &["n".into()])
+            .is_err()
+    );
 }
 
 static RECORDING: std::sync::LazyLock<std::sync::Arc<FakeBootstrap>> =
@@ -1670,8 +1736,15 @@ async fn role_add_refuses_conflict_with_installing_removing_or_failed_role(app: 
             .await
             .unwrap();
         // While pending, hold the node lock as an active install does: role conflict still wins over node.busy.
-        let _claim = (role_status == "pending")
-            .then(|| state.node_locks.claim(std::slice::from_ref(&name)).unwrap());
+        let _claim = (role_status == "pending").then(|| {
+            state
+                .locks
+                .try_claim_all(
+                    crate::locks::ResourceKind::Node,
+                    std::slice::from_ref(&name),
+                )
+                .unwrap()
+        });
 
         let (status, res) = call(
             &state,
@@ -2230,7 +2303,10 @@ async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: A
         .unwrap();
 
     // 1. In-memory node lock refuses both role:add and role:remove with 409 operation.target_busy.
-    let held = state.node_locks.claim(&["busy".into()]).unwrap();
+    let held = state
+        .locks
+        .try_claim_all(crate::locks::ResourceKind::Node, &["busy".into()])
+        .unwrap();
     let (status, res) = call(
         &state,
         Method::POST,

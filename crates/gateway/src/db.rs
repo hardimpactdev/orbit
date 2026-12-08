@@ -1,5 +1,5 @@
 //! SQLite state (WAL mode) and the queries the Gateway runs, on laravel-rust's default
-//! connection. Every function joins the caller's `laravel::db::transaction` when there is one.
+//! connection. Every function joins the caller's [`transaction`] when there is one.
 
 use chrono::{DateTime, Utc};
 use laravel::crypt::Encryptable;
@@ -32,6 +32,19 @@ pub mod tools;
 pub mod websockets;
 
 pub type Result<T> = laravel::Result<T>;
+
+/// Runs `callback` in a transaction on the default connection, marked as open for the lock map: a lock wait inside it
+/// panics ([`crate::locks`]), since the transaction holds the Gateway's only database connection. Every transaction
+/// goes through here (`clippy.toml` refuses `laravel::db::transaction`).
+#[allow(clippy::disallowed_methods)]
+pub(crate) async fn transaction<T, F>(callback: F) -> Result<T>
+where
+    F: AsyncFnOnce(&mut laravel::db::AnyTransaction<'_>) -> Result<T>,
+{
+    crate::locks::IN_TRANSACTION
+        .scope((), laravel::db::transaction(callback))
+        .await
+}
 
 /// A query with SQLite's own `?N` placeholders on the default connection.
 pub(crate) fn sql(sql: &'static str) -> Result<AnyQuery<'static>> {
@@ -167,7 +180,7 @@ pub async fn insert_node_with_settings(
     let now = ts(now);
     let settings_json = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let added = sql(
             "INSERT INTO nodes (name, host, settings, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
         )?
@@ -215,7 +228,7 @@ pub async fn reenroll_node_with_settings(
     let now = ts(now);
     let settings_json = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("UPDATE nodes SET host = ?2, nats_key = NULL, settings = ?3 WHERE name = ?1")?
             .bind(name)
             .bind(host)
@@ -269,7 +282,7 @@ pub async fn record_agent_heartbeat(
     version: &str,
     seen: DateTime<Utc>,
 ) -> Result<Option<SealKeyRecord>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         // Clients hear of a new agent version, never of a heartbeat alone.
         let new_version = sql("SELECT 1 FROM nodes WHERE name = ?1 AND version IS NOT ?2")?
             .bind(name)
@@ -574,7 +587,7 @@ pub async fn fail_removing_roles(node: &str, roles: &[String]) -> Result<()> {
 /// drops its routing record (`websocket_nodes` for `websocket`) in one transaction (ported from
 /// Orbit's `NodeRoleRemovalProjection`).
 pub async fn fail_role_removal(node: &str, role: &str, now: DateTime<Utc>) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         set_role(node, role, "failed", now).await?;
         if role == "websocket" {
             sql("DELETE FROM websocket_nodes WHERE node = ?1")?
@@ -590,7 +603,7 @@ pub async fn fail_role_removal(node: &str, role: &str, now: DateTime<Utc>) -> Re
 /// Deletes a role from a node, with the record the role keeps there: the websocket role's applied registry and
 /// listener (`websocket_nodes`), so no Instance is pointed at a listener that is gone.
 pub async fn delete_role(node: &str, role: &str) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("DELETE FROM node_roles WHERE node = ?1 AND role = ?2")?
             .bind(node)
             .bind(role)
@@ -676,12 +689,13 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     .bind(op.finished_at.map(ts))
     .insert()
     .await?;
+    crate::operations::hold(op).await?;
     realtime::created(Record::Operation(op.id)).await
 }
 
 /// Records an Operation's outcome and forgets its steps ([`put_operation_step`]).
 pub async fn finish_operation(op: &Operation) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
             .bind(op.id.to_string())
             .bind(op.status.as_str())
@@ -700,6 +714,15 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
                 .await?;
         }
         realtime::updated(Record::Operation(op.id)).await?;
+        let id = op.id;
+        laravel::db::after_commit(move || async move {
+            // The Operation ended: its holds go, and every waiter checks again.
+            if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
+                state.locks.release(id);
+            }
+            Ok(())
+        })
+        .await?;
         sql("DELETE FROM operation_steps WHERE operation = ?1")?
             .bind(op.id.to_string())
             .delete()

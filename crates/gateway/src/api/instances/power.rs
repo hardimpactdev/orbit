@@ -126,7 +126,7 @@ async fn activation(state: &AppState, caller: IpAddr, id: &str) -> Result<(), St
             if i.status != status::ACTIVE {
                 return Ok(Admission::Inactive(i.status));
             }
-            if idb::busy(i.id, &ops::busy_kinds()).await? {
+            if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
                 return Ok(Admission::Busy);
             }
             if waited && i.power == idb::power::AWAKE {
@@ -186,7 +186,7 @@ pub(super) async fn wake_held(
     i: &idb::Instance,
 ) -> ApiResult<Result<(), String>> {
     let op = crate::api::transaction(async || {
-        if idb::busy(i.id, &ops::busy_kinds()).await? {
+        if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
             return Err(ApiError::conflict(
                 "instance.lifecycle_busy",
                 "The Instance is busy with another lifecycle operation.",

@@ -216,7 +216,7 @@ pub async fn project_instructions(base: &str) -> laravel::Result<Vec<Report>> {
 
 /// Writes the text unless the Project holds other instructions, in one transaction.
 async fn write(slug: &str, text: String) -> laravel::Result<Outcome> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let Some(p) = pdb::get_project(slug).await? else {
             return Ok(Outcome::NotInGateway);
         };

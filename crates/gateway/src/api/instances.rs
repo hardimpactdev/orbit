@@ -137,7 +137,7 @@ async fn settled(id: &str, inactive: &'static str) -> ApiResult<Instance> {
             "This accepts only a development Instance.",
         ));
     }
-    if idb::busy(i.id, &ops::busy_kinds()).await? {
+    if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             "The Instance is busy with another lifecycle operation.",
@@ -467,7 +467,7 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
         ));
     }
     // Orbit's refusal: the seed is being retaken, so the snapshot this copy would take may go.
-    if idb::busy(d.id, &[ops::DEPLOY]).await? {
+    if crate::operations::instances::busy(d.id, &[ops::DEPLOY]).await {
         return Err(ApiError::conflict(
             "instance.default_seed_in_flight",
             "The Project's default is retaking its seed in a deployment; create the clone when that deployment ends.",
@@ -541,7 +541,7 @@ async fn claim_create_route(
     state: &AppState,
     node: &str,
     holds_route: bool,
-) -> ApiResult<Option<crate::converge::Claim>> {
+) -> ApiResult<Option<crate::locks::Claim>> {
     if !holds_route {
         return Ok(None);
     }
@@ -586,7 +586,7 @@ async fn ensure_create_route(
 }
 
 enum CreateOutcome {
-    Start(i64, db::Operation, Option<crate::converge::Claim>),
+    Start(i64, db::Operation, Option<crate::locks::Claim>),
     Replay(db::Operation),
 }
 
@@ -708,7 +708,8 @@ async fn create(
                     return Ok(CreateOutcome::Replay(op));
                 }
                 _ => {
-                    if idb::busy(existing.id, &ops::holding_kinds()).await? {
+                    if crate::operations::instances::busy(existing.id, &ops::holding_kinds()).await
+                    {
                         return Err(ApiError::conflict(
                             "operation.target_busy",
                             format!("instance {} is busy", existing.id),
@@ -901,7 +902,7 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         }
         if i.status == status::CREATING
             || i.status == status::DESTROYING
-            || idb::busy(i.id, &ops::busy_kinds()).await?
+            || crate::operations::instances::busy(i.id, &ops::busy_kinds()).await
         {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -948,7 +949,7 @@ pub(crate) async fn wait_for_processes(state: &AppState, instance_id: i64) -> Ap
         Vec::with_capacity(operations::kind::PROCESS.len() + operations::schedules::ALL.len());
     kinds.extend(operations::kind::PROCESS);
     kinds.extend(operations::schedules::ALL);
-    ops::wait_until_free(instance_id, &kinds, state.process_admission_wait).await?;
+    ops::wait_until_free(state, instance_id, &kinds, state.process_admission_wait).await;
     Ok(())
 }
 
@@ -993,7 +994,7 @@ async fn deploy(
                 "only a Project's default and production Instances deploy; other Instances copy the default's seed",
             ));
         }
-        if i.status != status::ACTIVE || idb::busy(i.id, &ops::busy_kinds()).await? {
+        if i.status != status::ACTIVE || crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("instance {} is {} or busy", i.id, i.status),

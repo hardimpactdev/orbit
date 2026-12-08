@@ -519,7 +519,7 @@ async fn apply_update(
     observed: Option<&str>,
 ) -> Result<(), String> {
     let now = Utc::now();
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         pdb::set_spec(id, spec, now).await?;
         if let Some(tool) = tool {
             let tool = match tool {
@@ -612,7 +612,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             };
             let saved = json!({"out": out, "node": p.node, "converge": converge});
             let now = Utc::now();
-            laravel::db::transaction(async |_| {
+            crate::db::transaction(async |_| {
                 if converge {
                     // Stop advertising this dev server before converging Caddy while keeping the
                     // row until the converge succeeds.
@@ -637,7 +637,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     }
     let out = unit_step["out"].clone();
     let now = Utc::now();
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         pdb::delete_process(id).await?;
         if let Some(op) = current_operation() {
             db::put_operation_step(op, STEP_DESTROY_ROUTE, &json!({"out": out}), now).await?;
@@ -939,7 +939,7 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
             .await
             .map_err(db_err)?;
     let planned = plan(&definitions, target.role, &target.application)?;
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let existing = pdb::list_processes(&owner, None, usize::MAX >> 1).await?;
         let stopped_at_source = match target.clone_source {
             Some(source) => {
@@ -1161,7 +1161,7 @@ pub async fn apply_instance_plan(
 /// process go again in one transaction, and nothing else changes. A unit the action already installed for one goes
 /// with the next deploy, which removes every unit its order does not list.
 pub async fn abandon_instance_plan(plan: &InstancePlan) -> Result<(), String> {
-    laravel::db::transaction(async |_| record_result(plan, Outcome::Unchanged).await)
+    crate::db::transaction(async |_| record_result(plan, Outcome::Unchanged).await)
         .await
         .map_err(db_err)?;
     Ok(())
@@ -1173,7 +1173,7 @@ pub async fn abandon_instance_plan(plan: &InstancePlan) -> Result<(), String> {
 /// `processes_instance_name`.
 pub async fn fail_instance_plan(plan: &InstancePlan) -> Result<(), String> {
     let now = Utc::now();
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         for p in &plan.removing {
             pdb::delete_process(p.id).await?;
         }

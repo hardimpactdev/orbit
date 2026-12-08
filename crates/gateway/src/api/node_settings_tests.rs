@@ -374,7 +374,10 @@ async fn relocate_enforces_convergence_claim_and_source_active_status(app: Appli
 
     // In-memory node lock on either source or target refuses with 409 operation.target_busy.
     for held_node in ["src", "dst"] {
-        let claim = state.node_locks.claim(&[held_node.to_owned()]).unwrap();
+        let claim = state
+            .locks
+            .try_claim_all(crate::locks::ResourceKind::Node, &[held_node.to_owned()])
+            .unwrap();
         let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{held_node}: {res}");
         assert_eq!(res["error"]["code"], "operation.target_busy");

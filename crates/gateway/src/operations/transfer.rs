@@ -262,7 +262,7 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
     }
     if load_step(STEP_MOVE_INSTANCE).await?.is_none() {
         let now = Utc::now();
-        laravel::db::transaction(async |_| {
+        crate::db::transaction(async |_| {
             idb::move_to(
                 plan.instance_id,
                 &plan.destination,
@@ -349,7 +349,7 @@ async fn roll_back(
                 None => None,
             };
             let now = Utc::now();
-            laravel::db::transaction(async |_| {
+            crate::db::transaction(async |_| {
                 idb::move_to(
                     plan.instance_id,
                     &plan.source,

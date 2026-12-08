@@ -31,7 +31,7 @@ pub(super) async fn start(state: Inject<AppState>, Path(id): Path<String>) -> Ap
                 format!("instance {} is not an active development Instance", i.id),
             ));
         }
-        if idb::busy(i.id, &ops::busy_kinds()).await? {
+        if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("another Operation holds instance {}", i.id),

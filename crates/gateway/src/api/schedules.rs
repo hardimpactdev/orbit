@@ -342,8 +342,13 @@ fn instance_busy(instance_id: i64) -> ApiError {
 /// transaction that records the Operation, [`release_free`] checks again.
 async fn wait_for_instance(state: &AppState, instance_id: i64) -> ApiResult<()> {
     let kinds = operations::instances::busy_kinds();
-    if operations::instances::wait_until_free(instance_id, &kinds, state.process_admission_wait)
-        .await?
+    if operations::instances::wait_until_free(
+        state,
+        instance_id,
+        &kinds,
+        state.process_admission_wait,
+    )
+    .await
     {
         Ok(())
     } else {
@@ -354,7 +359,7 @@ async fn wait_for_instance(state: &AppState, instance_id: i64) -> ApiResult<()> 
 /// An Instance Operation (a release installs and hands over the Instance's Schedules) holds its Schedules: a change
 /// waits until it ended.
 async fn release_free(i: &crate::db::instances::Instance) -> ApiResult<()> {
-    if crate::db::instances::busy(i.id, &operations::instances::busy_kinds()).await? {
+    if crate::operations::instances::busy(i.id, &operations::instances::busy_kinds()).await {
         return Err(instance_busy(i.id));
     }
     Ok(())

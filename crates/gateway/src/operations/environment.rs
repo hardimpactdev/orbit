@@ -119,7 +119,7 @@ pub async fn update(state: AppState, instance_id: i64, set: Map<String, Value>) 
         remove: &[],
     };
     let out = write(&state, instance_id, "update".into(), edit, false, None).await?;
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         for (key, value) in &set {
             idb::put_environment(instance_id, key, value).await?;
         }

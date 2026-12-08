@@ -78,7 +78,7 @@ pub(super) async fn settled_instance_tx(
             format!("node {} of instance {} is offline", i.node, i.id),
         )
     })?;
-    if idb::busy(i.id, &ops::busy_kinds()).await? {
+    if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             format!("another change of instance {} is running", i.id),

@@ -409,7 +409,10 @@ mod tests {
         assert_eq!(body["error"]["code"], "node.busy");
 
         // While a converge holds n1, neither another converge nor a role change starts.
-        let claim = state.node_locks.claim(&["n1".into()]).unwrap();
+        let claim = state
+            .locks
+            .try_claim_all(crate::locks::ResourceKind::Node, &["n1".into()])
+            .unwrap();
         let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "operation.target_busy");
@@ -634,8 +637,11 @@ mod tests {
                 None,
             );
             let claim = state
-                .node_locks
-                .claim(std::slice::from_ref(&first))
+                .locks
+                .try_claim_all(
+                    crate::locks::ResourceKind::Node,
+                    std::slice::from_ref(&first),
+                )
                 .unwrap();
             let err = crate::operations::converge::run(
                 (*state).clone(),

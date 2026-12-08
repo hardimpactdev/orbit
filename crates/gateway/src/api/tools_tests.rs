@@ -171,7 +171,10 @@ async fn install_records_the_tool_holds_the_node_and_records_the_failure(app: Ap
     let body = json!({"node": "n1", "manager": "release", "package": "conn-server",
         "desired_version": "2026.12.07", "release": release()});
     // While another Operation holds the node, nothing starts.
-    let claim = state.node_locks.claim(&["n1".into()]).unwrap();
+    let claim = state
+        .locks
+        .try_claim_all(crate::locks::ResourceKind::Node, &["n1".into()])
+        .unwrap();
     let (status, answer) = post(&state, "/api/v1/tools", body.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["error"]["code"], "node.busy");
@@ -192,7 +195,12 @@ async fn install_records_the_tool_holds_the_node_and_records_the_failure(app: Ap
     assert_eq!(tool.desired_version.as_deref(), Some("2026.12.07"));
     assert_eq!(tool.release.as_ref().unwrap().sha256, SHA);
     // The node is free again.
-    assert!(state.node_locks.claim(&["n1".into()]).is_ok());
+    assert!(
+        state
+            .locks
+            .try_claim_all(crate::locks::ResourceKind::Node, &["n1".into()])
+            .is_ok()
+    );
 
     // A first install that failed is not updated; it is installed again.
     let (status, answer) = post(

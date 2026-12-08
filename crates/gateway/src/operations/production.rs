@@ -16,7 +16,6 @@
 //! Each release carries the Instance's Processes, Schedules and the access its attachments need, so all of them follow
 //! the live container (Orbit's handover).
 
-use std::sync::LazyLock;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -32,6 +31,7 @@ use super::schedules;
 use super::{
     JobResult, current_operation, db_err, load_step, record_step, require_online, send_action,
 };
+use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
     api::routes::published,
@@ -54,9 +54,6 @@ pub const PRODUCTION: &str = "production";
 const GIB: u64 = 1024 * 1024 * 1024;
 
 const STEP_ROLLBACK_START: &str = "rollback.start";
-
-/// One capacity check and reservation at a time, so two deploys never both count the same free memory.
-static CAPACITY: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// instance.clone: checks the candidate, then makes the volume and upstream file and publishes the Route.
 pub async fn clone(state: AppState, id: i64) -> JobResult {
@@ -341,7 +338,12 @@ async fn release(
 /// keeps once, and its pool space). A resumed Operation keeps the reservation it made; it still reads the figures, so its orders keep
 /// their ids.
 async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), String> {
-    let _one = CAPACITY.lock().await;
+    // One capacity check and reservation at a time, so two deploys never both count the same free memory.
+    let _one = state
+        .locks
+        .claim([Key::new(ResourceKind::Capacity, "production")], None)
+        .await
+        .map_err(|_| "the capacity lock was not taken")?;
     let figures = send_action(
         state,
         &i.node,
@@ -536,7 +538,7 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
     };
     let instance_id = ctx.instance.id;
     let read_ok = read.as_ref().ok();
-    let removed = laravel::db::transaction(async |_| {
+    let removed = crate::db::transaction(async |_| {
         if let Some(r) = read_ok {
             record_readback(instance_id, r, Utc::now()).await?;
         }

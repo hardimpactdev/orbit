@@ -169,7 +169,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
 /// record can be placed on it, so the delete that ends the removal cannot fail. Claiming a node already claimed (a
 /// removal that ran before and stopped) holds it on.
 pub async fn claim(node: &str, offline: bool, now: DateTime<Utc>) -> Result<Option<Refusal>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         if let Some(refused) = refusal_for(node, offline).await? {
             return Ok(Some(refused));
         }
@@ -208,7 +208,7 @@ pub async fn claimed(node: &str) -> Result<bool> {
 /// Deletes `node` with its own configuration (roles, Tools, apt repositories, websocket state, its claim), and for an
 /// `offline` removal its own Processes, in one transaction. Any other record it still owns refuses the delete.
 pub async fn delete(node: &str, offline: bool) -> Result<bool> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         if offline {
             let gone = sql(concat!(
                 "DELETE FROM processes WHERE node = ?1",

@@ -1197,7 +1197,7 @@ mod tests {
         fleet(&s).await;
         drain(&s, |_, _| std::future::ready(true)).await;
 
-        let _: Result<(), laravel::Error> = laravel::db::transaction(async |_| {
+        let _: Result<(), laravel::Error> = crate::db::transaction(async |_| {
             let op =
                 crate::operations::record("dev", "node.action", json!({"kind": "ping"})).await?;
             db::sql("UPDATE operations SET status = 'succeeded' WHERE id = ?1")?

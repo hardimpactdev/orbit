@@ -129,7 +129,7 @@ pub async fn insert_app(
         Some(s) => Some(encrypt(s.to_owned()).await?),
         None => None,
     };
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         if app().await?.is_some() {
             return Ok(false);
         }
@@ -154,7 +154,7 @@ pub async fn insert_app(
 
 /// Deletes the App, its observation and any pending registration. Answers the App that was stored.
 pub async fn delete_app() -> Result<Option<App>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let app = app().await?;
         sql("DELETE FROM github_app")?.update().await?;
         sql("DELETE FROM github_app_registration")?.update().await?;
@@ -235,7 +235,7 @@ pub async fn take_registration(
     state_hash: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<Registration>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let Some(r) = registration().await? else {
             return Ok(None);
         };

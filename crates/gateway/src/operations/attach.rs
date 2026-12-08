@@ -408,7 +408,7 @@ where
         change.params(&current.environment),
     )
     .await?;
-    let env = laravel::db::transaction(async |_| {
+    let env = crate::db::transaction(async |_| {
         let mut env = idb::get(change.instance_id)
             .await?
             .ok_or_else(|| {

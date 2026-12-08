@@ -31,6 +31,7 @@ use super::{
     ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit,
     private_address,
 };
+use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
     db::{
@@ -473,9 +474,9 @@ fn validate_server(b: &ServerBody) -> ApiResult<(&'static str, &'static str, i64
 
 /// Holds `server_id` for one database Operation (`409 operation.target_busy`), matching Orbit's
 /// `database_server:{id}` fence.
-pub(super) fn claim_server(state: &AppState, server_id: i64) -> ApiResult<crate::converge::Claim> {
-    let key = format!("database_server:{server_id}");
-    state.database_server_locks.claim(&[key]).map_err(|_| {
+pub(super) fn claim_server(state: &AppState, server_id: i64) -> ApiResult<crate::locks::Claim> {
+    let key = Key::new(ResourceKind::DatabaseServer, server_id.to_string());
+    state.locks.try_claim([key]).map_err(|_| {
         ApiError::conflict(
             "operation.target_busy",
             "Another Operation owns this target.",
@@ -499,10 +500,10 @@ pub(super) async fn ensure_no_running_server_op(server_id: i64) -> ApiResult<()>
 /// Refuses a read while a server Operation holds `server_id` (`409 operation.target_busy`). The
 /// read takes no fence of its own on the server, as Orbit fences each read separately.
 pub(super) async fn ensure_server_free(state: &AppState, server_id: i64) -> ApiResult<()> {
-    if state
-        .database_server_locks
-        .held(&format!("database_server:{server_id}"))
-    {
+    if state.locks.held(&crate::locks::Key::new(
+        crate::locks::ResourceKind::DatabaseServer,
+        server_id.to_string(),
+    )) {
         return Err(ApiError::conflict(
             "operation.target_busy",
             "Another Operation owns this target.",
@@ -664,10 +665,10 @@ async fn server_create_params(
 /// The send is the job's step `rebind-<id>`, so a job resumed after a Gateway restart sends the same order again.
 pub(crate) async fn rebind_server(state: &AppState, server: &ddb::Server) -> JobResult {
     let skipped = |why: &str| Ok(json!({"slug": server.slug, "skipped": why}));
-    let Ok(_fence) = state
-        .database_server_locks
-        .claim(&[format!("database_server:{}", server.id)])
-    else {
+    let Ok(_fence) = state.locks.try_claim([crate::locks::Key::new(
+        crate::locks::ResourceKind::DatabaseServer,
+        server.id.to_string(),
+    )]) else {
         return skipped("operation.target_busy");
     };
     if ddb::has_running_server_operation(server.id, kind::SERVER_FENCED)
@@ -1730,6 +1731,7 @@ const UPDATE_FIELDS: [&str; 6] = ["driver", "node", "port", "database", "usernam
 /// credentials cannot change: a field that differs answers `database.server_connection_managed`. Fields that match
 /// what is stored record a succeeded `database.update` without a run, as Orbit does.
 async fn update(
+    state: Inject<AppState>,
     Path(slug): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Response> {
@@ -1759,7 +1761,7 @@ async fn update(
         }
     }
     let d = find(&slug).await?;
-    if matches!(d.status.as_str(), "pending" | "removing") || import::busy(&d) {
+    if matches!(d.status.as_str(), "pending" | "removing") || import::busy(&state, &d) {
         return Err(ApiError::conflict(
             "operation.target_busy",
             format!("database {} is changing", d.slug),
@@ -1822,7 +1824,7 @@ async fn user_list(Path(slug): Path<String>) -> ApiResult {
 
 /// The server and node of a database that is not changing.
 async fn settled(state: &AppState, d: &Database) -> ApiResult<Server> {
-    if matches!(d.status.as_str(), "pending" | "removing") || import::busy(d) {
+    if matches!(d.status.as_str(), "pending" | "removing") || import::busy(state, d) {
         return Err(ApiError::conflict(
             "operation.target_busy",
             format!("database {} is {}", d.slug, d.status),
@@ -1855,7 +1857,7 @@ async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult
     let server = settled(&state, &d).await?;
     let (op, claim, previous) = super::transaction(async || {
         let d = find(&slug).await?;
-        if matches!(d.status.as_str(), "pending" | "removing") || import::busy(&d) {
+        if matches!(d.status.as_str(), "pending" | "removing") || import::busy(&state, &d) {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("database {} is {}", d.slug, d.status),
@@ -2055,7 +2057,7 @@ async fn user_create(
     let password = body.password.clone();
     let (op, claim, attempt) = super::transaction(async || {
         let d = find(&slug).await?;
-        if d.status != "active" || import::busy(&d) {
+        if d.status != "active" || import::busy(&state, &d) {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("database {slug} is {}", d.status),

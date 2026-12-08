@@ -73,7 +73,9 @@ fn update_body(body: Result<Json<Value>, JsonRejection>) -> ApiResult<String> {
 
 /// A production Instance whose values can change: active, with no other change running.
 async fn production_settled(i: &idb::Instance) -> ApiResult<()> {
-    if i.status != status::ACTIVE || idb::busy(i.id, &operations::instances::busy_kinds()).await? {
+    if i.status != status::ACTIVE
+        || crate::operations::instances::busy(i.id, &operations::instances::busy_kinds()).await
+    {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             format!("instance {} is {} or busy", i.id, i.status),

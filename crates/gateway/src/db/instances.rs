@@ -256,7 +256,7 @@ pub struct NewInstance {
 
 pub async fn insert(n: &NewInstance, now: DateTime<Utc>) -> Result<Instance> {
     let now = ts(now);
-    let id = laravel::db::transaction(async |_| {
+    let id = crate::db::transaction(async |_| {
         let id = sql("INSERT INTO instances (project_id, node, name, branch, root, domain, status, source_instance_id,
                  created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) RETURNING id")?
@@ -520,7 +520,7 @@ pub async fn set_environment(
     environment: &Map<String, Value>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("DELETE FROM instance_environment WHERE instance_id = ?1")?
             .bind(id)
             .delete()
@@ -558,7 +558,7 @@ pub async fn move_to(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let now = ts(now);
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("UPDATE instances SET node = ?2, container = ?3, address = ?4, power = 'awake', seed_snapshot = NULL,
              seed_commit = NULL, updated_at = ?5 WHERE id = ?1")?
         .bind(id)
@@ -624,7 +624,7 @@ pub async fn rename(
 /// Deletes the Instance and, by its foreign key, its Processes; clients hear of both.
 pub async fn delete(id: i64) -> Result<()> {
     // One transaction, so a failed delete drops its queued events.
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let processes = sql("SELECT id FROM processes WHERE instance_id = ?1")?
             .bind(id)
             .select()
@@ -659,25 +659,6 @@ pub async fn count_for_project(project_id: i64) -> Result<i64> {
         .scalar()
         .await?
         .ok_or_else(|| laravel::Error::msg("query returned no row"))
-}
-
-/// Whether an Operation of `kinds` still runs for the Instance: on it, on a production Instance cloned from it (an
-/// `instance.clone` holds its candidate until it ends), or moving a Route away from it (`route.target_set` holds the
-/// previous Instance, whose domain, `APP_URL` and units it rewrites).
-pub async fn busy(id: i64, kinds: &[&str]) -> Result<bool> {
-    let kinds = Value::from(kinds.to_vec()).to_string();
-    sql(
-        "SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
-             AND kind IN (SELECT value FROM json_each(?2))
-             AND (json_extract(params, '$.instance_id') = ?1
-                  OR json_extract(params, '$.candidate_instance_id') = ?1
-                  OR json_extract(params, '$.previous_instance_id') = ?1))",
-    )?
-    .bind(id)
-    .bind(kinds)
-    .scalar()
-    .await?
-    .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
 /// Whether a running `instance.clone` holds the Instance as its candidate.
@@ -719,7 +700,7 @@ pub async fn setup_steps(project_id: i64) -> Result<Vec<SetupStep>> {
 
 /// Replaces the Project's setup steps with `steps`, in order.
 pub async fn save_setup_steps(project_id: i64, steps: &[SetupStep]) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("DELETE FROM project_setup_steps WHERE project_id = ?1")?.bind(project_id).update().await?;
         for (position, s) in steps.iter().enumerate() {
             sql("INSERT INTO project_setup_steps (project_id, position, name, command, timeout_seconds, inputs)
@@ -827,7 +808,7 @@ pub(crate) mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn busy_reads_running_operations_of_the_instance() {
+    async fn busy_reads_the_holds_of_running_operations_of_the_instance() {
         let op = db::Operation {
             id: uuid::Uuid::new_v4(),
             node: "n1".into(),
@@ -841,12 +822,10 @@ pub(crate) mod tests {
         };
         db::insert_operation(&op).await.unwrap();
         assert!(
-            busy(4, &["instance.create", "instance.destroy"])
-                .await
-                .unwrap()
+            crate::operations::instances::busy(4, &["instance.create", "instance.destroy"]).await
         );
-        assert!(!busy(5, &["instance.create"]).await.unwrap());
-        assert!(!busy(4, &["instance.destroy"]).await.unwrap());
+        assert!(!crate::operations::instances::busy(5, &["instance.create"]).await);
+        assert!(!crate::operations::instances::busy(4, &["instance.destroy"]).await);
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -863,9 +842,9 @@ pub(crate) mod tests {
             finished_at: None,
         };
         db::insert_operation(&op).await.unwrap();
-        assert!(busy(8, &["route.target_set"]).await.unwrap());
-        assert!(busy(6, &["route.target_set"]).await.unwrap());
-        assert!(!busy(7, &["route.target_set"]).await.unwrap());
+        assert!(crate::operations::instances::busy(8, &["route.target_set"]).await);
+        assert!(crate::operations::instances::busy(6, &["route.target_set"]).await);
+        assert!(!crate::operations::instances::busy(7, &["route.target_set"]).await);
     }
 
     #[laravel::test(app = crate::app::testing)]

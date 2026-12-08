@@ -111,10 +111,8 @@ pub async fn upsert_server(
     port: i64,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<i64, ServerTaken>> {
-    laravel::db::transaction(async |_| {
-        upsert_server_in_tx(slug, driver, node, tag, port, now).await
-    })
-    .await
+    crate::db::transaction(async |_| upsert_server_in_tx(slug, driver, node, tag, port, now).await)
+        .await
 }
 
 /// Inserts a new pending server or re-arms a `failed` one with matching identity. Caller holds
@@ -291,7 +289,7 @@ pub async fn begin_server_removal(
     id: i64,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<String, ServerRemovalRefused>> {
-    laravel::db::transaction(async |_| begin_server_removal_in_tx(id, now).await).await
+    crate::db::transaction(async |_| begin_server_removal_in_tx(id, now).await).await
 }
 
 /// Marks a server `removing` inside the caller's transaction.
@@ -498,7 +496,7 @@ pub async fn insert_database_with_pool(
     pool: Option<&PoolSpec<'_>>,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<i64, DatabaseTaken>> {
-    laravel::db::transaction(async |_| insert_database_with_pool_in_tx(d, pool, now).await).await
+    crate::db::transaction(async |_| insert_database_with_pool_in_tx(d, pool, now).await).await
 }
 
 /// Inserts a new pending database (and optional test pool spec) inside the caller's transaction.
@@ -587,7 +585,7 @@ pub async fn insert_registered_database(
     attempt: &str,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<i64, DatabaseTaken>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         if let Some(existing) = get_database(d.slug).await? {
             if existing.server_id == d.server_id
                 && existing.database == d.database
@@ -681,7 +679,7 @@ pub async fn owner_adopted(id: i64) -> Result<bool> {
 /// `releases_reservation`): the name belongs to someone else, so nothing of it is Orbit's to keep or destroy. A row an
 /// Instance attaches or that holds users stays. Answers whether the row went.
 pub async fn release_reserved(id: i64) -> Result<bool> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let held: bool = sql(
             "SELECT EXISTS (SELECT 1 FROM database_connection_targets WHERE database_connection_id = ?1)
              OR EXISTS (SELECT 1 FROM database_users WHERE connection_id = ?1)",
@@ -1065,7 +1063,7 @@ pub async fn acquire_test_lease(
     ttl_seconds: i64,
     now: DateTime<Utc>,
 ) -> Result<Option<TestLease>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let taken: Vec<i64> =
             sql("SELECT slot FROM database_test_leases WHERE connection_id = ?1 ORDER BY slot")?
                 .bind(connection_id)

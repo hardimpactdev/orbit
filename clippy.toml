@@ -8,3 +8,9 @@ max-fn-params-bools = 0
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
+
+# The Gateway opens every database transaction through `crate::db::transaction`, which marks it open for the lock map
+# (`crates/gateway/src/locks.rs`): a lock wait inside a transaction would hold the only database connection.
+disallowed-methods = [
+    { path = "laravel::db::transaction", reason = "use crate::db::transaction, which marks the open transaction for the lock map", allow-invalid = true },
+]

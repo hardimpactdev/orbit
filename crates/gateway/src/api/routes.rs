@@ -26,6 +26,7 @@ use super::{
     ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, optional_json, page,
     page_limit,
 };
+use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
     db::{
@@ -265,13 +266,16 @@ async fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
 pub(crate) fn claim_publication(
     state: &AppState,
     nodes: &[String],
-) -> ApiResult<crate::converge::Claim> {
-    state.route_locks.claim(nodes).map_err(|busy| {
-        ApiError::conflict(
-            "route.publication_held",
-            format!("another Route publication is running on node {busy}"),
-        )
-    })
+) -> ApiResult<crate::locks::Claim> {
+    state
+        .locks
+        .try_claim_all(crate::locks::ResourceKind::RoutePublication, nodes)
+        .map_err(|busy| {
+            ApiError::conflict(
+                "route.publication_held",
+                format!("another Route publication is running on node {busy}"),
+            )
+        })
 }
 
 /// Refuses a Route publication or withdrawal Operation when SQLite already records a running
@@ -299,7 +303,7 @@ pub(crate) const HOLDING_KINDS: [&str; 4] =
 async fn ensure_instances_free(instances: &[i64]) -> ApiResult<()> {
     let kinds = operations::instances::busy_kinds();
     for &id in instances {
-        if crate::db::instances::busy(id, &kinds).await? {
+        if crate::operations::instances::busy(id, &kinds).await {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("instance {id} is busy with another Operation"),
@@ -518,7 +522,7 @@ async fn create_job(state: AppState, node: String, id: i64) -> JobResult {
         Some(instance_id) => {
             if operations::load_step(STEP_RECORD).await?.is_none() {
                 let domain = route.domain.clone();
-                laravel::db::transaction(async |_| {
+                crate::db::transaction(async |_| {
                     let now = Utc::now();
                     let snapshot = capture_instance_url(instance_id).await?;
                     apply_instance_url(instance_id, &domain, now).await?;
@@ -561,7 +565,7 @@ async fn finish_create_rollback(state: &AppState, route: &Route, rollback: &Valu
             .await?
             .and_then(|v| serde_json::from_value(v["snapshot"].clone()).ok())
             .unwrap_or_default();
-        laravel::db::transaction(async |_| {
+        crate::db::transaction(async |_| {
             let now = Utc::now();
             rdb::set_status(route.id, "failed", now).await?;
             if let Some(instance_id) = route.instance_id {
@@ -932,7 +936,7 @@ async fn record_route_update(
     domain: &str,
     publication: &str,
 ) -> Result<(), String> {
-    let recorded = laravel::db::transaction(async |_| {
+    let recorded = crate::db::transaction(async |_| {
         let now = Utc::now();
         let snapshot = match app_url {
             Some(i) => capture_instance_url(i).await?,
@@ -969,7 +973,7 @@ async fn restore_route_update(route: &Route, app_url: Option<i64>) -> Result<(),
     let snapshot: Option<InstanceUrlSnapshot> = operations::load_step(STEP_RECORD)
         .await?
         .map(|v| serde_json::from_value(v["snapshot"].clone()).unwrap_or_default());
-    let restored = laravel::db::transaction(async |_| {
+    let restored = crate::db::transaction(async |_| {
         let now = Utc::now();
         if !rdb::update(route.id, &route.domain, &route.publication, None, now).await? {
             return Ok(false);
@@ -1259,7 +1263,7 @@ async fn target_job(
     if operations::load_step(STEP_RECORD).await?.is_none() {
         let domain = route.domain.clone();
         let previous_instance_id = route.instance_id;
-        laravel::db::transaction(async |_| {
+        crate::db::transaction(async |_| {
             let now = Utc::now();
             let snapshot = capture_instance_url(instance_id).await?;
             rdb::set_instance(id, instance_id, now).await?;
@@ -1325,7 +1329,7 @@ async fn finish_target_rollback(
             .as_ref()
             .and_then(|v| serde_json::from_value(v["snapshot"].clone()).ok())
             .unwrap_or_default();
-        laravel::db::transaction(async |_| {
+        crate::db::transaction(async |_| {
             let now = Utc::now();
             if let Some(prev) = previous_instance_id {
                 rdb::set_instance(id, prev, now).await?;
@@ -1522,8 +1526,8 @@ pub async fn converge_step(
 }
 
 /// Converges `node`'s Caddy for an out-of-band Operation (`instance.deploy`, a Process change) under the per-node
-/// Route publication hold (`route_locks`, and no other running Route-publishing Operation on `node`). While another
-/// publication holds the node it waits, as Orbit's Process admission lock does, up to `state.process_admission_wait`,
+/// Route publication hold (the [`ResourceKind::RoutePublication`] lock, and no other running Route-publishing Operation
+/// on `node`). While another publication holds the node it waits on the lock map, as Orbit's Process admission lock does, up to `state.process_admission_wait`,
 /// then fails `route.publication_held`. With `instance`, it reads under the hold whether Caddy still serves another
 /// dev server than that Instance runs, and converges only then: the holder's own converge often published it already
 /// (answers `null` then).
@@ -1533,31 +1537,24 @@ pub(crate) async fn converge_held_step(
     step: &str,
     instance: Option<i64>,
 ) -> JobResult {
-    let deadline = tokio::time::Instant::now() + state.process_admission_wait;
+    let key = Key::new(ResourceKind::RoutePublication, node);
+    let current = operations::current_operation();
+    // Waits on the lock map: a released claim and an ended Operation both wake it to check again. The record first:
+    // a claim taken and dropped again would wake this very wait.
+    let mut releases = state.locks.releases(Some(state.process_admission_wait));
     let claim = loop {
-        let busy = match state
-            .route_locks
-            .claim(std::slice::from_ref(&node.to_owned()))
+        if !rdb::has_running_publication_except(node, current)
+            .await
+            .map_err(db_err)?
+            && let Ok(claim) = state.locks.try_claim([key.clone()])
         {
-            Ok(claim) => {
-                if rdb::has_running_publication_except(node, operations::current_operation())
-                    .await
-                    .map_err(db_err)?
-                {
-                    node.to_owned()
-                } else {
-                    break claim;
-                }
-            }
-            Err(busy) => busy,
-        };
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+            break claim;
+        }
+        if !releases.next().await {
             return Err(format!(
-                "route.publication_held: another Route publication is running on node {busy}"
+                "route.publication_held: another Route publication is running on node {node}"
             ));
         }
-        tokio::time::sleep(operations::instances::HOLD_POLL.min(deadline - now)).await;
     };
     if let Some(id) = instance
         && !dev_server_stale(id).await.map_err(db_err)?

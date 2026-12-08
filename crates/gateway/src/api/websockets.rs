@@ -1278,8 +1278,11 @@ mod tests {
 
         // Another Operation holds the server.
         let fence = s
-            .database_server_locks
-            .claim(&[format!("database_server:{server}")])
+            .locks
+            .try_claim([crate::locks::Key::new(
+                crate::locks::ResourceKind::DatabaseServer,
+                server.to_string(),
+            )])
             .unwrap();
         let done = run(&s, Method::POST, converge, Some(scoped.clone())).await;
         assert_eq!(done["status"], "succeeded", "{done}");

@@ -808,10 +808,13 @@ async fn role_remove(
 }
 
 /// Holds `node` for a rename, so no converge or role change runs beside it.
-pub(super) fn claim(state: &AppState, node: &str) -> ApiResult<crate::converge::Claim> {
-    state.node_locks.claim(&[node.to_string()]).map_err(|_| {
-        ApiError::conflict("node.busy", format!("another Operation holds node {node}"))
-    })
+pub(super) fn claim(state: &AppState, node: &str) -> ApiResult<crate::locks::Claim> {
+    state
+        .locks
+        .try_claim_all(crate::locks::ResourceKind::Node, &[node.to_string()])
+        .map_err(|_| {
+            ApiError::conflict("node.busy", format!("another Operation holds node {node}"))
+        })
 }
 
 /// Holds every node in `nodes` for a node lifecycle, role, converge, or credential re-key
@@ -821,13 +824,16 @@ pub(super) fn claim(state: &AppState, node: &str) -> ApiResult<crate::converge::
 pub(super) fn claim_node_operation(
     state: &AppState,
     nodes: &[String],
-) -> ApiResult<crate::converge::Claim> {
-    state.node_locks.claim(nodes).map_err(|_| {
-        ApiError::conflict(
-            "operation.target_busy",
-            "Another Operation owns this target.",
-        )
-    })
+) -> ApiResult<crate::locks::Claim> {
+    state
+        .locks
+        .try_claim_all(crate::locks::ResourceKind::Node, nodes)
+        .map_err(|_| {
+            ApiError::conflict(
+                "operation.target_busy",
+                "Another Operation owns this target.",
+            )
+        })
 }
 
 /// Refuses a node Operation when SQLite already records a running node lifecycle, role, or

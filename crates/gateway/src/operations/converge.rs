@@ -40,8 +40,9 @@ use super::{
 };
 use crate::{
     AppState,
-    converge::{Claim, Desired, Plan, desired_tool, plan},
+    converge::{Desired, Plan, desired_tool, plan},
     db::{self, Operation},
+    locks::Claim,
 };
 
 /// How long a converge waits for a node's next report: one report interval and a little more (tests wait less for a
@@ -558,7 +559,10 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
                 serde_json::from_value(op.input["roles"].clone()).ok()?,
             )
         };
-    let claim = state.node_locks.claim(&names).ok()?;
+    let claim = state
+        .locks
+        .try_claim_all(crate::locks::ResourceKind::Node, &names)
+        .ok()?;
     let state = state.clone();
     Some(Box::pin(async move {
         let mut targets = Vec::new();
@@ -592,7 +596,7 @@ async fn set_role_status(node: &str, role: &str, before: &str, status: &str) -> 
     }
     let now = Utc::now();
     if status == "active" && is_singleton_role(role) {
-        let conflict: Option<String> = laravel::db::transaction(async |_| {
+        let conflict: Option<String> = crate::db::transaction(async |_| {
             if let Some(holder) = db::other_role_holder(role, node).await? {
                 return Ok(Some(holder));
             }

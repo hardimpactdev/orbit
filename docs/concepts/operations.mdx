@@ -28,6 +28,14 @@ When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or 
   **Being built:** Explicit Operation cancellation (`operation:cancel`) is not built yet.
 </Note>
 
+## Concurrency and holds
+
+The Gateway keeps one in-process lock map for everything an admission or a running job holds: a node under a converge or role change, a node's Route publication, a database server, a database import, the production capacity check, and an `Idempotency-Key` while its request is admitted. An exclusive hold refuses a second claim with the target's `409` code (for example `operation.target_busy` or `route.publication_held`).
+
+A running Operation also holds the Instances it works on: the Instance in its input, a production Instance's candidate during `instance.clone`, and the Instance a `route:target:set` moves away from. Recording the Operation takes the hold, so the next admission sees it. The Operation's end releases it. A rejected admission whose transaction rolls back takes no hold.
+
+Some admissions wait for a hold to end, such as a change of an Instance's Processes or Schedules (up to 30 seconds, then `409 process.operation_busy`). Such a wait wakes as soon as a hold is released; it does not poll. The map lives in memory. After a Gateway restart, every running Operation takes its holds again from its stored input before any job resumes.
+
 ## Safe retries
 
 Every HTTP endpoint under `/api/v1` that starts an Operation accepts an optional `Idempotency-Key` header so callers can recover from dropped connections or lost replies without starting duplicate work:

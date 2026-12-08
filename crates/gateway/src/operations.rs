@@ -351,6 +351,51 @@ pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<O
     Ok(op)
 }
 
+/// Registers the Instances running `op` holds ([`instances::held_instances`]) in the lock map, right away so the next
+/// admission sees them. A rollback of the transaction that records `op` drops them; its end releases them
+/// ([`db::finish_operation`]).
+pub(crate) async fn hold(op: &Operation) -> crate::db::Result<()> {
+    if op.status != Status::Running {
+        return Ok(());
+    }
+    let keys = instances::held_instances(&op.kind, &op.input);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    // A tool run of the Gateway binary has no state and runs no Operation.
+    let Ok(state) = laravel::container::resolve::<AppState>().await else {
+        return Ok(());
+    };
+    state.locks.hold(op.id, &op.kind, &keys);
+    let pending = PendingHold {
+        locks: state.locks.clone(),
+        id: op.id,
+        kept: false,
+    };
+    laravel::db::after_commit(move || {
+        let mut pending = pending;
+        pending.kept = true;
+        std::future::ready(Ok(()))
+    })
+    .await
+}
+
+/// The holds of an Operation whose record has not committed yet: dropped unkept (the transaction rolled back and
+/// discarded the after-commit work holding it), it releases them.
+struct PendingHold {
+    locks: crate::locks::Locks,
+    id: Uuid,
+    kept: bool,
+}
+
+impl Drop for PendingHold {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.locks.release(self.id);
+        }
+    }
+}
+
 /// Records a running Operation and spawns `job` with the secret it needs and no record holds. The secret lives only in
 /// the job's task, never in the database: a Gateway restart fails the Operation, and the caller runs it again.
 pub async fn start_with_secret<Fut>(
@@ -439,8 +484,11 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
         kind::NODE_ADD => {
             let target: Target = serde_json::from_value(op.input.clone()).ok()?;
             let claim = state
-                .node_locks
-                .claim(std::slice::from_ref(&op.node))
+                .locks
+                .try_claim_all(
+                    crate::locks::ResourceKind::Node,
+                    std::slice::from_ref(&op.node),
+                )
                 .ok()?;
             let started = op.created_at;
             let deadline = started + state.node_add_timeout;
@@ -477,8 +525,11 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
         transfer::TRANSFER => {
             let plan = transfer::Plan::from_input(&op.input)?;
             let claim = state
-                .route_locks
-                .claim(&[plan.source.clone(), plan.destination.clone()])
+                .locks
+                .try_claim_all(
+                    crate::locks::ResourceKind::RoutePublication,
+                    &[plan.source.clone(), plan.destination.clone()],
+                )
                 .ok()?;
             Box::pin(async move {
                 let res = transfer::transfer(s, plan).await;
@@ -502,7 +553,14 @@ async fn resume_job(state: &AppState, op: &Operation) -> crate::db::Result<Optio
         _ => false,
     };
     if holds_route {
-        let Some(claim) = state.route_locks.claim(std::slice::from_ref(&op.node)).ok() else {
+        let Some(claim) = state
+            .locks
+            .try_claim_all(
+                crate::locks::ResourceKind::RoutePublication,
+                std::slice::from_ref(&op.node),
+            )
+            .ok()
+        else {
             return Ok(None);
         };
         let Some(job) = resumable(state, op) else {
@@ -522,6 +580,15 @@ async fn resume_job(state: &AppState, op: &Operation) -> crate::db::Result<Optio
 /// ([`interrupt::release`]), so its caller runs it again.
 pub async fn resume(state: &AppState) -> crate::db::Result<()> {
     let running = db::running_operations().await?;
+    // Every running Operation holds its Instances again before any job starts; one that cannot resume releases them
+    // when it is marked failed.
+    for op in &running {
+        state.locks.hold(
+            op.id,
+            &op.kind,
+            &instances::held_instances(&op.kind, &op.input),
+        );
+    }
     for mut op in running {
         let job = if DURABLE.contains(&op.kind.as_str()) {
             resume_job(state, &op).await?
@@ -584,7 +651,7 @@ pub async fn node_add(
     let mut joined = false;
     let res = add_node(&state, target, started, deadline, &mut joined).await;
     if res.is_err() {
-        laravel::db::transaction(async |_| {
+        crate::db::transaction(async |_| {
             db::fail_pending_roles(&name, &roles).await?;
             if !joined {
                 db::revoke_unjoined_node(&name).await?;
@@ -706,7 +773,7 @@ async fn bootstrap_node(
         result: json!({"output": output, "keyed_at": keyed_at.to_rfc3339()}),
         done_at: keyed_at,
     };
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         db::set_nats_key(&target.name, &nats_key).await?;
         db::put_operation_step(operation, BOOTSTRAP_STEP, &done.result, done.done_at).await
     })
@@ -950,7 +1017,7 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
         match remove_online_node(&state, &node, &roles_to_remove).await {
             Ok((agent, roles_removed)) => (Some(agent), roles_removed),
             Err(e) => {
-                laravel::db::transaction(async |_| {
+                crate::db::transaction(async |_| {
                     db::fail_removing_roles(&node, &roles_to_remove).await?;
                     db::node_removal::release(&node).await
                 })
@@ -993,7 +1060,7 @@ async fn remove_online_node(
     if !pending_roles.is_empty() {
         require_node_remove_online(state, node).await?;
         let now = Utc::now();
-        laravel::db::transaction(async |_| {
+        crate::db::transaction(async |_| {
             for role in &pending_roles {
                 db::set_role(node, role, "removing", now).await?;
             }
@@ -1013,7 +1080,7 @@ async fn remove_online_node(
             role_remove_params(role, false),
         )
         .await?;
-        laravel::db::transaction(async |_| {
+        crate::db::transaction(async |_| {
             db::delete_role(node, role).await?;
             if let Some(op) = operation {
                 db::put_operation_step(op, &step, &out, Utc::now()).await?;
@@ -1711,7 +1778,10 @@ mod resume_tests {
         assert!(resumable(&state, &op(instances::CREATE, json!({}))).is_none());
         assert!(resumable(&state, &op(transfer::TRANSFER, json!({}))).is_none());
         // node.add and node.converge hold their node; a held node cannot resume beside another job.
-        let held = state.node_locks.claim(&["n1".into()]).unwrap();
+        let held = state
+            .locks
+            .try_claim_all(crate::locks::ResourceKind::Node, &["n1".into()])
+            .unwrap();
         let mut on_n1 = node_add.clone();
         on_n1["name"] = json!("n1");
         assert!(resumable(&state, &op(kind::NODE_ADD, on_n1)).is_none());
@@ -1724,7 +1794,10 @@ mod resume_tests {
         );
         drop(held);
         // A transfer holds the Route publication of both its nodes.
-        let held_route = state.route_locks.claim(&["n1".into()]).unwrap();
+        let held_route = state
+            .locks
+            .try_claim_all(crate::locks::ResourceKind::RoutePublication, &["n1".into()])
+            .unwrap();
         for input in [transfer_from("n1", "b"), transfer_from("a", "n1")] {
             assert!(resumable(&state, &op(transfer::TRANSFER, input)).is_none());
         }

@@ -286,7 +286,7 @@ pub async fn publishes_wake(instance_id: i64) -> Result<bool> {
 
 pub async fn delete(id: i64) -> Result<()> {
     // One transaction, so a failed delete drops its queued event.
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         realtime::deleted(Record::Route(id)).await?;
         sql("DELETE FROM routes WHERE id = ?1")?
             .bind(id)

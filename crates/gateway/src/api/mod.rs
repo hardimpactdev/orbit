@@ -223,7 +223,7 @@ pub(crate) fn optional_json<T: serde::de::DeserializeOwned + Default>(
 /// with another request. Any error, an [`ApiError`] included, rolls the writes back.
 pub async fn transaction<T>(work: impl AsyncFnOnce() -> ApiResult<T>) -> ApiResult<T> {
     let mut refused = None;
-    let done = laravel::db::transaction(async |_| match work().await {
+    let done = crate::db::transaction(async |_| match work().await {
         Ok(value) => Ok(value),
         Err(err) => {
             refused = Some(err);

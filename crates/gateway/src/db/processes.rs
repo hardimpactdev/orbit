@@ -266,7 +266,7 @@ pub async fn rendered_projection(id: i64) -> Result<Option<String>> {
 
 pub async fn delete_process(id: i64) -> Result<()> {
     // One transaction, so a failed delete drops its queued event.
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         realtime::deleted(Record::Process(id)).await?;
         sql("DELETE FROM processes WHERE id = ?1")?
             .bind(id)
@@ -289,7 +289,7 @@ const PLANNING_KINDS: &str =
 /// interrupted rename-and-reuse create retry), and every remaining unfinished `creating` Process
 /// is marked `failed`.
 pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let abandoned = sql(concat!(
             "DELETE FROM processes
              WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL

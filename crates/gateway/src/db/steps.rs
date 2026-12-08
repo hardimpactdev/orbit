@@ -72,7 +72,7 @@ pub async fn dev_deploy_steps(project_id: i64) -> Result<Vec<DevDeployStep>> {
 
 /// Replaces the Project's dev deploy steps with `steps`, in order.
 pub async fn save_dev_deploy_steps(project_id: i64, steps: &[DevDeployStep]) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("DELETE FROM project_dev_deploy_steps WHERE project_id = ?1")?
             .bind(project_id)
             .delete()
@@ -119,7 +119,7 @@ pub async fn deploy_steps(instance_id: i64) -> Result<Vec<DeployStep>> {
 
 /// Replaces the Instance's deploy steps with `steps`, in order.
 pub async fn save_deploy_steps(instance_id: i64, steps: &[DeployStep]) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("DELETE FROM instance_deploy_steps WHERE instance_id = ?1")?
             .bind(instance_id)
             .delete()
@@ -161,7 +161,7 @@ pub async fn teardown_steps(project_id: i64) -> Result<Vec<TeardownStep>> {
 
 /// Replaces the Project's teardown steps with `steps`, in order.
 pub async fn save_teardown_steps(project_id: i64, steps: &[TeardownStep]) -> Result<()> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         sql("DELETE FROM project_teardown_steps WHERE project_id = ?1")?
             .bind(project_id)
             .delete()

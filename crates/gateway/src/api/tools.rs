@@ -28,11 +28,11 @@ use serde_json::{Value, json};
 use super::{ApiError, ApiResult, accepted, data};
 use crate::{
     AppState,
-    converge::Claim,
     db::{
         self,
         tools::{self as tdb, AptRepository, NewTool, Release, Tool},
     },
+    locks::Claim,
     operations::{self, tools as jobs},
 };
 
@@ -362,9 +362,12 @@ async fn require_node(name: &str) -> ApiResult<db::Node> {
 }
 
 fn hold(state: &AppState, node: &str) -> ApiResult<Claim> {
-    state.node_locks.claim(&[node.to_owned()]).map_err(|busy| {
-        ApiError::conflict("node.busy", format!("another Operation holds node {busy}"))
-    })
+    state
+        .locks
+        .try_claim_all(crate::locks::ResourceKind::Node, &[node.to_owned()])
+        .map_err(|busy| {
+            ApiError::conflict("node.busy", format!("another Operation holds node {busy}"))
+        })
 }
 
 #[derive(Deserialize)]

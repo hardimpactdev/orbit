@@ -651,7 +651,13 @@ fn a_dev_server_converge_waits_for_another_publication() {
 
         // Unknown and held: the stop waits for the hold, then converges.
         assert!(crate::api::routes::dev_server_stale(i).await.unwrap());
-        let held = s.route_locks.claim(&["prod".into()]).unwrap();
+        let held = s
+            .locks
+            .try_claim_all(
+                crate::locks::ResourceKind::RoutePublication,
+                &["prod".into()],
+            )
+            .unwrap();
         let op = begin("stop").await;
         assert_eq!(converges(), 0, "no converge while the hold is taken");
         drop(held);
@@ -659,7 +665,13 @@ fn a_dev_server_converge_waits_for_another_publication() {
         assert_eq!(converges(), 1, "the stop converges once the hold ends");
 
         // The holder publishes the dev server the start brings back: the start waits, then skips its converge.
-        let held = s.route_locks.claim(&["prod".into()]).unwrap();
+        let held = s
+            .locks
+            .try_claim_all(
+                crate::locks::ResourceKind::RoutePublication,
+                &["prod".into()],
+            )
+            .unwrap();
         let op = begin("start").await;
         rdb::set_published_vite(r, Some("http://10.253.0.30:5173"))
             .await
@@ -2654,7 +2666,7 @@ fn dev_server_destroy_respects_route_hold_and_keeps_row_on_failure() {
 
         // (a) While another Route publication holds `dev`, process:destroy fails with
         //     route.publication_held, does not converge Caddy, and keeps the Process row for retry.
-        let held = s.route_locks.claim(&["dev".into()]).unwrap();
+        let held = s.locks.try_claim_all(crate::locks::ResourceKind::RoutePublication, &["dev".into()]).unwrap();
         let (status, res) = call(
             &s,
             Method::DELETE,
@@ -2801,7 +2813,7 @@ fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and
 
         // (a) Succeed deploy on the agent while route_locks is held: deploy commits its checkpoint
         //     but refuses to converge while the hold is held.
-        let held = s.route_locks.claim(&["dev".into()]).unwrap();
+        let held = s.locks.try_claim_all(crate::locks::ResourceKind::RoutePublication, &["dev".into()]).unwrap();
         let (status, res) = call(
             &s,
             Method::POST,

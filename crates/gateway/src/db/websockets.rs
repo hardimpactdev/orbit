@@ -76,7 +76,7 @@ pub async fn create(
     secret: &str,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<Version, CreateRefused>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         if get(name).await?.is_some() {
             return Ok(Err(CreateRefused::NameTaken));
         }
@@ -94,7 +94,7 @@ pub async fn create(
 
 /// Deletes an app and advances the registry revision. Returns None when the app is gone.
 pub async fn delete(name: &str) -> Result<Option<Version>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         if sql("DELETE FROM websocket_apps WHERE name = ?1")?
             .bind(name)
             .update()
@@ -126,7 +126,7 @@ pub async fn rotate(
     secret: &str,
     values: &serde_json::Map<String, Value>,
 ) -> Result<Option<Rotated>> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let changed = sql("UPDATE websocket_apps SET secret = ?2, credential_generation = credential_generation + 1
                            WHERE id = ?1")?
         .bind(app)
@@ -234,7 +234,7 @@ pub async fn delete_target(instance_id: i64, app: i64) -> Result<bool> {
 
 /// The whole registry as Reverb loads it, with secrets (Orbit's `WebSocketRegistry::snapshot`).
 pub async fn snapshot() -> Result<Value> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let v = version().await?;
 
         let apps = sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps ORDER BY app_id")?.select().await?

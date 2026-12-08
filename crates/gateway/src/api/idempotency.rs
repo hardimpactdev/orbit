@@ -19,8 +19,7 @@
 //!   replays the first admission instead of failing with a target conflict.
 //! - Keyed Operations are never pruned, so stored keys never expire and survive Gateway restarts.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::collections::BTreeMap;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -31,12 +30,13 @@ use laravel::http::{IntoResponse as _, Next, Request, middleware};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use super::{ApiError, ApiResult, accepted, constant_time_eq};
+use crate::AppState;
 use crate::api::databases::import::DUMP_MAX;
 use crate::db::{self, idempotency as idb};
+use crate::locks::{Claim, Key, ResourceKind};
 
 /// The HTTP request header carrying an idempotency key.
 pub const HEADER: &str = "idempotency-key";
@@ -564,56 +564,14 @@ fn stream_fingerprint(
     compute_digest(endpoint.method, endpoint.path, target, query, &input)
 }
 
-type KeyLockMap = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
-
-/// Serializes concurrent in-flight admissions sharing the same `(caller, key)`.
-struct InFlight {
-    locks: Mutex<KeyLockMap>,
-}
-
-static IN_FLIGHT: LazyLock<InFlight> = LazyLock::new(|| InFlight {
-    locks: Mutex::new(HashMap::new()),
-});
-
-struct KeyGuard {
-    entry: (String, String),
-    _guard: Option<OwnedMutexGuard<()>>,
-    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
-}
-
-impl Drop for KeyGuard {
-    fn drop(&mut self) {
-        // Drop the guard and our strong Arc before pruning the weak table entry.
-        drop(self._guard.take());
-        drop(self.mutex.take());
-        let mut locks = IN_FLIGHT.locks.lock().expect("in-flight idempotency locks");
-        if locks
-            .get(&self.entry)
-            .is_some_and(|weak| weak.strong_count() == 0)
-        {
-            locks.remove(&self.entry);
-        }
-    }
-}
-
-async fn acquire_key(caller: &str, key: &str) -> KeyGuard {
-    let entry = (caller.to_owned(), key.to_owned());
-    let mutex = {
-        let mut locks = IN_FLIGHT.locks.lock().expect("in-flight idempotency locks");
-        if let Some(existing) = locks.get(&entry).and_then(Weak::upgrade) {
-            existing
-        } else {
-            let fresh = Arc::new(tokio::sync::Mutex::new(()));
-            locks.insert(entry.clone(), Arc::downgrade(&fresh));
-            fresh
-        }
-    };
-    let guard = Arc::clone(&mutex).lock_owned().await;
-    KeyGuard {
-        entry,
-        _guard: Some(guard),
-        mutex: Some(mutex),
-    }
+/// Holds `(caller, key)` while one request with it is admitted: a concurrent request with the same key waits on the lock
+/// map until the first is recorded, then replays or refuses it. `None` in a tool run of the Gateway, which has no state
+/// and serves no request.
+async fn acquire_key(caller: &str, key: &str) -> Option<Claim> {
+    let state = laravel::container::resolve::<AppState>().await.ok()?;
+    // A NUL never appears in a header value, so it separates caller from key.
+    let lock = Key::new(ResourceKind::IdempotencyKey, format!("{caller}\0{key}"));
+    state.locks.claim([lock], None).await.ok()
 }
 
 fn conflict_error() -> ApiError {

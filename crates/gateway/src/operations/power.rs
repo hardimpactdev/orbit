@@ -110,8 +110,8 @@ pub async fn sleep(state: AppState, id: i64) -> JobResult {
             .is_err_and(|e| e.starts_with("instance.sleep_route_unready"))
         {
             let claim = state
-                .route_locks
-                .claim(std::slice::from_ref(&i.node))
+                .locks
+                .try_claim_all(crate::locks::ResourceKind::RoutePublication, std::slice::from_ref(&i.node))
                 .map_err(|busy| {
                     format!(
                         "route.publication_held: another Route publication is running on node {busy}"

@@ -131,7 +131,7 @@ const JSON: [Column; 2] = [
 /// Encrypts again, with the current key, every value a key in `APP_PREVIOUS_KEYS` encrypted.
 /// Answers how many values it wrote. A value no key decrypts fails the whole run.
 pub async fn reencrypt() -> Result<usize> {
-    laravel::db::transaction(async |_| {
+    crate::db::transaction(async |_| {
         let mut written = ADMIN.reencrypt::<String>().await?;
         written += IDEMPOTENCY_VERIFIER.reencrypt::<String>().await?;
         written += LATER_JSON.reencrypt::<Value>().await?;

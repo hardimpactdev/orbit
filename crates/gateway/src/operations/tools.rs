@@ -21,11 +21,11 @@ use uuid::Uuid;
 use super::{JobResult, db_err, send_action, send_order, step_order_id};
 use crate::{
     AppState,
-    converge::Claim,
     db::{
         self,
         tools::{self as tdb, Intent, Tool},
     },
+    locks::Claim,
 };
 
 /// Operation kinds.

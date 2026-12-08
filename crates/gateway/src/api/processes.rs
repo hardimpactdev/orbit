@@ -152,8 +152,13 @@ pub(crate) fn operation_busy() -> ApiError {
 /// `process.operation_busy`. Inside the transaction that records the Operation, [`instance_free`] checks again.
 async fn wait_for_instance(state: &AppState, instance_id: i64) -> ApiResult<()> {
     let kinds = operations::instances::busy_kinds();
-    if operations::instances::wait_until_free(instance_id, &kinds, state.process_admission_wait)
-        .await?
+    if operations::instances::wait_until_free(
+        state,
+        instance_id,
+        &kinds,
+        state.process_admission_wait,
+    )
+    .await
     {
         Ok(())
     } else {
@@ -164,7 +169,7 @@ async fn wait_for_instance(state: &AppState, instance_id: i64) -> ApiResult<()> 
 /// No other Operation holds the Instance: checked in the transaction that records a change of its Process.
 async fn instance_free(instance_id: i64) -> ApiResult<()> {
     let kinds = operations::instances::busy_kinds();
-    if db::instances::busy(instance_id, &kinds).await? {
+    if crate::operations::instances::busy(instance_id, &kinds).await {
         return Err(operation_busy());
     }
     Ok(())
