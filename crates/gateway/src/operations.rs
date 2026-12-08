@@ -1503,16 +1503,16 @@ mod resume_tests {
             ),
             (
                 "database_server.create",
-                json!({"slug": "pg", "address": "10.0.0.7"}),
+                json!({"server_id": 1, "slug": "pg", "address": "10.0.0.7"}),
             ),
-            ("database.create", json!({"slug": "shop"})),
+            ("database.create", json!({"server_id": 1, "slug": "shop"})),
             (
                 "database.destroy",
-                json!({"slug": "shop", "previous": "active"}),
+                json!({"server_id": 1, "slug": "shop", "previous": "active"}),
             ),
             (
                 "database_user.create",
-                json!({"database": "shop", "username": "r", "read_only": false, "replication": false, "attempt": "a"}),
+                json!({"server_id": 1, "database": "shop", "username": "r", "read_only": false, "replication": false, "attempt": "a"}),
             ),
             (
                 "websocket.app_create",
@@ -1528,7 +1528,7 @@ mod resume_tests {
             ),
             (
                 "database_server.destroy",
-                json!({"slug": "pg", "previous": "active"}),
+                json!({"server_id": 1, "slug": "pg", "previous": "active"}),
             ),
             ("route.create", json!({"route_id": 1})),
             (

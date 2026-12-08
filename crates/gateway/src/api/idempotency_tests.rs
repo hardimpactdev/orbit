@@ -737,6 +737,7 @@ async fn query_string_and_dynamic_scopes_are_part_of_key_identity(app: Applicati
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
     assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
+    finished(&s, first["data"]["id"].as_str().unwrap()).await;
 
     // database:query switches scope between database.read and database.write based on `write`.
     let (st, read_op) = keyed(
@@ -764,6 +765,7 @@ async fn query_string_and_dynamic_scopes_are_part_of_key_identity(app: Applicati
         sql_conflict["error"]["code"],
         "operation.idempotency_conflict"
     );
+    finished(&s, read_op["data"]["id"].as_str().unwrap()).await;
 
     // Same key with write: true is a distinct kind (database.write) and admits its own Operation.
     let (st, write_op) = keyed(
