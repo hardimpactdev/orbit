@@ -2,10 +2,11 @@
 """The inner fleet's nodes and roles, through the inner Gateway's API. Runs as root in a base or clone (the container that
 holds the inner fleet), where `incus` reaches the inner guests. API requests run from the registered serving guest.
 
-  fanout-fleet.py join    brings every app node to the joined state: node:add when the Gateway does not know it (or when
-                          it stays offline: offline+force node:remove, then node:add again), the Gateway's agent on the
-                          node, and each of its roles active (node:role:add for every role that is not). Idempotent: a
-                          joined fleet changes nothing.
+  fanout-fleet.py join    brings every app node to the joined state: the Gateway's agent on the node first (an older agent
+                          publishes on subjects the Gateway's NATS permissions refuse), then the end of any Operation
+                          still running on it, node:add when the Gateway does not know it (or when it stays offline:
+                          offline+force node:remove, then node:add again), and each of its roles active (node:role:add
+                          for every role that is not). Idempotent: a joined fleet changes nothing.
   fanout-fleet.py agents  puts the Gateway's agent on every joined node (a new version in its agent folder, `current`
                           flipped, the unit restarted) and waits until each is online. omega-clone.sh runtime and refresh
                           run it after a new runtime.
@@ -81,7 +82,8 @@ def api_error_summary(res):
     return None, str(res)
 
 
-def follow(op, bound, what):
+def follow(op, bound, what, *, must_succeed=True):
+    """Polls an Operation until it ends. Exits when it does not succeed, unless must_succeed is False."""
     started = time.monotonic()
     while True:
         status, body = api("GET", f"/operations/{op}")
@@ -93,7 +95,10 @@ def follow(op, bound, what):
             secs = time.monotonic() - started
             if data["status"] != "succeeded":
                 detail = " ".join(str(x) for x in (data.get("error_code"), data.get("error")) if x) or "no error detail"
-                sys.exit(f"{what}: {data['kind']} {data['status']} after {secs:.0f}s: {detail}")
+                if must_succeed:
+                    sys.exit(f"{what}: {data['kind']} {data['status']} after {secs:.0f}s: {detail}")
+                say(f"{what}: {data['kind']} {data['status']} after {secs:.0f}s: {detail}")
+                return data
             say(f"{what}: {data['kind']} succeeded in {secs:.0f}s")
             return data
         remaining = bound - (time.monotonic() - started)
@@ -123,6 +128,20 @@ def wait_online(name, bound):
         if time.monotonic() - started >= bound:
             return n
         time.sleep(2)
+
+
+def settle(name):
+    """Waits until no Operation runs on the node (its own, or a converge of several nodes): one a stopped join left
+    behind holds the node, and the Gateway refuses node:add and node:role:add while it runs (operation.target_busy). Its
+    outcome does not matter; join checks the node's state afterwards."""
+    for scope in (name, "*"):
+        status, res = api("GET", f"/operations?status=running&node={scope}&limit=50")
+        if status != 200 or not isinstance(res, dict) or not isinstance(res.get("data"), list):
+            _, summary = api_error_summary(res)
+            sys.exit(f"{name}: GET /operations answered {status}: {summary}")
+        for op in res["data"]:
+            say(f"{name}: waiting for the running {op['kind']} {op['id']}")
+            follow(op["id"], ROLE_WAIT, f"{name} earlier {op['kind']}", must_succeed=False)
 
 
 def has_user(name, user):
@@ -243,6 +262,11 @@ def converge():
 
 def join():
     for name, spec in NODES.items():
+        # The Gateway's agent first: node:add and the online wait need its heartbeat, and the Gateway's NATS permissions
+        # refuse the subjects an older agent publishes on, so an older agent never comes online.
+        if agent_current(name):
+            time.sleep(3)
+        settle(name)
         n = node(name)
         if n is None:
             add(name)
@@ -254,8 +278,6 @@ def join():
                 say(f"{name}: offline for {ONLINE_WAIT}s; joining it again")
                 remove(name, node_state=n, offline=True)
                 add(name)
-        if agent_current(name):
-            time.sleep(3)
         n = wait_online(name, ONLINE_WAIT)
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online after the join")

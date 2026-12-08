@@ -59,4 +59,41 @@ check "another suffix is replaced" "$(grep '^ORBIT_DOMAIN_SUFFIX=' "$env_file")"
 check "another serving address is replaced" "$(grep '^ORBIT_SERVING_ADDRESS=' "$env_file")" "ORBIT_SERVING_ADDRESS=10.232.2.11"
 check "another WireGuard subnet is replaced" "$(grep '^ORBIT_WIREGUARD_CIDR=' "$env_file")" "ORBIT_WIREGUARD_CIDR=10.232.2.0/24"
 check "a missing key is made" "$(grep -c '^APP_KEY=base64:' "$env_file")" 1
+rm -f "$stub/systemctl.log"
+printf 'ORBIT_TOKEN=old\n' >>"$env_file"
+check "a stale bearer token is reported without its value" "$(gw_env)" "ORBIT_TOKEN removed from $env_file"
+check "a stale bearer token is removed" "$(grep -c '^ORBIT_TOKEN=' "$env_file")" 0
+check "the Gateway restarts after the token is removed" "$(cat "$stub/systemctl.log")" "try-restart orbit-gateway"
+
+# The gateway.db step: a database the schema migration cannot adopt moves aside, any other stays.
+printf '#!/bin/sh\ntrue\n' >"$stub/chown"; chmod +x "$stub/chown"
+db_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$GATEWAY_DB_SH"' t "$HERE")
+state=$stub/state
+gw_db() { env PATH="$stub:$PATH" sh -c "$db_sh" db "$state" 2>&1; }
+make_db() { # make_db <migrations...|-> ("-" for no migrations table)
+  rm -rf "$state"; mkdir -p "$state"
+  python3 -I - "$state/gateway.db" "$@" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("create table nodes (name text)")
+if sys.argv[2:] != ["-"]:
+    c.execute("create table migrations (migration text)")
+    c.executemany("insert into migrations values (?)", [(m,) for m in sys.argv[2:]])
+c.commit()
+PY
+}
+earlier() { for i in $(seq 1 "$1"); do printf 'earlier_%02d ' "$i"; done; }
+moved() { [ -f "$state/gateway.db" ] && echo kept || echo moved; }
+rm -f "$stub/systemctl.log"
+# shellcheck disable=SC2046
+make_db $(earlier 28); gw_db >/dev/null
+check "a part-way earlier chain moves aside" "$(moved)" moved
+check "the Gateway stops and starts on a fresh database" "$(grep -c 'orbit-gateway' "$stub/systemctl.log")" 3
+aside=("$state"/pre-schema-*/gateway.db); check "the old database is kept aside" "${#aside[@]} $([ -f "${aside[0]}" ] && echo file)" "1 file"
+make_db -; gw_db >/dev/null; check "a rusqlite database moves aside" "$(moved)" moved
+make_db; gw_db >/dev/null; check "an empty migrations table moves aside" "$(moved)" moved
+# shellcheck disable=SC2046
+make_db $(earlier 40); check "a whole earlier chain is kept" "$(gw_db; moved)" kept
+make_db 2026_12_07_000000_schema; check "a database on the schema migration is kept" "$(gw_db; moved)" kept
+rm -rf "$state"; mkdir -p "$state"; check "no database is no change" "$(gw_db)" ""
 exit "$fail"

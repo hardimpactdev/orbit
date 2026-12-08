@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("fanout_fleet", Path(sys.argv[1]))
@@ -21,8 +22,12 @@ spec.loader.exec_module(fleet)
 
 
 class MockGateway:
-    def __init__(self, handler):
+    """A fake inner Gateway. Lists of running Operations come from `running` ({node: [operation, ...]}, empty by default);
+    every other request goes to `handler`."""
+
+    def __init__(self, handler, running=None):
         self.handler = handler
+        self.running = running or {}
         self.requests = []
         gateway = self
 
@@ -40,7 +45,12 @@ class MockGateway:
                     "raw": raw,
                 }
                 gateway.requests.append(rec)
-                status, payload = gateway.handler(rec)
+                url = urllib.parse.urlsplit(self.path)
+                query = urllib.parse.parse_qs(url.query)
+                if url.path == "/api/v1/operations" and query.get("status") == ["running"]:
+                    status, payload = 200, {"data": gateway.running.get(query["node"][0], []), "meta": {"next_cursor": None}}
+                else:
+                    status, payload = gateway.handler(rec)
                 self.send_response(status)
                 if payload is not None:
                     encoded = json.dumps(payload).encode()
@@ -309,16 +319,104 @@ class FleetRemoveTest(unittest.TestCase):
             raise AssertionError(f"unexpected request: {req}")
 
         old_nodes = fleet.NODES
+        old_agent_current = fleet.agent_current
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
+        fleet.agent_current = lambda _n: False
         try:
             with MockGateway(handle) as gw:
                 with self.assertRaises(SystemExit) as ctx:
                     fleet.join()
         finally:
             fleet.NODES = old_nodes
+            fleet.agent_current = old_agent_current
 
         self.assertIn("node.has_instances", str(ctx.exception))
         self.assertEqual([r["method"] for r in gw.requests if r["method"] != "GET"], ["DELETE"])
+
+
+    def test_join_puts_the_gateways_agent_on_a_node_before_node_add(self):
+        events = []
+
+        def handle(req):
+            if req["method"] == "GET" and req["path"] == "/api/v1/nodes/app-prod":
+                events.append("get")
+                if "add" not in events:
+                    return 404, {"error": {"code": "node.not_found", "message": "no node"}}
+                return 200, {"data": {"name": "app-prod", "online": True, "roles": [{"role": "app-prod", "status": "active"}]}}
+            if req["method"] == "POST" and req["path"] == "/api/v1/nodes":
+                events.append("add")
+                return 202, {"data": {"id": "op-add", "kind": "node.add", "status": "running"}}
+            if req["method"] == "GET" and req["path"] == "/api/v1/operations/op-add":
+                return 200, {"data": {"id": "op-add", "kind": "node.add", "status": "succeeded", "poll_after_seconds": None}}
+            raise AssertionError(f"unexpected request: {req}")
+
+        def fake_agent_current(name):
+            events.append(f"agent {name}")
+            return True
+
+        def fake_guest(_name, *argv, check=True):
+            if argv[0] == "ssh-keygen":
+                return subprocess.CompletedProcess(argv, 0, "256 SHA256:testfp root@app-prod (ED25519)\n", "")
+            if argv[0] == "sh":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[0] == "id":
+                return subprocess.CompletedProcess(argv, 0, "1000\n", "")
+            raise AssertionError(f"unexpected guest call: {argv}")
+
+        saved = (fleet.NODES, fleet.guest, fleet.agent_current, fleet.agent_of)
+        fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
+        fleet.agent_current = fake_agent_current
+        fleet.agent_of = lambda _n: ("v1", "deadbeef")
+        fleet.guest = fake_guest
+        try:
+            with MockGateway(handle):
+                rc = fleet.join()
+        finally:
+            fleet.NODES, fleet.guest, fleet.agent_current, fleet.agent_of = saved
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(events[0], "agent app-prod")
+        self.assertLess(events.index("agent app-prod"), events.index("add"))
+        self.assertEqual(events.count("agent app-prod"), 1)
+
+
+    def test_join_waits_for_an_operation_left_running_on_the_node(self):
+        events = []
+        polls = [
+            {"id": "op-old", "kind": "node.add", "status": "running", "poll_after_seconds": 0},
+            {"id": "op-old", "kind": "node.add", "status": "failed", "error_code": "node.heartbeat_timeout",
+             "poll_after_seconds": None},
+        ]
+
+        def handle(req):
+            if req["method"] == "GET" and req["path"] == "/api/v1/operations/op-old":
+                op = polls.pop(0)
+                events.append(f"old {op['status']}")
+                return 200, {"data": op}
+            if req["method"] == "GET" and req["path"] == "/api/v1/nodes/app-prod":
+                roles = [{"role": "app-prod", "status": "active"}] if "role" in events else []
+                return 200, {"data": {"name": "app-prod", "online": True, "roles": roles}}
+            if req["method"] == "POST" and req["path"] == "/api/v1/nodes/app-prod/roles":
+                self.assertIn("old failed", events, "node:role:add ran while the earlier Operation held the node")
+                events.append("role")
+                return 202, {"data": {"id": "op-role", "kind": "node.role.add", "status": "running"}}
+            if req["method"] == "GET" and req["path"] == "/api/v1/operations/op-role":
+                return 200, {"data": {"id": "op-role", "kind": "node.role.add", "status": "succeeded", "poll_after_seconds": None}}
+            raise AssertionError(f"unexpected request: {req}")
+
+        saved = (fleet.NODES, fleet.agent_current, fleet.agent_of)
+        fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
+        fleet.agent_current = lambda _n: False
+        fleet.agent_of = lambda _n: ("v1", "deadbeef")
+        try:
+            with MockGateway(handle, running={"app-prod": [{"id": "op-old", "kind": "node.add", "status": "running"}]}) as gw:
+                rc = fleet.join()
+        finally:
+            fleet.NODES, fleet.agent_current, fleet.agent_of = saved
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["old running", "old failed", "role"])
+        self.assertEqual([r["path"] for r in gw.requests if r["method"] == "POST"], ["/api/v1/nodes/app-prod/roles"])
 
 
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(FleetRemoveTest)

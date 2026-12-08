@@ -39,7 +39,7 @@ Install on a host: `rsync -a dev/fanout/ <host>:omega-fanout/` (omega-host-copy.
 | Script | Weekend source | What it does |
 | --- | --- | --- |
 | `omega-base.sh seed\|refresh\|snapshot\|status\|prune` | `migration-base.sh` | Beast: seed `omega-base` from 4401 once; refresh = sizes and `gateway.env`, main's head, runtime build, health, fleet join, full converge, inner `base` snapshots, snapshot |
-| `fanout-fleet.py join\|agents\|converge\|check` | (new) | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined (node:add only for a node the inner Gateway does not know or one that stays offline, the Gateway's agent on each node, node:role:add for every role not active); `agents` puts the Gateway's agent on each node and waits for it online; `converge` runs one full node.converge of both nodes and fails when it fails; `check` prints one line per node |
+| `fanout-fleet.py join\|agents\|converge\|check` | (new) | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined (the Gateway's agent on each node first, then the end of any Operation still running on it, node:add only for a node the inner Gateway does not know or one that stays offline, node:role:add for every role not active); `agents` puts the Gateway's agent on each node and waits for it online; `converge` runs one full node.converge of both nodes and fails when it fails; `check` prints one line per node |
 | `omega-runtime-refresh` | (was only in 4401) | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/omega-runtime` and `/srv/omega-agent`, switch `current`, restart NATS and the Gateway |
 | `inner-setup.sh [limits]` | (was only in 4401) | In a base (`/root/inner-setup.sh`): create the inner guests that are missing, as fresh 26.04 servers (dev/dev-instance.md, "Inner fleet"); `limits` sets the existing guests' CPU, memory and swap to its table |
 | `omega-host-copy.sh <shark\|sabre>` | `migration-host-copy.sh` | From the Mac: copy or refresh the base on Shark or Sabre with `zfs send` to the LAN address, incremental; rebind the bridge address, then one full converge of the inner nodes so their Incus profile and image follow the host |
@@ -147,7 +147,9 @@ restarts the inner Gateway and NATS, and gives every inner node the new agent an
 - **Fleet join (new):** after the runtime step, `fanout-fleet.py join` keeps `app-dev` and `app-prod` joined and their roles
   active, so the inner `base` snapshots and every clone hold a joined fleet. A refresh whose fleet is joined changes nothing
   there; a new agent goes to each node as a new version in its `/opt/orbit-agent` with `current` flipped and the unit
-  restarted (dev plumbing; a real node gets it through the agent Tool). `omega-clone.sh runtime`, `refresh` and `create
+  restarted (dev plumbing; a real node gets it through the agent Tool). The agent goes on before node:add: the Gateway's
+  NATS permissions refuse the subjects an older agent publishes on, so an older agent never sends the heartbeat node:add
+  waits for. `omega-clone.sh runtime`, `refresh` and `create
   --ref` do the same for a clone (`fanout-fleet.py agents`). `omega-clone.sh check` adds the `fleet-check` lines.
 - **Full converge (new):** after the join, the base refresh runs one full node.converge of `app-dev` and `app-prod`, so every
   role runs with the new agent's steps and no role keeps settings an older agent wrote. A failed converge fails the refresh,
@@ -158,8 +160,10 @@ restarts the inner Gateway and NATS, and gives every inner node the new agent an
 - **Inner Gateway on main:** four idempotent steps keep the inner Gateway starting and reaching GitHub. They add `APP_KEY`
   to `gateway.env` when it is missing (laravel-rust needs it; generated in the guest, never printed) and keep
   `ORBIT_DOMAIN_SUFFIX=omega`. They set `ORBIT_SERVING_NODE=gateway` and `ORBIT_SERVING_ADDRESS=10.232.2.11` so the Gateway
-  registers its own guest as the serving node on startup. They move a rusqlite-era `gateway.db` aside, the one-time step
-  from `dev/dev-instance.md`.
+  registers its own guest as the serving node on startup, with `ORBIT_WIREGUARD_CIDR=10.232.2.0/24`, and remove the
+  `ORBIT_TOKEN` the Gateway no longer reads. They move aside a `gateway.db` the schema migration cannot adopt (a rusqlite
+  one, or one an older runtime left part-way through the earlier chain), after the runtime switch; the Gateway starts on a
+  fresh one, and the fleet join adds the inner nodes again.
   They lift the `orbit-gateway` unit's start limit: the unit restarts every 2 s, and the default limit of 5 starts in 10 s
   gave up when NATS needed longer on a cold boot. They write `/etc/systemd/system/<prefix>-gateway.service.d/<prefix>-egress-proxy.conf`
   with the inner fleet's proxy (read from the inner guests' `environment.HTTPS_PROXY`, so Shark/Sabre keep their rebound

@@ -374,6 +374,8 @@ set_value ORBIT_DOMAIN_SUFFIX "$suffix"
 set_value ORBIT_SERVING_NODE "$node"
 set_value ORBIT_SERVING_ADDRESS "$address"
 set_value ORBIT_WIREGUARD_CIDR "$cidr"
+# Callers are known by their WireGuard address; the Gateway reads no bearer token.
+if grep -q "^ORBIT_TOKEN=" "$f"; then sed -i "/^ORBIT_TOKEN=/d" "$f"; echo "ORBIT_TOKEN removed from $f"; changed=1; fi
 [ "$changed" = 0 ] || systemctl try-restart orbit-gateway'
 gateway_env_ensure() {
   ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" "$INNER_GATEWAY" "$INNER_GATEWAY_ADDRESS" "$INNER_WIREGUARD_CIDR" | sed "s/^/[$PROG] $1 inner gateway: /"
@@ -494,26 +496,33 @@ fi
 systemctl restart nats-server; systemctl reset-failed orbit-gateway 2>/dev/null || true; systemctl restart orbit-gateway'
 nats_auth_ensure() { ig "$1" "$INNER_GATEWAY" bash -c "$NATS_AUTH_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
-# The one-time step of dev/dev-instance.md for the laravel-rust Gateway: a gateway.db the rusqlite Gateway made has no
-# `migrations` table (or an empty one, left by a failed first start), and the baseline migration fails on it. Stop orbit-gateway, move gateway.db, -wal and -shm aside
-# (/var/lib/orbit/pre-laravel-rust-<time>/), and start it again: it builds a fresh database. Only for such a database.
+# A gateway.db the current Gateway cannot start on, replaced by a fresh one. The schema migration
+# (crates/gateway/database/migrations/2026_12_07_000000_schema.rs) adopts a database only when it records that migration
+# or all 40 migrations of the earlier chain. Anything else with a `nodes` table is refused: a rusqlite database (no or an
+# empty `migrations` table) and one an older laravel-rust runtime left part-way through the chain (a base built before
+# the schema baseline, seen with 28 of 40 on 2026-12-08). Stop orbit-gateway, move gateway.db, -wal and -shm aside
+# (/var/lib/orbit/pre-schema-<time>/), and start it again: it builds a fresh database, and fanout-fleet.py join adds the
+# inner nodes again. Run it after the runtime switch: an older runtime may still start on the old database.
+# Arguments: $1 the state folder (default /var/lib/orbit).
 # shellcheck disable=SC2016 # expanded in the inner guest
-GATEWAY_DB_SH='set -e; d=/var/lib/orbit; db=$d/gateway.db
+GATEWAY_DB_SH='set -e; d=${1:-/var/lib/orbit}; db=$d/gateway.db
 [ -f "$db" ] || exit 0
 python3 - "$db" <<PY && exit 0
 import sqlite3, sys
 c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
 tables = {r[0] for r in c.execute("select name from sqlite_master where type = \x27table\x27")}
-# A laravel-rust database records its baseline; a rusqlite one has the tables and no (or an empty) migrations table.
-rusqlite = "nodes" in tables and ("migrations" not in tables or not c.execute("select count(*) from migrations").fetchone()[0])
-sys.exit(1 if rusqlite else 0)
+if "nodes" not in tables:
+    sys.exit(0)
+ran = {r[0] for r in c.execute("select migration from migrations")} if "migrations" in tables else set()
+adoptable = "2026_12_07_000000_schema" in ran or len(ran) >= 40
+sys.exit(0 if adoptable else 1)
 PY
 systemctl stop orbit-gateway
-aside=$d/pre-laravel-rust-$(date -u +%Y%m%dT%H%M%SZ); mkdir -m 0700 "$aside"
+aside=$d/pre-schema-$(date -u +%Y%m%dT%H%M%SZ); mkdir -m 0700 "$aside"
 for f in "$db" "$db-wal" "$db-shm"; do [ ! -e "$f" ] || mv "$f" "$aside/"; done
 chown -R orbit-gateway:orbit-gateway "$aside"
 systemctl reset-failed orbit-gateway 2>/dev/null || true; systemctl start orbit-gateway
-echo "rusqlite gateway.db moved aside to $aside (dev/dev-instance.md one-time step)"'
+echo "gateway.db the schema migration cannot adopt moved aside to $aside; the Gateway starts on a fresh one"'
 gateway_db_ready() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_DB_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
 # The container's copies of the fan-out tools it runs itself: the runtime refresh, the fleet tool and the inner setup.
