@@ -60,6 +60,69 @@ mod tests {
 
     use crate::api::tests::{call, state};
 
+    use std::collections::HashSet;
+
+    use serde_json::{Value, json};
+
+    fn exposes_secret(openapi: &Value, response: &Value, seen: &mut HashSet<String>) -> bool {
+        match response {
+            Value::Object(object) => {
+                if let Some(reference) = response["$ref"].as_str()
+                    && seen.insert(reference.to_owned())
+                {
+                    let target = reference
+                        .strip_prefix('#')
+                        .and_then(|pointer| openapi.pointer(pointer))
+                        .unwrap_or_else(|| {
+                            panic!("unresolved OpenAPI response reference {reference}")
+                        });
+                    if exposes_secret(openapi, target, seen) {
+                        return true;
+                    }
+                }
+                ["properties", "headers"].into_iter().any(|key| {
+                    response[key].as_object().is_some_and(|fields| {
+                        fields.keys().any(|name| {
+                            let name = name.to_ascii_lowercase();
+                            // These fields describe credentials without carrying their values.
+                            !matches!(
+                                name.as_str(),
+                                "has_password" | "credential_generation" | "token_type"
+                            ) && ["token", "secret", "password", "credential"]
+                                .iter()
+                                .any(|word| name.contains(word))
+                        })
+                    })
+                }) || object
+                    .values()
+                    .any(|child| exposes_secret(openapi, child, seen))
+            }
+            Value::Array(values) => values
+                .iter()
+                .any(|child| exposes_secret(openapi, child, seen)),
+            Value::String(value) => value.to_ascii_lowercase().contains("no-store"),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn nested_response_references_and_cache_headers_identify_secret_routes() {
+        let openapi = json!({"components": {"schemas": {
+            "Credentials": {"properties": {"accessToken": {"type": "string"}}}
+        }}});
+        for response in [
+            json!({"content": {"application/json": {"schema": {
+                "type": "array", "items": {"$ref": "#/components/schemas/Credentials"}
+            }}}}),
+            json!({"headers": {"Cache-Control": {"schema": {"const": "no-store"}}}}),
+        ] {
+            assert!(
+                exposes_secret(&openapi, &response, &mut HashSet::new()),
+                "{response}"
+            );
+        }
+    }
+
     #[laravel::test(app = crate::app::testing_mcp)]
     async fn secret_responses_are_http_only(app: Application) {
         crate::api::tests::record_serving().await;
@@ -70,43 +133,27 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let reply: serde_json::Value = serde_json::from_str(&response.text()).unwrap();
         let tools = reply["result"]["tools"].as_array().unwrap();
-        let operations = crate::api::catalogue();
-        // Credentials and the encrypted commands these routes disclose in full.
-        for name in [
-            "realtime:auth",
-            "github:token",
-            "github:app:register",
-            "node:credentials",
-            "conn:environment:session",
-            "schedule:show",
-            "project:schedule:create",
-            "project:schedule:show",
-            "project:schedule:update",
-            "project:schedule:destroy",
-            "project:dev-deploy-step:list",
-            "project:dev-deploy-step:create",
-            "project:dev-deploy-step:update",
-            "project:dev-deploy-step:destroy",
-            "instance:setup-step:list",
-            "instance:setup-step:create",
-            "instance:setup-step:update",
-            "instance:setup-step:destroy",
-            "instance:teardown-step:list",
-            "instance:teardown-step:create",
-            "instance:teardown-step:update",
-            "instance:teardown-step:destroy",
-            "instance:deploy-step:list",
-            "instance:deploy-step:create",
-            "instance:deploy-step:update",
-            "instance:deploy-step:destroy",
-        ] {
-            let route = operations.iter().find(|op| op.name == name).unwrap();
-            assert!(!route.tool, "{name} must be HTTP only");
-            let tool_name = crate::mcp::tool_name(route);
-            assert!(
-                tools.iter().all(|tool| tool["name"] != tool_name),
-                "{name} is listed as an MCP tool"
-            );
+        let openapi: Value =
+            serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+        let paths = openapi["paths"].as_object().unwrap();
+        for route in crate::api::catalogue() {
+            let name = crate::mcp::tool_name(route);
+            let method = route.method.as_str().to_ascii_lowercase();
+            let operation = paths
+                .values()
+                .map(|path| &path[&method])
+                .find(|op| op["operationId"] == name);
+            let Some(operation) = operation else {
+                assert!(!route.tool, "{name} has no OpenAPI operation");
+                continue;
+            };
+            if exposes_secret(&openapi, &operation["responses"], &mut HashSet::new()) {
+                assert!(!route.tool, "{name} exposes a secret and must be HTTP only");
+                assert!(
+                    tools.iter().all(|tool| tool["name"] != name),
+                    "{name} is listed as an MCP tool"
+                );
+            }
         }
         assert!(tools.iter().any(|tool| tool["name"] == "realtime-show"));
 
