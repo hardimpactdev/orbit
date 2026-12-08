@@ -46,9 +46,10 @@ dev/fanout/fanout-proof.sh --host <clone-host> <clone> proof-slice4 -- \
   python3 swamp/proof/runner/runner.py slice --families mcp,conn,env,github,node,instance,project
 ```
 
-Run the slice with the current Gateway and agent release binaries. Take the inner `base` snapshots after the fleet is online
-with those binaries so each batch restores the same database schema, agent configuration and NATS configuration. For the
-realtime cases, enable a NATS WebSocket listener inside the clone and point `ORBIT_REALTIME_URL` at it. Both `gateway` and
+Run the slice with the current Gateway and agent release binaries. Use a clean fan-out clone with `base` snapshots for the
+inner guests and their attached storage volumes. Each batch restores both sets of snapshots.
+
+For the realtime cases, enable a NATS WebSocket listener inside the clone and point `ORBIT_REALTIME_URL` at it. Both `gateway` and
 `app-prod` must be able to reach it so the suite can check that a grant only works from the address that obtained it.
 
 Use the clone without GitHub App credentials. The unconfigured-App refusal runs in this suite. The installed-App token and
