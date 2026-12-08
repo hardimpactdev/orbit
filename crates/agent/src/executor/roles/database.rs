@@ -7,15 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use orbit_docker::{Failure, Mount, MountKind, Port, Restart, Spec};
+
+use crate::executor::docker::{self, State};
 
 use super::{Owned, Settings, Step, pins};
-
-/// Orbit's `DatabaseServerProcess::POSTGRES_INITDB_ARGS`.
-const INITDB_ARGS: &str = "--auth-local=peer --auth-host=scram-sha-256";
 
 /// Valkey's managed server command (`DatabaseServerProcess::valkeyData`).
 const VALKEY_COMMAND: &[&str] = &[
@@ -124,70 +123,6 @@ impl Driver {
             Self::Redis => Some("/data"),
         }
     }
-
-    /// Whether this engine initializes an empty data volume via a one-shot startup env file.
-    pub const fn uses_first_start_env(self) -> bool {
-        matches!(self, Self::Pgsql | Self::Mysql)
-    }
-
-    /// Whether `name` is a first-start variable for this engine, as Orbit's `has_startup_env`
-    /// reads it. A container carrying one is never left running.
-    pub fn startup_variable(self, name: &str) -> bool {
-        match self {
-            Self::Pgsql => matches!(
-                name,
-                "POSTGRES_PASSWORD" | "POSTGRES_PASSWORD_FILE" | "POSTGRES_INITDB_ARGS"
-            ),
-            Self::Mysql => matches!(name, "MYSQL_ROOT_PASSWORD" | "MYSQL_ROOT_PASSWORD_FILE"),
-            Self::Redis => false,
-        }
-    }
-
-    /// First-start environment file contents for SQL engines; `None` for Valkey.
-    pub fn first_start_env(self, password: &str) -> Option<String> {
-        match self {
-            Self::Pgsql => Some(format!(
-                "POSTGRES_PASSWORD={password}\nPOSTGRES_INITDB_ARGS={INITDB_ARGS}\n"
-            )),
-            Self::Mysql => Some(format!("MYSQL_ROOT_PASSWORD={password}\n")),
-            Self::Redis => None,
-        }
-    }
-
-    /// Whether the data folder under a volume's `path` holds an initialized database cluster, as
-    /// Orbit's `configured/database.rs::startup_env` checks.
-    pub fn initialized(self, path: &Path) -> Result<bool, String> {
-        match self {
-            Self::Pgsql => {
-                let marker = path
-                    .join(pins::POSTGRES_MAJOR)
-                    .join("docker")
-                    .join("PG_VERSION");
-                match std::fs::symlink_metadata(&marker) {
-                    Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(true),
-                    Ok(_) => Err(format!(
-                        "database.server_data_invalid: {} is not a version file",
-                        marker.display()
-                    )),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                    Err(e) => Err(format!("read {}: {e}", marker.display())),
-                }
-            }
-            Self::Mysql => {
-                let marker = path.join("mysql");
-                match std::fs::symlink_metadata(&marker) {
-                    Ok(meta) if meta.is_dir() => Ok(true),
-                    Ok(_) => Err(format!(
-                        "database.server_data_invalid: {} is not a MySQL system directory",
-                        marker.display()
-                    )),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                    Err(e) => Err(format!("read {}: {e}", marker.display())),
-                }
-            }
-            Self::Redis => Ok(true),
-        }
-    }
 }
 
 /// Each server runs in its own container named after its slug so PostgreSQL, MySQL and Valkey
@@ -196,83 +131,11 @@ pub fn container(s: &Settings, slug: &str) -> String {
     format!("{}-db-{slug}", s.prefix)
 }
 
-/// Pre-multi-engine PostgreSQL container name (`<prefix>-postgres`), before per-slug containers
-/// (`<prefix>-db-<slug>`). Used only to adopt/rename or remove an existing container cleanly.
-pub fn legacy_postgres_container(prefix: &str) -> String {
-    format!("{prefix}-postgres")
-}
-
-/// Whether `meta` (inspected from `<prefix>-postgres`) belongs to the PostgreSQL server `slug`
-/// under `prefix` (by its dedicated `<prefix>-<slug>-data` volume mount or matching labels).
-pub fn legacy_postgres_belongs_to(
-    meta: &orbit_docker::ContainerMeta,
-    prefix: &str,
-    slug: &str,
-) -> bool {
-    if meta
-        .labels
-        .get("orbit.role")
-        .is_some_and(|v| v != "database")
-        || meta.labels.get("orbit.prefix").is_some_and(|v| v != prefix)
-        || meta
-            .labels
-            .get("orbit.database.server")
-            .is_some_and(|v| v != slug)
-        || meta
-            .labels
-            .get("orbit.database.driver")
-            .is_some_and(|v| v != "pgsql")
-    {
-        return false;
-    }
-    let expected_volume = format!("{prefix}-{slug}-data");
-    let mounts_server_volume = meta
-        .volume_mounts
-        .iter()
-        .any(|(src, target)| src == &expected_volume && target == Driver::Pgsql.mount_target());
-    let labelled_for_server = meta.labels.get("orbit.role").map(String::as_str) == Some("database")
-        && meta.labels.get("orbit.prefix").map(String::as_str) == Some(prefix)
-        && meta.labels.get("orbit.database.server").map(String::as_str) == Some(slug);
-    mounts_server_volume || labelled_for_server
-}
-
-/// Whether `meta` (inspected from `<prefix>-postgres`) belongs to any PostgreSQL server owned by
-/// this node's `prefix` (for `role.remove("database")`).
-pub fn legacy_postgres_belongs_to_prefix(meta: &orbit_docker::ContainerMeta, prefix: &str) -> bool {
-    if meta
-        .labels
-        .get("orbit.role")
-        .is_some_and(|v| v != "database")
-        || meta.labels.get("orbit.prefix").is_some_and(|v| v != prefix)
-        || meta
-            .labels
-            .get("orbit.database.driver")
-            .is_some_and(|v| v != "pgsql")
-    {
-        return false;
-    }
-    let prefix_dash = format!("{prefix}-");
-    let legacy_vol = format!("{prefix}-postgres");
-    let mounts_owned_volume = meta.volume_mounts.iter().any(|(src, target)| {
-        target == Driver::Pgsql.mount_target()
-            && ((src.starts_with(&prefix_dash) && src.ends_with("-data")) || src == &legacy_vol)
-    });
-    let labelled = meta.labels.get("orbit.role").map(String::as_str) == Some("database")
-        && meta.labels.get("orbit.prefix").map(String::as_str) == Some(prefix);
-    mounts_owned_volume || labelled
-}
-
 /// Orbit's `DatabaseServerProcess::volume`: each server keeps its data in its own volume, named
 /// after its slug. The volume outlives the server, so a server made again under the same slug
 /// finds its data.
 pub fn volume(s: &Settings, slug: &str) -> String {
     format!("{}-{slug}-data", s.prefix)
-}
-
-/// The folder that holds a SQL server's first-start password file for the moment the container is
-/// created: on the node's tmpfs, never on its disk.
-pub fn first_start_dir(s: &Settings) -> String {
-    format!("/run/{}/database", s.prefix)
 }
 
 /// The kernel setting that lets Docker publish a server on an address the node does not hold yet.
@@ -418,6 +281,7 @@ pub fn sync_active(path: &str, servers: &[(&str, Recorded)]) -> Result<(), Strin
 /// One server container of the role, as [`server_containers`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerContainer {
+    pub id: String,
     pub name: String,
     pub running: bool,
 }
@@ -425,63 +289,53 @@ pub struct ServerContainer {
 /// One container as [`server_containers`] reads it: its labels and whether it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerState {
+    pub id: String,
     pub labels: BTreeMap<String, String>,
     pub running: bool,
 }
 
 /// What [`server_containers`] and [`start_stopped`] need of Docker.
 pub trait Containers {
-    /// The container named `name`, or `None` when there is none (or no Docker).
     fn read(&self, name: &str) -> Result<Option<ContainerState>, String>;
-    /// Whether the container `name` still carries a first-start variable of `driver`.
-    fn in_first_start(&self, name: &str, driver: Driver) -> Result<bool, String>;
-    /// Starts the container `name` again; `false` when it is gone.
-    fn restart(&self, name: &str) -> Result<bool, String>;
+    fn start(&self, id: &str) -> Result<bool, String>;
 }
+
+pub struct Docker;
 
 impl Containers for Docker {
     fn read(&self, name: &str) -> Result<Option<ContainerState>, String> {
-        if !Path::new("/var/run/docker.sock").exists() {
+        if !Path::new(orbit_docker::SOCKET).exists() {
             return Ok(None);
         }
-        let read = orbit_docker::container_read(&json!({
-            "name": name,
-            "labels": ["orbit.role", "orbit.prefix", "orbit.database.server", "orbit.database.driver"],
-            "timeout_seconds": 30,
-        }));
-        match read {
-            Ok(c) => Ok(Some(ContainerState {
-                running: c.status == "running",
-                labels: c.labels.unwrap_or_default(),
-            })),
-            Err(f) if f.code == "docker.container_missing" => Ok(None),
-            Err(f) => Err(docker(f)),
-        }
+        docker::run(
+            orbit_proto::database_limits::CONTAINER_COMMAND,
+            async |client| client.inspect(name).await,
+        )
+        .map(|found| {
+            found.map(|meta| ContainerState {
+                id: meta.id,
+                running: meta.status == "running",
+                labels: meta.labels,
+            })
+        })
+        .map_err(|error| error.to_string())
     }
 
-    fn in_first_start(&self, name: &str, driver: Driver) -> Result<bool, String> {
-        let names =
-            orbit_docker::container_env_names(&json!({"name": name, "timeout_seconds": 30}))
-                .map_err(docker)?;
-        Ok(names.is_some_and(|names| names.iter().any(|n| driver.startup_variable(n))))
-    }
-
-    fn restart(&self, name: &str) -> Result<bool, String> {
-        match orbit_docker::container_restart(&json!({
-            "name": name,
-            "timeout_seconds": orbit_proto::database_limits::CONTAINER_COMMAND.as_secs(),
-        })) {
-            Ok(_) => Ok(true),
-            Err(f) if f.code == "docker.container_missing" => Ok(false),
-            Err(f) => Err(docker(f)),
+    fn start(&self, id: &str) -> Result<bool, String> {
+        match docker::run(
+            orbit_proto::database_limits::CONTAINER_COMMAND,
+            async |client| client.start(id).await,
+        ) {
+            Ok(started) => Ok(started),
+            Err(error) if error.status == Some(404) => Ok(false),
+            Err(error) => Err(error.to_string()),
         }
     }
 }
 
 /// The container of each server in `active`, by slug: only the one named `<prefix>-db-<slug>` that carries the role's
 /// labels for that slug. A stand-in a replace keeps aside has another name and is never read. A server without a
-/// container, or whose stopped container still carries a first-start variable (`database_server.create` owns it until
-/// it scrubs it), is left out.
+/// container is left out.
 pub fn server_containers(
     docker: &impl Containers,
     prefix: &str,
@@ -500,15 +354,10 @@ pub fn server_containers(
         {
             continue;
         }
-        if !container.running
-            && let Some(driver) = label("orbit.database.driver").and_then(Driver::parse)
-            && docker.in_first_start(&name, driver)?
-        {
-            continue;
-        }
         out.insert(
             slug.clone(),
             ServerContainer {
+                id: container.id,
                 name,
                 running: container.running,
             },
@@ -530,7 +379,7 @@ pub fn start_stopped(
             continue;
         }
         if docker
-            .restart(&container.name)
+            .start(&container.id)
             .map_err(|e| format!("database server {slug}: {e}"))?
         {
             tracing::info!(%slug, "started a database server container that was down");
@@ -566,403 +415,202 @@ pub fn server(s: &Settings, driver: Driver, slug: &str, port: u16) -> Server {
     }
 }
 
-/// The labels every container and data volume of this node's database role carries, so role
-/// removal cleans up only those resources.
-fn role_labels(prefix: &str) -> Value {
-    json!({"orbit.role": "database", "orbit.prefix": prefix})
+fn role_labels(prefix: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("orbit.role".into(), "database".into()),
+        ("orbit.prefix".into(), prefix.into()),
+    ])
 }
 
-/// The role's labels and the server's slug (carried on the server's volume).
-pub fn volume_labels(server: &Server) -> Value {
+fn volume_labels(server: &Server) -> BTreeMap<String, String> {
     let mut labels = role_labels(&server.prefix);
-    labels["orbit.database.server"] = json!(server.slug);
+    labels.insert("orbit.database.server".into(), server.slug.clone());
     labels
 }
 
-/// Whether the container carries every label [`container_labels`] writes for the server `slug` of `driver` under
-/// `prefix`: only then may `database_server.destroy` remove it.
-pub fn server_container_owned(
-    meta: &orbit_docker::ContainerMeta,
-    prefix: &str,
-    driver: Driver,
-    slug: &str,
-) -> bool {
-    let label = |name: &str| meta.labels.get(name).map(String::as_str);
-    label("orbit.role") == Some("database")
-        && label("orbit.prefix") == Some(prefix)
-        && label("orbit.database.server") == Some(slug)
-        && label("orbit.database.driver") == Some(driver.as_str())
-}
-
-/// The container's labels: role, prefix, server slug and engine driver.
-fn container_labels(server: &Server) -> Value {
+fn container_labels(server: &Server) -> BTreeMap<String, String> {
     let mut labels = volume_labels(server);
-    labels["orbit.database.driver"] = json!(server.driver.as_str());
+    labels.insert(
+        "orbit.database.driver".into(),
+        server.driver.as_str().into(),
+    );
     labels
 }
 
-/// The container order: pinned image, data volume, published ports on `binds`, labels, restart
-/// policy, and optional command/working_dir/first-start env file.
-pub fn container_order(server: &Server, binds: &[Ipv4Addr], env: Option<&str>) -> Value {
-    let container_port = server.driver.container_port();
-    let ports: Vec<Value> = binds
+fn mount(server: &Server) -> Mount {
+    Mount {
+        kind: MountKind::Volume,
+        source: server.volume.clone(),
+        target: server.driver.mount_target().into(),
+        read_only: false,
+    }
+}
+
+fn spec(server: &Server, binds: &[Ipv4Addr]) -> Spec {
+    let binds: BTreeSet<_> = binds.iter().copied().collect();
+    let mut labels = container_labels(server);
+    let layout = binds
         .iter()
-        .map(|ip| {
-            json!({
-                "host_ip": ip.to_string(),
-                "host_port": server.port,
-                "container_port": container_port,
+        .map(|ip| format!("{ip}:{}", server.port))
+        .collect::<Vec<_>>();
+    labels.insert("orbit.database.binds".into(), layout.join(","));
+    Spec {
+        image: server.image.clone(),
+        command: server
+            .driver
+            .command()
+            .map(|command| command.iter().map(ToString::to_string).collect()),
+        working_dir: server.driver.working_dir().map(str::to_owned),
+        mounts: vec![mount(server)],
+        ports: binds
+            .into_iter()
+            .map(|ip| Port {
+                host_ip: ip.into(),
+                host_port: server.port,
+                container_port: server.driver.container_port(),
             })
-        })
-        .collect();
-    let mut order = json!({
-        "name": server.container,
-        "state": "running",
-        "image": server.image,
-        "create": true,
-        "mounts": [{"type": "volume", "source": server.volume, "target": server.driver.mount_target()}],
-        "ports": ports,
-        "labels": container_labels(server),
-        "restart": "unless-stopped",
-        "timeout_seconds": 300,
-    });
-    if let Some(command) = server.driver.command() {
-        order["command"] = json!(command);
-    }
-    if let Some(working_dir) = server.driver.working_dir() {
-        order["working_dir"] = json!(working_dir);
-    }
-    if let Some(env) = env {
-        order["env"] = json!(env);
-    }
-    order
-}
-
-/// Resolves the host mountpoint path of a server's owned Docker volume.
-pub fn volume_path(server: &Server) -> Result<PathBuf, String> {
-    orbit_docker::volume_path(&json!({
-        "name": server.volume,
-        "labels": volume_labels(server),
-        "timeout_seconds": 30,
-    }))
-    .map_err(docker)
-}
-
-/// Restarts a server's container through `orbit-docker`.
-pub fn restart(server: &Server) -> Result<String, String> {
-    orbit_docker::container_restart(&json!({
-        "name": server.container,
-        "timeout_seconds": orbit_proto::database_limits::CONTAINER_COMMAND.as_secs(),
-    }))
-    .map_err(docker)
-}
-
-fn docker(f: orbit_docker::Failure) -> String {
-    format!("{}: {}", f.code, f.detail)
-}
-
-/// What [`run_server`] needs of the node.
-pub trait Node {
-    /// The data volume and the pinned image; answers the number of changes.
-    fn prepare(&self, server: &Server) -> Result<u32, String>;
-    /// Adopts a legacy `<prefix>-postgres` container belonging to `server` onto `server.container`
-    /// (renaming it in place when `server.container` is absent, or removing the duplicate legacy
-    /// container when `server.container` already exists).
-    fn adopt_legacy_postgres(&self, server: &Server) -> Result<u32, String>;
-    /// The names of the container's environment variables, or `None` when there is no container.
-    fn env_names(&self, server: &Server) -> Result<Option<Vec<String>>, String>;
-    /// Whether the data volume already holds an initialized cluster.
-    fn initialized(&self, server: &Server) -> Result<bool, String>;
-    /// Converges the running container on `binds`, with the first start's env file when given.
-    fn run(&self, server: &Server, binds: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String>;
-    /// Removes the container; its volume stays.
-    fn remove(&self, server: &Server) -> Result<u32, String>;
-    /// Waits until the engine answers its protocol at `address`.
-    fn ready(&self, driver: Driver, address: SocketAddr) -> Result<(), String>;
-}
-
-/// Adopts a pre-rename `<prefix>-postgres` container belonging to PostgreSQL server `slug` onto
-/// `<prefix>-db-<slug>` (used by both `database_server.create` and `node.converge`).
-pub fn adopt_legacy_postgres_server(prefix: &str, slug: &str) -> Result<u32, String> {
-    if !Path::new("/var/run/docker.sock").exists() {
-        return Ok(0);
-    }
-    let legacy = legacy_postgres_container(prefix);
-    let current = format!("{prefix}-db-{slug}");
-    let Some(meta) = orbit_docker::container_meta(&json!({
-        "name": legacy,
-        "timeout_seconds": 30,
-    }))
-    .map_err(docker)?
-    else {
-        return Ok(0);
-    };
-    if !legacy_postgres_belongs_to(&meta, prefix, slug) {
-        return Ok(0);
-    }
-    let current_exists = orbit_docker::container_meta(&json!({
-        "name": current,
-        "timeout_seconds": 30,
-    }))
-    .map_err(docker)?
-    .is_some();
-    if current_exists {
-        orbit_docker::container_ensure(&json!({
-            "name": legacy,
-            "state": "absent",
-            "force": true,
-            "timeout_seconds": 60,
-        }))
-        .map_err(docker)
-    } else {
-        let renamed = orbit_docker::container_rename(&json!({
-            "name": legacy,
-            "new_name": current,
-            "timeout_seconds": 30,
-        }))
-        .map_err(docker)?;
-        Ok(u32::from(renamed))
+            .collect(),
+        labels,
+        restart: Restart::UnlessStopped,
+        ..Default::default()
     }
 }
 
-/// The node's own Docker Engine.
-pub struct Docker;
-
-impl Node for Docker {
-    fn prepare(&self, server: &Server) -> Result<u32, String> {
-        let mut changes = orbit_docker::volume_ensure(&json!({
-            "name": server.volume,
-            "state": "present",
-            "labels": volume_labels(server),
-            "timeout_seconds": 60,
-        }))
-        .map_err(docker)?;
-        let (name, digest) = server
-            .image
-            .rsplit_once('@')
-            .ok_or("the database image is not pinned")?;
-        changes += orbit_docker::image_ensure(&json!({
-            "name": name,
-            "digest": digest,
-            "state": "present",
-            "timeout_seconds": 600,
-        }))
-        .map_err(docker)?;
-        Ok(changes)
-    }
-
-    fn adopt_legacy_postgres(&self, server: &Server) -> Result<u32, String> {
-        if server.driver != Driver::Pgsql {
-            return Ok(0);
-        }
-        adopt_legacy_postgres_server(&server.prefix, &server.slug)
-    }
-
-    fn env_names(&self, server: &Server) -> Result<Option<Vec<String>>, String> {
-        orbit_docker::container_env_names(&json!({"name": server.container, "timeout_seconds": 30}))
-            .map_err(docker)
-    }
-
-    fn initialized(&self, server: &Server) -> Result<bool, String> {
-        let path = volume_path(server)?;
-        server.driver.initialized(&path)
-    }
-
-    fn run(&self, server: &Server, binds: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String> {
-        orbit_docker::container_ensure(&container_order(server, binds, env)).map_err(docker)
-    }
-
-    fn remove(&self, server: &Server) -> Result<u32, String> {
-        orbit_docker::container_ensure(&json!({
-            "name": server.container,
-            "state": "absent",
-            "force": true,
-            "timeout_seconds": 60,
-        }))
-        .map_err(docker)
-    }
-
-    fn ready(&self, driver: Driver, address: SocketAddr) -> Result<(), String> {
-        ready(driver, address)
-    }
+pub struct Init<'a> {
+    pub script: &'static str,
+    pub secret: &'a [u8],
 }
 
-/// Runs a SQL server (`pgsql` or `mysql`), as Orbit's `database_server.create` steps do, and
-/// answers whether anything changed:
-///
-/// 1. Ensures the server's data volume and pinned image.
-/// 2. Scrubs any container that still carries a first-start variable (`POSTGRES_PASSWORD`,
-///    `POSTGRES_INITDB_ARGS`, `MYSQL_ROOT_PASSWORD`), so `docker inspect` never shows the password
-///    after this call.
-/// 3. With no container and an empty volume, runs one first start with `first_start` (a 0600
-///    password file removed immediately), waits for readiness, runs `check`, and removes that
-///    container (even on failure).
-/// 4. Starts the container without the password file, waits for readiness, runs `after_start`
-///    (PostgreSQL resets the admin password over peer auth), and runs `check`.
+const INIT_DIR: &str = "/run/orbit-init";
+const INIT_DONE: &str = "orbit-init-complete\n";
+
+/// Initializes the volume in a one-shot container and starts the server.
 pub fn run_server(
-    node: &impl Node,
     server: &Server,
     binds: &[Ipv4Addr],
-    first_start: impl FnOnce() -> Result<FirstStart, String>,
-    after_start: impl FnOnce() -> Result<(), String>,
-    check: impl Fn() -> Result<(), String>,
+    init: Init<'_>,
+    check: impl FnOnce(SocketAddr) -> Result<(), String>,
 ) -> Result<bool, String> {
-    let at = SocketAddr::from((
-        *binds
-            .first()
-            .ok_or("the server needs an address to publish on")?,
+    let address = SocketAddr::from((
+        *binds.first().ok_or("database requires a bind address")?,
         server.port,
     ));
-    let mut changes = node.prepare(server)?;
-    changes += node.adopt_legacy_postgres(server)?;
-    let present = match node.env_names(server)? {
-        Some(names)
-            if names
-                .iter()
-                .any(|name| server.driver.startup_variable(name)) =>
+    let owner = container_labels(server);
+    docker::within(Duration::from_secs(600), async |client| {
+        client.ensure_image(&server.image).await
+    })
+    .map_err(|error| error.to_string())?;
+    let (changes, held) = docker::run(Duration::from_secs(180), async |client| {
+        let found = client.inspect(&server.container).await?;
+        if found
+            .as_ref()
+            .is_some_and(|meta| !docker::owns(meta, &owner))
         {
-            changes += node.remove(server)?;
-            false
+            return Err(Failure::new("database.server_container_not_owned"));
         }
-        found => found.is_some(),
-    };
-    if server.driver.uses_first_start_env() && !present && !node.initialized(server)? {
-        let file = first_start()?;
-        let created = node.run(server, binds, Some(file.path()));
-        drop(file);
-        let first = created.and_then(|created| {
-            changes += created;
-            node.ready(server.driver, at)?;
-            check()
-        });
-        changes += node.remove(server)?;
-        first?;
+        client
+            .ensure_volume(&server.volume, &volume_labels(server))
+            .await?;
+        if found.is_none() {
+            let name = format!("{}.init", server.container);
+            let mut labels = owner.clone();
+            labels.insert("orbit.database.init".into(), "true".into());
+            if let Some(stale) = client.inspect(&name).await? {
+                if !docker::owns(&stale, &labels) {
+                    return Err(Failure::new("database.server_container_not_owned"));
+                }
+                client.remove(&stale).await?;
+            }
+            client
+                .initialize(
+                    &name,
+                    Spec {
+                        image: server.image.clone(),
+                        entrypoint: Some(vec!["/bin/bash".into(), "-eu".into(), "-c".into()]),
+                        command: Some(vec![init.script.into()]),
+                        working_dir: server.driver.working_dir().map(str::to_owned),
+                        mounts: vec![mount(server)],
+                        labels,
+                        ..Default::default()
+                    },
+                    INIT_DIR,
+                    init.secret,
+                    INIT_DONE,
+                )
+                .await?;
+        }
+        docker::converge(
+            &client,
+            &server.container,
+            spec(server, binds),
+            State::Running,
+            &owner,
+        )
+        .await
+    })
+    .map_err(|error| error.to_string())?;
+    let ready = ready(server.driver, address).and_then(|()| check(address));
+    if let Some(held) = held {
+        docker::run(Duration::from_secs(60), async |client| {
+            if ready.is_ok() {
+                held.commit(&client).await
+            } else {
+                held.restore(&client).await
+            }
+        })
+        .map_err(|error| error.to_string())?;
     }
-    changes += node.run(server, binds, None)?;
-    node.ready(server.driver, at)?;
-    after_start()?;
-    check()?;
+    ready?;
     Ok(changes > 0)
 }
 
-/// Runs a Valkey server (`redis`): prepares its volume and image, invokes `before_start` (writes
-/// `/data/users.acl` when the container is not yet running), converges the container without any
-/// environment secrets, waits for Valkey readiness, runs `after_start` (reconciles live ACL and
-/// reloads or restarts if needed), and verifies with `check`.
-pub fn run_valkey_server(
-    node: &impl Node,
-    server: &Server,
-    binds: &[Ipv4Addr],
-    before_start: impl FnOnce(bool) -> Result<(), String>,
-    after_start: impl FnOnce() -> Result<(), String>,
-    check: impl FnOnce() -> Result<(), String>,
-) -> Result<bool, String> {
-    let at = SocketAddr::from((
-        *binds
-            .first()
-            .ok_or("the server needs an address to publish on")?,
-        server.port,
-    ));
-    let mut changes = node.prepare(server)?;
-    let present = node.env_names(server)?.is_some();
-    before_start(present)?;
-    changes += node.run(server, binds, None)?;
-    node.ready(Driver::Redis, at)?;
-    after_start()?;
-    check()?;
-    Ok(changes > 0)
+/// Removes the labelled server by immutable ID and preserves the volume.
+pub fn remove(server: &Server) -> Result<bool, String> {
+    let owner = container_labels(server);
+    docker::run(
+        orbit_proto::database_limits::CONTAINER_REMOVE,
+        async |client| {
+            let mut removed = false;
+            for name in [&server.container, &format!("{}.init", server.container)] {
+                if let Some(found) = client.inspect(name).await? {
+                    if !docker::owns(&found, &owner) {
+                        return Err(Failure::new("database.server_container_not_owned"));
+                    }
+                    removed |= client.remove(&found).await?;
+                }
+            }
+            Ok(removed)
+        },
+    )
+    .map_err(|error| error.to_string())
 }
 
-/// The first start's password file. Dropping it removes it.
-pub struct FirstStart {
-    path: String,
-}
-
-impl FirstStart {
-    /// Writes `content` to a new 0600 file in `dir` (made 0700, root's).
-    pub fn write(dir: &str, content: &str) -> Result<Self, String> {
-        use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| format!("create {dir}: {e}"))?;
-        let path = format!("{dir}/first-start-{}.env", uuid::Uuid::new_v4());
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("write {path}: {e}"))?;
-        let file = Self { path };
-        f.write_all(content.as_bytes())
-            .map_err(|e| format!("write {}: {e}", file.path))?;
-        Ok(file)
-    }
-
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-}
-
-impl Drop for FirstStart {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Removes every database server container owned by this node's database role. With `purge`, removes
-/// every data volume labelled with the role and prefix too.
+/// Removes the role's labelled containers and, when requested, its volumes.
 pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
-    // Without Docker there is no server to remove.
-    if !Path::new("/var/run/docker.sock").exists() {
+    if !Path::new(orbit_docker::SOCKET).exists() {
         return Ok(false);
     }
     let labels = role_labels(prefix);
-    let mut changes = 0_u32;
-    let containers =
-        orbit_docker::container_names(&json!({"labels": labels, "timeout_seconds": 60}))
-            .map_err(docker)?;
-    for name in containers {
-        changes += orbit_docker::container_ensure(&json!({
-            "name": name,
-            "state": "absent",
-            "force": true,
-            "timeout_seconds": 60,
-        }))
-        .map_err(docker)?;
-    }
-    let legacy = legacy_postgres_container(prefix);
-    if let Some(meta) = orbit_docker::container_meta(&json!({
-        "name": legacy,
-        "timeout_seconds": 30,
-    }))
-    .map_err(docker)?
-        && legacy_postgres_belongs_to_prefix(&meta, prefix)
-    {
-        changes += orbit_docker::container_ensure(&json!({
-            "name": legacy,
-            "state": "absent",
-            "force": true,
-            "timeout_seconds": 60,
-        }))
-        .map_err(docker)?;
-    }
-    if purge {
-        let volumes = orbit_docker::volume_names(&json!({"labels": labels, "timeout_seconds": 60}))
-            .map_err(docker)?;
-        for name in volumes {
-            changes += orbit_docker::volume_ensure(&json!({
-                "name": name,
-                "state": "absent",
-                "labels": labels,
-                "timeout_seconds": 60,
-            }))
-            .map_err(docker)?;
-        }
-    }
-    Ok(changes > 0)
+    docker::run(
+        orbit_proto::database_limits::CONTAINER_REMOVE,
+        async |client| {
+            let mut changed = false;
+            for name in client.containers(&labels).await? {
+                if let Some(found) = client.inspect(&name).await?
+                    && docker::owns(&found, &labels)
+                {
+                    changed |= client.remove(&found).await?;
+                }
+            }
+            if purge {
+                for volume in client.volumes(&labels).await? {
+                    changed |= client.remove_volume(&volume).await?;
+                }
+            }
+            Ok(changed)
+        },
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Waits until the engine itself answers its protocol at `address`. A TCP connect alone is not
@@ -1064,126 +712,9 @@ pub fn uninstall(s: &Settings, purge: bool) -> Vec<Step> {
 mod tests {
     use super::*;
     use crate::executor::roles::tests::settings;
-
-    /// Docker as the server container steps see it: containers by name, which still carry a first-start variable, and
-    /// which a concurrent destroy removes before their restart.
-    #[derive(Default)]
-    struct FakeDocker {
-        containers: BTreeMap<String, ContainerState>,
-        first_start: BTreeSet<String>,
-        gone: BTreeSet<String>,
-        restarted: std::cell::RefCell<Vec<String>>,
-    }
-
-    impl FakeDocker {
-        fn with(mut self, name: &str, slug: &str, running: bool) -> Self {
-            let labels = BTreeMap::from([
-                ("orbit.role".to_owned(), "database".to_owned()),
-                ("orbit.prefix".to_owned(), "orbit".to_owned()),
-                ("orbit.database.server".to_owned(), slug.to_owned()),
-                ("orbit.database.driver".to_owned(), "pgsql".to_owned()),
-            ]);
-            self.containers
-                .insert(name.to_owned(), ContainerState { labels, running });
-            self
-        }
-    }
-
-    impl Containers for FakeDocker {
-        fn read(&self, name: &str) -> Result<Option<ContainerState>, String> {
-            Ok(self.containers.get(name).cloned())
-        }
-
-        fn in_first_start(&self, name: &str, _driver: Driver) -> Result<bool, String> {
-            Ok(self.first_start.contains(name))
-        }
-
-        fn restart(&self, name: &str) -> Result<bool, String> {
-            if self.gone.contains(name) {
-                return Ok(false);
-            }
-            self.restarted.borrow_mut().push(name.to_owned());
-            Ok(true)
-        }
-    }
-
     fn slugs(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| (*s).to_owned()).collect()
     }
-
-    /// A server whose create failed left a stopped container behind; the Gateway does not record it active, so it is
-    /// neither drift nor started again. The live server next to it still is.
-    #[test]
-    fn a_failed_servers_stopped_container_is_neither_drift_nor_restarted() {
-        let docker = FakeDocker::default().with("orbit-db-pg", "pg", false).with(
-            "orbit-db-broken",
-            "broken",
-            false,
-        );
-        let active = slugs(&["pg"]);
-        let read = server_containers(&docker, "orbit", &active).unwrap();
-        assert_eq!(read.keys().collect::<Vec<_>>(), ["pg"]);
-        assert!(start_stopped(&docker, "orbit", &active).unwrap());
-        assert_eq!(*docker.restarted.borrow(), ["orbit-db-pg"]);
-
-        let docker = FakeDocker::default().with("orbit-db-broken", "broken", false);
-        assert!(
-            server_containers(&docker, "orbit", &slugs(&[]))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(!start_stopped(&docker, "orbit", &slugs(&[])).unwrap());
-        assert!(docker.restarted.borrow().is_empty());
-    }
-
-    /// A replace keeps its stand-ins (`s<id>`, `b<id>`) with the server's labels; they never stand for the live
-    /// container, so a running server is never drift and its stopped stand-in never starts.
-    #[test]
-    fn a_stand_in_never_shadows_the_live_container() {
-        let docker = FakeDocker::default()
-            .with("orbit-db-pg", "pg", true)
-            .with("s0123abcd", "pg", false)
-            .with("b4567ef01", "pg", false);
-        let active = slugs(&["pg"]);
-        let read = server_containers(&docker, "orbit", &active).unwrap();
-        assert_eq!(
-            read,
-            BTreeMap::from([(
-                "pg".to_owned(),
-                ServerContainer {
-                    name: "orbit-db-pg".into(),
-                    running: true
-                }
-            )])
-        );
-        assert!(!start_stopped(&docker, "orbit", &active).unwrap());
-        assert!(docker.restarted.borrow().is_empty());
-    }
-
-    /// A destroy that removes the container between the read and the restart leaves nothing to start: not an error.
-    #[test]
-    fn a_container_gone_before_its_restart_is_not_an_error() {
-        let mut docker = FakeDocker::default().with("orbit-db-pg", "pg", false);
-        docker.gone.insert("orbit-db-pg".into());
-        assert_eq!(start_stopped(&docker, "orbit", &slugs(&["pg"])), Ok(false));
-    }
-
-    /// A container named for an active server that is not this server's, or still in its first start, is left out.
-    #[test]
-    fn a_foreign_or_first_start_container_is_left_out() {
-        let mut docker = FakeDocker::default()
-            .with("orbit-db-pg", "other", false)
-            .with("orbit-db-my", "my", false);
-        docker.first_start.insert("orbit-db-my".into());
-        assert!(
-            server_containers(&docker, "orbit", &slugs(&["pg", "my"]))
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    /// The Gateway's records decide the active servers: active is in, pending keeps what its action recorded, every
-    /// other server is out. A server create and destroy record their own outcome.
     #[test]
     fn the_active_servers_follow_the_gateways_records() {
         let dir = std::env::temp_dir().join(format!("orbit-db-active-{}", std::process::id()));
@@ -1230,312 +761,6 @@ mod tests {
         let vk = server(&s, Driver::Redis, "main-vk", 6379);
         assert_eq!(vk.container, "orbit-omega-db-main-vk");
         assert!(vk.image.starts_with("valkey/valkey@sha256:"));
-    }
-
-    #[test]
-    fn each_server_keeps_its_data_in_its_own_volume() {
-        let s = settings("orbit-omega");
-        let one = server(&s, Driver::Pgsql, "main-pg", 5432);
-        assert_eq!(one.volume, "orbit-omega-main-pg-data");
-        assert_eq!(
-            server(&s, Driver::Mysql, "other", 3306).volume,
-            "orbit-omega-other-data"
-        );
-        assert_eq!(
-            volume_labels(&one),
-            json!({"orbit.role": "database", "orbit.prefix": "orbit-omega", "orbit.database.server": "main-pg"})
-        );
-    }
-
-    #[test]
-    fn volume_initialization_markers_match_pgsql_and_mysql() {
-        let pg_dir = tempfile::tempdir().unwrap();
-        assert_eq!(Driver::Pgsql.initialized(pg_dir.path()), Ok(false));
-        let pg_data = pg_dir.path().join(pins::POSTGRES_MAJOR).join("docker");
-        std::fs::create_dir_all(&pg_data).unwrap();
-        std::fs::write(pg_data.join("PG_VERSION"), "").unwrap();
-        assert!(Driver::Pgsql.initialized(pg_dir.path()).is_err());
-        std::fs::write(pg_data.join("PG_VERSION"), "18\n").unwrap();
-        assert_eq!(Driver::Pgsql.initialized(pg_dir.path()), Ok(true));
-
-        let my_dir = tempfile::tempdir().unwrap();
-        assert_eq!(Driver::Mysql.initialized(my_dir.path()), Ok(false));
-        std::fs::write(my_dir.path().join("mysql"), "not-a-dir").unwrap();
-        assert!(Driver::Mysql.initialized(my_dir.path()).is_err());
-        std::fs::remove_file(my_dir.path().join("mysql")).unwrap();
-        std::fs::create_dir(my_dir.path().join("mysql")).unwrap();
-        assert_eq!(Driver::Mysql.initialized(my_dir.path()), Ok(true));
-
-        let vk_dir = tempfile::tempdir().unwrap();
-        assert_eq!(Driver::Redis.initialized(vk_dir.path()), Ok(true));
-    }
-
-    /// A node whose Docker holds at most one container, as the calls leave it.
-    #[derive(Default)]
-    struct FakeNode {
-        container: std::cell::RefCell<Option<Vec<String>>>,
-        legacy_postgres: std::cell::RefCell<Option<Vec<String>>>,
-        data: std::cell::Cell<bool>,
-        fail_ready: std::cell::Cell<bool>,
-        calls: std::cell::RefCell<Vec<String>>,
-    }
-
-    impl Node for FakeNode {
-        fn prepare(&self, _: &Server) -> Result<u32, String> {
-            Ok(0)
-        }
-        fn adopt_legacy_postgres(&self, server: &Server) -> Result<u32, String> {
-            if server.driver != Driver::Pgsql {
-                return Ok(0);
-            }
-            if let Some(legacy) = self.legacy_postgres.borrow_mut().take() {
-                self.calls.borrow_mut().push("adopt legacy".into());
-                let mut current = self.container.borrow_mut();
-                if current.is_none() {
-                    *current = Some(legacy);
-                }
-                return Ok(1);
-            }
-            Ok(0)
-        }
-        fn env_names(&self, _: &Server) -> Result<Option<Vec<String>>, String> {
-            Ok(self.container.borrow().clone())
-        }
-        fn initialized(&self, _: &Server) -> Result<bool, String> {
-            Ok(self.data.get())
-        }
-        fn run(&self, server: &Server, _: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String> {
-            let names = match (server.driver, env) {
-                (Driver::Pgsql, Some(_)) => {
-                    vec!["POSTGRES_PASSWORD".into(), "POSTGRES_INITDB_ARGS".into()]
-                }
-                (Driver::Mysql, Some(_)) => vec!["MYSQL_ROOT_PASSWORD".into()],
-                _ => vec!["PATH".into()],
-            };
-            let mut container = self.container.borrow_mut();
-            if container.as_ref() == Some(&names) {
-                return Ok(0);
-            }
-            self.calls
-                .borrow_mut()
-                .push(if env.is_some() { "first start" } else { "run" }.into());
-            *container = Some(names);
-            Ok(1)
-        }
-        fn remove(&self, _: &Server) -> Result<u32, String> {
-            self.calls.borrow_mut().push("remove".into());
-            Ok(u32::from(self.container.borrow_mut().take().is_some()))
-        }
-        fn ready(&self, driver: Driver, _: SocketAddr) -> Result<(), String> {
-            if self.fail_ready.replace(false) {
-                return Err(format!("{} did not answer", driver.as_str()));
-            }
-            if self
-                .container
-                .borrow()
-                .as_ref()
-                .is_some_and(|n| n.iter().any(|name| driver.startup_variable(name)))
-            {
-                self.data.set(true);
-            }
-            Ok(())
-        }
-    }
-
-    impl FakeNode {
-        fn create(&self, driver: Driver) -> Result<bool, String> {
-            let s = settings("orbit");
-            let binds: [Ipv4Addr; 1] = ["10.0.0.7".parse().unwrap()];
-            let dir = tempfile::tempdir().unwrap();
-            let dir = dir.path().to_str().unwrap().to_owned();
-            let srv = server(&s, driver, "db", driver.container_port());
-            let env_body = driver.first_start_env("pw").unwrap();
-            run_server(
-                self,
-                &srv,
-                &binds,
-                || FirstStart::write(&dir, &env_body),
-                || {
-                    self.calls.borrow_mut().push("after start".into());
-                    Ok(())
-                },
-                || Ok(()),
-            )
-        }
-
-        fn carries_password(&self, driver: Driver) -> bool {
-            self.container
-                .borrow()
-                .as_ref()
-                .is_some_and(|names| names.iter().any(|n| driver.startup_variable(n)))
-        }
-    }
-
-    #[test]
-    fn pgsql_and_mysql_scrub_first_start_passwords_on_every_path() {
-        for driver in [Driver::Pgsql, Driver::Mysql] {
-            let node = FakeNode::default();
-            assert!(node.create(driver).unwrap());
-            assert_eq!(
-                *node.calls.borrow(),
-                ["first start", "remove", "run", "after start"]
-            );
-            assert!(!node.carries_password(driver));
-
-            // Initialized volume skips first start.
-            let existing = FakeNode::default();
-            existing.data.set(true);
-            assert!(existing.create(driver).unwrap());
-            assert_eq!(*existing.calls.borrow(), ["run", "after start"]);
-            assert!(!existing.carries_password(driver));
-
-            // Failed first start removes container.
-            let failing = FakeNode::default();
-            failing.fail_ready.set(true);
-            assert!(failing.create(driver).is_err());
-            assert!(!failing.carries_password(driver));
-
-            // Retry scrubs leftover startup env container.
-            let leftover = FakeNode::default();
-            *leftover.container.borrow_mut() = Some(vec![match driver {
-                Driver::Pgsql => "POSTGRES_PASSWORD".into(),
-                Driver::Mysql => "MYSQL_ROOT_PASSWORD".into(),
-                Driver::Redis => unreachable!(),
-            }]);
-            leftover.data.set(true);
-            assert!(leftover.create(driver).unwrap());
-            assert_eq!(*leftover.calls.borrow(), ["remove", "run", "after start"]);
-            assert!(!leftover.carries_password(driver));
-        }
-    }
-
-    #[test]
-    fn legacy_postgres_container_is_matched_by_volume_and_labels_and_adopted_on_create() {
-        use std::collections::BTreeMap;
-
-        // Pre-rename container had no labels, only the dedicated volume mount.
-        let unlabelled = orbit_docker::ContainerMeta {
-            id: "c".repeat(64),
-            volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
-            labels: BTreeMap::new(),
-        };
-        assert!(legacy_postgres_belongs_to(&unlabelled, "orbit", "main"));
-        assert!(!legacy_postgres_belongs_to(&unlabelled, "orbit", "other"));
-        assert!(!legacy_postgres_belongs_to(
-            &unlabelled,
-            "orbit-omega",
-            "main"
-        ));
-        assert!(legacy_postgres_belongs_to_prefix(&unlabelled, "orbit"));
-        assert!(!legacy_postgres_belongs_to_prefix(
-            &unlabelled,
-            "orbit-omega"
-        ));
-
-        // Conflicting label blocks adoption even if volume matches.
-        let wrong_label = orbit_docker::ContainerMeta {
-            id: "c".repeat(64),
-            volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
-            labels: BTreeMap::from([("orbit.database.server".into(), "other".into())]),
-        };
-        assert!(!legacy_postgres_belongs_to(&wrong_label, "orbit", "main"));
-
-        // Matching labels identify the server too.
-        let labelled = orbit_docker::ContainerMeta {
-            id: "c".repeat(64),
-            volume_mounts: vec![],
-            labels: BTreeMap::from([
-                ("orbit.role".into(), "database".into()),
-                ("orbit.prefix".into(), "orbit".into()),
-                ("orbit.database.server".into(), "main".into()),
-            ]),
-        };
-        assert!(legacy_postgres_belongs_to(&labelled, "orbit", "main"));
-        assert!(!legacy_postgres_belongs_to(&labelled, "orbit", "other"));
-
-        // run_server adopts a legacy PostgreSQL container (including scrubbing startup env).
-        let node = FakeNode::default();
-        *node.legacy_postgres.borrow_mut() = Some(vec!["POSTGRES_PASSWORD".into()]);
-        node.data.set(true);
-        assert!(node.create(Driver::Pgsql).unwrap());
-        assert_eq!(
-            *node.calls.borrow(),
-            ["adopt legacy", "remove", "run", "after start"]
-        );
-        assert!(node.legacy_postgres.borrow().is_none());
-        assert!(!node.carries_password(Driver::Pgsql));
-    }
-
-    #[test]
-    fn container_orders_match_each_engine_ports_mounts_and_command() {
-        let s = settings("orbit");
-        let binds: [Ipv4Addr; 2] = ["10.0.0.7".parse().unwrap(), "10.253.0.1".parse().unwrap()];
-
-        let pg = container_order(
-            &server(&s, Driver::Pgsql, "pg", 5432),
-            &binds,
-            Some("/run/orbit/database/f.env"),
-        );
-        assert_eq!(pg["env"], "/run/orbit/database/f.env");
-        assert_eq!(
-            pg["ports"],
-            json!([
-                {"host_ip": "10.0.0.7", "host_port": 5432, "container_port": 5432},
-                {"host_ip": "10.253.0.1", "host_port": 5432, "container_port": 5432}
-            ])
-        );
-        assert_eq!(pg["mounts"][0]["target"], "/var/lib/postgresql");
-        assert_eq!(pg["mounts"][0]["source"], "orbit-pg-data");
-        assert!(pg.get("command").is_none());
-
-        let my = container_order(&server(&s, Driver::Mysql, "my", 23306), &binds, None);
-        assert_eq!(my["ports"][0]["host_port"], 23306);
-        assert_eq!(my["ports"][0]["container_port"], 3306);
-        assert_eq!(my["mounts"][0]["target"], "/var/lib/mysql");
-        assert_eq!(my["mounts"][0]["source"], "orbit-my-data");
-        assert!(my.get("env").is_none());
-
-        let vk = container_order(&server(&s, Driver::Redis, "vk", 26379), &binds, None);
-        assert_eq!(vk["ports"][0]["host_port"], 26379);
-        assert_eq!(vk["ports"][0]["container_port"], 6379);
-        assert_eq!(vk["mounts"][0]["target"], "/data");
-        assert_eq!(vk["mounts"][0]["source"], "orbit-vk-data");
-        assert_eq!(vk["working_dir"], "/data");
-        assert_eq!(vk["command"], json!(VALKEY_COMMAND));
-        assert!(vk.get("env").is_none());
-    }
-
-    #[test]
-    fn first_start_env_matches_each_engine() {
-        assert_eq!(
-            Driver::Pgsql.first_start_env("pw").as_deref(),
-            Some(
-                "POSTGRES_PASSWORD=pw\nPOSTGRES_INITDB_ARGS=--auth-local=peer --auth-host=scram-sha-256\n"
-            )
-        );
-        assert_eq!(
-            Driver::Mysql.first_start_env("pw").as_deref(),
-            Some("MYSQL_ROOT_PASSWORD=pw\n")
-        );
-        assert_eq!(Driver::Redis.first_start_env("pw"), None);
-    }
-
-    #[test]
-    fn the_first_start_file_is_private_and_goes_when_dropped() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("orbit-first-start-{}", uuid::Uuid::new_v4()));
-        let dir = dir.to_str().unwrap();
-        let file = FirstStart::write(dir, "MYSQL_ROOT_PASSWORD=x\n").unwrap();
-        let path = file.path().to_owned();
-        let meta = std::fs::metadata(&path).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        assert_eq!(
-            std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        drop(file);
-        assert!(!std::path::Path::new(&path).exists());
-        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -1611,8 +836,6 @@ mod tests {
         );
     }
 
-    /// A server bound to the Instance bridge comes back after a reboot: the kernel lets Docker bind the bridge's address
-    /// before Incus brings it up, Docker starts after Incus, and the role starts a server container that is down.
     #[test]
     fn servers_come_back_after_a_reboot() {
         let s = settings("orbit-omega");
@@ -1660,5 +883,19 @@ mod tests {
         assert!(!removed.iter().any(
             |st| matches!(st, Step::Remove { path } if path == "/etc/sysctl.d/60-orbit-nonlocal-bind.conf")
         ));
+    }
+
+    #[test]
+    fn permanent_database_specs_have_no_bootstrap_environment() {
+        let settings = settings("orbit-test");
+        for driver in [Driver::Pgsql, Driver::Mysql, Driver::Redis] {
+            let server = server(&settings, driver, "test-db", 12345);
+            let body = spec(&server, &[Ipv4Addr::LOCALHOST]);
+            assert!(body.environment.is_empty());
+            assert!(body.entrypoint.is_none());
+            assert_eq!(body.restart, Restart::UnlessStopped);
+            assert_eq!(body.mounts[0].target, driver.mount_target());
+            assert!(body.labels.contains_key("orbit.database.binds"));
+        }
     }
 }

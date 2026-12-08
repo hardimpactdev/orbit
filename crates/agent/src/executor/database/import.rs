@@ -852,7 +852,7 @@ mod tests {
 
     #[test]
     fn the_owner_check_is_orbits_privilege_rule() {
-        assert!(PG_IDENTITY_SQL.contains(privilege::PG_ELEVATED));
+        assert!(PG_IDENTITY_SQL.contains(privilege::pg_elevated!()));
         assert!(PG_IDENTITY_SQL.contains("NOT (r.rolreplication OR "));
         assert!(PG_IDENTITY_SQL.contains("JOIN pg_catalog.pg_roles r"));
     }

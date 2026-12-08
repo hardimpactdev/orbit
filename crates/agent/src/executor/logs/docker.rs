@@ -1,28 +1,19 @@
 //! A docker Process's output through the Docker Engine API on its unix socket: the one-shot read of `process.logs` and
 //! the live follow of a `docker` stream.
 //!
-//! Ported from the old Orbit agent's `apps/agent/src/logs/docker.rs` (ADR 0153): the same labels check, the same split of
-//! Docker's output into lines per stream, the timestamps that let a follow resume after the last line sent, and the
-//! retry every 2 seconds while the container is missing or stopped. The old agent used `bollard`; here one HTTP/1.0
-//! request per read, so the answer is never chunked and ends when Docker closes it.
-
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
-use serde_json::json;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use futures::TryStreamExt as _;
+use orbit_docker::{Client, Logs, SOCKET};
 
 use super::laravel::Unavailable;
 use super::limits::{LineSink, MAX_LINE_BYTES, cut_continued_line, line_text};
 use crate::executor::processes::docker::{KIND, MANAGED, PROCESS_ID};
 
-/// The Docker Engine's socket.
-pub const SOCKET: &str = "/var/run/docker.sock";
 /// The pause before a missing or stopped container is read again.
 pub const RETRY: Duration = Duration::from_secs(2);
-/// The longest answer head the reader takes.
-const MAX_HEAD: usize = 64 * 1024;
 /// Room for Docker's timestamp before a line counts against its limit.
 const STAMP_ROOM: usize = 64;
 
@@ -97,45 +88,6 @@ impl LineSplitter {
     }
 }
 
-/// Splits Docker's log body into its frames. A container without a TTY multiplexes its streams: an 8-byte header (the
-/// stream, three zero bytes, the size as a big-endian `u32`) before each frame. A container with a TTY sends its output
-/// raw, as standard output.
-#[derive(Debug)]
-pub struct Frames {
-    multiplexed: bool,
-    buffer: Vec<u8>,
-}
-
-impl Frames {
-    pub fn new(multiplexed: bool) -> Self {
-        Self {
-            multiplexed,
-            buffer: Vec::new(),
-        }
-    }
-
-    /// Feeds bytes and hands each complete frame to `frame` as (0 for standard output or 1 for standard error, bytes).
-    pub fn push(&mut self, bytes: &[u8], mut frame: impl FnMut(usize, &[u8])) {
-        if !self.multiplexed {
-            frame(0, bytes);
-            return;
-        }
-        self.buffer.extend_from_slice(bytes);
-        let mut used = 0;
-        while self.buffer.len() - used >= 8 {
-            let head = &self.buffer[used..used + 8];
-            let size = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
-            if self.buffer.len() - used - 8 < size {
-                break;
-            }
-            let stream = usize::from(head[0] == 2);
-            frame(stream, &self.buffer[used + 8..used + 8 + size]);
-            used += 8 + size;
-        }
-        self.buffer.drain(..used);
-    }
-}
-
 /// Splits `2026-09-25T10:15:02.123456789Z message` into its time and message.
 pub fn split_timestamp(line: &str) -> (Option<DateTime<FixedOffset>>, &str) {
     let (stamp, message) = line.split_once(' ').unwrap_or((line, ""));
@@ -145,107 +97,38 @@ pub fn split_timestamp(line: &str) -> (Option<DateTime<FixedOffset>>, &str) {
     }
 }
 
-/// What the answer head says.
-struct Head {
-    status: u16,
-    multiplexed: bool,
-}
-
-/// Reads the head of an HTTP answer: its status and whether the body is multiplexed. Answers the body bytes read past
-/// the head.
-fn parse_head(raw: &[u8]) -> Option<(Head, usize)> {
-    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let text = std::str::from_utf8(&raw[..end]).ok()?;
-    let mut lines = text.split("\r\n");
-    let status = lines.next()?.split(' ').nth(1)?.parse().ok()?;
-    let multiplexed = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"))
-        .is_none_or(|(_, value)| !value.contains("raw-stream"));
-    Some((
-        Head {
-            status,
-            multiplexed,
-        },
-        end + 4,
-    ))
-}
-
 /// Why a read ended without its body.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failed {
-    /// Docker refuses this container's logs, such as a logging driver it cannot read: the stream ends.
     Refused,
-    /// The container is missing, or Docker or the socket failed: read again later.
     Again,
 }
 
-fn path(container: &str, query: &str) -> String {
-    format!("/containers/{container}/logs?stdout=1&stderr=1&timestamps=1&{query}")
-}
-
-fn classify(status: u16) -> Result<(), Failed> {
-    match status {
-        200 => Ok(()),
-        404 => Err(Failed::Again),
-        501 => Err(Failed::Refused),
-        s if s < 500 => Err(Failed::Refused),
-        _ => Err(Failed::Again),
+fn classify(failure: orbit_docker::Failure) -> Failed {
+    match failure.status {
+        Some(501 | 400..=403 | 405..=499) => Failed::Refused,
+        _ => Failed::Again,
     }
 }
 
-/// Reads one logs answer to its end and hands each line to `line`.
-async fn read_answer<S: AsyncRead + Unpin>(
-    mut stream: S,
+async fn read(
+    client: &Client,
+    container: &str,
+    mode: Logs,
     max: usize,
     mut line: impl FnMut(Piece),
 ) -> Result<(), Failed> {
-    let mut raw = Vec::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    let (head, start) = loop {
-        let read = stream.read(&mut buffer).await.map_err(|_| Failed::Again)?;
-        if read == 0 {
-            return Err(Failed::Again);
-        }
-        raw.extend_from_slice(&buffer[..read]);
-        if let Some(found) = parse_head(&raw) {
-            break found;
-        }
-        if raw.len() > MAX_HEAD {
-            return Err(Failed::Again);
-        }
-    };
-    classify(head.status)?;
-    let mut frames = Frames::new(head.multiplexed);
+    let frames = client.logs(container, mode);
+    futures::pin_mut!(frames);
     let mut splitter = LineSplitter::new(max);
     let mut lines = Vec::new();
-    let mut feed = |bytes: &[u8], lines: &mut Vec<Piece>| {
-        frames.push(bytes, |stream, data| splitter.push(stream, data, lines));
-    };
-    feed(&raw[start..], &mut lines);
-    lines.drain(..).for_each(&mut line);
-    loop {
-        let read = stream.read(&mut buffer).await.map_err(|_| Failed::Again)?;
-        if read == 0 {
-            break;
-        }
-        feed(&buffer[..read], &mut lines);
+    while let Some(frame) = frames.try_next().await.map_err(classify)? {
+        splitter.push(usize::from(frame.stderr), &frame.message, &mut lines);
         lines.drain(..).for_each(&mut line);
     }
     splitter.finish(&mut lines);
-    lines.drain(..).for_each(line);
+    lines.into_iter().for_each(line);
     Ok(())
-}
-
-async fn request(socket: &str, path: &str) -> Result<tokio::net::UnixStream, Failed> {
-    let mut stream = tokio::net::UnixStream::connect(socket)
-        .await
-        .map_err(|_| Failed::Again)?;
-    stream
-        .write_all(format!("GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n").as_bytes())
-        .await
-        .map_err(|_| Failed::Again)?;
-    Ok(stream)
 }
 
 /// The newest `lines` lines of the container, oldest first, read within `timeout`. Each line keeps Docker's timestamp
@@ -264,10 +147,10 @@ pub fn read_tail(
         .map_err(|_| Failed::Again)?;
     runtime.block_on(async {
         let read = async {
-            let stream = request(socket, &path(container, &format!("tail={lines}"))).await?;
+            let client = Client::new(socket, timeout).map_err(classify)?;
             let mut kept = VecDeque::new();
             let mut bytes = 0;
-            read_answer(stream, max, |piece| {
+            read(&client, container, Logs::Tail(lines), max, |piece| {
                 bytes += piece.text.len() + 1;
                 kept.push_back(piece);
                 while bytes > budget && kept.len() > 1 {
@@ -298,12 +181,11 @@ pub enum Seen {
 
 /// The container as the Process's stream sees it.
 pub fn see(container: &str, process_id: u64) -> Result<Seen, String> {
-    match orbit_docker::container_read(
-        &json!({"name": container, "labels": [MANAGED, KIND, PROCESS_ID], "timeout_seconds": 10}),
-    ) {
-        Ok(found) => {
-            let labels = found.labels.unwrap_or_default();
-            let label = |key: &str| labels.get(key).map(String::as_str);
+    match crate::executor::docker::run(Duration::from_secs(10), async |client| {
+        client.inspect(container).await
+    }) {
+        Ok(Some(found)) => {
+            let label = |key: &str| found.labels.get(key).map(String::as_str);
             let owned = label(MANAGED) == Some("true")
                 && label(KIND) == Some("process")
                 && label(PROCESS_ID) == Some(process_id.to_string().as_str());
@@ -315,7 +197,7 @@ pub fn see(container: &str, process_id: u64) -> Result<Seen, String> {
                 Seen::Foreign
             })
         }
-        Err(f) if f.code == "docker.container_missing" => Ok(Seen::Missing),
+        Ok(None) => Ok(Seen::Missing),
         Err(f) => Err(f.code.to_owned()),
     }
 }
@@ -337,6 +219,8 @@ pub async fn run_with(
     sink: &mut LineSink,
     look: impl Fn(&str) -> Result<Seen, String> + Clone + Send + 'static,
 ) -> Result<(), Unavailable> {
+    let client =
+        Client::new(socket, Duration::from_secs(30)).map_err(|_| Unavailable("docker logs"))?;
     let mut again = false;
     let mut last: Option<DateTime<FixedOffset>> = None;
     loop {
@@ -357,13 +241,17 @@ pub async fn run_with(
             let mut batch = Vec::new();
             let mut newest = None;
             let read = async {
-                let stream =
-                    request(socket, &path(container, &format!("tail={}", sink.lines()))).await?;
-                read_answer(stream, MAX_LINE_BYTES, |piece| {
-                    let (at, text) = split_timestamp(&piece.text);
-                    newest = at.or(newest);
-                    batch.push(stream_text(text, piece.cut));
-                })
+                read(
+                    &client,
+                    container,
+                    Logs::Tail(sink.lines()),
+                    MAX_LINE_BYTES,
+                    |piece| {
+                        let (at, text) = split_timestamp(&piece.text);
+                        newest = at.or(newest);
+                        batch.push(stream_text(text, piece.cut));
+                    },
+                )
                 .await
             };
             match read.await {
@@ -380,18 +268,22 @@ pub async fn run_with(
         }
         let after = last.expect("set by the first read");
         let read = async {
-            let query = format!("follow=1&since={}", after.timestamp());
-            let stream = request(socket, &path(container, &query)).await?;
-            read_answer(stream, MAX_LINE_BYTES, |piece| {
-                let (at, text) = split_timestamp(&piece.text);
-                if at.is_some_and(|at| at <= after) {
-                    return;
-                }
-                if let Some(at) = at {
-                    last = Some(at.max(last.unwrap_or(at)));
-                }
-                sink.line(&stream_text(text, piece.cut));
-            })
+            read(
+                &client,
+                container,
+                Logs::Follow(after.timestamp()),
+                MAX_LINE_BYTES,
+                |piece| {
+                    let (at, text) = split_timestamp(&piece.text);
+                    if at.is_some_and(|at| at <= after) {
+                        return;
+                    }
+                    if let Some(at) = at {
+                        last = Some(at.max(last.unwrap_or(at)));
+                    }
+                    sink.line(&stream_text(text, piece.cut));
+                },
+            )
             .await
         };
         if read.await == Err(Failed::Refused) {
@@ -440,66 +332,12 @@ mod tests {
     }
 
     #[test]
-    fn multiplexed_frames_are_split_across_reads_and_raw_output_is_one_stream() {
-        let mut body = Vec::new();
-        for (stream, text) in [(1u8, &b"hello\n"[..]), (2, b"oops\n")] {
-            body.extend_from_slice(&[stream, 0, 0, 0]);
-            body.extend_from_slice(&u32::try_from(text.len()).unwrap().to_be_bytes());
-            body.extend_from_slice(text);
-        }
-        let mut frames = Frames::new(true);
-        let mut seen = Vec::new();
-        for part in body.chunks(5) {
-            frames.push(part, |stream, data| seen.push((stream, data.to_vec())));
-        }
-        let joined: Vec<(usize, String)> = seen
-            .into_iter()
-            .fold(Vec::<(usize, Vec<u8>)>::new(), |mut acc, (s, d)| {
-                match acc.last_mut() {
-                    Some((last, bytes)) if *last == s => bytes.extend(d),
-                    _ => acc.push((s, d)),
-                }
-                acc
-            })
-            .into_iter()
-            .map(|(s, d)| (s, String::from_utf8(d).unwrap()))
-            .collect();
-        assert_eq!(
-            joined,
-            [(0, "hello\n".to_owned()), (1, "oops\n".to_owned())]
-        );
-        let mut raw = Frames::new(false);
-        let mut out = Vec::new();
-        raw.push(b"tty", |stream, data| out.push((stream, data.to_vec())));
-        assert_eq!(out, [(0, b"tty".to_vec())]);
-    }
-
-    #[test]
     fn timestamps_are_split_from_the_message() {
         let (at, text) = split_timestamp("2026-09-25T10:15:02.123456789Z hello world");
         assert_eq!(text, "hello world");
         assert_eq!(at.unwrap().timestamp(), 1_790_331_302);
         assert_eq!(split_timestamp("no timestamp").1, "no timestamp");
         assert_eq!(split_timestamp("2026-09-25T10:15:02Z").1, "");
-    }
-
-    #[test]
-    fn the_head_names_the_status_and_the_stream_kind() {
-        let (head, start) = parse_head(
-            b"HTTP/1.0 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\nx",
-        )
-        .unwrap();
-        assert_eq!((head.status, head.multiplexed, start), (200, false, 68));
-        let (head, _) = parse_head(
-            b"HTTP/1.0 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\r\n",
-        )
-        .unwrap();
-        assert!(head.multiplexed);
-        assert!(parse_head(b"HTTP/1.0 200 OK\r\n").is_none());
-        assert_eq!(classify(404), Err(Failed::Again));
-        assert_eq!(classify(400), Err(Failed::Refused));
-        assert_eq!(classify(501), Err(Failed::Refused));
-        assert_eq!(classify(500), Err(Failed::Again));
     }
 
     /// A fake Docker socket that answers every request with `answer`, and records each request line.
@@ -545,7 +383,7 @@ mod tests {
 
     fn multiplexed(lines: &[(u8, &str)]) -> Vec<u8> {
         let mut out =
-            b"HTTP/1.0 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\r\n"
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: close\r\n\r\n"
                 .to_vec();
         for (stream, text) in lines {
             out.extend_from_slice(&[*stream, 0, 0, 0]);
@@ -580,10 +418,9 @@ mod tests {
                 "2026-09-25T10:15:03Z three"
             ]
         );
-        assert_eq!(
-            seen.lock().unwrap()[0],
-            "GET /containers/orbit-process-7-redis/logs?stdout=1&stderr=1&timestamps=1&tail=3 HTTP/1.0"
-        );
+        let request = &seen.lock().unwrap()[0];
+        assert!(request.contains("/containers/orbit-process-7-redis/logs?"));
+        assert!(request.contains("tail=3"));
         let newest = read_tail(
             &socket,
             "orbit-process-7-redis",
@@ -601,12 +438,14 @@ mod tests {
 
     #[test]
     fn a_missing_container_or_a_refused_read_is_told_apart() {
-        let (_dir, socket, _) = serve(b"HTTP/1.0 404 Not Found\r\n\r\n{}".to_vec());
+        let (_dir, socket, _) =
+            serve(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}".to_vec());
         assert_eq!(
             read_tail(&socket, "x", 1, 1024, 1024, Duration::from_secs(5)),
             Err(Failed::Again)
         );
-        let (_dir, socket, _) = serve(b"HTTP/1.0 501 Not Implemented\r\n\r\n{}".to_vec());
+        let (_dir, socket, _) =
+            serve(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 2\r\n\r\n{}".to_vec());
         assert_eq!(
             read_tail(&socket, "x", 1, 1024, 1024, Duration::from_secs(5)),
             Err(Failed::Refused)
@@ -638,10 +477,10 @@ mod tests {
         .await;
         assert_eq!(result, Err(Unavailable("container name or labels")));
         let requests = seen.lock().unwrap().clone();
-        assert!(requests[0].contains("&tail=10 "), "{requests:?}");
+        assert!(requests[0].contains("tail=10"), "{requests:?}");
         // The follow starts at the newest line's second, and lines at or before it are not sent again.
         assert!(
-            requests[1].contains("&follow=1&since=1790331302 "),
+            requests[1].contains("follow=true") && requests[1].contains("since=1790331302"),
             "{requests:?}"
         );
         let flush = queue.flush(tokio::time::Instant::now()).unwrap();

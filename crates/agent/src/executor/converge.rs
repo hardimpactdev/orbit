@@ -26,7 +26,6 @@ use crate::observer::state::observe;
 #[derive(Deserialize)]
 struct DatabaseServer {
     slug: String,
-    driver: String,
     /// The Gateway's status of the server: `active`, `pending`, `failed` and so on.
     status: String,
 }
@@ -80,15 +79,6 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             })
             .collect();
         roles::database::sync_active(&roles::database::active_servers_file(&s), &recorded)?;
-    }
-    if p.roles.iter().any(|r| r == "database")
-        && let Some(servers) = &p.database_servers
-    {
-        for srv in servers {
-            if srv.driver == "pgsql" {
-                roles::database::adopt_legacy_postgres_server(&s.prefix, &srv.slug)?;
-            }
-        }
     }
     let before = observe(&s, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();

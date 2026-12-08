@@ -1,63 +1,755 @@
-//! Docker primitives on one container, one image or one volume, through the Docker Engine API over its unix socket. No
-//! primitive here runs the `docker` command.
-//!
-//! - [`container_ensure`]: one container, running, stopped or absent. With `create` it can create a missing container from
-//!   a pinned image.
-//! - [`container_update`]: as `container_ensure` with `create`, but a replaced container stays parked until the caller
-//!   commits the replacement or restores the previous container.
-//! - [`container_restart`]: one restart of one container, read back as a newer run.
-//! - [`container_names`]: the containers that carry a set of labels.
-//! - [`container_read`]: one container's run, status and image. With `labels`, also the named labels and the networks it
-//!   is attached to, when that answer fits one reply. It changes nothing.
-//! - [`image_ensure`]: one image at a named digest, present or absent.
-//! - [`volume_ensure`]: one named volume, present or absent.
-//!
-//! The caller sends every container, image and volume name. The socket is the Docker default unless the input names
-//! another one.
+//! Typed Docker Engine operations over its Unix socket.
 
-mod api;
-mod container;
-mod create;
-mod image;
-mod volume;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::net::IpAddr;
+use std::time::Duration;
 
-#[cfg(test)]
-mod tests;
-
-pub use api::NodeSystem;
-pub use container::{
-    container_ensure, container_names, container_read, container_restart, Container,
+use bollard::Docker;
+use bollard::container::{LogOutput, StartContainerResult, StopContainerResult};
+use bollard::errors::Error;
+use bollard::exec::{CreateExecOptions, StartExecResults};
+use bollard::models::{
+    ContainerCreateBody, HostConfig, HostConfigLogConfig, Mount as EngineMount, MountType,
+    PortBinding, RestartPolicy as EngineRestart, RestartPolicyNameEnum, VolumeCreateRequest,
 };
-pub use create::{
-    container_meta, container_rename, env_names as container_env_names, restored_as_before,
-    update as container_update, ContainerMeta, Held, Update,
+use bollard::query_parameters::{
+    AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
+    InspectImageOptions, ListContainersOptionsBuilder, ListVolumesOptionsBuilder,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptions,
+    RenameContainerOptionsBuilder, WaitContainerOptionsBuilder,
 };
-pub use image::image_ensure;
-pub use volume::{volume_ensure, volume_names, volume_path};
+use bytes::Bytes;
+use futures::{Stream, TryFutureExt as _, TryStreamExt as _};
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt as _;
 
-/// Why a primitive failed: a stable code, and a detail for the executor's log only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The daemon socket used by Orbit.
+pub const SOCKET: &str = "/var/run/docker.sock";
+
+/// User-facing failures contain stable codes and omit daemon data, which may contain secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
-    /// The code the receipt carries.
+    /// An error code suitable for an Operation result.
     pub code: &'static str,
-    /// What the executor logs, such as Docker's own message. Never sent to the Gateway.
-    pub detail: String,
+    /// The HTTP status when the daemon refused a request.
+    pub status: Option<u16>,
 }
 
 impl Failure {
-    pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
+    /// Makes a failure for an Orbit-side check.
+    pub const fn new(code: &'static str) -> Self {
+        Self { code, status: None }
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        let status = match error {
+            Error::DockerResponseServerError { status_code, .. } => Some(status_code),
+            _ => None,
+        };
         Self {
-            code,
-            detail: detail.into(),
+            code: "docker.engine_failed",
+            status,
         }
     }
 }
 
-/// The largest answer an action may return, in bytes of its JSON string encoding: 60 KiB, which keeps the whole reply
-/// within 64 KiB.
-pub(crate) const MAX_OUTPUT_BYTES: usize = 60 * 1024;
-
-/// Whether `stdout` fits a reply: its JSON string encoding, escapes included, is at most [`MAX_OUTPUT_BYTES`].
-pub(crate) fn output_fits(stdout: &str) -> bool {
-    serde_json::to_string(stdout).is_ok_and(|encoded| encoded.len() <= MAX_OUTPUT_BYTES)
+impl fmt::Display for Failure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(self.code)?;
+        if let Some(status) = self.status {
+            write!(out, " (HTTP {status})")?;
+        }
+        Ok(())
+    }
 }
+
+impl std::error::Error for Failure {}
+
+type Result<T> = std::result::Result<T, Failure>;
+
+/// A mount source is a host path or a named volume.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum MountKind {
+    /// An existing host path.
+    Bind,
+    /// A named Docker volume.
+    Volume,
+}
+
+/// A mount in a container.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct Mount {
+    /// The source type.
+    #[serde(rename = "type")]
+    pub kind: MountKind,
+    /// A host path or volume name.
+    pub source: String,
+    /// The absolute path in the container.
+    pub target: String,
+    /// Whether the container can read but cannot write the mount.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// A published TCP port.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct Port {
+    /// The host address to listen on.
+    pub host_ip: IpAddr,
+    /// The listening port on the host.
+    pub host_port: u16,
+    /// The target port in the container.
+    pub container_port: u16,
+}
+
+/// When Docker should restart a stopped container.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Restart {
+    /// Leave it stopped.
+    #[default]
+    No,
+    /// Restart even when a caller previously stopped it.
+    Always,
+    /// Keep a manually stopped container down after a daemon restart.
+    UnlessStopped,
+}
+
+impl Restart {
+    /// The Docker restart policy name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Always => "always",
+            Self::UnlessStopped => "unless-stopped",
+        }
+    }
+}
+
+/// A container's configuration. Environment values are omitted from debug output.
+#[derive(Clone, Default)]
+pub struct Spec {
+    /// The source image reference.
+    pub image: String,
+    /// A command override.
+    pub command: Option<Vec<String>>,
+    /// An entrypoint override.
+    pub entrypoint: Option<Vec<String>>,
+    /// A working-directory override.
+    pub working_dir: Option<String>,
+    /// Environment entries in Docker's KEY=value form.
+    pub environment: Vec<String>,
+    /// Container metadata, including the caller's ownership labels.
+    pub labels: BTreeMap<String, String>,
+    /// Host binds and named volumes.
+    pub mounts: Vec<Mount>,
+    /// Published ports.
+    pub ports: Vec<Port>,
+    /// Restart policy.
+    pub restart: Restart,
+}
+
+impl fmt::Debug for Spec {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("Spec")
+            .field("image", &self.image)
+            .field("labels", &self.labels)
+            .field("restart", &self.restart)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The container identity and configuration fields needed by its owner.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ContainerMeta {
+    /// The daemon-assigned ID.
+    pub id: String,
+    /// The image reference supplied when the container was created.
+    pub image: String,
+    /// Docker's container state.
+    pub status: String,
+    /// The most recent start timestamp.
+    pub started_at: String,
+    /// The image's configured health check status, when present.
+    pub health: Option<String>,
+    /// Labels written on creation.
+    pub labels: BTreeMap<String, String>,
+    /// Bind mounts and named volumes from the container configuration.
+    pub mounts: Vec<Mount>,
+    /// TCP port bindings from the container configuration.
+    pub ports: Vec<Port>,
+    /// Environment variable names. Values are intentionally discarded.
+    pub env_names: Vec<String>,
+}
+
+/// Options for a bounded tail or live follow.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Logs {
+    /// The last number of lines.
+    Tail(usize),
+    /// Follow from a Unix timestamp.
+    Follow(i64),
+}
+
+/// One Docker log frame.
+#[derive(Clone, Debug)]
+pub struct LogFrame {
+    /// True for stderr, false for stdout or a TTY.
+    pub stderr: bool,
+    /// Unprocessed bytes, including any Docker timestamp.
+    pub message: Bytes,
+}
+
+/// An asynchronous Docker Engine client.
+#[derive(Clone, Debug)]
+pub struct Client(Docker, Duration);
+
+fn optional<T>(result: std::result::Result<T, Error>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl Client {
+    /// Connects to the daemon at a Unix socket with a request timeout.
+    ///
+    /// # Errors
+    /// Returns an error when the socket configuration is invalid.
+    pub fn new(socket: &str, timeout: Duration) -> Result<Self> {
+        Ok(Self(
+            Docker::connect_with_unix(
+                socket,
+                timeout.as_secs(),
+                &bollard::ClientVersion {
+                    major_version: 1,
+                    minor_version: 44,
+                },
+            )?,
+            timeout,
+        ))
+    }
+
+    /// Pulls a reference if absent.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot inspect or pull the image.
+    pub async fn ensure_image(&self, reference: &str) -> Result<()> {
+        if optional(
+            self.0
+                .inspect_image(reference, None::<InspectImageOptions>)
+                .await,
+        )?
+        .is_none()
+        {
+            self.0
+                .create_image(
+                    Some(
+                        CreateImageOptionsBuilder::default()
+                            .from_image(reference)
+                            .build(),
+                    ),
+                    None,
+                    None,
+                )
+                .try_for_each(|_| async { Ok(()) })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the container, if present.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon request fails or the identity is missing.
+    pub async fn inspect(&self, name: &str) -> Result<Option<ContainerMeta>> {
+        let Some(found) = optional(self.0.inspect_container(name, None).await)? else {
+            return Ok(None);
+        };
+        let config = found.config.unwrap_or_default();
+        let state = found.state.unwrap_or_default();
+        let host = found.host_config.unwrap_or_default();
+        let mounts = host
+            .mounts
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|mount| {
+                let kind = match mount.typ? {
+                    MountType::BIND => MountKind::Bind,
+                    MountType::VOLUME => MountKind::Volume,
+                    _ => return None,
+                };
+                Some(Mount {
+                    kind,
+                    source: mount.source?,
+                    target: mount.target?,
+                    read_only: mount.read_only.unwrap_or_default(),
+                })
+            })
+            .collect();
+        let mut ports = Vec::new();
+        for (port, bindings) in host.port_bindings.unwrap_or_default() {
+            if let Some(container_port) =
+                port.strip_suffix("/tcp").and_then(|port| port.parse().ok())
+            {
+                ports.extend(bindings.into_iter().flatten().filter_map(|binding| {
+                    Some(Port {
+                        container_port,
+                        host_ip: binding.host_ip?.parse().ok()?,
+                        host_port: binding.host_port?.parse().ok()?,
+                    })
+                }));
+            }
+        }
+        Ok(Some(ContainerMeta {
+            id: found
+                .id
+                .filter(|id| !id.is_empty())
+                .ok_or(Failure::new("docker.identity_missing"))?,
+            image: config.image.unwrap_or_default(),
+            status: state
+                .status
+                .map_or_else(String::new, |status| status.to_string()),
+            started_at: state.started_at.unwrap_or_default(),
+            health: state
+                .health
+                .and_then(|health| health.status)
+                .map(|status| status.to_string()),
+            labels: config.labels.unwrap_or_default().into_iter().collect(),
+            mounts,
+            ports,
+            env_names: config
+                .env
+                .unwrap_or_default()
+                .iter()
+                .map(|entry| entry.split('=').next().unwrap_or_default().to_owned())
+                .collect(),
+        }))
+    }
+
+    /// Creates a stopped container and returns its immutable ID.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid spec, a name conflict, or a daemon failure.
+    pub async fn create(&self, name: &str, spec: Spec) -> Result<String> {
+        self.create_with(name, spec, None).await
+    }
+
+    async fn create_with(&self, name: &str, spec: Spec, init_dir: Option<&str>) -> Result<String> {
+        let mut body = create_body(spec)?;
+        if let Some(dir) = init_dir {
+            let host = body.host_config.get_or_insert_with(HostConfig::default);
+            host.auto_remove = Some(true);
+            host.network_mode = Some("none".into());
+            host.tmpfs = Some(HashMap::from([(
+                dir.into(),
+                "mode=0700,noexec,nosuid,nodev".into(),
+            )]));
+            host.log_config = Some(HostConfigLogConfig {
+                typ: Some("none".into()),
+                config: None,
+            });
+            body.attach_stdin = Some(true);
+            body.attach_stdout = Some(true);
+            body.attach_stderr = Some(true);
+            body.open_stdin = Some(true);
+            body.stdin_once = Some(true);
+        }
+        Ok(self
+            .0
+            .create_container(
+                Some(CreateContainerOptionsBuilder::default().name(name).build()),
+                body,
+            )
+            .await?
+            .id)
+    }
+
+    /// Starts a container by ID or name. Reports whether it was started.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot start the container.
+    pub async fn start(&self, container: &str) -> Result<bool> {
+        Ok(self.0.start_container(container, None).await? == StartContainerResult::Started)
+    }
+
+    /// Stops a container by ID or name. Reports whether it was stopped.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot stop the container.
+    pub async fn stop(&self, container: &str) -> Result<bool> {
+        Ok(self.0.stop_container(container, None).await? == StopContainerResult::Stopped)
+    }
+
+    /// Restarts a container by ID or name.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot restart the container.
+    pub async fn restart(&self, container: &str) -> Result<()> {
+        Ok(self.0.restart_container(container, None).await?)
+    }
+
+    /// Moves a container to a different name.
+    ///
+    /// # Errors
+    /// Returns an error when the name is taken or the container cannot be renamed.
+    pub async fn rename(&self, id: &str, name: &str) -> Result<()> {
+        Ok(self
+            .0
+            .rename_container(
+                id,
+                RenameContainerOptionsBuilder::default().name(name).build(),
+            )
+            .await?)
+    }
+
+    /// Removes the inspected container by immutable ID and keeps all volumes.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot remove the container.
+    pub async fn remove(&self, container: &ContainerMeta) -> Result<bool> {
+        self.remove_id(&container.id).await
+    }
+
+    /// Removes a container by immutable ID and keeps all volumes.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot remove the container.
+    pub async fn remove_id(&self, id: &str) -> Result<bool> {
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Failure::new("docker.identity_missing"));
+        }
+        Ok(optional(
+            self.0
+                .remove_container(
+                    id,
+                    Some(RemoveContainerOptionsBuilder::default().force(true).build()),
+                )
+                .await,
+        )?
+        .is_some())
+    }
+
+    /// Lists canonical container names with the requested labels.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot list containers.
+    pub async fn containers(&self, labels: &BTreeMap<String, String>) -> Result<Vec<String>> {
+        let containers = self
+            .0
+            .list_containers(Some(
+                ListContainersOptionsBuilder::default()
+                    .all(true)
+                    .filters(&label_filter(labels))
+                    .build(),
+            ))
+            .await?;
+        Ok(containers
+            .into_iter()
+            .filter_map(|listed| {
+                listed.names?.into_iter().find_map(|name| {
+                    let name = name.trim_start_matches('/');
+                    (!name.contains('/')).then(|| name.to_owned())
+                })
+            })
+            .collect())
+    }
+
+    /// Creates a named volume or verifies that the existing volume carries its owner's labels.
+    ///
+    /// # Errors
+    /// Returns an error when the name is owned by someone else or the daemon fails.
+    pub async fn ensure_volume(&self, name: &str, labels: &BTreeMap<String, String>) -> Result<()> {
+        let volume = match optional(self.0.inspect_volume(name).await)? {
+            Some(volume) => volume,
+            None => {
+                self.0
+                    .create_volume(VolumeCreateRequest {
+                        name: Some(name.into()),
+                        labels: Some(labels.clone().into_iter().collect()),
+                        ..Default::default()
+                    })
+                    .await?
+            }
+        };
+        if !labels
+            .iter()
+            .all(|(key, value)| volume.labels.get(key) == Some(value))
+        {
+            return Err(Failure::new("docker.volume_not_owned"));
+        }
+        Ok(())
+    }
+
+    /// Lists named volumes with the requested labels.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot list volumes.
+    pub async fn volumes(&self, labels: &BTreeMap<String, String>) -> Result<Vec<String>> {
+        let found = self
+            .0
+            .list_volumes(Some(
+                ListVolumesOptionsBuilder::default()
+                    .filters(&label_filter(labels))
+                    .build(),
+            ))
+            .await?;
+        Ok(found
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|volume| volume.name)
+            .collect())
+    }
+
+    /// Removes a volume. Docker refuses while a container references it.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot remove the volume.
+    pub async fn remove_volume(&self, name: &str) -> Result<bool> {
+        Ok(optional(
+            self.0
+                .remove_volume(name, None::<RemoveVolumeOptions>)
+                .await,
+        )?
+        .is_some())
+    }
+
+    /// Runs a command with optional stdin. Only the exit result is returned.
+    ///
+    /// # Errors
+    /// Returns an error when the command fails or its exit status is unavailable.
+    pub async fn exec(
+        &self,
+        container: &str,
+        user: Option<&str>,
+        command: &[String],
+        stdin: &[u8],
+    ) -> Result<()> {
+        let exec = self
+            .0
+            .create_exec(
+                container,
+                CreateExecOptions {
+                    cmd: Some(command.to_vec()),
+                    user: user.map(str::to_owned),
+                    attach_stdin: Some(!stdin.is_empty()),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let StartExecResults::Attached { input, output } =
+            self.0.start_exec(&exec.id, None).await?
+        else {
+            return Err(Failure::new("docker.exec_detached"));
+        };
+        tokio::try_join!(
+            send_input(input, stdin),
+            output
+                .try_for_each(|_| async { Ok(()) })
+                .map_err(Failure::from)
+        )?;
+        if self.0.inspect_exec(&exec.id).await?.exit_code == Some(0) {
+            Ok(())
+        } else {
+            Err(Failure::new("docker.exec_failed"))
+        }
+    }
+
+    /// Runs an auto-removed, network-isolated container with a private tmpfs and secret stdin.
+    /// The command prints the supplied completion line after it has shut down cleanly.
+    ///
+    /// # Errors
+    /// Returns an error when startup fails or the container exits without the completion line.
+    pub async fn initialize(
+        &self,
+        name: &str,
+        spec: Spec,
+        tmpfs: &str,
+        secret: &[u8],
+        completion: &str,
+    ) -> Result<()> {
+        let id = self.create_with(name, spec, Some(tmpfs)).await?;
+        let initialize = async {
+            let attached = self
+                .0
+                .attach_container(
+                    &id,
+                    Some(
+                        AttachContainerOptionsBuilder::default()
+                            .stream(true)
+                            .stdin(true)
+                            .stdout(true)
+                            .stderr(true)
+                            .build(),
+                    ),
+                )
+                .await?;
+            self.start(&id).await?;
+            let marker = async {
+                let mut output = attached.output;
+                let mut found = false;
+                while let Some(frame) = output.try_next().await? {
+                    if let LogOutput::StdOut { message } = frame {
+                        found |= message.as_ref() == completion.as_bytes();
+                    }
+                }
+                if found {
+                    Ok(())
+                } else {
+                    Err(Failure::new("docker.init_failed"))
+                }
+            };
+            tokio::try_join!(send_input(attached.input, secret), marker)?;
+            let wait = self.0.wait_container(
+                &id,
+                Some(
+                    WaitContainerOptionsBuilder::default()
+                        .condition("removed")
+                        .build(),
+                ),
+            );
+            futures::pin_mut!(wait);
+            optional(wait.try_next().await)?;
+            Ok(())
+        };
+        let result = tokio::time::timeout(self.1, initialize)
+            .await
+            .unwrap_or(Err(Failure::new("docker.timeout")));
+        if result.is_err() {
+            let _ = self.remove_id(&id).await;
+        }
+        result
+    }
+
+    /// Streams timestamped stdout and stderr.
+    pub fn logs(&self, container: &str, mode: Logs) -> impl Stream<Item = Result<LogFrame>> + '_ {
+        let query = LogsOptionsBuilder::default()
+            .stdout(true)
+            .stderr(true)
+            .timestamps(true);
+        let query = match mode {
+            Logs::Tail(lines) => query.tail(&lines.to_string()),
+            Logs::Follow(since) => query
+                .follow(true)
+                .since(i32::try_from(since).unwrap_or(i32::MAX)),
+        };
+        self.0
+            .logs(container, Some(query.build()))
+            .map_ok(|frame| LogFrame {
+                stderr: matches!(frame, LogOutput::StdErr { .. }),
+                message: frame.into_bytes(),
+            })
+            .map_err(Failure::from)
+    }
+}
+
+async fn send_input(mut input: impl tokio::io::AsyncWrite + Unpin, bytes: &[u8]) -> Result<()> {
+    if !bytes.is_empty() {
+        input
+            .write_all(bytes)
+            .await
+            .map_err(|_| Failure::new("docker.stdin_failed"))?;
+        input
+            .shutdown()
+            .await
+            .map_err(|_| Failure::new("docker.stdin_failed"))?;
+    }
+    Ok(())
+}
+
+fn label_filter(labels: &BTreeMap<String, String>) -> HashMap<String, Vec<String>> {
+    HashMap::from([(
+        "label".into(),
+        labels
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect(),
+    )])
+}
+
+fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
+    let mut ports: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
+    for port in spec.ports {
+        if port.host_port == 0 || port.container_port == 0 {
+            return Err(Failure::new("docker.input_invalid"));
+        }
+        ports
+            .entry(format!("{}/tcp", port.container_port))
+            .or_insert_with(|| Some(Vec::new()))
+            .get_or_insert_with(Vec::new)
+            .push(PortBinding {
+                host_ip: Some(port.host_ip.to_string()),
+                host_port: Some(port.host_port.to_string()),
+            });
+    }
+    let mut targets = BTreeSet::new();
+    let mounts = spec
+        .mounts
+        .into_iter()
+        .map(|mount| {
+            let (valid, typ) = match mount.kind {
+                MountKind::Bind => (
+                    orbit_proto::docker::path_ok(&mount.source)
+                        && std::fs::symlink_metadata(&mount.source).is_ok(),
+                    MountType::BIND,
+                ),
+                MountKind::Volume => (
+                    orbit_proto::docker::name_ok(&mount.source),
+                    MountType::VOLUME,
+                ),
+            };
+            if !valid
+                || !orbit_proto::docker::path_ok(&mount.target)
+                || !targets.insert(mount.target.clone())
+            {
+                return Err(Failure::new("docker.mount_invalid"));
+            }
+            Ok(EngineMount {
+                typ: Some(typ),
+                source: Some(mount.source),
+                target: Some(mount.target),
+                read_only: Some(mount.read_only),
+                ..Default::default()
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let restart = match spec.restart {
+        Restart::No => RestartPolicyNameEnum::NO,
+        Restart::Always => RestartPolicyNameEnum::ALWAYS,
+        Restart::UnlessStopped => RestartPolicyNameEnum::UNLESS_STOPPED,
+    };
+    Ok(ContainerCreateBody {
+        image: Some(spec.image),
+        cmd: spec.command,
+        entrypoint: spec.entrypoint,
+        working_dir: spec.working_dir,
+        env: Some(spec.environment),
+        labels: Some(spec.labels.into_iter().collect()),
+        exposed_ports: Some(ports.keys().cloned().collect()),
+        host_config: Some(HostConfig {
+            mounts: Some(mounts),
+            port_bindings: Some(ports),
+            restart_policy: Some(EngineRestart {
+                name: Some(restart),
+                maximum_retry_count: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests;

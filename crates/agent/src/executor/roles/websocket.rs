@@ -1,25 +1,20 @@
 //! Reverb's Docker container and private upstream for the node's Caddy.
 
-use std::{collections::HashMap, path::Path};
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::time::Duration;
 
-use bollard::{
-    Docker,
-    container::{
-        Config, CreateContainerOptions, InspectContainerOptions, RemoveContainerOptions,
-        StartContainerOptions,
-    },
-    errors::Error,
-    image::CreateImageOptions,
-    models::{HostConfig, Mount, MountTypeEnum, PortBinding, RestartPolicy, RestartPolicyNameEnum},
-};
-use futures::TryStreamExt as _;
+use orbit_docker::{ContainerMeta, Failure, Mount, MountKind, Port, Restart, Spec};
+
+use crate::executor::docker;
 
 use super::{Owned, Settings, Step, caddy};
 
 const CADDY_DROPIN: &str = include_str!("../../../../../node/systemd/caddy-websocket.conf");
 const APPS_MOUNT: &str = "/etc/orbit-reverb";
 const OWNER: &str = "orbit.websocket";
-const PORT: &str = "8080/tcp";
+const PORT: u16 = 8080;
 
 /// The parent directory must be mounted so Reverb sees each atomic file replacement.
 pub fn apps_dir(s: &Settings) -> String {
@@ -83,192 +78,98 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
     ]
 }
 
-fn docker() -> Result<Docker, Error> {
-    Docker::connect_with_unix_defaults()
+fn owns(info: &ContainerMeta) -> bool {
+    info.labels.get(OWNER).is_some_and(|owner| owner == "true")
 }
 
-async fn inspect(
-    docker: &Docker,
-    name: &str,
-) -> Result<Option<bollard::models::ContainerInspectResponse>, Error> {
-    match docker
-        .inspect_container(name, None::<InspectContainerOptions>)
-        .await
-    {
-        Ok(info) => Ok(Some(info)),
-        Err(Error::DockerResponseServerError {
-            status_code: 404, ..
-        }) => Ok(None),
-        Err(err) => Err(err),
+impl Container {
+    fn mount(&self) -> Mount {
+        Mount {
+            kind: MountKind::Bind,
+            source: self.directory.clone(),
+            target: APPS_MOUNT.into(),
+            read_only: true,
+        }
+    }
+
+    fn binding(&self) -> Port {
+        Port {
+            host_ip: Ipv4Addr::LOCALHOST.into(),
+            host_port: self.port,
+            container_port: PORT,
+        }
+    }
+
+    fn matches(&self, info: &ContainerMeta) -> bool {
+        owns(info)
+            && info.image == self.image
+            && info.mounts.contains(&self.mount())
+            && info.ports.contains(&self.binding())
+    }
+
+    fn spec(&self) -> Spec {
+        Spec {
+            image: self.image.clone(),
+            labels: BTreeMap::from([(OWNER.into(), "true".into())]),
+            mounts: vec![self.mount()],
+            ports: vec![self.binding()],
+            restart: Restart::UnlessStopped,
+            ..Default::default()
+        }
     }
 }
 
-fn owns(info: &bollard::models::ContainerInspectResponse) -> bool {
-    info.config
-        .as_ref()
-        .and_then(|config| config.labels.as_ref())
-        .and_then(|labels| labels.get(OWNER))
-        .is_some_and(|owner| owner == "true")
-}
-
-fn matches(info: &bollard::models::ContainerInspectResponse, wanted: &Container) -> bool {
-    let Some(config) = &info.config else {
-        return false;
-    };
-    let Some(host) = &info.host_config else {
-        return false;
-    };
-    owns(info)
-        && config.image.as_deref() == Some(&wanted.image)
-        && host.mounts.as_ref().is_some_and(|mounts| {
-            mounts.iter().any(|mount| {
-                mount.source.as_deref() == Some(&wanted.directory)
-                    && mount.target.as_deref() == Some(APPS_MOUNT)
-                    && mount.read_only == Some(true)
-            })
-        })
-        && host
-            .port_bindings
-            .as_ref()
-            .and_then(|ports| ports.get(PORT))
-            .and_then(Option::as_ref)
-            .is_some_and(|ports| {
-                ports.iter().any(|port| {
-                    port.host_ip.as_deref() == Some("127.0.0.1")
-                        && port.host_port.as_deref() == Some(&wanted.port.to_string())
-                })
-            })
-}
-
-fn running(info: &bollard::models::ContainerInspectResponse) -> bool {
-    info.state
-        .as_ref()
-        .and_then(|state| state.running)
-        .unwrap_or_default()
-}
-
 pub fn in_place(wanted: &Container) -> bool {
-    crate::caddy::block_on(async {
-        let docker = docker()?;
-        inspect(&docker, &wanted.name)
-            .await
-            .map(|info| info.is_some_and(|info| matches(&info, wanted) && running(&info)))
+    docker::run(Duration::from_secs(30), async |client| {
+        Ok(client
+            .inspect(&wanted.name)
+            .await?
+            .is_some_and(|info| wanted.matches(&info) && info.status == "running"))
     })
-    .ok()
-    .and_then(Result::ok)
     .unwrap_or_default()
 }
 
 pub fn converge(wanted: &Container) -> Result<bool, String> {
-    crate::caddy::block_on(async {
-        anyhow::ensure!(
-            wanted.image.starts_with("sha256:") || wanted.image.contains("@sha256:"),
-            "Reverb image must be pinned by digest"
-        );
-        let docker = docker()?;
-        let existing = inspect(&docker, &wanted.name).await?;
+    if !wanted.image.starts_with("sha256:") && !wanted.image.contains("@sha256:") {
+        return Err("Reverb image must be pinned by digest".into());
+    }
+    docker::run(Duration::from_secs(120), async |client| {
+        let existing = client.inspect(&wanted.name).await?;
         if let Some(info) = &existing {
-            anyhow::ensure!(owns(info), "Reverb container name is already in use");
-            if matches(info, wanted) {
-                if running(info) {
+            if !owns(info) {
+                return Err(Failure::new("websocket.container_not_owned"));
+            }
+            if wanted.matches(info) {
+                if info.status == "running" {
                     return Ok(false);
                 }
-                docker
-                    .start_container(&wanted.name, None::<StartContainerOptions<String>>)
-                    .await?;
-                return Ok(true);
+                return client.start(&info.id).await;
             }
         }
-        match docker.inspect_image(&wanted.image).await {
-            Ok(_) => {}
-            Err(Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {
-                docker
-                    .create_image(
-                        Some(CreateImageOptions {
-                            from_image: wanted.image.as_str(),
-                            ..Default::default()
-                        }),
-                        None,
-                        None,
-                    )
-                    .try_for_each(|_| async { Ok(()) })
-                    .await?;
-            }
-            Err(err) => return Err(err.into()),
+        client.ensure_image(&wanted.image).await?;
+        if let Some(info) = existing {
+            client.remove(&info).await?;
         }
-        if existing.is_some() {
-            remove_owned(&docker, &wanted.name).await?;
-        }
-        docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: wanted.name.as_str(),
-                    platform: None,
-                }),
-                Config {
-                    image: Some(wanted.image.clone()),
-                    labels: Some(HashMap::from([(OWNER.to_owned(), "true".into())])),
-                    host_config: Some(HostConfig {
-                        mounts: Some(vec![Mount {
-                            typ: Some(MountTypeEnum::BIND),
-                            source: Some(wanted.directory.clone()),
-                            target: Some(APPS_MOUNT.into()),
-                            read_only: Some(true),
-                            ..Default::default()
-                        }]),
-                        port_bindings: Some(HashMap::from([(
-                            PORT.into(),
-                            Some(vec![PortBinding {
-                                host_ip: Some("127.0.0.1".into()),
-                                host_port: Some(wanted.port.to_string()),
-                            }]),
-                        )])),
-                        restart_policy: Some(RestartPolicy {
-                            name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
-                            maximum_retry_count: None,
-                        }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        docker
-            .start_container(&wanted.name, None::<StartContainerOptions<String>>)
-            .await?;
-        Ok(true)
-    })?
-    .map_err(|err: anyhow::Error| err.to_string())
-}
-
-async fn remove_owned(docker: &Docker, name: &str) -> anyhow::Result<bool> {
-    let Some(info) = inspect(docker, name).await? else {
-        return Ok(false);
-    };
-    anyhow::ensure!(owns(&info), "Reverb container name is already in use");
-    let id = info
-        .id
-        .ok_or_else(|| anyhow::anyhow!("Docker returned no Reverb container ID"))?;
-    docker
-        .remove_container(
-            &id,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await?;
-    Ok(true)
+        let id = client.create(&wanted.name, wanted.spec()).await?;
+        client.start(&id).await
+    })
+    .map_err(|error| error.to_string())
 }
 
 pub fn remove(name: &str) -> Result<bool, String> {
-    if !Path::new("/var/run/docker.sock").exists() {
+    if !Path::new(orbit_docker::SOCKET).exists() {
         return Ok(false);
     }
-    crate::caddy::block_on(async { remove_owned(&docker()?, name).await })?
-        .map_err(|err| err.to_string())
+    docker::run(Duration::from_secs(60), async |client| {
+        let Some(info) = client.inspect(name).await? else {
+            return Ok(false);
+        };
+        if !owns(&info) {
+            return Err(Failure::new("websocket.container_not_owned"));
+        }
+        client.remove(&info).await
+    })
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

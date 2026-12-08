@@ -20,9 +20,6 @@ use super::super::roles::database::Driver;
 
 /// The longest password Orbit accepts for a login.
 const PASSWORD_MAX: usize = 1024;
-/// Random bytes for wrong-password refusal probes.
-const PROBE_BYTES: usize = 24;
-
 /// Error returned when a PostgreSQL password fails [`valid_pg_password`].
 pub const PASSWORD_ERROR: &str = "params.password must be 1 to 1024 printable ASCII characters";
 
@@ -130,10 +127,6 @@ impl Admin {
             port,
             password: Zeroizing::new(password.to_owned()),
         }
-    }
-
-    pub fn password(&self) -> &str {
-        &self.password
     }
 
     pub fn pg_options(&self, database: &str, statement_timeout: Option<&str>) -> PgConnectOptions {
@@ -282,32 +275,6 @@ fn my_admin_limits_sql() -> String {
     format!("SET SESSION lock_wait_timeout = {secs}, SESSION innodb_lock_wait_timeout = {secs}")
 }
 
-/// Generates a random hex password for proving that a server refuses wrong credentials.
-pub fn probe_password() -> Result<Zeroizing<String>, String> {
-    use std::io::Read;
-    let mut buf = [0u8; PROBE_BYTES];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .map_err(|e| format!("read /dev/urandom: {e}"))?;
-    let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Zeroizing::new(hex))
-}
-
-/// Whether a sqlx error is an authentication refusal (PostgreSQL `28P01`, MySQL `28000` / 1045).
-pub fn auth_refused(error: &sqlx::Error) -> bool {
-    let Some(db) = error.as_database_error() else {
-        return false;
-    };
-    if let Some(my) = db.try_downcast_ref::<MySqlDatabaseError>()
-        && my.number() == 1045
-    {
-        return true;
-    }
-    db.code()
-        .is_some_and(|code| matches!(code.as_ref(), "28P01" | "28000"))
-}
-
-/// Whether a sqlx error reports object-in-use or dependent objects: PostgreSQL `55006`/`2BP01`,
 /// MySQL `1205` (lock wait timeout) or `3730` (foreign key references a table).
 pub fn in_use_error(error: &sqlx::Error) -> bool {
     let Some(db) = error.as_database_error() else {
@@ -318,14 +285,6 @@ pub fn in_use_error(error: &sqlx::Error) -> bool {
     }
     db.code()
         .is_some_and(|code| matches!(code.as_ref(), "55006" | "2BP01"))
-}
-
-/// Whether a PostgreSQL sqlx error reports a duplicate database (`42P04`).
-pub fn duplicate_database_error(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(sqlx::error::DatabaseError::code)
-        .is_some_and(|code| code.as_ref() == "42P04")
 }
 
 /// Runs one future to its end on a runtime of its own; actions run on blocking threads.
