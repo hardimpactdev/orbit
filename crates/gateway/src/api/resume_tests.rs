@@ -4437,3 +4437,157 @@ fn database_test_pool_release_and_cleanup_resume() {
         },
     );
 }
+
+#[test]
+fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_push() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+
+    let initial_live = "1".repeat(40);
+    let commit_a = "a".repeat(40);
+    let commit_b = "b".repeat(40);
+    let agent = Agent::new(|kind, params| {
+        const GIB: u64 = 1 << 30;
+        Ok(match kind {
+            action::INSTANCE_CAPACITY_READ => json!({
+                "mem_available": 8 * GIB, "swap_free": 0, "swap": false,
+                "pool": {"total": 100 * GIB, "used": 85 * GIB},
+                "preparation": null, "live": null, "live_build_bytes": null,
+            }),
+            action::INSTANCE_DEPLOY => json!({
+                "action": "deploy", "commit": params["commit"], "phases": {}, "started": [],
+            }),
+            action::INSTANCE_RELEASE_READ => json!({
+                "live": "a".repeat(40), "old": "1".repeat(40),
+                "address": "10.253.0.9", "artifact": "sha256:0",
+            }),
+            _ => json!({}),
+        })
+    });
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (op_id, instance_id) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&first).await;
+        let now = Utc::now();
+        db::insert_node("prod", "h", &[], now).await.unwrap();
+        db::set_role("prod", "app-prod", "active", now)
+            .await
+            .unwrap();
+        db::record_seal_key("prod", &agent.seal_key("prod"))
+            .await
+            .unwrap();
+        db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+        let id = crate::api::instances::tests::instance_on(
+            "prod",
+            "shop",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+        let inst = idb::get(id).await.unwrap().unwrap();
+        db::sql(
+            "UPDATE projects SET repository_url = 'https://github.com/a/shop', \
+             repository_identity = 'github.com/a/shop', source_access = 'github_app' WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(inst.project_id)
+        .update()
+        .await
+        .unwrap();
+        idb::set_production(id, id, "main", &initial_live, now)
+            .await
+            .unwrap();
+        idb::set_release(
+            id,
+            &idb::Release {
+                container: Some("instance-1-111111111111"),
+                address: Some("10.253.0.9"),
+                live: Some(&initial_live),
+                old: None,
+                artifact: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let route = rdb::insert(
+            &rdb::NewRoute {
+                domain: "shop.orbit".into(),
+                publication: "private".into(),
+                node: "prod".into(),
+                instance_id: Some(id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route, "active", now).await.unwrap();
+
+        let _http = laravel::http::client::fake().with(
+            "api.github.com/repos/a/shop/git/ref/heads/main",
+            json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": commit_a}}),
+        );
+        agent.hold_kind(action::INSTANCE_DEPLOY);
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/deploy"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.order.starts_with(&op_id) && r.kind == action::INSTANCE_DEPLOY)
+        };
+        for _ in 0..200 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(reached(), "first Gateway never sent instance.deploy");
+        (op_id, id)
+    }));
+    // Gateway stops; a new commit `commit_b` is pushed to `main` before the restart.
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let s = state(&second).await;
+        let http = laravel::http::client::fake().with(
+            "api.github.com/repos/a/shop/git/ref/heads/main",
+            json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": commit_b}}),
+        );
+        operations::resume(&s).await.unwrap();
+        let done = finished(&s, &op_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        // Resume must use the commit recorded for the Operation, never re-reading branch HEAD.
+        http.assert_nothing_sent();
+        assert_eq!(done["result"]["commit"], commit_a);
+        let history = db::deployments::for_instance(instance_id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].commit.as_deref(), Some(commit_a.as_str()));
+        let runs = agent.runs();
+        let deploy_commits: Vec<&str> = runs
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_DEPLOY)
+            .map(|r| r.params["commit"].as_str().unwrap())
+            .collect();
+        assert!(!deploy_commits.is_empty());
+        assert!(
+            deploy_commits.iter().all(|c| *c == commit_a),
+            "resumed deploy switched commits: {deploy_commits:?}"
+        );
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}

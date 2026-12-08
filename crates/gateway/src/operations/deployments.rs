@@ -84,6 +84,14 @@ pub async fn resolved(commit: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The commit already recorded for the current Operation, if an earlier run before a restart resolved it.
+pub async fn recorded_commit() -> Result<Option<String>, String> {
+    let Some(op) = current_operation() else {
+        return Ok(None);
+    };
+    ddb::commit_of(&op.to_string()).await.map_err(db_err)
+}
+
 /// The phases a result went through, as history events.
 fn events(phases: &Value) -> Value {
     let Some(map) = phases.as_object() else {

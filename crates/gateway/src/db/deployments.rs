@@ -147,6 +147,17 @@ pub async fn set_commit(operation: &str, commit: &str) -> Result<()> {
     Ok(())
 }
 
+/// The commit already recorded for `operation`, when a resumed run already resolved it.
+pub async fn commit_of(operation: &str) -> Result<Option<String>> {
+    sql("SELECT target_commit FROM deployments WHERE operation = ?1")?
+        .bind(operation)
+        .select_one()
+        .await?
+        .map(|row| row.try_get::<Option<String>>(0))
+        .transpose()
+        .map(Option::flatten)
+}
+
 /// How a run ended.
 #[derive(Debug, Clone, Default)]
 pub struct Finish {

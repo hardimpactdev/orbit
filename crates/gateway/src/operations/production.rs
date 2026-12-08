@@ -255,8 +255,12 @@ pub async fn deploy(
 ) -> JobResult {
     let started = Instant::now();
     require_online(state, &i.node).await?;
-    // The first release builds the commit the clone took; later ones the named commit, else the branch's head, which the
-    // Gateway reads (Orbit's `RemoteBranchHeads`).
+    // The first release builds the commit the clone took; later ones the named commit, else the commit already
+    // recorded for this Operation (on resume after a restart), else the branch's head (Orbit's `RemoteBranchHeads`).
+    let commit = match commit {
+        Some(c) => Some(c),
+        None => super::deployments::recorded_commit().await?,
+    };
     let commit = match (commit, &i.release_live) {
         (Some(c), _) => c,
         (None, None) => i
