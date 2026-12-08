@@ -504,8 +504,12 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
         )),
         Step::Dir(Owned::new(hibernation(s), &user, &user, 0o750)),
     ];
-    // The PKI files come before the Caddyfile that names them, so its validation finds them. A new intermediate
-    // reloads Caddy, which then signs with it.
+    // Caddy's own `local` authority (`<storage>/pki`) signed private sites before the node held the Fleet Root CA; no
+    // site uses it now, so its root and key go. The PKI files come before the Caddyfile that names them, so its
+    // validation finds them. A new intermediate reloads Caddy, which then signs with it.
+    steps.push(Step::Remove {
+        path: format!("{}/caddy/pki", s.lib()),
+    });
     let mut reload_when = vec![caddyfile_path.clone()];
     match &s.pki {
         Some(pki) => {
@@ -624,6 +628,10 @@ mod tests {
         assert!(steps.iter().any(|st| matches!(st, Step::Caddy(Publish::Service { reload_when, .. }) if reload_when.contains(&"/var/lib/orbit/caddy/orbit-ca/intermediate.key".to_owned()))));
         // No plan digest or log line holds the key.
         assert!(!format!("{steps:?}").contains("THE KEY"));
+        // Caddy's own local authority goes.
+        assert!(steps.contains(&Step::Remove {
+            path: "/var/lib/orbit/caddy/pki".into()
+        }));
         // Without a PKI the node keeps no CA files and names no authority.
         let bare = settings("orbit");
         assert!(!caddyfile(&bare).contains("pki"));
