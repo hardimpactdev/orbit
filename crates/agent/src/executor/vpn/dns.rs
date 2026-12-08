@@ -55,7 +55,16 @@ pub struct Dns {
     port: u16,
     runtime: Option<Handle>,
     zone: Arc<RwLock<Arc<Zone>>>,
-    serving: Mutex<Option<(IpAddr, JoinHandle<()>)>>,
+    serving: Mutex<Option<Serving>>,
+}
+
+/// Where the server listens and the task that serves there.
+struct Serving {
+    listen: IpAddr,
+    /// The port UDP and TCP are bound to: the server's own port, or the one the kernel picked for port 0.
+    #[cfg(test)]
+    port: u16,
+    task: JoinHandle<()>,
 }
 
 /// The DNS port the hub serves on.
@@ -89,6 +98,7 @@ impl Dns {
         Self::new(None, state, 0)
     }
 
+    /// A server on `port`; port 0 takes a free port the kernel picks, which [`Dns::port`] answers once it listens.
     fn new(runtime: Option<Handle>, state: &str, port: u16) -> Self {
         Self {
             file: PathBuf::from(state).join("vpn").join("dns.json"),
@@ -97,6 +107,16 @@ impl Dns {
             zone: Arc::default(),
             serving: Mutex::new(None),
         }
+    }
+
+    /// The port the server listens on, while it listens.
+    #[cfg(test)]
+    fn port(&self) -> Option<u16> {
+        self.serving
+            .lock()
+            .expect("serving lock")
+            .as_ref()
+            .map(|serving| serving.port)
     }
 
     fn saved(&self) -> Result<Option<Published>, String> {
@@ -140,8 +160,8 @@ impl Dns {
 
     /// Stops serving and deletes the saved zone (the vpn role leaves the node). Answers whether a zone was saved.
     pub fn withdraw(&self) -> Result<bool, String> {
-        if let Some((_, task)) = self.serving.lock().expect("serving lock").take() {
-            task.abort();
+        if let Some(serving) = self.serving.lock().expect("serving lock").take() {
+            serving.task.abort();
         }
         *self.zone.write().expect("zone lock") = Arc::default();
         match fs::remove_file(&self.file) {
@@ -157,18 +177,23 @@ impl Dns {
             return Ok(());
         };
         let mut serving = self.serving.lock().expect("serving lock");
-        if let Some((current, task)) = serving.as_ref()
-            && *current == address
-            && !task.is_finished()
+        if let Some(current) = serving.as_ref()
+            && current.listen == address
+            && !current.task.is_finished()
         {
             return Ok(());
         }
-        if let Some((_, task)) = serving.take() {
-            task.abort();
+        if let Some(previous) = serving.take() {
+            previous.task.abort();
         }
         let socket = SocketAddr::new(address, self.port);
         let (udp, tcp) =
             bind(socket).map_err(|e| format!("vpn.dns_listen_failed: {socket}: {e}"))?;
+        #[cfg(test)]
+        let port = udp
+            .local_addr()
+            .map_err(|e| format!("vpn.dns_listen_failed: {e}"))?
+            .port();
         let _entered = runtime.enter();
         let udp = tokio::net::UdpSocket::from_std(udp)
             .map_err(|e| format!("vpn.dns_listen_failed: {e}"))?;
@@ -186,36 +211,72 @@ impl Dns {
                 tracing::error!(%err, "private DNS stopped");
             }
         });
-        *serving = Some((address, task));
+        *serving = Some(Serving {
+            listen: address,
+            #[cfg(test)]
+            port,
+            task,
+        });
         Ok(())
     }
 }
 
+/// How many ports a bind to port 0 tries before it gives up.
+const ANY_PORT_TRIES: usize = 64;
+
 /// UDP and TCP sockets on `address`, with `IP_FREEBIND` and `SO_REUSEADDR`, non-blocking for tokio.
+///
+/// On port 0 the kernel picks a free UDP port, and TCP binds the same number while the UDP socket still holds it. A
+/// number TCP already uses is tried again with another UDP port.
 fn bind(address: SocketAddr) -> std::io::Result<(std::net::UdpSocket, std::net::TcpListener)> {
+    if address.port() != 0 {
+        return Ok((
+            socket(address, false)?.into(),
+            socket(address, true)?.into(),
+        ));
+    }
+    let mut tries = 0;
+    loop {
+        let udp = std::net::UdpSocket::from(socket(address, false)?);
+        let picked = SocketAddr::new(address.ip(), udp.local_addr()?.port());
+        match socket(picked, true) {
+            Ok(tcp) => return Ok((udp, tcp.into())),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < ANY_PORT_TRIES => {
+                tries += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// One bound socket on `address`: a listening TCP socket, or a UDP socket.
+fn socket(address: SocketAddr, tcp: bool) -> std::io::Result<rustix::fd::OwnedFd> {
     use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, listen, socket_with, sockopt};
     let family = match address {
         SocketAddr::V4(_) => AddressFamily::INET,
         SocketAddr::V6(_) => AddressFamily::INET6,
     };
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    let freebind = |fd: &rustix::fd::OwnedFd| match address {
-        SocketAddr::V4(_) => sockopt::set_ip_freebind(fd, true),
-        SocketAddr::V6(_) => sockopt::set_ipv6_freebind(fd, true),
+    let kind = if tcp {
+        SocketType::STREAM
+    } else {
+        SocketType::DGRAM
     };
-    let udp = socket_with(family, SocketType::DGRAM, flags, None)?;
-    freebind(&udp)?;
-    sockopt::set_socket_reuseaddr(&udp, true)?;
-    bind(&udp, &address)?;
-    let tcp = socket_with(family, SocketType::STREAM, flags, None)?;
-    freebind(&tcp)?;
-    sockopt::set_socket_reuseaddr(&tcp, true)?;
-    bind(&tcp, &address)?;
-    listen(&tcp, 128)?;
-    Ok((
-        std::net::UdpSocket::from(udp),
-        std::net::TcpListener::from(tcp),
-    ))
+    let fd = socket_with(
+        family,
+        kind,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    match address {
+        SocketAddr::V4(_) => sockopt::set_ip_freebind(&fd, true)?,
+        SocketAddr::V6(_) => sockopt::set_ipv6_freebind(&fd, true)?,
+    }
+    sockopt::set_socket_reuseaddr(&fd, true)?;
+    bind(&fd, &address)?;
+    if tcp {
+        listen(&fd, 128)?;
+    }
+    Ok(fd)
 }
 
 struct Handler {

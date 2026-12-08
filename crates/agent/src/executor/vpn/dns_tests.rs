@@ -1,4 +1,4 @@
-//! The DNS server over real sockets on loopback, with a free port.
+//! The DNS server over real sockets on loopback, on a port the kernel picks.
 
 use std::net::UdpSocket;
 
@@ -8,14 +8,6 @@ use hickory_server::proto::{
 };
 
 use super::*;
-
-fn free_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 fn state() -> String {
     std::env::temp_dir()
@@ -61,9 +53,8 @@ fn addresses(reply: &Message) -> Vec<(String, u32)> {
 #[test]
 fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let port = free_port();
     let dir = state();
-    let dns = Dns::new(Some(runtime.handle().clone()), &dir, port);
+    let dns = Dns::new(Some(runtime.handle().clone()), &dir, 0);
     let out = dns
         .apply(Published {
             listen: "127.0.0.1".parse().unwrap(),
@@ -72,6 +63,7 @@ fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
         .unwrap();
     assert_eq!(out["changed"], true);
     assert_eq!(out["records"], 1);
+    let port = dns.port().expect("listening");
 
     let reply = ask(port, "Gateway.Orbit.", RecordType::A);
     assert_eq!(reply.metadata.id, 4242);
@@ -99,6 +91,7 @@ fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
         })
         .unwrap();
     assert_eq!(out["changed"], true);
+    assert_eq!(dns.port(), Some(port), "the same socket");
     assert_eq!(
         addresses(&ask(port, "metrics.orbit.", RecordType::A)),
         vec![("10.6.0.2".to_string(), 30)]
@@ -106,11 +99,11 @@ fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
 
     // A restarted agent serves the saved zone.
     drop(dns);
-    let port2 = free_port();
-    let again = Dns::new(Some(runtime.handle().clone()), &dir, port2);
+    let again = Dns::new(Some(runtime.handle().clone()), &dir, 0);
     let saved = again.saved().unwrap().unwrap();
     again.listen(saved.listen).unwrap();
     *again.zone.write().unwrap() = Arc::new(saved.zone);
+    let port2 = again.port().expect("listening");
     assert_eq!(
         addresses(&ask(port2, "metrics.orbit.", RecordType::A)),
         vec![("10.6.0.2".to_string(), 30)]
@@ -118,6 +111,16 @@ fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
     assert!(again.withdraw().unwrap());
     assert!(again.saved().unwrap().is_none());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn port_0_binds_udp_and_tcp_to_one_port_the_kernel_picks() {
+    for _ in 0..200 {
+        let (udp, tcp) = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        assert_ne!(port, 0);
+        assert_eq!(tcp.local_addr().unwrap().port(), port);
+    }
 }
 
 #[test]
