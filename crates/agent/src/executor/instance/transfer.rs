@@ -22,10 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt as _;
 
-use super::{
-    Context, address, container_name, incus, parse, power_discard, project, settings,
-    start_container,
-};
+use super::{Context, address, container_name, incus, parse, power_discard, project, settings};
 
 /// The largest export a transfer moves, as Orbit's archive relay allowed.
 const BYTE_LIMIT: u64 = 16 << 30;
@@ -94,6 +91,21 @@ async fn store(
     .map_err(|e| format!("transfer bucket: {e}"))
 }
 
+/// Brings the source container to Stopped for its export. A container that is not stopped wakes through the power path
+/// first: a Frozen one is restored and unfrozen under the power lock, its swap limits closed and its asleep marker
+/// removed, so nothing of its sleep goes into the export. Then it stops.
+fn stop_for_export(
+    status: &str,
+    wake: impl FnOnce() -> Result<(), String>,
+    stop: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if status == "Stopped" {
+        return Ok(());
+    }
+    wake()?;
+    stop()
+}
+
 /// Params [`ExportParams`]. Answers `{transfer, sha256, bytes}`.
 pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: ExportParams = parse(params)?;
@@ -108,13 +120,11 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
     let name = container_name(p.instance_id);
     let instance =
         incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
-    // A sleeping container is woken by the stop; its power state and asleep marker go with the stop.
-    if instance.status != "Stopped" {
-        if instance.status == "Frozen" {
-            incus::command(60, &["incus", "start", "--project", &project, &name])?;
-        }
-        incus::ensure(&project, &name, 120, json!({"state": "stopped"}))?;
-    }
+    stop_for_export(
+        &instance.status,
+        || super::power::wake_headless(ctx, p.instance_id),
+        || incus::ensure(&project, &name, 120, json!({"state": "stopped"})).map(|_| ()),
+    )?;
     power_discard(ctx, p.instance_id)?;
     let file = archive(ctx, &p.transfer)?;
     let _ = fs::remove_file(&file);
@@ -222,7 +232,7 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
             None => Ok(()),
         };
         let started = published
-            .and_then(|()| start_container(&project, &name, None))
+            .and_then(|()| super::power::ensure_awake(ctx, p.instance_id))
             .and_then(|()| address(&project, &name));
         match started {
             Ok(address) => Ok(json!({"container": name, "address": address})),
@@ -251,7 +261,8 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     result
 }
 
-/// Params `{instance_id, transfer}`. Starts the exported source container again and drops the export. Answers
+/// Params `{instance_id, transfer}`. Wakes or starts the exported source container again through the power path and
+/// drops the export. Answers
 /// `{container, address}`.
 pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: ExportParams = parse(params)?;
@@ -260,11 +271,11 @@ pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> 
     }
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
-    let instance =
-        incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
-    if instance.status != "Running" {
-        start_container(&project, &name, None)?;
+    if !incus::exists(&project, &name)? {
+        return Err(format!("container {name} not found"));
     }
+    // The power path wakes a Frozen container (a failure before the export stopped it) and boots a Stopped one.
+    super::power::ensure_awake(ctx, p.instance_id)?;
     let address = address(&project, &name)?;
     if let Some(nats) = &ctx.nats {
         let _ = nats.runtime.block_on(async {
@@ -505,6 +516,44 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Frozen or Running source wakes through the power path before it stops; a Stopped one is left as it is; a
+    /// failed wake stops nothing.
+    #[test]
+    fn the_export_wakes_a_sleeping_source_through_power_before_it_stops() {
+        for (status, expected) in [
+            ("Frozen", vec!["wake", "stop"]),
+            ("Running", vec!["wake", "stop"]),
+            ("Stopped", vec![]),
+        ] {
+            let events = std::cell::RefCell::new(Vec::new());
+            stop_for_export(
+                status,
+                || {
+                    events.borrow_mut().push("wake");
+                    Ok(())
+                },
+                || {
+                    events.borrow_mut().push("stop");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(*events.borrow(), expected, "{status}");
+        }
+        let stopped = std::cell::Cell::new(false);
+        let err = stop_for_export(
+            "Frozen",
+            || Err("instance.container_frozen_unmanaged".into()),
+            || {
+                stopped.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "instance.container_frozen_unmanaged");
+        assert!(!stopped.get());
+    }
 
     #[test]
     fn transfer_names_and_digests_are_checked() {

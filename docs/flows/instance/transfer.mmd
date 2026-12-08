@@ -39,12 +39,12 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>instance.transfer Operation · poll_after_seconds
     GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0
     %%> What it does:
-    %%> - wakes if frozen, stops container (downtime starts), discards power plan and marker
+    %%> - wakes a frozen container through the power path (power lock, memory restore, swap limits closed, marker removed), stops it (downtime starts), discards power state
     %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) to JetStream object store `orbit-transfers`
     S-->>GW: Receipt · sha256 · bytes
     GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
     %%> What it does:
-    %%> - reads object from `orbit-transfers`, verifies SHA-256 and byte length, imports and starts container
+    %%> - reads object from `orbit-transfers`, verifies SHA-256 and byte length, imports container and starts it through the power path
     D-->>GW: Receipt · container · address
     GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
     D-->>GW: Receipt · ready
@@ -66,8 +66,11 @@ sequenceDiagram
       opt the import made a container
         GW->>D: instance.destroy order
       end
-      GW->>S: instance.transfer_restore order<br/><op>.instance.transfer-restore.0 · start source container
+      GW->>S: instance.transfer_restore order<br/><op>.instance.transfer-restore.0 · wake or start source container
+      %%> What it does:
+      %%> - wakes a frozen source or boots a stopped one through the power path
       GW->>S: instance.wake order<br/><op>.instance.wake.1 · wait until source serves
+      Note over GW: Record power: awake
       Note over GW: Operation failed<br/>Instance stays on source
     else only cleanup failed
       Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination

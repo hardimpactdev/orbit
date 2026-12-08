@@ -11,8 +11,9 @@
 //! 6. `instance.destroy` on the source.
 //!
 //! A failure in steps 1 to 5 moves the records back, renders both nodes' Routes again, deletes the destination's
-//! container when the import made one, and runs `instance.transfer_restore` on the source, which starts the container
-//! again; then the Gateway waits until it serves. Every forward step, the rollback start, and every rollback step are
+//! container when the import made one, and runs `instance.transfer_restore` on the source, which wakes or starts the
+//! container again through the node's power path; then the Gateway waits until it serves and records the Instance
+//! `awake`. Every forward step, the rollback start, and every rollback step are
 //! recorded in `operation_steps` with distinct step keys (`forward.*`, `rollback.*`) and distinct order steps, so a
 //! Gateway restart mid-rollback always finishes the rollback and never replays the forward path.
 
@@ -387,7 +388,10 @@ async fn roll_back(
         .await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
     }
-    Ok(())
+    // The source container runs again, also when the Instance slept before the transfer: record what it is now.
+    idb::set_power(plan.instance_id, idb::power::AWAKE, Utc::now())
+        .await
+        .map_err(db_err)
 }
 
 async fn host(node: &str) -> Result<String, String> {

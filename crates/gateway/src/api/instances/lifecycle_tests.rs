@@ -957,3 +957,97 @@ async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone
         .unwrap();
     assert!(wake_at < destroy_at);
 }
+
+fn failing_transfer_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| {
+            let transfer = params["transfer"].as_str().unwrap_or_default();
+            match kind {
+                action::INSTANCE_TRANSFER_EXPORT if transfer.starts_with("fail-export") => {
+                    Err("instance.transfer_send_failed: the bucket is gone".into())
+                }
+                action::INSTANCE_TRANSFER_EXPORT => {
+                    Ok(json!({"transfer": transfer, "sha256": "a".repeat(64), "bytes": 1024}))
+                }
+                action::INSTANCE_TRANSFER_IMPORT => {
+                    Err("instance.transfer_archive_mismatch: not the one sent".into())
+                }
+                action::INSTANCE_TRANSFER_RESTORE => {
+                    Ok(json!({"container": "instance-1", "address": "10.253.0.20"}))
+                }
+                _ => Ok(json!({})),
+            }
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// A transfer of a sleeping Instance that fails before or after its export restores and wakes the source container, and
+/// the Gateway records the Instance `awake`, as the container now is.
+#[laravel::test(app = failing_transfer_app)]
+async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application) {
+    use crate::operations::transfer::{Plan, TRANSFER, transfer};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    dev_node("a", "10.0.0.5", true).await;
+    dev_node("b", "10.0.0.6", true).await;
+    for node in ["a", "b"] {
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+    }
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    for (name, failed) in [
+        ("fail-export-0001", "instance.transfer_send_failed"),
+        ("fail-import-0001", "instance.transfer_archive_mismatch"),
+    ] {
+        idb::set_power(id, "asleep", Utc::now()).await.unwrap();
+        let plan = Plan {
+            instance_id: id,
+            source: "a".into(),
+            destination: "b".into(),
+            transfer: name.into(),
+            container: "instance-1".into(),
+            address: "10.253.0.20".into(),
+            conn_from: None,
+            conn_to: None,
+        };
+        let op = operations::record("a", TRANSFER, plan.input())
+            .await
+            .unwrap();
+        operations::run(&s, op.clone(), move |st| transfer(st, plan));
+        super::tests::settle(&s, &json!({"id": op.id.to_string()})).await;
+        let done = db::get_operation(op.id).await.unwrap().unwrap();
+        assert_eq!(done.status, db::Status::Failed, "{name}");
+        assert!(
+            done.error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with(failed),
+            "{name}: {:?}",
+            done.error
+        );
+        let ran: Vec<String> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| {
+                r.params["transfer"] == name
+                    || (r.kind == action::INSTANCE_WAKE && r.order.starts_with(&op.id.to_string()))
+            })
+            .map(|r| format!("{}:{}", r.node, r.kind))
+            .collect();
+        assert!(
+            ran.ends_with(&[
+                format!("a:{}", action::INSTANCE_TRANSFER_RESTORE),
+                format!("a:{}", action::INSTANCE_WAKE),
+            ]),
+            "{name}: {ran:?}"
+        );
+        assert_eq!(
+            idb::get(id).await.unwrap().unwrap().power,
+            "awake",
+            "{name}"
+        );
+    }
+}

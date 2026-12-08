@@ -303,13 +303,14 @@ pub mod action {
     pub const INSTANCE_ACTIVITY: &str = "instance.activity";
     /// Params `{"instance_id", "application", "lines"}`. The newest lines of the Instance's application log, redacted.
     pub const INSTANCE_LOGS: &str = "instance.logs";
-    /// Params `{"instance_id", "transfer"}`. Stops the Instance's container and sends its export to the transfer object
-    /// store as object `transfer`. The container stays, stopped, until `instance.destroy` or `instance.transfer_restore`.
+    /// Params `{"instance_id", "transfer"}`. Wakes a sleeping container through the power path, stops it and sends its
+    /// export to the transfer object store as object `transfer`. The container stays, stopped, until `instance.destroy` or `instance.transfer_restore`.
     pub const INSTANCE_TRANSFER_EXPORT: &str = "instance.transfer_export";
     /// Params `{"instance_id", "transfer", "sha256", "bytes"}`. Receives object `transfer`, checks it, imports the
     /// container, starts it and deletes the object.
     pub const INSTANCE_TRANSFER_IMPORT: &str = "instance.transfer_import";
-    /// Params `{"instance_id", "transfer"}`. Starts the exported source container again and deletes the object.
+    /// Params `{"instance_id", "transfer"}`. Wakes or starts the exported source container again through the power path
+    /// and deletes the object.
     pub const INSTANCE_TRANSFER_RESTORE: &str = "instance.transfer_restore";
     /// Params `{"streams"}`. The whole list of live log streams this node serves; the agent starts and stops streams to
     /// match it and publishes their events on [`super::subject::log_stream`].

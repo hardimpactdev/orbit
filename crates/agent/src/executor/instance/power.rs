@@ -170,6 +170,12 @@ pub fn ensure_awake(ctx: &Context, instance_id: u64) -> Result<(), String> {
     wait_systemd(&project(&ctx.roles), &container_name(instance_id))
 }
 
+/// Wakes an existing development container through `orbit_power` as [`ensure_awake`] does, without waiting for systemd:
+/// for a caller that stops the container next.
+pub fn wake_headless(ctx: &Context, instance_id: u64) -> Result<(), String> {
+    wake_container(ctx, instance_id, WebProbe::NotConfigured, None).map(|_| ())
+}
+
 /// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
 /// wake keeps the marker, so Caddy keeps visitors away from an app that does not answer.
 pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
