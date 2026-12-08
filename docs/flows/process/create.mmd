@@ -44,10 +44,6 @@ sequenceDiagram
     %%> What it does:
     %%> - checks the target node is online, then publishes one sealed whole-action order on NATS JetStream (with `instance_id` for an Instance)
     %%> - agent checks its results journal first so a resent order never runs twice
-    opt Vite dev Process (not built yet)
-      %% not built yet: Vite dev Process preset (--preset=vp-dev) dev route publication
-      A->>N: Publish the dev route<br/>not built yet
-    end
     alt systemd
       %% deviation: dropped Gateway scheduler / Horizon release-container branch — Gateway is not managed as a release-container unit here
       %% not built yet: explicit stat pre-check for required_mount_paths before unit start (currently rendered as RequiresMountsFor= in the unit)
@@ -75,10 +71,6 @@ sequenceDiagram
       %%> Creates the container with `orbit.managed`, `orbit.container.kind`, and `orbit.process.id` labels, mounts, TCP ports, and `restart_policy`. Starts it when `start` is `true`; leaves it stopped when `start` is `false`.
       A->>N: Check container state and health<br/>5 s stability · health_check
       %%> Verifies the container stays running and passes `health_check` and any Docker `HEALTHCHECK` when started.
-    end
-    opt Vite dev Process, running (not built yet)
-      %% not built yet: Vite listener check (ss) and awake marker file
-      A->>N: Check listener and mark awake<br/>not built yet
     end
     alt desired state reached
       N-->>A: active or inactive

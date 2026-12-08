@@ -38,10 +38,6 @@ sequenceDiagram
     %%> - follow the Operation with `operation:show`
     %% deviation: whole-action NATS JetStream orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp, SSH, cfgmgmt, and the Rust-engine multi-step plan
     %% not built yet: NATS authentication, sealed environment files, and pruning old digest-named env files
-    opt Vite dev Process (not built yet)
-      %% not built yet: Vite dev Process preset dev route publication
-      A->>N: Publish the dev route<br/>not built yet
-    end
     alt systemd
       %% deviation: systemd update reuses whole-action process.create with the merged spec and current desired_state; Gateway scheduler / Horizon release-container branch omitted
       %% not built yet: explicit stat pre-check for required_mount_paths before cycling the unit
@@ -103,10 +99,6 @@ sequenceDiagram
         A--xGW: Publish receipt (error) or timeout<br/>process.rollback_failed · process.converge_failed
         Note over GW: Mark Process failed<br/>Operation failed
       end
-    end
-    opt Vite dev Process, running (not built yet)
-      %% not built yet: Vite listener check (ss) and awake marker file
-      A->>N: Check listener and mark awake<br/>not built yet
     end
     loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

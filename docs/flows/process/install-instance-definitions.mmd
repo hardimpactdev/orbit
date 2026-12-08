@@ -36,7 +36,7 @@ sequenceDiagram
     A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
     Note over GW: Apply plan in one transaction<br/>Processes active · removed deleted
     %%> Result:
-    %%> - in one transaction, deletes removed Project-process records, applies planned names and specs cleanly, marks each planned Process `active` with its observed `runtime_status` (including on a deploy with `deployed: false`), and re-converges Routes when dev-server preset presence changed
+    %%> - in one transaction, deletes removed Project-process records, applies planned names and specs, and marks each planned Process `active` with its observed `runtime_status` (including on a deploy with `deployed: false`)
   else node offline or a step fails
     N--xA: Install failed
     A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
