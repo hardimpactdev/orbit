@@ -72,6 +72,29 @@ pub fn request<C: Call>(
     )
 }
 
+/// `instance.activity`: the last visit of each development Instance the node serves, from its Caddy's request
+/// counters, and the Instances that sleep on the node. The Gateway's idle check sends it once per sleep interval; the
+/// read is the agent's only periodic look at the counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceActivity {
+    pub instance_ids: Vec<u64>,
+}
+
+impl Call for InstanceActivity {
+    const KIND: &'static str = kind::INSTANCE_ACTIVITY;
+    type Reply = ActivityReply;
+}
+
+/// The answer to [`InstanceActivity`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActivityReply {
+    /// Each asked Instance's last visit in Unix seconds, or the start of the agent's watch when no read saw one. An
+    /// Instance without a site on the node is left out.
+    pub last_visit: std::collections::BTreeMap<u64, i64>,
+    /// The Instances whose sites point at the agent's `wake.sock`.
+    pub sleeping: Vec<u64>,
+}
+
 /// `process.logs`: the newest `lines` journal lines of a Process's unit, or its container's log for a docker Process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessLogs {
@@ -250,6 +273,7 @@ impl Call for DatabaseQuery {
 
 /// The call kinds.
 pub mod kind {
+    pub const INSTANCE_ACTIVITY: &str = "instance.activity";
     pub const PROCESS_LOGS: &str = "process.logs";
     pub const TOOL_SCAN: &str = "tool.scan";
     pub const DATABASE_TABLES: &str = "database.tables";
@@ -258,6 +282,7 @@ pub mod kind {
 
     /// Every call kind.
     pub const ALL: &[&str] = &[
+        INSTANCE_ACTIVITY,
         PROCESS_LOGS,
         TOOL_SCAN,
         DATABASE_TABLES,
@@ -268,6 +293,7 @@ pub mod kind {
 
 /// What the agent does for each call. Each method blocks; [`serve`] runs it on a blocking thread.
 pub trait Handler: Send + Sync + 'static {
+    fn instance_activity(&self, call: InstanceActivity) -> Result<ActivityReply, String>;
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
     fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
     fn database_tables(&self, call: DatabaseTables) -> Result<TableNames, String>;
@@ -346,6 +372,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         }};
     }
     match order.kind.as_str() {
+        kind::INSTANCE_ACTIVITY => run!(InstanceActivity, instance_activity),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::TOOL_SCAN => run!(ToolScan, tool_scan),
         kind::DATABASE_TABLES => run!(DatabaseTables, database_tables),

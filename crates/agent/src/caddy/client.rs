@@ -88,6 +88,12 @@ impl Admin {
         .map(drop)
     }
 
+    /// `GET /metrics`: Caddy's metrics in the Prometheus text format.
+    pub async fn metrics(&self) -> Result<String, AdminError> {
+        let body = self.send(Method::GET, "/metrics", None).await?;
+        String::from_utf8(body.to_vec()).map_err(|e| AdminError::Unreachable(e.to_string()))
+    }
+
     /// `GET /config/<path>` read as `T`.
     #[cfg(test)]
     pub async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, AdminError> {

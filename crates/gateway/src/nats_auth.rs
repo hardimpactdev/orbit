@@ -114,6 +114,7 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
         subject::progress(prefix, node),
         subject::websocket_runtime(prefix, node),
         subject::schedule_runs(prefix, node),
+        subject::power(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
     publish.push(format!(
@@ -884,6 +885,12 @@ pub(crate) mod tests {
     struct Answers;
 
     impl orbit_proto::rpc::Handler for Answers {
+        fn instance_activity(
+            &self,
+            _: orbit_proto::rpc::InstanceActivity,
+        ) -> Result<orbit_proto::rpc::ActivityReply, String> {
+            Err("not here".into())
+        }
         fn process_logs(
             &self,
             call: orbit_proto::rpc::ProcessLogs,
@@ -1087,6 +1094,7 @@ pub(crate) mod tests {
         assert!(publish.contains(&json!("$KV.omega_node_state.a")));
         assert!(publish.contains(&json!("omega.agent.a.progress")));
         assert!(publish.contains(&json!("omega.agent.a.schedule_runs")));
+        assert!(publish.contains(&json!("omega.agent.a.power")));
         assert_eq!(
             subscribe,
             &vec![json!("_INBOX.a.>"), json!("omega.agent.a.rpc")]

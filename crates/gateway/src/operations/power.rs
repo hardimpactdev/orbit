@@ -1,8 +1,9 @@
 //! Development Instance power: `instance.sleep` and `instance.wake` (Orbit's `InstanceSleep` and `InstanceWake`).
 //!
-//! The agent freezes or stops the container and keeps its memory plan; a wake resumes or boots it and waits until the
-//! web answers. Every app Route carries a wake handler, so a visit to a sleeping Instance starts an `instance.wake` through
-//! the Gateway's runtime activation endpoint. Both actions are safe to repeat: the agent holds one lock per Instance.
+//! The agent points the Instance's sites at its own `wake.sock`, then freezes or stops the container and keeps its
+//! memory plan; a wake resumes or boots it, waits until the web answers and points the sites back. A visit to a sleeping
+//! Instance wakes it on its node without the Gateway, which only records the agent's notice
+//! ([`crate::power_notices`]). Both actions are safe to repeat: the agent holds one lock per Instance.
 
 use chrono::Utc;
 use orbit_proto::action;
@@ -58,78 +59,35 @@ pub async fn wake_params(
     Ok(params)
 }
 
-/// The agent's `instance.sleep` params. `route` says whether Caddy publishes a wake site for the Instance (an active
-/// app Route): only then must Caddy's loaded configuration send a marked visit to the wake handler before the sleep.
-/// An Instance without one (a package, or a copy without a domain) has no visit to wake it, so the agent skips that
-/// check (Orbit's `InstanceSleep` `route`). `address` is the container's recorded upstream, which the sleep reserves on
-/// the NIC, so a container the sleep stops boots with it again. `route` goes only when false: the agent checks the wake
-/// handler without it.
-pub async fn sleep_params(i: &Instance) -> Result<Value, String> {
-    let route = crate::db::routes::publishes_wake(i.id)
-        .await
-        .map_err(db_err)?;
+/// The agent's `instance.sleep` params. `address` is the container's recorded upstream, which the sleep reserves on the
+/// NIC, so a container the sleep stops boots with it again.
+pub fn sleep_params(i: &Instance) -> Value {
     let mut params = json!({"instance_id": i.id});
-    if !route {
-        params["route"] = json!(false);
-    }
     if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
     }
-    Ok(params)
+    params
 }
 
-const STEP_SLEEP_ROUTE: &str = "forward.sleep_route";
 const STEP_ROLLBACK_START: &str = "rollback.start";
 const STEP_ROLLBACK_WAKE: &str = "rollback.wake";
 
-/// instance.sleep. When the node's Caddy does not yet send a visit to the wake handler, its Routes are rendered again
-/// and the sleep tried once more. A sleep the agent could not finish leaves the container unavailable, so it is woken;
-/// the rollback start and wake step are recorded in `operation_steps` so a restart mid-rollback continues the wake.
+/// instance.sleep. A sleep the agent could not finish leaves the container unavailable, so it is woken; the rollback
+/// start and wake step are recorded in `operation_steps` so a restart mid-rollback continues the wake.
 pub async fn sleep(state: AppState, id: i64) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_sleep_rollback(&state, id, &rollback).await;
     }
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let params = sleep_params(&i).await?;
-    let res = if load_step(STEP_SLEEP_ROUTE).await?.is_some() {
-        send_step(
-            &state,
-            &i.node,
-            action::INSTANCE_SLEEP,
-            "sleep-retry",
-            params,
-        )
-        .await
-    } else {
-        let first = send_step(
-            &state,
-            &i.node,
-            action::INSTANCE_SLEEP,
-            "sleep",
-            params.clone(),
-        )
-        .await;
-        if first
-            .as_ref()
-            .is_err_and(|e| e.starts_with("instance.sleep_route_unready"))
-        {
-            crate::api::routes::converge_step(&state, &i.node, &[], None, "sleep-route")
-                .await
-                .map_err(|e| format!("route: {e}"))?;
-            record_step(STEP_SLEEP_ROUTE, &json!({})).await?;
-            send_step(
-                &state,
-                &i.node,
-                action::INSTANCE_SLEEP,
-                "sleep-retry",
-                params,
-            )
-            .await
-        } else {
-            first
-        }
-    };
+    let res = send_step(
+        &state,
+        &i.node,
+        action::INSTANCE_SLEEP,
+        "sleep",
+        sleep_params(&i),
+    )
+    .await;
     match res {
         Ok(out) => {
             idb::set_power(id, power::ASLEEP, Utc::now())
@@ -170,7 +128,8 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
 }
 
 /// instance.wake: resumes or boots the container, writes its `instance.env`, then waits for the web. Only then is the
-/// Instance recorded `awake`: a failed wake keeps it asleep with its asleep marker, so the next visit wakes it again.
+/// Instance recorded `awake`: a failed wake keeps it asleep with its sites on the agent's `wake.sock`, so the next visit
+/// wakes it again.
 pub async fn wake(state: AppState, id: i64) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;

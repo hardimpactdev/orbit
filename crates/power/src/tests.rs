@@ -47,8 +47,6 @@ fn fixture() -> (tempfile::TempDir, Power, Fake) {
         state: dir.path().join("state"),
         cgroups: dir.path().join("cgroups"),
         proc: dir.path().join("proc"),
-        markers: dir.path().join("markers"),
-        caddy_admin: dir.path().join("caddy.sock"),
         incus: Incus {
             socket: dir.path().join("socket"),
             projects: vec!["orbit-instances".to_owned()],
@@ -62,7 +60,7 @@ fn fixture() -> (tempfile::TempDir, Power, Fake) {
         ready_bound: Duration::from_millis(1500),
         readers: std::sync::Mutex::default(),
         reader_bound: Duration::from_secs(10),
-        reader: wake::restore,
+        reader: resume::restore,
         targets: std::sync::Mutex::default(),
     };
     let root = power.cgroups.join("lxc.payload.orbit-instances_instance-2");
@@ -153,7 +151,6 @@ fn frozen_recovery_keeps_the_existing_plan_and_does_not_freeze_twice() {
     assert_eq!(again.sleep, "frozen");
     assert_eq!(fs::read(&path).expect("kept plan"), before);
     assert_eq!(*api.actions.lock().expect("actions"), vec!["freeze"]);
-    assert!(power.markers.join("app-instance-2.asleep").exists());
 }
 #[test]
 fn recovery_after_freeze_before_plan_finishes_the_capture() {
@@ -258,7 +255,6 @@ fn recovery_after_the_swap_full_stop_finishes_successfully() {
         .expect("finish stopped sleep");
     assert_eq!(receipt.sleep, "stopped");
     assert_eq!(receipt.ram_bytes, 0);
-    assert!(power.markers.join("app-instance-2.asleep").exists());
 }
 
 #[test]
@@ -283,7 +279,6 @@ fn a_capture_failure_after_freeze_reports_incomplete_sleep() {
         .expect_err("incomplete sleep");
     assert_eq!(error.to_string(), "instance.container_sleep_incomplete");
     assert_eq!(api.instance.lock().expect("instance").status, "frozen");
-    assert!(power.markers.join("app-instance-2.asleep").exists());
     assert!(power.state.join("2/limits.json").exists());
 }
 
@@ -320,8 +315,6 @@ impl Api for Unfinished<'_> {
 #[test]
 fn a_freeze_that_never_reaches_the_kernel_is_not_an_incomplete_sleep() {
     let (_dir, power, api) = fixture();
-    // A wake that failed earlier kept the marker.
-    power.mark_asleep("2").expect("marker");
     let unfinished = Unfinished {
         api: &api,
         freezes: false,
@@ -394,168 +387,14 @@ fn a_refused_incus_freeze_restores_all_original_swap_limits() {
 }
 
 #[test]
-fn caddy_admin_is_read_over_its_socket() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let socket = dir.path().join("admin.sock");
-    let listener = UnixListener::bind(&socket).expect("bind socket");
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("admin connection");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .expect("bound fixture read");
-        let mut lines = BufReader::new(&mut stream).lines();
-        let request = lines.next().expect("request line").expect("read request");
-        let host = lines.next().expect("host header").expect("read authority");
-        let _end = lines.next().expect("blank line").expect("read terminator");
-        let response: &[u8] = if request == "GET /config/ HTTP/1.0" && host == "Host: caddy" {
-            b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]}}],\"handle\":[{\"handler\":\"reverse_proxy\",\"rewrite\":{\"method\":\"GET\",\"uri\":\"/api/v1/runtime-activations/app-instance/2\"}}]}"
-        } else {
-            b"HTTP/1.0 403 Forbidden\r\n\r\n"
-        };
-        stream.write_all(response).expect("write response");
-    });
-
-    let response = caddy_config(&socket).expect("Caddy admin response");
-    server.join().expect("fixture server ended");
-    assert!(route_checks(
-        &response,
-        Path::new("/markers/app-instance-2.asleep")
-    ));
-}
-
-/// Real compiled routes from production server srv2: the activation proxy sits in a `subroute`, behind a `vars` route.
-const PRODUCTION_ROUTES: [(&str, &str); 3] = [
-    (
-        "1830",
-        include_str!("fixtures/caddy-production-srv2/route-53.json"),
-    ),
-    (
-        "4",
-        include_str!("fixtures/caddy-production-srv2/route-50.json"),
-    ),
-    (
-        "3733",
-        include_str!("fixtures/caddy-production-srv2/route-25.json"),
-    ),
-];
-
-fn production_checks(id: &str, route: &str) -> bool {
-    let response = format!(
-        "HTTP/1.0 200 OK\r\n\r\n{{\"apps\":{{\"http\":{{\"servers\":{{\"srv2\":{{\"routes\":[{route}]}}}}}}}}}}"
-    );
-    route_checks(
-        response.as_bytes(),
-        Path::new(&format!(
-            "/data/caddy/orbit/hibernation/app-instance-{id}.asleep"
-        )),
-    )
-}
-
-#[test]
-fn caddy_guard_accepts_production_routes_and_refuses_their_broken_activation() {
-    for (id, route) in PRODUCTION_ROUTES {
-        assert!(
-            production_checks(id, route),
-            "production route of Instance {id}"
-        );
-        let uri = format!("/api/v1/runtime-activations/app-instance/{id}");
-        let rewrite = format!("\"rewrite\":{{\"method\":\"GET\",\"uri\":\"{uri}\"}},");
-        assert!(route.contains(&rewrite));
-        for broken in [
-            route.replace(&rewrite, ""),
-            route.replace(&uri, &format!("{uri}0")),
-            route.replace("\"method\":\"GET\"", "\"method\":\"POST\""),
-            route.replace(
-                "\"handler\":\"reverse_proxy\",\"headers\"",
-                "\"handler\":\"static_response\",\"headers\"",
-            ),
-        ] {
-            assert!(
-                !production_checks(id, &broken),
-                "broken route of Instance {id}: {broken}"
-            );
-        }
-        assert!(!production_checks(&format!("{id}0"), route));
-    }
-}
-
-#[test]
-fn caddy_guard_refuses_a_catch_all_ahead_of_the_activation_route() {
-    // Route 50 with its app proxy moved ahead of the activation route: Caddy sends the marked visit to the sleeping app.
-    let (id, route) = PRODUCTION_ROUTES[1];
-    let mut config: serde_json::Value = serde_json::from_str(route).expect("route 50");
-    let routes = config["handle"][0]["routes"]
-        .as_array_mut()
-        .expect("site routes");
-    let app = routes.pop().expect("app route");
-    assert!(app.get("match").is_none());
-    routes.insert(2, app);
-    assert!(!production_checks(id, &config.to_string()));
-}
-
-#[test]
-fn caddy_must_have_the_exact_markers_matcher_in_its_loaded_config() {
-    let instance_marker = Path::new("/markers/app-instance-2.asleep");
-    assert!(route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]}}],\"handle\":[{\"handler\":\"reverse_proxy\",\"rewrite\":{\"method\":\"GET\",\"uri\":\"/api/v1/runtime-activations/app-instance/2\"}}]}",
-        instance_marker,
-    ));
-    // The exact matcher alone is not enough: its route must forward the visit to activation (ADR 0266).
-    assert!(!route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]}}]}",
-        instance_marker,
-    ));
-    assert!(!route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]}}],\"handle\":[{\"handler\":\"static_response\",\"status_code\":503}]}",
-        instance_marker,
-    ));
-    assert!(!route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]}}],\"handle\":[{\"handler\":\"reverse_proxy\",\"rewrite\":{\"uri\":\"/api/v1/runtime-activations/app-instance/20\"}}]}",
-        instance_marker,
-    ));
-    // Caddy's `log_skip` for the same matcher passes the visit on, so the activation proxy after it still runs.
-    assert!(route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"routes\":[{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]},\"not\":[{\"header\":{\"X-Probe\":[\"1\"]}}]}],\"handle\":[{\"handler\":\"vars\",\"skip_log\":true}]},{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]}}],\"handle\":[{\"handler\":\"reverse_proxy\",\"rewrite\":{\"method\":\"GET\",\"uri\":\"/api/v1/runtime-activations/app-instance/2\"}}]}]}",
-        instance_marker,
-    ));
-    // Review 2838 (M10): a terminal 503 before the activation proxy answers the visitor, so the proxy never runs.
-    assert!(!route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]}}],\"handle\":[{\"handler\":\"static_response\",\"status_code\":503},{\"handler\":\"reverse_proxy\",\"rewrite\":{\"uri\":\"/api/v1/runtime-activations/app-instance/2\"}}]}",
-        instance_marker,
-    ));
-    // Review 2838 (M10): an ordinary proxy without a rewrite is refused, not a panic.
-    assert!(!route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep\"]}}],\"handle\":[{\"handler\":\"reverse_proxy\",\"upstreams\":[{\"dial\":\"127.0.0.1:5173\"}]}]}",
-        instance_marker,
-    ));
-    assert!(!route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-20.asleep\"]}}]}",
-        instance_marker,
-    ));
-    assert!(!route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"match\":[{\"file\":{\"root\":\"/markers\",\"try_files\":[\"/app-instance-2.asleep.old\"]}}]}",
-        instance_marker,
-    ));
-    assert!(!route_checks(
-        b"HTTP/1.0 200 OK\r\n\r\n{\"try_files\":[\"/app-instance-2.asleep\"]}",
-        instance_marker,
-    ));
-    assert!(!route_checks(
-        b"HTTP/1.1 503\r\n\r\n/app-instance-2.asleep",
-        instance_marker
-    ));
-}
-
-#[test]
-fn lifecycle_resume_does_not_need_the_old_app_and_leaves_the_marker() {
+fn a_resume_without_the_web_probe_does_not_need_the_app() {
     let (_dir, power, api) = fixture();
     power.sleep_with(&api, "2", "op1").expect("freeze");
     assert!(api.instance.lock().expect("instance").address.is_none());
     power
-        .wake_checked(&api, "2", WebProbe::Lifecycle, None)
+        .wake_checked(&api, "2", WebProbe::NotConfigured, None)
         .expect("resume without the app");
     assert_eq!(api.instance.lock().expect("instance").status, "running");
-    assert!(power.markers.join("app-instance-2.asleep").exists());
     assert_eq!(
         read(&api.root.join("memory.swap.max")).expect("restored swap limit"),
         "0"
@@ -573,34 +412,6 @@ fn signed_discard_cannot_delete_the_state_of_a_frozen_target() {
         .discard_stopped_with(&api, "2")
         .expect("discard after stop");
     assert!(!power.state.join("2/limits.json").exists());
-}
-
-#[test]
-fn the_asleep_marker_is_visible_before_incus_freezes_the_container() {
-    struct CheckMarker<'a> {
-        api: &'a Fake,
-        marker: PathBuf,
-    }
-    impl Api for CheckMarker<'_> {
-        fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
-            self.api.instance(id)
-        }
-        fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
-            if action == "freeze" && !self.marker.is_file() {
-                return Err(io::Error::other("asleep marker missing before freeze"));
-            }
-            self.api.change(instance, action)
-        }
-    }
-    let (_dir, power, api) = fixture();
-    let checked = CheckMarker {
-        api: &api,
-        marker: power.marker("2"),
-    };
-    assert_eq!(
-        power.sleep_with(&checked, "2", "op1").expect("sleep").sleep,
-        "frozen"
-    );
 }
 
 /// Answer one request on a stand-in Incus socket and return its request line and body.
@@ -737,7 +548,6 @@ fn a_sleep_over_the_incus_socket_freezes_its_guest_and_waits_in_the_guest_projec
         read(&api.root.join("cgroup.freeze")).expect("freeze flag"),
         "1"
     );
-    assert!(power.marker("2").is_file());
 }
 
 #[test]
@@ -823,9 +633,6 @@ fn asleep(status: u16) -> (tempfile::TempDir, Power, Fake) {
     power.sleep_with(&api, "2", "op1").expect("sleep");
     (dir, power, api)
 }
-fn marker(power: &Power) -> PathBuf {
-    power.markers.join("app-instance-2.asleep")
-}
 fn swap_limits(api: &Fake) -> Vec<String> {
     [api.root.clone(), api.root.join("child")]
         .iter()
@@ -834,7 +641,7 @@ fn swap_limits(api: &Fake) -> Vec<String> {
 }
 
 #[test]
-fn wake_unfreezes_through_incus_closes_exactly_the_recorded_limits_and_removes_the_marker() {
+fn wake_unfreezes_through_incus_and_closes_exactly_the_recorded_limits() {
     let (_dir, power, api) = asleep(200);
     assert_eq!(swap_limits(&api), ["max", "max"]);
     fs::write(api.root.join("memory.swap.max"), "max").expect("an unrecorded limit");
@@ -846,7 +653,6 @@ fn wake_unfreezes_through_incus_closes_exactly_the_recorded_limits_and_removes_t
     );
     assert_eq!(swap_limits(&api), ["0", "0"]);
     for gone in [
-        marker(&power),
         power.state.join("2/plan.json"),
         power.state.join("2/limits.json"),
     ] {
@@ -956,7 +762,6 @@ fn a_restore_cut_at_the_bound_reports_partial_and_the_wake_goes_on() {
         (receipt.restore.as_str(), receipt.reason.as_deref()),
         ("partial", Some("deadline"))
     );
-    assert!(!marker(&power).exists());
     assert_eq!(swap_limits(&api), ["0", "0"]);
 }
 
@@ -1019,27 +824,24 @@ fn a_lost_incus_freeze_fails_the_wake_without_any_write() {
         UNMANAGED
     );
     assert_eq!(*api.actions.lock().expect("actions"), ["freeze"]);
-    assert!(marker(&power).exists());
     assert_eq!(swap_limits(&api), ["max", "max"]);
 }
 
 #[test]
-fn an_unready_app_fails_the_wake_and_keeps_the_marker() {
+fn an_unready_app_fails_the_wake() {
     let (_dir, power, api) = asleep(503);
     assert_eq!(
         power.wake_with(&api, "2").expect_err("unready").to_string(),
         "instance.web_unready"
     );
-    assert!(marker(&power).exists());
 }
 
 #[test]
-fn a_headless_wake_needs_no_web_unit_and_removes_the_marker() {
+fn a_headless_wake_needs_no_web_unit() {
     let (_dir, power, api) = asleep(503);
     power
         .wake_checked(&api, "2", WebProbe::NotConfigured, None)
         .expect("headless wake");
-    assert!(!marker(&power).exists());
     assert_eq!(swap_limits(&api), ["0", "0"]);
 }
 
@@ -1065,7 +867,7 @@ fn incus_reports_the_first_global_ipv4_address() {
     assert_eq!(incus::address(&serde_json::Value::Null), None);
 }
 
-/// A crash after the unfreeze leaves a running container, open limits and the marker. The Gateway repeats the wake, which
+/// A crash after the unfreeze leaves a running container and open limits. The Gateway repeats the wake, which
 /// finishes the steps after the unfreeze and freezes nothing again.
 #[test]
 fn a_repeated_wake_after_the_unfreeze_finishes_the_wake() {
@@ -1076,7 +878,6 @@ fn a_repeated_wake_after_the_unfreeze_finishes_the_wake() {
     let receipt = power.wake_with(&api, "2").expect("repeat");
     assert_eq!(receipt.restore, "not_needed");
     assert_eq!(swap_limits(&api), ["0", "0"]);
-    assert!(!marker(&power).exists());
     assert_eq!(
         *api.actions.lock().expect("actions"),
         ["freeze", "unfreeze"]
@@ -1127,7 +928,6 @@ fn review_failed_memory_read_must_not_report_complete() {
         ("partial", Some("read_failed")),
         "process_vm_readv failed for an unmapped page"
     );
-    assert!(!marker(&power).exists());
 }
 
 #[test]
@@ -1199,7 +999,6 @@ fn restore_continues_after_each_unreadable_page_in_a_short_or_failed_batch() {
         "read every readable page after each failure"
     );
     assert_eq!(receipt.pages_failed, 3, "count only the failed pages");
-    assert!(!marker(&power).exists());
 }
 
 #[test]
@@ -1286,7 +1085,7 @@ fn review_readiness_must_obey_one_absolute_deadline() {
         }
     });
     let deadline = Instant::now() + Duration::from_millis(50);
-    let accepted = wake::ready([127, 0, 0, 1].into(), port, Duration::from_millis(50));
+    let accepted = resume::ready([127, 0, 0, 1].into(), port, Duration::from_millis(50));
     let exceeded = Instant::now() > deadline;
     server.join().expect("server");
     assert!(
@@ -1311,7 +1110,7 @@ fn review_stale_limits_are_dropped_without_writing() {
 /// The gate a stalled reader waits on, as a page fault waits on a pager that never answers.
 static STALL: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
 fn stalled_reader(
-    _: &wake::Target,
+    _: &resume::Target,
     _: &[plan::Range],
     _: Instant,
 ) -> (u64, Option<pool::Shortfall>) {
@@ -1348,7 +1147,6 @@ fn a_stalled_reader_ends_the_wake_partial_and_holds_back_the_next_sleep() {
         *api.actions.lock().expect("actions"),
         ["freeze", "unfreeze"]
     );
-    assert!(!marker(&power).exists());
     assert_eq!(power.readers("2").active(), 1);
     // Another target restores while the stalled worker stays with its syscall.
     let other = power.pool.restore(
@@ -1469,7 +1267,6 @@ fn a_slow_web_start_wakes_once_the_app_answers() {
         .wake_checked(&api, "2", WebProbe::Required, Some(Duration::from_secs(10)))
         .expect("a slow start wakes");
     assert!(started.elapsed() >= Duration::from_secs(2));
-    assert!(!marker(&power).exists());
 }
 
 #[test]
@@ -1486,7 +1283,6 @@ fn an_app_that_answers_slowly_wakes_within_the_bound() {
         waited >= Duration::from_secs(3) && waited < Duration::from_secs(5),
         "{waited:?}"
     );
-    assert!(!marker(&power).exists());
 }
 
 #[test]
@@ -1505,7 +1301,6 @@ fn an_app_that_never_answers_fails_the_wake_at_its_bound() {
         waited >= Duration::from_secs(2) && waited < Duration::from_secs(4),
         "{waited:?}"
     );
-    assert!(marker(&power).exists());
 }
 
 #[test]

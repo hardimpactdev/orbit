@@ -3,12 +3,12 @@
 //! rewrites one file and restarts the running dev servers; nothing else in the container names the domain. A
 //! container that is not running reads the file on its next boot.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::super::processes::unit::unit_name;
 use super::render::DEV_SERVER_PATH;
-use super::{Context, container_name, incus, parse, project};
+use super::{Context, incus, parse};
 
 /// The development container's domain file.
 pub fn path(prefix: &str) -> String {
@@ -16,7 +16,7 @@ pub fn path(prefix: &str) -> String {
 }
 
 /// What the file says and which units follow it.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DevEnv {
     /// The Instance's primary Route domain; none writes a file without values.
     #[serde(default)]
@@ -27,7 +27,7 @@ pub struct DevEnv {
 }
 
 /// A dev-server Process, by the id and name its unit is named from.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevServer {
     pub process_id: u64,
     pub name: String,
@@ -123,18 +123,11 @@ struct Params {
     env: DevEnv,
 }
 
-/// Params `{"instance_id", "domain"?, "dev_servers": [{"process_id", "name"}]}`. Answers `{changed, restarted}`.
+/// Params `{"instance_id", "domain"?, "dev_servers": [{"process_id", "name"}]}`. Answers `{changed, restarted}`, or
+/// `{pending: true}` while the Instance sleeps: its next wake writes the file.
 pub fn dev_env(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: Params = parse(params)?;
-    let (project, name) = (project(&ctx.roles), container_name(p.instance_id));
-    apply(
-        &ctx.roles.prefix,
-        &mut Incus {
-            project: &project,
-            name: &name,
-        },
-        &p.env,
-    )
+    super::power::dev_env(ctx, p.instance_id, &p.env)
 }
 
 #[cfg(test)]

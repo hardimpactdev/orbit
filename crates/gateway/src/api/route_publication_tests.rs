@@ -1812,7 +1812,8 @@ fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
                    "dev_servers": [{"process_id": vite_id, "name": "vite"}]})
         );
 
-        // Asleep, a rename sends nothing to the container; its wake carries the new instance.env.
+        // Asleep, a rename still sends the file: the node keeps it for the next wake, also a wake on a visit, which
+        // runs without the Gateway. A wake through the Gateway carries it too.
         idb::set_power(copy.id, idb::power::ASLEEP, Utc::now())
             .await
             .unwrap();
@@ -1827,7 +1828,7 @@ fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
         let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         let count = |kind: &str| agent.runs().iter().filter(|r| r.kind == kind).count();
-        assert_eq!(count(action::INSTANCE_DEV_ENV), 1);
+        assert_eq!(count(action::INSTANCE_DEV_ENV), 2);
         let (status, res) = call(
             &s,
             Method::POST,
@@ -1848,6 +1849,6 @@ fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
             json!({"domain": "feat-c.shop.orbit",
                    "dev_servers": [{"process_id": vite_id, "name": "vite"}]})
         );
-        assert_eq!(count(action::INSTANCE_DEV_ENV), 1);
+        assert_eq!(count(action::INSTANCE_DEV_ENV), 2);
     }));
 }

@@ -1,27 +1,29 @@
-//! `instance.sleep`, `instance.wake` and `instance.activity`: development Instance hibernation, as Orbit's app-dev
-//! nodes sleep and wake containers (ADR 0261, 0266).
+//! `instance.sleep` and `instance.wake`: development Instance hibernation, and the same paths for the agent's own
+//! wake on a visit ([`crate::wake`]).
 //!
-//! A sleeping Instance keeps its Route. Its Caddy site holds a wake handler (see `route.rs`): while the Instance's asleep
-//! marker exists, a visit first goes to the Gateway's activation endpoint, which sends `instance.wake` and answers once
-//! the Instance runs; Caddy then proxies the visit as usual. The work itself is [`orbit_power`], the old agent's power
-//! crate.
+//! A sleeping Instance keeps its Route. While it sleeps its sites' upstream file holds the agent's `wake.sock`
+//! ([`wake_socket`]), so Caddy sends a visit to the agent, which wakes the Instance on this node and proxies the visit.
+//! The work itself is [`orbit_power`]: freeze and swap, then a prefetched resume. Every step runs under the Instance's
+//! order hold ([`crate::executor::instance_lock`]) and its power lock, so a sleep, a wake and a swap never interleave.
 //!
-//! - Sleep: when the Instance has a Route (`route`), refuse unless Caddy's loaded configuration sends a marked visit to
-//!   the activation endpoint; then the marker, the swap limits opened, an Incus freeze, a plan of the resident memory,
-//!   and a reclaim into swap. When the memory does not fit in swap the container is stopped instead.
-//! - Wake: read the planned memory back from swap, unfreeze, close the swap limits, wait until the web port answers,
-//!   and remove the marker. A container that sleep stopped is booted first.
-//! - Activity: the time of each Instance's last visit, from its Caddy access log.
+//! - Sleep: the sites' upstream goes to `wake.sock` first, so no visit reaches a container that is freezing; then the
+//!   swap limits opened, an Incus freeze, a plan of the resident memory, and a reclaim into swap. When the memory does
+//!   not fit in swap the container is stopped instead. A sleep that fails before the freeze swaps the upstream back.
+//! - Wake: read the planned memory back from swap, unfreeze (or boot a container that sleep stopped), write the
+//!   container's `instance.env` when the Gateway sent a newer one, wait until the web port answers, then swap the
+//!   upstream back to the container.
 
 use std::sync::OnceLock;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use orbit_power::{Paths, Power, WebProbe};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use super::super::roles::{Settings, caddy};
+use super::super::roles::Settings;
+use super::dev_env::DevEnv;
 use super::{Context, address, container_name, parse, project, start_container, wait_systemd};
+use crate::caddy::{self, Dial};
 
 /// The restore pool's size: the smallest the power family allows.
 const POOL_THREADS: usize = orbit_power::MIN_THREADS;
@@ -29,6 +31,11 @@ const POOL_THREADS: usize = orbit_power::MIN_THREADS;
 const INCUS_SOCKET: &str = "/var/lib/incus/unix.socket";
 /// The longest wait for the web port that an action may ask for.
 const MAX_READY_SECONDS: u64 = 300;
+
+/// The agent's socket that a sleeping Instance's sites proxy to: `/run/<prefix>/wake.sock`.
+pub fn wake_socket(s: &Settings) -> String {
+    format!("/run/{}/wake.sock", s.prefix)
+}
 
 /// The node's one power family, made on first use from the agent's settings.
 fn power(s: &Settings) -> Result<&'static Power, String> {
@@ -39,10 +46,8 @@ fn power(s: &Settings) -> Result<&'static Power, String> {
                 POOL_THREADS,
                 Paths {
                     state: format!("{}/power", s.state).into(),
-                    markers: caddy::hibernation(s).into(),
                     incus_socket: INCUS_SOCKET.into(),
                     projects: vec![project(s)],
-                    caddy_admin: caddy::admin_socket(s).into(),
                 },
             )
             .map_err(|e| format!("power: {e}"))
@@ -51,14 +56,38 @@ fn power(s: &Settings) -> Result<&'static Power, String> {
         .map_err(Clone::clone)
 }
 
+/// Runs `f` under Instance `id`'s power lock.
+fn locked<T>(power: &Power, id: &str, f: impl FnOnce() -> T) -> T {
+    let lock = power.lock(id);
+    let _held = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f()
+}
+
+/// Swaps Instance `instance_id`'s sites to `wake.sock` (`asleep`) or back to the container. Changes one file per site.
+fn swap(s: &Settings, instance_id: u64, asleep: bool) -> Result<(), String> {
+    let dial = asleep.then(|| Dial::unix(&wake_socket(s)));
+    caddy::block_on(caddy::node(s).swap_upstream(instance_id, dial))?.map(drop)
+}
+
+/// Whether Instance `instance_id`'s sites point at `wake.sock`.
+fn swapped(s: &Settings, instance_id: u64) -> Result<bool, String> {
+    caddy::block_on(async {
+        Ok::<_, String>(
+            caddy::node(s)
+                .hold()
+                .await?
+                .state()
+                .sleeping
+                .contains_key(&instance_id),
+        )
+    })?
+}
+
 #[derive(Debug, Deserialize)]
 struct SleepParams {
     instance_id: u64,
-    /// Whether Caddy publishes a wake site for the Instance. Only then must its loaded configuration send a marked
-    /// visit to the wake handler before the sleep; an Instance without a Route has no visit to wake it. The Gateway
-    /// sends it only when false, so a sleep without it checks the wake handler.
-    #[serde(default = "yes")]
-    route: bool,
     /// The address the Gateway records as the container's upstream. The sleep reserves it on the NIC first, so a
     /// container that sleep stops boots with it again.
     #[serde(default)]
@@ -70,26 +99,44 @@ pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: SleepParams = parse(params)?;
     let id = checked_id(p.instance_id)?;
     let power = power(&ctx.roles)?;
-    let lock = power.lock(&id);
-    let _held = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !power.target_exists(&id) {
-        return Err(format!(
-            "container {} not found",
-            container_name(p.instance_id)
-        ));
+    locked(power, &id, || {
+        if !power.target_exists(&id) {
+            return Err(format!(
+                "container {} not found",
+                container_name(p.instance_id)
+            ));
+        }
+        if let Some(ip) = &p.address {
+            super::pin_address(&project(&ctx.roles), &container_name(p.instance_id), ip)?;
+        }
+        sleep_with(
+            || swap(&ctx.roles, p.instance_id, true),
+            || power.sleep(&id, orbit_proto::action::INSTANCE_SLEEP),
+            || power.target_running(&id),
+            || swap(&ctx.roles, p.instance_id, false),
+        )
+    })
+}
+
+/// The sleep's order: `to_wake` (visits go to `wake.sock`), then `freeze`. When the freeze fails and the container
+/// still runs, `back` swaps the visits back to it; a container left frozen or stopped keeps the swap, so its next
+/// visit or the Gateway's rollback wake brings it back.
+fn sleep_with(
+    to_wake: impl FnOnce() -> Result<(), String>,
+    freeze: impl FnOnce() -> std::io::Result<orbit_power::Receipt>,
+    running: impl FnOnce() -> bool,
+    back: impl FnOnce() -> Result<(), String>,
+) -> Result<Value, String> {
+    to_wake()?;
+    match freeze() {
+        Ok(receipt) => serde_json::to_value(receipt).map_err(|e| e.to_string()),
+        Err(error) => {
+            if running() {
+                back()?;
+            }
+            Err(error.to_string())
+        }
     }
-    if p.route {
-        power.require_sleep_route(&id).map_err(|e| e.to_string())?;
-    }
-    if let Some(ip) = &p.address {
-        super::pin_address(&project(&ctx.roles), &container_name(p.instance_id), ip)?;
-    }
-    let receipt = power
-        .sleep(&id, orbit_proto::action::INSTANCE_SLEEP)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(receipt).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,10 +152,10 @@ struct WakeParams {
     /// NIC first and refuses (`instance.address_changed`) when the container comes up with another.
     #[serde(default)]
     address: Option<String>,
-    /// The container's `instance.env`: written, and the running dev servers restarted when it changed, while the asleep
-    /// marker still keeps visitors away.
+    /// The container's `instance.env`: written, and the running dev servers restarted when it changed, before visitors
+    /// reach the container.
     #[serde(default)]
-    dev_env: Option<super::dev_env::DevEnv>,
+    dev_env: Option<DevEnv>,
 }
 
 impl WakeParams {
@@ -126,11 +173,21 @@ fn yes() -> bool {
     true
 }
 
+/// What a wake does with the Instance's sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visitors {
+    /// Swap them back to the container: visitors reach the app.
+    Release,
+    /// Leave them as they are: the Gateway renders the Instance's stale Process units, then wakes it again to release
+    /// visitors.
+    Hold,
+}
+
 /// Brings an existing development container to Running through `orbit_power`: restores and unfreezes a Frozen
-/// container, or discards stale sleep state and boots a Stopped one, then finishes the wake to close swap limits and
-/// remove the asleep marker. Either way the running container passes `check` (its recorded address) before the wake
-/// stands; a container that fails it is parked (`park`: stopped, its marker back) so it never serves at a wrong address
-/// and the next wake boots and checks it again. Answers `("resumed"|"booted", receipt)`.
+/// container, or discards stale sleep state and boots a Stopped one, then finishes the wake to close swap limits.
+/// Either way the running container passes `check` (its recorded address) before the wake stands; a container that
+/// fails it is parked (`park`: stopped) so it never serves at a wrong address and the next wake boots and checks it
+/// again. Answers `("resumed"|"booted", receipt)`.
 fn wake_with<T>(
     mut wake_once: impl FnMut() -> Result<T, String>,
     boot: impl FnOnce() -> Result<(), String>,
@@ -153,57 +210,117 @@ fn wake_with<T>(
     }
 }
 
-/// Wakes Instance `instance_id` through `orbit_power`, booting a Stopped container first when sleep stopped it.
-/// Waits for DHCP only when `probe` requires the web port, or when `pin` names the address the container must keep: a
-/// boot reserves it on the NIC first, and a resumed or booted container that holds another address is stopped again and
-/// refused (`instance.address_changed`).
+/// Wakes Instance `instance_id` through `orbit_power` under its power lock, booting a Stopped container first when
+/// sleep stopped it; `env` is written into the container before the web check, and `visitors` says whether its sites
+/// swap back to it. Waits for DHCP only when `probe` requires the web port, or when `pin` names the address the
+/// container must keep: a boot reserves it on the NIC first, and a resumed or booted container that holds another
+/// address is stopped again and refused (`instance.address_changed`).
 fn wake_container(
     ctx: &Context,
     instance_id: u64,
-    probe: WebProbe,
-    ready: Option<Duration>,
-    pin: Option<&str>,
+    wake: Wake<'_>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
-    let lock = power.lock(&id);
-    let _held = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let project = project(&ctx.roles);
-    let name = container_name(instance_id);
-    let marker = power.marker_path(&id);
-    let asleep = marker.exists();
-    wake_with(
-        || power.wake(&id, probe, ready).map_err(|e| e.to_string()),
-        || {
-            // A boot reads the container's node-bound files: they name this node's gateway, wherever the container
-            // or its image was made.
-            super::rebind::rewrite(&ctx.roles, &project, &name, None)?;
-            if let Some(ip) = pin {
-                super::pin_address(&project, &name, ip)?;
+    locked(power, &id, || {
+        let project = project(&ctx.roles);
+        let name = container_name(instance_id);
+        let env = wake
+            .env
+            .cloned()
+            .or(pending::take(&ctx.roles, instance_id)?);
+        let resume = |probe| {
+            power
+                .wake(&id, probe, wake.ready)
+                .map_err(|e| e.to_string())
+        };
+        let woke = wake_with(
+            || {
+                resume(if env.is_some() {
+                    WebProbe::NotConfigured
+                } else {
+                    wake.probe
+                })
+            },
+            || {
+                // A boot reads the container's node-bound files: they name this node's gateway, wherever the container
+                // or its image was made.
+                super::rebind::rewrite(&ctx.roles, &project, &name, None)?;
+                if let Some(ip) = wake.pin {
+                    super::pin_address(&project, &name, ip)?;
+                }
+                start_container(&project, &name, None)?;
+                if wake.probe == WebProbe::Required && wake.pin.is_none() {
+                    address(&project, &name)?;
+                }
+                Ok(())
+            },
+            || match wake.pin {
+                Some(ip) => check_address(&project, &name, ip),
+                None => Ok(()),
+            },
+            || {
+                if let Err(error) =
+                    super::incus::ensure(&project, &name, 120, json!({"state": "stopped"}))
+                {
+                    tracing::warn!(container = %name, %error, "stop after an address mismatch failed");
+                }
+            },
+        );
+        let woke = woke.and_then(|(how, receipt)| {
+            if let Some(env) = &env {
+                // The file and the dev servers follow the domain before any visitor reaches the app.
+                wait_systemd(&project, &name)?;
+                super::dev_env::apply(
+                    &ctx.roles.prefix,
+                    &mut super::dev_env::Incus {
+                        project: &project,
+                        name: &name,
+                    },
+                    env,
+                )?;
+                resume(wake.probe)?;
             }
-            start_container(&project, &name, None)?;
-            if probe == WebProbe::Required && pin.is_none() {
-                address(&project, &name)?;
+            Ok((how, receipt))
+        });
+        match woke {
+            Ok(woke) => {
+                if wake.visitors == Visitors::Release {
+                    swap(&ctx.roles, instance_id, false)?;
+                }
+                Ok(woke)
             }
-            Ok(())
-        },
-        || match pin {
-            Some(ip) => check_address(&project, &name, ip),
-            None => Ok(()),
-        },
-        || {
-            if let Err(error) =
-                super::incus::ensure(&project, &name, 120, json!({"state": "stopped"}))
-            {
-                tracing::warn!(container = %name, %error, "stop after an address mismatch failed");
+            Err(error) => {
+                // The container got a newer file than the one it holds only if the write ran; keep it for the next wake.
+                if let Some(env) = env {
+                    pending::keep(&ctx.roles, instance_id, &env)?;
+                }
+                Err(error)
             }
-            if asleep && let Err(error) = std::fs::write(&marker, b"") {
-                tracing::warn!(container = %name, %error, "asleep marker restore failed");
-            }
-        },
-    )
+        }
+    })
+}
+
+/// How one wake runs.
+#[derive(Debug, Clone, Copy)]
+struct Wake<'a> {
+    probe: WebProbe,
+    ready: Option<Duration>,
+    pin: Option<&'a str>,
+    env: Option<&'a DevEnv>,
+    visitors: Visitors,
+}
+
+impl Wake<'_> {
+    const fn headless(visitors: Visitors) -> Wake<'static> {
+        Wake {
+            probe: WebProbe::NotConfigured,
+            ready: None,
+            pin: None,
+            env: None,
+            visitors,
+        }
+    }
 }
 
 /// The running container holds `ip`, the address the Gateway records, and its NIC reserves it: a container that was
@@ -220,52 +337,36 @@ fn check_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
 }
 
 /// Wakes an existing development container through `orbit_power` (unfreezing a Frozen container, or discarding stale
-/// sleep state, booting a Stopped one and removing its asleep marker) without requiring the app's HTTP port to answer,
-/// then waits until systemd inside the container is ready. `pin` names the address a boot reserves and must keep, as
+/// sleep state and booting a Stopped one) without requiring the app's HTTP port to answer, swaps its sites back, then
+/// waits until systemd inside the container is ready. `pin` names the address a boot reserves and must keep, as
 /// [`wake`]'s `address` does.
 pub fn ensure_awake(ctx: &Context, instance_id: u64, pin: Option<&str>) -> Result<(), String> {
-    awake(ctx, instance_id, pin, Marker::Release)
+    awake(ctx, instance_id, pin, Visitors::Release)
 }
 
-/// What a wake does with the asleep marker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Marker {
-    /// Remove it: visitors reach the app.
-    Release,
-    /// Keep it: the Gateway renders the Instance's stale Process units, then wakes it again to release visitors.
-    Hold,
-}
-
-impl Marker {
-    pub(super) fn probe(self) -> WebProbe {
-        match self {
-            Self::Release => WebProbe::NotConfigured,
-            Self::Hold => WebProbe::Lifecycle,
-        }
-    }
-}
-
-/// [`ensure_awake`], with the asleep marker kept or removed as `marker` says.
+/// [`ensure_awake`], with the sites swapped back or left as `visitors` says.
 pub fn awake(
     ctx: &Context,
     instance_id: u64,
     pin: Option<&str>,
-    marker: Marker,
+    visitors: Visitors,
 ) -> Result<(), String> {
-    let _ = wake_container(ctx, instance_id, marker.probe(), None, pin)?;
+    let wake = Wake {
+        pin,
+        ..Wake::headless(visitors)
+    };
+    let _ = wake_container(ctx, instance_id, wake)?;
     wait_systemd(&project(&ctx.roles), &container_name(instance_id))
 }
 
 /// Wakes an existing development container through `orbit_power` as [`ensure_awake`] does, without waiting for systemd:
 /// for a caller that stops the container next.
 pub fn wake_headless(ctx: &Context, instance_id: u64) -> Result<(), String> {
-    wake_container(ctx, instance_id, WebProbe::NotConfigured, None, None).map(|_| ())
+    wake_container(ctx, instance_id, Wake::headless(Visitors::Release)).map(|_| ())
 }
 
 /// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
-/// wake keeps the marker, so Caddy keeps visitors away from an app that does not answer. With `dev_env`, the first wake
-/// keeps the marker and waits for systemd, the container's `instance.env` follows the Instance's domain, and a second
-/// wake of the running container checks the web and releases visitors.
+/// wake keeps the sites on `wake.sock`, so visitors never reach an app that does not answer.
 pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: WakeParams = parse(params)?;
     let _ = checked_id(p.instance_id)?;
@@ -274,117 +375,134 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     {
         return Err(format!("params.ready_seconds is 1 to {MAX_READY_SECONDS}"));
     }
-    let ready = p.ready_seconds.map(Duration::from_secs);
-    let pin = p.address.as_deref();
-    let (how, receipt) = match &p.dev_env {
-        None => wake_container(ctx, p.instance_id, p.probe(), ready, pin)?,
-        Some(env) => {
-            let (project, name) = (project(&ctx.roles), container_name(p.instance_id));
-            let held = wake_container(ctx, p.instance_id, WebProbe::Lifecycle, ready, pin)?;
-            wait_systemd(&project, &name)?;
-            super::dev_env::apply(
-                &ctx.roles.prefix,
-                &mut super::dev_env::Incus {
-                    project: &project,
-                    name: &name,
-                },
-                env,
-            )?;
-            wake_container(ctx, p.instance_id, p.probe(), ready, pin)?;
-            held
-        }
+    let wake = Wake {
+        probe: p.probe(),
+        ready: p.ready_seconds.map(Duration::from_secs),
+        pin: p.address.as_deref(),
+        env: p.dev_env.as_ref(),
+        visitors: Visitors::Release,
     };
+    let (how, receipt) = wake_container(ctx, p.instance_id, wake)?;
     let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     answer["wake"] = json!(how);
     Ok(answer)
 }
 
-#[derive(Debug, Deserialize)]
-struct ActivityParams {
-    instance_ids: Vec<u64>,
-}
-
-/// Params [`ActivityParams`]. Answers `{times: {"<id>": <unix seconds>|null}}`: when each Instance's Caddy access log
-/// last changed, or null when it has none. A visit that woke the Instance is not logged; the Gateway counts the wake.
-pub fn activity(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: ActivityParams = parse(params)?;
-    if p.instance_ids.len() > 1000 {
-        return Err("params.instance_ids holds at most 1,000 ids".into());
+/// The agent's own wake on a visit to `wake.sock`, under Instance `instance_id`'s order hold, so it never runs beside an
+/// order of the Instance. Answers whether it woke the Instance: an Instance whose sites no longer point at
+/// `wake.sock` (another wake, or a transfer, came first) is left as it is.
+pub fn wake_on_visit(ctx: &Context, instance_id: u64) -> Result<bool, String> {
+    let _order = crate::executor::instance_lock::hold(instance_id);
+    if !swapped(&ctx.roles, instance_id)? {
+        return Ok(false);
     }
-    let dir = caddy::hibernation(&ctx.roles);
-    let mut times = Map::new();
-    for id in p.instance_ids {
-        let id = checked_id(id)?;
-        times.insert(
-            id.clone(),
-            json!(modified(&format!("{dir}/app-instance-{id}.log"))),
-        );
-    }
-    Ok(json!({"times": times}))
+    let wake = Wake {
+        probe: WebProbe::Required,
+        ..Wake::headless(Visitors::Release)
+    };
+    let (how, receipt) = wake_container(ctx, instance_id, wake)?;
+    tracing::info!(
+        instance = instance_id,
+        wake = how,
+        restore = %receipt.restore,
+        total_us = receipt.total_us,
+        "woke a sleeping Instance on a visit"
+    );
+    Ok(true)
 }
 
-/// A path's modification time in Unix seconds, or `None` when it does not exist (Orbit's `hibernation::times`).
-fn modified(path: &str) -> Option<u64> {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
-        .filter(|seconds| *seconds > 0)
-}
-
-/// After the container stopped or went: drops Instance `id`'s power state and its asleep marker.
-pub fn power_discard(ctx: &Context, id: u64) -> Result<(), String> {
-    let id = checked_id(id)?;
+/// Writes the container's `instance.env` now, or, while the Instance sleeps, keeps it for its next wake: a frozen
+/// container takes no file. Answers `{changed, restarted}`, or `{pending: true}`.
+pub fn dev_env(ctx: &Context, instance_id: u64, env: &DevEnv) -> Result<Value, String> {
+    let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
-    let lock = power.lock(&id);
-    let _held = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    power.discard_stopped(&id).map_err(|e| e.to_string())?;
-    match std::fs::remove_file(power.marker_path(&id)) {
+    locked(power, &id, || {
+        if swapped(&ctx.roles, instance_id)? {
+            pending::keep(&ctx.roles, instance_id, env)?;
+            return Ok(json!({"pending": true}));
+        }
+        let (project, name) = (project(&ctx.roles), container_name(instance_id));
+        super::dev_env::apply(
+            &ctx.roles.prefix,
+            &mut super::dev_env::Incus {
+                project: &project,
+                name: &name,
+            },
+            env,
+        )
+    })
+}
+
+/// The `instance.env` a sleeping Instance gets on its next wake, one root-only file per Instance.
+mod pending {
+    use super::{DevEnv, Settings};
+
+    fn path(s: &Settings, id: u64) -> String {
+        format!("{}/dev-env/{id}.json", s.state)
+    }
+
+    /// Keeps `env` for Instance `id`'s next wake, replacing an older one.
+    pub fn keep(s: &Settings, id: u64, env: &DevEnv) -> Result<(), String> {
+        let path = path(s, id);
+        let file = std::path::Path::new(&path);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let bytes = serde_json::to_vec(env).map_err(|e| e.to_string())?;
+        orbit_host::file_publish(
+            file,
+            &bytes,
+            orbit_host::FileMode {
+                owner: None,
+                mode: 0o600,
+            },
+        )
+        .map_err(|e| format!("write {path}: {e}"))
+    }
+
+    /// Takes Instance `id`'s kept `instance.env`, if any.
+    pub fn take(s: &Settings, id: u64) -> Result<Option<DevEnv>, String> {
+        let path = path(s, id);
+        let env = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("read {path}: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("read {path}: {e}")),
+        };
+        drop_kept(s, id)?;
+        Ok(Some(env))
+    }
+
+    /// Drops Instance `id`'s kept `instance.env`.
+    pub fn drop_kept(s: &Settings, id: u64) -> Result<(), String> {
+        match std::fs::remove_file(path(s, id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("remove: {e}")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// After the container stopped or went: drops Instance `id`'s power state and swaps its sites back.
+pub fn power_discard(ctx: &Context, id: u64) -> Result<(), String> {
+    let key = checked_id(id)?;
+    let power = power(&ctx.roles)?;
+    locked(power, &key, || {
+        power.discard_stopped(&key).map_err(|e| e.to_string())?;
+        swap(&ctx.roles, id, false)
+    })
+}
+
+/// After the container went: drops Instance `id`'s sleep state and its kept `instance.env`, so the node keeps nothing
+/// of it.
+pub fn power_forget(ctx: &Context, id: u64) -> Result<(), String> {
+    power_discard(ctx, id)?;
+    pending::drop_kept(&ctx.roles, id)?;
+    match std::fs::remove_dir(format!("{}/power/{id}", ctx.roles.state)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("remove asleep marker: {e}"))
+            Err(format!("remove sleep state: {e}"))
         }
         _ => Ok(()),
     }
-}
-
-/// After the container went: drops Instance `id`'s sleep state, its asleep marker and its Caddy access logs, so the
-/// node keeps nothing of it.
-pub fn power_forget(ctx: &Context, id: u64) -> Result<(), String> {
-    power_discard(ctx, id)?;
-    remove_traces(
-        &format!("{}/power", ctx.roles.state),
-        &caddy::hibernation(&ctx.roles),
-        &checked_id(id)?,
-    )
-    .map_err(|e| format!("remove sleep state: {e}"))
-}
-
-/// Removes Instance `id`'s empty state folder and its access logs, the rolled ones included.
-fn remove_traces(state: &str, hibernation: &str, id: &str) -> std::io::Result<()> {
-    match std::fs::remove_dir(format!("{state}/{id}")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let prefix = format!("app-instance-{id}");
-    let entries = match std::fs::read_dir(hibernation) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // `app-instance-7.log` and Caddy's rolled `app-instance-7-<time>.log`, never `app-instance-70.log`.
-        let rest = name.strip_prefix(&prefix).unwrap_or_default();
-        if name.ends_with(".log") && (rest == ".log" || rest.starts_with('-')) {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
 }
 
 fn checked_id(id: u64) -> Result<String, String> {
@@ -396,6 +514,8 @@ fn checked_id(id: u64) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     #[test]
@@ -405,7 +525,7 @@ mod tests {
         assert_eq!(p.address.as_deref(), Some("10.253.0.30"));
         // A field this agent does not know is ignored: a Gateway with a newer order shape still wakes it.
         assert!(parse::<WakeParams>(&json!({"instance_id": 3, "extra": 1})).is_ok());
-        assert!(parse::<SleepParams>(&json!({"instance_id": 3, "extra": 1})).is_ok());
+        assert!(parse::<SleepParams>(&json!({"instance_id": 3, "route": false})).is_ok());
         let probe = |v: Value| parse::<WakeParams>(&v).unwrap().probe();
         assert_eq!(probe(json!({"instance_id": 3})), WebProbe::Required);
         assert_eq!(
@@ -416,86 +536,118 @@ mod tests {
             "dev_servers": [{"process_id": 9, "name": "vite"}]}}))
         .unwrap();
         assert_eq!(p.dev_env.unwrap().domain.as_deref(), Some("a.orbit"));
-        assert_eq!(Marker::Release.probe(), WebProbe::NotConfigured);
-        assert_eq!(Marker::Hold.probe(), WebProbe::Lifecycle);
         assert_eq!(
             checked_id(0).unwrap_err(),
             "params.instance_id must be positive"
         );
     }
 
-    /// The Gateway says when the Instance has no Route; a sleep without one skips the wake-handler check. A sleep that
-    /// does not say checks it.
     #[test]
-    fn sleep_params_carry_the_route() {
-        let p: SleepParams = parse(&json!({"instance_id": 3, "route": false})).unwrap();
-        assert!(!p.route);
-        assert!(
-            parse::<SleepParams>(&json!({"instance_id": 3, "route": true}))
-                .unwrap()
-                .route
-        );
-        assert!(
-            parse::<SleepParams>(&json!({"instance_id": 3}))
-                .unwrap()
-                .route
-        );
-        let p: SleepParams =
-            parse(&json!({"instance_id": 3, "route": true, "address": "10.253.0.30"})).unwrap();
-        assert_eq!(p.address.as_deref(), Some("10.253.0.30"));
+    fn the_wake_socket_is_under_the_agents_run_folder() {
+        let s = Settings {
+            prefix: "orbit-omega".into(),
+            ..crate::executor::tests::ctx().roles
+        };
+        assert_eq!(wake_socket(&s), "/run/orbit-omega/wake.sock");
     }
 
+    /// Visits go to `wake.sock` before the freeze. A freeze that fails with the container still running swaps them
+    /// back; one that leaves it frozen or stopped keeps them on `wake.sock`.
     #[test]
-    fn forgetting_an_instance_removes_only_its_traces() {
-        let base = std::env::temp_dir().join(format!("orbit-forget-{}", uuid::Uuid::new_v4()));
-        let (state, logs) = (base.join("power"), base.join("hibernation"));
-        std::fs::create_dir_all(state.join("7")).unwrap();
-        std::fs::create_dir_all(&logs).unwrap();
-        for name in [
-            "app-instance-7.log",
-            "app-instance-7-2026-12-07T12-00-00.000.log",
-            "app-instance-70.log",
-        ] {
-            std::fs::write(logs.join(name), "visit\n").unwrap();
+    fn a_sleep_swaps_before_it_freezes_and_back_only_for_a_running_container() {
+        let receipt = || orbit_power::Receipt {
+            sleep: "frozen".into(),
+            plan: "ready".into(),
+            reason: None,
+            processes: 1,
+            mapping_bytes: 0,
+            ram_bytes: 0,
+            swap_bytes: 0,
+            residual_anon_bytes: 0,
+            residual_file_bytes: 0,
+            total_us: 0,
+            reclaim_us: 0,
+            swap_subtree: 0,
+        };
+        let events = RefCell::new(Vec::new());
+        let ok = sleep_with(
+            || {
+                events.borrow_mut().push("to_wake");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("freeze");
+                Ok(receipt())
+            },
+            || panic!("a sleep that froze reads no status"),
+            || panic!("a sleep that froze swaps nothing back"),
+        )
+        .unwrap();
+        assert_eq!(ok["sleep"], "frozen");
+        assert_eq!(*events.borrow(), ["to_wake", "freeze"]);
+
+        for (running, swapped_back) in [(true, true), (false, false)] {
+            let events = RefCell::new(Vec::new());
+            let error = sleep_with(
+                || Ok(()),
+                || Err(std::io::Error::other("instance.container_freeze_failed")),
+                || running,
+                || {
+                    events.borrow_mut().push("back");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error, "instance.container_freeze_failed");
+            assert_eq!(events.borrow().contains(&"back"), swapped_back);
         }
-        remove_traces(state.to_str().unwrap(), logs.to_str().unwrap(), "7").unwrap();
-        assert!(!state.join("7").exists());
-        let left: Vec<String> = std::fs::read_dir(&logs)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(left, ["app-instance-70.log"]);
-        // A repeat finds nothing to remove.
-        remove_traces(state.to_str().unwrap(), logs.to_str().unwrap(), "7").unwrap();
-        let _ = std::fs::remove_dir_all(&base);
+        // A swap that failed leaves the container untouched.
+        let error = sleep_with(
+            || Err("caddy.admin_unreachable".into()),
+            || panic!("no freeze without the swap"),
+            || true,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "caddy.admin_unreachable");
     }
 
     #[test]
-    fn activity_reads_the_access_log_time() {
-        let dir = std::env::temp_dir().join(format!("orbit-activity-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("app-instance-4.log");
-        std::fs::write(&log, "visit\n").unwrap();
-        let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(&log)
-            .unwrap()
-            .set_modified(at)
-            .unwrap();
-        assert_eq!(modified(log.to_str().unwrap()), Some(1_800_000_000));
+    fn a_sleeping_instances_env_waits_for_its_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            state: dir.path().display().to_string(),
+            ..crate::executor::tests::ctx().roles
+        };
+        assert!(pending::take(&s, 4).unwrap().is_none());
+        let env = DevEnv {
+            domain: Some("a.orbit".into()),
+            dev_servers: Vec::new(),
+        };
+        pending::keep(&s, 4, &env).unwrap();
+        pending::keep(
+            &s,
+            4,
+            &DevEnv {
+                domain: Some("b.orbit".into()),
+                ..env
+            },
+        )
+        .unwrap();
+        // The newest file wins, once.
         assert_eq!(
-            modified(dir.join("app-instance-5.log").to_str().unwrap()),
-            None
+            pending::take(&s, 4).unwrap().unwrap().domain.as_deref(),
+            Some("b.orbit")
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(pending::take(&s, 4).unwrap().is_none());
+        pending::drop_kept(&s, 4).unwrap();
     }
 
     #[test]
     fn wake_with_resumes_frozen_without_booting_and_boots_stopped_then_finishes_wake() {
         // Frozen (or already Running): power.wake succeeds on the first call; boot is never called
         // and the address is checked.
-        let events = std::cell::RefCell::new(Vec::new());
+        let events = RefCell::new(Vec::new());
         let (how, receipt) = wake_with(
             || Ok("complete"),
             || {
@@ -512,9 +664,9 @@ mod tests {
         assert_eq!((how, receipt), ("resumed", "complete"));
         assert_eq!(*events.borrow(), ["check"]);
 
-        // Stopped-asleep: first wake discards stale plan and returns instance.container_stopped;
-        // boot starts the container, the address is checked, and the second wake clears the asleep marker.
-        let events = std::cell::RefCell::new(Vec::new());
+        // Stopped-asleep: the first wake discards the stale plan and returns instance.container_stopped; boot starts
+        // the container, the address is checked, and the second wake finishes.
+        let events = RefCell::new(Vec::new());
         let stopped = std::cell::Cell::new(true);
         let (how, receipt) = wake_with(
             || {
@@ -567,8 +719,7 @@ mod tests {
         let changed = || -> Result<(), String> {
             Err("instance.address_changed: container instance-3 came up with 10.253.0.9, not 10.253.0.30".into())
         };
-        // Boot path: the second wake (which would remove the marker) never runs.
-        let events = std::cell::RefCell::new(Vec::new());
+        let events = RefCell::new(Vec::new());
         let err = wake_with(
             || {
                 let first = events.borrow().is_empty();
@@ -590,8 +741,7 @@ mod tests {
         assert!(err.starts_with("instance.address_changed"), "{err}");
         assert_eq!(*events.borrow(), ["wake", "boot", "park"]);
 
-        // Running path: a container that already runs is checked too, and parked.
-        let events = std::cell::RefCell::new(Vec::new());
+        let events = RefCell::new(Vec::new());
         let err = wake_with(
             || {
                 events.borrow_mut().push("wake");

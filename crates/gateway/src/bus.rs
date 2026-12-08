@@ -403,6 +403,7 @@ pub mod fake {
         match kind {
             kind::PROCESS_LOGS => serde_json::json!({"unit": "unit", "output": ""}),
             kind::TOOL_SCAN => serde_json::json!({"managers": []}),
+            kind::INSTANCE_ACTIVITY => serde_json::json!({"last_visit": {}, "sleeping": []}),
             kind::DATABASE_QUERY => {
                 serde_json::json!({"columns": [], "row_count": 0, "rows": [], "truncated": false})
             }

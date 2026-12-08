@@ -17,6 +17,7 @@ mod nats_auth;
 mod objects;
 mod operations;
 mod pki;
+mod power_notices;
 mod presence;
 mod presets;
 mod realtime;
@@ -48,9 +49,8 @@ pub struct Config {
     /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
     /// `wss://gateway.omega:4223`. None when unset.
     pub realtime_url: Option<String>,
-    /// The origin nodes reach the Gateway's API on, such as `http://10.6.0.1:8080`: a Route's wake handler sends a
-    /// sleeping Instance's visit there.
-    pub gateway_url: String,
+    /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
+    pub hibernation: operations::idle::Settings,
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
 }
@@ -95,7 +95,7 @@ impl Config {
             nats_url,
             subject_prefix,
             db_path: var("ORBIT_DB", "orbit.db"),
-            listen: listen.clone(),
+            listen,
             token,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
@@ -106,7 +106,7 @@ impl Config {
             realtime_url: std::env::var("ORBIT_REALTIME_URL")
                 .ok()
                 .filter(|u| !u.is_empty()),
-            gateway_url: var("ORBIT_GATEWAY_URL", &format!("http://{listen}")),
+            hibernation: operations::idle::Settings::from_env(|name| std::env::var(name).ok())?,
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
         })
     }
@@ -155,10 +155,6 @@ impl Config {
             self.bootstrap.key_dir.is_absolute(),
             "ORBIT_SSH_KEY_DIR must be an absolute path"
         );
-        anyhow::ensure!(
-            api::routes::normalize_upstream(&self.gateway_url).is_some(),
-            "ORBIT_GATEWAY_URL must be an http:// or https:// origin such as http://10.6.0.1:8080"
-        );
         Ok(())
     }
 }
@@ -199,8 +195,8 @@ pub struct AppState {
     pub presence: presence::Presence,
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
-    /// `ORBIT_GATEWAY_URL`: where a Route's wake handler sends a sleeping Instance's visit.
-    pub gateway_url: Arc<str>,
+    /// The idle sleep of development containers.
+    pub hibernation: Arc<operations::idle::Settings>,
     /// Every node's open live log streams.
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
@@ -238,7 +234,7 @@ impl AppState {
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
-            gateway_url: config.gateway_url.trim_end_matches('/').into(),
+            hibernation: Arc::new(config.hibernation.clone()),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
             events: realtime::Outbox::default(),
@@ -278,18 +274,12 @@ impl AppState {
             ),
             presence: presence::Presence::default(),
             realtime_url: None,
-            gateway_url: "http://10.0.0.1:8080".into(),
+            hibernation: Arc::new(operations::idle::Settings::default()),
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
             events: realtime::Outbox::default(),
         }
     }
-}
-
-/// Whether nodes can reach `url`: its host is not `0.0.0.0` or `[::]`, which only name every local address.
-fn reachable_origin(url: &str) -> bool {
-    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
-    !(host.starts_with("0.0.0.0") || host.starts_with("[::]"))
 }
 
 fn main() -> ExitCode {
@@ -335,12 +325,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if !reachable_origin(&config.gateway_url) {
-        eprintln!(
-            "orbit-gateway: ORBIT_GATEWAY_URL is {}, which nodes cannot reach; a sleeping Instance's visits cannot wake it until it is set",
-            config.gateway_url
-        );
-    }
     app::serve(config).run()
 }
 
@@ -418,14 +402,4 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
         None => anyhow::bail!("no Fleet Root CA yet: `orbit-gateway fleet-ca generate` makes one"),
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod origin_tests {
-    #[test]
-    fn an_unspecified_listen_address_is_no_wake_origin() {
-        assert!(!super::reachable_origin("http://0.0.0.0:8080"));
-        assert!(!super::reachable_origin("http://[::]:8080"));
-        assert!(super::reachable_origin("http://10.6.0.1:8080"));
-    }
 }

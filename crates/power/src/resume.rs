@@ -1,4 +1,4 @@
-//! In-process whole-container wake (ADR 0266 slice 5): identity, pool restore, Incus unfreeze, limits, marker, readiness.
+//! In-process whole-container resume: identity, pool restore, Incus unfreeze, limits, readiness.
 //!
 //! Nothing on this path syncs to disk: the journal's syncer covers the order, and a crash repeats the wake.
 use crate::incus::{Api, Instance};
@@ -297,16 +297,13 @@ fn ask(socket: SocketAddr, deadline: Instant) -> Option<u16> {
     std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
 }
 
-/// Whether the admitted container has an app port to check before releasing visitors.
+/// Whether the resumed container has an app port to check before visitors reach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum WebProbe {
     /// Require the app to answer.
     Required,
-    /// The container has no web unit.
+    /// The container has no web unit, or the caller owns readiness.
     NotConfigured,
-    /// A start or deploy owns readiness and the asleep marker after resume.
-    Lifecycle,
 }
 
 impl Power {
@@ -314,7 +311,7 @@ impl Power {
     /// unfreeze.
     ///
     /// # Errors
-    /// Returns a stable power error. A failed wake keeps the asleep marker, so Caddy keeps the visitor away from the app.
+    /// Returns a stable power error.
     pub fn wake(
         &self,
         id: &str,
@@ -412,9 +409,6 @@ impl Power {
             && !self.web_ready(api, id, &instance, ready.unwrap_or(self.ready_bound))
         {
             return Err(invalid("instance.web_unready"));
-        }
-        if probe_web != WebProbe::Lifecycle {
-            remove(&self.markers.join(format!("app-instance-{id}.asleep")))?;
         }
         receipt.total_us = micros(started);
         Ok(receipt)

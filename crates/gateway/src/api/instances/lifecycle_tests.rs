@@ -1,4 +1,4 @@
-//! Sleep, wake, runtime activation, transfer, rename and logs against an in-memory database. NATS is not running, so
+//! Sleep, wake, transfer, rename and logs against an in-memory database. NATS is not running, so
 //! node contact is tested through the offline paths; the end-to-end run covers the agent paths.
 
 use axum::http::{Method, StatusCode};
@@ -78,44 +78,6 @@ async fn sleep_and_wake_start_operations_on_a_settled_instance(app: Application)
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn only_the_instances_own_node_activates_it_without_a_token(app: Application) {
-    let s = state(&app).await;
-    dev_node("dev", "10.9.0.5", false).await;
-    let id = instance_on("dev", "shop", "laravel-app", "active").await;
-    let uri = format!("/api/v1/runtime-activations/app-instance/{id}");
-
-    let res = s
-        .app
-        .request(Method::GET, &uri)
-        .with_ip([10, 9, 0, 6])
-        .await;
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(res.text().contains("own node"), "{}", res.text());
-    assert_eq!(res.headers()["content-type"], "text/plain; charset=UTF-8");
-
-    // The node itself reaches the wake, which fails here: the node is offline.
-    let res = s
-        .app
-        .request(Method::GET, &uri)
-        .with_ip([10, 9, 0, 5])
-        .await;
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(res.text().contains("The wake failed"), "{}", res.text());
-
-    let res = s
-        .app
-        .request(Method::GET, "/api/v1/runtime-activations/app-instance/99")
-        .with_ip([10, 9, 0, 5])
-        .await;
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-}
-
-/// A Gateway whose visits wait 300 ms for other lifecycle work instead of Orbit's 30 s.
-fn short_hold() -> Application {
-    crate::app::testing_with(|s| s.process_admission_wait = std::time::Duration::from_millis(300))
-}
-
 async fn operations_of(kind: &str) -> Vec<db::OperationSummary> {
     let filter = db::OperationFilter {
         node: None,
@@ -129,71 +91,6 @@ async fn operations_of(kind: &str) -> Vec<db::OperationSummary> {
         .into_iter()
         .map(|(_, op)| op)
         .collect()
-}
-
-/// Orbit's `InstanceWake::activate`: a visit admits an `instance.wake` Operation, so it never wakes the container beside a
-/// transfer, sleep, deploy or other lifecycle Operation; it waits for that Operation and then answers busy.
-#[laravel::test(app = short_hold)]
-async fn a_visit_waits_for_lifecycle_work_and_records_its_wake(app: Application) {
-    let s = state(&app).await;
-    dev_node("dev", "10.9.0.5", false).await;
-    let id = instance_on("dev", "shop", "laravel-app", "active").await;
-    let uri = format!("/api/v1/runtime-activations/app-instance/{id}");
-    let visit = || s.app.request(Method::GET, &uri).with_ip([10, 9, 0, 5]);
-
-    let transfer = operations::record("dev", "instance.transfer", json!({"instance_id": id}))
-        .await
-        .unwrap();
-    let res = visit().await;
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        res.text().contains("busy with other work"),
-        "{}",
-        res.text()
-    );
-    assert!(operations_of("instance.wake").await.is_empty());
-
-    // A sleep that ends within the visit's wait, with the Instance asleep: the visit then records its own wake.
-    let mut done = transfer.clone();
-    done.status = db::Status::Failed;
-    done.finished_at = Some(Utc::now());
-    db::finish_operation(&done).await.unwrap();
-    let sleep = operations::record("dev", "instance.sleep", json!({"instance_id": id}))
-        .await
-        .unwrap();
-    idb::set_power(id, "asleep", Utc::now()).await.unwrap();
-    let ended = laravel::task::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let mut done = sleep;
-        done.status = db::Status::Succeeded;
-        done.finished_at = Some(Utc::now());
-        db::finish_operation(&done).await.unwrap();
-    });
-    let res = visit().await;
-    ended.await.unwrap();
-    // The node is offline: the recorded wake fails, and the visit says so.
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(res.text().contains("The wake failed"), "{}", res.text());
-    let wakes = operations_of("instance.wake").await;
-    assert_eq!(wakes.len(), 1);
-    assert_eq!(wakes[0].status, db::Status::Failed);
-
-    // A wake that another visit started and that ends with the Instance awake lets the waiting visit through.
-    let other = operations::record("dev", "instance.wake", json!({"instance_id": id}))
-        .await
-        .unwrap();
-    let ended = laravel::task::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        idb::set_power(id, "awake", Utc::now()).await.unwrap();
-        let mut done = other;
-        done.status = db::Status::Succeeded;
-        done.finished_at = Some(Utc::now());
-        db::finish_operation(&done).await.unwrap();
-    });
-    let res = visit().await;
-    ended.await.unwrap();
-    assert_eq!(res.status(), StatusCode::NO_CONTENT, "{}", res.text());
-    assert_eq!(operations_of("instance.wake").await.len(), 2);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1065,7 +962,7 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
             })
             .map(|r| format!("{}:{}", r.node, r.kind))
             .collect();
-        // One wake writes the source's instance.env while the asleep marker holds visitors, then releases them.
+        // One wake writes the source's instance.env while the sites still point at the agent's wake.sock, then releases them.
         assert!(
             ran.ends_with(&[
                 format!("a:{}", action::INSTANCE_TRANSFER_RESTORE),
@@ -1097,61 +994,40 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
     }
 }
 
-/// A sleep checks Caddy's wake handler only when an active app Route publishes one: an Instance without a Route (a
-/// package, or a copy without a domain) sleeps without it, and a pending Route or a custom proxy does not count.
+/// A sleep sends the recorded upstream along: the agent reserves it on the NIC, and so does a wake that boots.
 #[laravel::test(app = crate::app::testing)]
-async fn sleep_asks_for_the_wake_check_only_with_an_active_app_route(_app: Application) {
+async fn sleep_and_wake_carry_the_recorded_address(_app: Application) {
     dev_node("dev", "10.9.0.5", false).await;
     let id = instance_on("dev", "shop", "laravel-app", "active").await;
     idb::set_container(id, "instance-1", "10.253.0.30", "main", "abc", Utc::now())
         .await
         .unwrap();
-    let route = |i: &idb::Instance| {
-        let i = i.clone();
-        async move { operations::power::sleep_params(&i).await.unwrap() }
-    };
     let inst = idb::get(id).await.unwrap().unwrap();
-    // The recorded upstream goes along: the sleep reserves it on the NIC, and so does a wake that boots.
     assert_eq!(
-        route(&inst).await,
-        json!({"instance_id": id, "route": false, "address": "10.253.0.30"})
+        operations::power::sleep_params(&inst),
+        json!({"instance_id": id, "address": "10.253.0.30"})
     );
     let wake = operations::power::wake_params(&inst, 30, inst.address.as_deref())
         .await
         .unwrap();
     assert_eq!(wake["address"], "10.253.0.30");
+}
 
-    let insert = |domain: &str, upstream: Option<&str>| rdb::NewRoute {
-        domain: domain.into(),
-        publication: "private".into(),
-        node: "dev".into(),
-        instance_id: Some(id),
-        web_root: None,
-        upstream: upstream.map(Into::into),
-    };
-    let proxy = rdb::insert(
-        &insert("proxy.orbit", Some("http://10.0.0.9:80")),
-        Utc::now(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    rdb::set_status(proxy, "active", Utc::now()).await.unwrap();
-    let app_route = rdb::insert(&insert("shop.orbit", None), Utc::now())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        route(&inst).await["route"],
-        false,
-        "pending and proxy Routes publish no wake site"
-    );
-
-    rdb::set_status(app_route, "active", Utc::now())
-        .await
-        .unwrap();
-    // An active app Route: the sleep says nothing, and the agent checks the wake handler.
-    assert!(route(&inst).await.get("route").is_none());
+/// No Gateway endpoint takes a visit to a sleeping Instance: its node wakes it.
+#[laravel::test(app = crate::app::testing)]
+async fn no_runtime_activation_endpoint_is_left(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", false).await;
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let res = s
+        .app
+        .request(
+            Method::GET,
+            format!("/api/v1/runtime-activations/app-instance/{id}"),
+        )
+        .with_ip([10, 9, 0, 5])
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND, "{}", res.text());
 }
 
 /// A running clone holds its candidate: destroy answers Orbit's `instance.clone_in_progress`, and sleep, wake,

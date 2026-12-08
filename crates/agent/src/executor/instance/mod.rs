@@ -14,7 +14,7 @@
 //!   path to its server ([`attach`]).
 //! - `instance.sync_environment`: the stored `.env` values written into `.env`, every other line left as it is
 //!   ([`environment`]).
-//! - `instance.sleep`, `instance.wake`, `instance.activity`: hibernation (see [`power`]).
+//! - `instance.sleep`, `instance.wake`: hibernation (see [`power`]).
 //! - `instance.transfer_export`, `instance.transfer_import`, `instance.transfer_restore`: moving the container to
 //!   another node (see [`transfer`]).
 //!
@@ -60,7 +60,7 @@ mod rebind;
 mod rootfs;
 mod transfer;
 pub use github::github_token;
-pub use power::{activity, power_discard, power_forget, sleep, wake};
+pub use power::{power_discard, power_forget, sleep, wake, wake_on_visit, wake_socket};
 pub use rootfs::log_root;
 pub use transfer::{transfer_export, transfer_import, transfer_restore};
 

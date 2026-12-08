@@ -10,7 +10,7 @@ fn base(http_port: u16, https_port: u16) -> Base {
         storage: "/var/lib/orbit/caddy".into(),
         http_port,
         https_port,
-        hibernation: "/var/lib/orbit/caddy/hibernation".into(),
+        upstreams: "/var/lib/orbit/caddy/upstreams".into(),
         production: "/var/lib/orbit/production".into(),
         authority: None,
     }
@@ -41,9 +41,7 @@ fn dials(v: &Value) -> Vec<String> {
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::Object(o) => {
-                if o.get("handler").and_then(Value::as_str) == Some("reverse_proxy")
-                    && o.get("rewrite").is_none()
-                {
+                if o.get("handler").and_then(Value::as_str) == Some("reverse_proxy") {
                     for u in o["upstreams"].as_array().into_iter().flatten() {
                         out.push(u["dial"].as_str().unwrap().to_owned());
                     }
@@ -182,15 +180,18 @@ fn the_fleet_authority_signs_private_sites() {
 
 #[test]
 fn the_merge_keeps_a_sleeping_swap_and_a_live_release() {
+    let b = base(80, 443);
     let mut st = state(&[
         json!({"id": 1, "domain": "dev.orbit", "publication": "private", "upstream": "http://10.0.3.7:8080", "instance_id": 7}),
         json!({"id": 2, "domain": "shop.orbit", "publication": "private", "release": 12}),
         json!({"id": 3, "domain": "new.orbit", "publication": "private", "release": 13}),
+        json!({"id": 4, "domain": "api.orbit", "publication": "private", "upstream": "http://10.0.9.9:80"}),
     ]);
+    let awake = config(&b, &st);
     st.sleeping.insert(7, Dial::unix("/run/orbit/wake.sock"));
     st.releases.insert(12, Dial::http("10.0.4.2:8080"));
-    let config = json_of(&config(&base(80, 443), &st));
-    let routes = &config["apps"]["http"]["servers"]["orbit"]["routes"];
+    let config_json = json_of(&config(&b, &st));
+    let routes = &config_json["apps"]["http"]["servers"]["orbit"]["routes"];
     let by_id = |id: &str| {
         routes
             .as_array()
@@ -200,66 +201,74 @@ fn the_merge_keeps_a_sleeping_swap_and_a_live_release() {
             .unwrap()
             .clone()
     };
-    assert_eq!(dials(&by_id("route-1")), vec!["unix//run/orbit/wake.sock"]);
-    // The live release's address stays out of the configuration: Caddy reads it from the Instance's file.
+    // An Instance's address stays out of the configuration: Caddy reads it from the site's or the Instance's file.
+    assert_eq!(
+        dials(&by_id("route-1")),
+        vec!["{file./var/lib/orbit/caddy/upstreams/route-1}"]
+    );
     assert_eq!(
         dials(&by_id("route-2")),
         vec!["{file./var/lib/orbit/production/12/upstream}"]
     );
-    assert!(!config.to_string().contains("10.0.4.2"));
+    assert_eq!(dials(&by_id("route-4")), vec!["10.0.9.9:80"]);
+    for address in ["10.0.4.2", "10.0.3.7", "wake.sock"] {
+        assert!(!config_json.to_string().contains(address), "{address}");
+    }
+    // So a sleep changes no configuration: only the site's file.
+    let mut st_awake = st.clone();
+    st_awake.sleeping.clear();
+    assert_eq!(config(&b, &st_awake), config(&b, &st));
+    assert_ne!(
+        awake,
+        config(&b, &st),
+        "the first release adds its file dial"
+    );
     // Before its first release a production site answers 503.
     let unreleased = &by_id("route-3")["handle"][0]["routes"][0]["handle"][0];
     assert_eq!(unreleased["handler"], "static_response");
     assert_eq!(unreleased["status_code"], 503);
+    // The files hold the merge: the sleeping swap first, then the live release or the Gateway's URL.
+    assert_eq!(
+        upstream_files(&b, &st),
+        BTreeMap::from([
+            (
+                "/var/lib/orbit/caddy/upstreams/route-1".to_owned(),
+                "unix//run/orbit/wake.sock".to_owned()
+            ),
+            (
+                "/var/lib/orbit/production/12/upstream".to_owned(),
+                "10.0.4.2:8080".to_owned()
+            ),
+        ])
+    );
+    assert_eq!(
+        upstream_files(&b, &st_awake)["/var/lib/orbit/caddy/upstreams/route-1"],
+        "10.0.3.7:8080"
+    );
 }
 
 #[test]
-fn a_wake_site_logs_its_visits_and_asks_the_gateway_while_asleep() {
+fn caddy_counts_requests_per_host_and_writes_no_access_log() {
     let st = state(&[
         json!({"id": 4, "domain": "shop.orbit", "publication": "private",
-        "upstream": "http://10.0.3.7:8080",
-        "wake": {"instance_id": 7, "activation_origin": "http://10.0.0.1:8080", "activation_host": "gateway.orbit"}}),
+        "upstream": "http://10.0.3.7:8080", "instance_id": 7}),
     ]);
     let config = json_of(&config(&base(80, 443), &st));
+    assert_eq!(config["apps"]["http"]["metrics"], json!({"per_host": true}));
     assert_eq!(
-        config["logging"]["logs"]["app-instance-7"],
-        json!({"writer": {"output": "file", "filename": "/var/lib/orbit/caddy/hibernation/app-instance-7.log",
-            "roll_size_mb": 1, "roll_keep": 1}, "include": ["http.log.access.app-instance-7"]})
+        config["logging"]["logs"],
+        json!({"default": {"exclude": ["http.log.access"]}})
     );
     let server = &config["apps"]["http"]["servers"]["orbit"];
-    assert_eq!(
-        server["logs"],
-        json!({"logger_names": {"shop.orbit": ["app-instance-7"]}, "skip_unmapped_hosts": true})
-    );
+    assert!(server["logs"].is_null());
+    // The site is one proxy: no wake handler, no marker matcher.
     let inner = &server["routes"][0]["handle"][0]["routes"];
-    let asleep = json!([{"file": {"root": "/var/lib/orbit/caddy/hibernation", "try_files": ["/app-instance-7.asleep"]},
-        "not": [{"header": {"X-Orbit-Probe": ["1"]}}]}]);
+    assert_eq!(inner.as_array().unwrap().len(), 1);
+    assert!(inner[0]["match"].is_null());
     assert_eq!(
-        inner[0]["match"],
-        json!([{"header": {"X-Orbit-Probe": ["1"]}}])
+        dials(inner),
+        vec!["{file./var/lib/orbit/caddy/upstreams/route-4}"]
     );
-    assert_eq!(
-        inner[0]["handle"],
-        json!([{"handler": "vars", "log_skip": true}])
-    );
-    assert_eq!(inner[1]["match"], asleep);
-    let wake = &inner[2]["handle"][0]["routes"];
-    assert_eq!(wake[0]["match"], asleep);
-    let activation = &wake[0]["handle"][0];
-    assert_eq!(activation["upstreams"], json!([{"dial": "10.0.0.1:8080"}]));
-    assert_eq!(
-        activation["rewrite"],
-        json!({"method": "GET", "uri": "/api/v1/runtime-activations/app-instance/7"})
-    );
-    assert_eq!(
-        activation["headers"]["request"]["set"]["Host"],
-        json!(["gateway.orbit"])
-    );
-    assert_eq!(
-        activation["handle_response"][0]["match"],
-        json!({"status_code": [2]})
-    );
-    assert_eq!(dials(&wake[1]), vec!["10.0.3.7:8080"]);
 }
 
 #[test]

@@ -234,16 +234,6 @@ pub async fn for_instance(instance_id: i64) -> Result<Vec<Route>> {
     .collect()
 }
 
-/// Whether Caddy publishes a site with a wake handler for Instance `instance_id`: an active app Route serves it.
-pub async fn publishes_wake(instance_id: i64) -> Result<bool> {
-    let rows = sql("SELECT 1 FROM routes
-         WHERE instance_id = ?1 AND status = 'active' AND upstream IS NULL LIMIT 1")?
-    .bind(instance_id)
-    .select()
-    .await?;
-    Ok(!rows.is_empty())
-}
-
 pub async fn delete(id: i64) -> Result<()> {
     // One transaction, so a failed delete drops its queued event.
     crate::db::transaction(async |_| {

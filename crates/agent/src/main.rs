@@ -5,6 +5,7 @@ mod credentials;
 mod executor;
 mod observer;
 mod proxy_cli;
+mod wake;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -277,6 +278,8 @@ async fn serve() -> anyhow::Result<()> {
             Err::<(), _>(anyhow::anyhow!("the call subscription ended"))
         })
     };
+    // A visit to a sleeping Instance reaches the agent through its Caddy; the agent wakes the Instance itself.
+    let wake = tokio::spawn(wake::run(std::sync::Arc::clone(&ctx)));
     let executor = tokio::spawn(executor::bus::run(
         executor::bus::Bus {
             client: client.clone(),
@@ -295,6 +298,7 @@ async fn serve() -> anyhow::Result<()> {
         res = state => res??,
         res = executor => res??,
         res = calls => res??,
+        res = wake => res??,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
     Ok(())

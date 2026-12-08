@@ -1,16 +1,15 @@
-//! Whole-container sleep, wake and discard of development Instances: freeze and swap, then a prefetched resume.
+//! Whole-container sleep, resume and discard of development Instances: freeze and swap, then a prefetched resume.
 //!
-//! Ported from the old Orbit agent's `apps/agent/crates/power` (ADR 0261, 0266). Orbit's executor core supplied the
-//! per-target lock and the recovery journal; here the agent's `instance.sleep` and `instance.wake` actions take
-//! [`Power::lock`], and the Gateway repeats an action whose answer it lost (every step is safe to repeat). The legacy
-//! Python helper's discard is left out: Orbit only had it during its own cutover.
+//! The agent's sleep, its local wake and the Gateway's `instance.sleep` and `instance.wake` take [`Power::lock`], and
+//! every step is safe to repeat. Keeping visitors away from a sleeping container is the agent's: its Caddy sends them
+//! to the agent's `wake.sock` while the Instance sleeps.
 mod incus;
 mod plan;
 mod pool;
-mod wake;
+mod resume;
 
 pub use pool::{MAX_THREADS, MIN_THREADS};
-pub use wake::{WakeReceipt, WebProbe};
+pub use resume::{WakeReceipt, WebProbe};
 
 use incus::{Api, Incus, Instance};
 use plan::{Plan, cgroup_identity};
@@ -23,8 +22,6 @@ use std::time::{Duration, Instant};
 
 const RESIDUAL_ANON: u64 = 32 << 20;
 const UNMANAGED: &str = "instance.container_frozen_unmanaged";
-/// The published route must already recognize the asleep marker.
-pub const ROUTE_UNREADY: &str = "instance.sleep_route_unready";
 /// Sleep failed after making the container unavailable; keep the state for this engine to wake.
 pub const SLEEP_INCOMPLETE: &str = "instance.container_sleep_incomplete";
 /// A sleep or discard waits this long for a stalled restore reader of its target, then refuses.
@@ -33,8 +30,6 @@ const READER_BOUND: Duration = Duration::from_secs(10);
 pub const READERS_BUSY: &str = "instance.restore_readers_busy";
 /// The refusal of a discard whose target is not stopped.
 pub const DISCARD_FAILED: &str = "instance.power_discard_failed";
-/// The Gateway endpoint a marked visit is sent to; the agent's route check looks for exactly this rewrite.
-pub const ACTIVATION_PATH: &str = "/api/v1/runtime-activations/app-instance";
 
 fn invalid(message: &str) -> io::Error {
     io::Error::other(message)
@@ -139,7 +134,7 @@ pub struct Receipt {
     pub residual_anon_bytes: u64,
     /// File RAM remaining after reclaim.
     pub residual_file_bytes: u64,
-    /// In-process time before receipt and marker publication; the executor logs the complete action time.
+    /// In-process time before receipt publication; the executor logs the complete action time.
     pub total_us: u64,
     /// Time spent reclaiming and waiting for counters to settle.
     pub reclaim_us: u64,
@@ -151,19 +146,15 @@ fn micros(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-/// Where the power family keeps its state and finds Incus and Caddy on this node.
+/// Where the power family keeps its state and finds Incus on this node.
 #[derive(Debug, Clone)]
 pub struct Paths {
     /// Private state: one folder per Instance with its plan, limits record and receipt.
     pub state: PathBuf,
-    /// The folder of the asleep markers that Caddy's wake handler checks (`app-instance-<id>.asleep`).
-    pub markers: PathBuf,
     /// The local Incus API socket.
     pub incus_socket: PathBuf,
     /// The Incus projects that hold development Instance containers, searched in order.
     pub projects: Vec<String>,
-    /// Caddy's admin socket, whose loaded configuration the sleep route check reads.
-    pub caddy_admin: PathBuf,
 }
 
 /// The fixed host paths used by the power family.
@@ -172,8 +163,6 @@ pub struct Power {
     state: PathBuf,
     cgroups: PathBuf,
     proc: PathBuf,
-    markers: PathBuf,
-    caddy_admin: PathBuf,
     incus: Incus,
     pool: pool::Pool,
     restore_bound: Duration,
@@ -184,7 +173,7 @@ pub struct Power {
     readers: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<pool::Readers>>>,
     /// How long a sleep or discard waits for a target's stalled restore readers.
     reader_bound: Duration,
-    reader: wake::Reader,
+    reader: resume::Reader,
     /// One sleep, wake or discard per Instance at a time, as Orbit's executor held its per-target lock.
     targets:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
@@ -202,8 +191,6 @@ impl Power {
             state: paths.state,
             cgroups: "/sys/fs/cgroup".into(),
             proc: "/proc".into(),
-            markers: paths.markers,
-            caddy_admin: paths.caddy_admin,
             incus: Incus {
                 socket: paths.incus_socket,
                 projects: paths.projects,
@@ -211,10 +198,10 @@ impl Power {
             pool: pool::Pool::new(threads),
             restore_bound: Duration::from_secs(2),
             web_port: 8080,
-            ready_bound: wake::READY_BOUND,
+            ready_bound: resume::READY_BOUND,
             readers: std::sync::Mutex::default(),
             reader_bound: READER_BOUND,
-            reader: wake::restore,
+            reader: resume::restore,
             targets: std::sync::Mutex::default(),
         })
     }
@@ -230,11 +217,6 @@ impl Power {
         )
     }
 
-    /// The asleep marker of Instance `id`, which Caddy's wake handler checks.
-    pub fn marker_path(&self, id: &str) -> PathBuf {
-        self.marker(id)
-    }
-
     /// Whether the fixed Instance container exists in the local Incus.
     pub fn target_exists(&self, id: &str) -> bool {
         valid_id(id)
@@ -242,6 +224,17 @@ impl Power {
                 .incus
                 .instance(id)
                 .is_ok_and(|instance| instance.is_some())
+    }
+
+    /// Whether the fixed Instance container runs and the kernel does not hold it frozen: a failed sleep left it serving.
+    pub fn target_running(&self, id: &str) -> bool {
+        let Ok(Some(instance)) = self.incus.instance(id) else {
+            return false;
+        };
+        instance.status == "running"
+            && self.identity(&instance).is_ok_and(|identity| {
+                Self::kernel_frozen(&self.cgroups.join(identity.cgroup)).is_ok_and(|frozen| !frozen)
+            })
     }
 
     /// Sleep under the executor's per-target lock, preserving a plan already published while frozen.
@@ -252,26 +245,9 @@ impl Power {
         self.sleep_with(&self.incus, id, operation)
     }
 
-    /// Check the loaded route before changing swap or freezing a published Instance.
-    ///
-    /// # Errors
-    /// Returns [`ROUTE_UNREADY`] when Caddy does not recognize the marker.
-    pub fn require_sleep_route(&self, id: &str) -> io::Result<()> {
-        if caddy_checks(&self.caddy_admin, &self.marker(id)) {
-            Ok(())
-        } else {
-            Err(invalid(ROUTE_UNREADY))
-        }
-    }
-
     fn sleep_with(&self, api: &dyn Api, id: &str, operation: &str) -> io::Result<Receipt> {
-        let marker = self.marker(id);
-        let had_marker = marker.exists();
         let result = self.capture_sleep(api, id, operation);
-        if result.is_err() && !had_marker {
-            self.clear_failed_sleep_marker(api, id, &marker);
-        }
-        if result.is_err() && marker.exists() && self.has_frozen_limits(api, id) {
+        if result.is_err() && self.has_frozen_limits(api, id) {
             return Err(invalid(SLEEP_INCOMPLETE));
         }
         result
@@ -288,17 +264,6 @@ impl Power {
         Self::kernel_frozen(&self.cgroups.join(&identity.cgroup)).unwrap_or(false)
             && load::<Limits>(&self.state.join(id).join("limits.json"))
                 .is_ok_and(|limits| limits.identity == identity)
-    }
-
-    fn clear_failed_sleep_marker(&self, api: &dyn Api, id: &str, marker: &Path) {
-        if let Ok(Some(instance)) = api.instance(id)
-            && instance.status == "running"
-            && self.identity(&instance).is_ok_and(|identity| {
-                Self::kernel_frozen(&self.cgroups.join(identity.cgroup)).is_ok_and(|frozen| !frozen)
-            })
-        {
-            let _ = remove(marker);
-        }
     }
 
     /// Drop the plan and limits record after stop, destruction or a fresh boot. Safe to repeat.
@@ -491,7 +456,6 @@ impl Power {
         if instance.status == "stopped" {
             self.discard(id)?;
             let receipt = stopped_receipt(started);
-            self.mark_asleep(id)?;
             publish(&base.join("receipt.json"), &receipt)?;
             return Ok(receipt);
         }
@@ -579,12 +543,6 @@ impl Power {
         identity: &Identity,
     ) -> io::Result<()> {
         let root = self.cgroups.join(&identity.cgroup);
-        if let Err(error) = self.mark_asleep(id) {
-            if instance.status == "running" {
-                self.close_limits(base, identity)?;
-            }
-            return Err(error);
-        }
         if instance.status == "running"
             && api.change(instance, "freeze").is_err()
             && !api
@@ -601,15 +559,6 @@ impl Power {
         } else {
             Err(invalid("instance.container_freeze_failed"))
         }
-    }
-
-    fn marker(&self, id: &str) -> PathBuf {
-        self.markers.join(format!("app-instance-{id}.asleep"))
-    }
-
-    fn mark_asleep(&self, id: &str) -> io::Result<()> {
-        fs::create_dir_all(&self.markers)?;
-        atomic(&self.marker(id), b"", 0o644)
     }
 
     fn existing_or_capture(
@@ -736,164 +685,6 @@ fn stopped_receipt(started: Instant) -> Receipt {
         reclaim_us: 0,
         swap_subtree: 0,
     }
-}
-
-fn caddy_checks(admin: &Path, marker: &Path) -> bool {
-    let result = caddy_config(admin);
-    result.is_ok_and(|bytes| route_checks(&bytes, marker))
-}
-
-/// Caddy's loaded configuration from its admin socket (Orbit read port 2019; this Caddy listens on a socket only).
-fn caddy_config(admin: &Path) -> io::Result<Vec<u8>> {
-    let bound = Duration::from_millis(250);
-    let mut stream = std::os::unix::net::UnixStream::connect(admin)?;
-    stream.set_read_timeout(Some(bound))?;
-    stream.set_write_timeout(Some(bound))?;
-    write!(stream, "GET /config/ HTTP/1.0\r\nHost: caddy\r\n\r\n")?;
-    let mut bytes = Vec::new();
-    stream.take(8 * 1024 * 1024).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn route_checks(response: &[u8], marker: &Path) -> bool {
-    if !response.starts_with(b"HTTP/1.0 200 ") && !response.starts_with(b"HTTP/1.1 200 ") {
-        return false;
-    }
-    let Some((root, filename)) = marker
-        .parent()
-        .and_then(Path::to_str)
-        .zip(marker.file_name().and_then(|name| name.to_str()))
-    else {
-        return false;
-    };
-    let Some(headers) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-        return false;
-    };
-    // The rule must send the matching visit to the Gateway's activation endpoint (Caddy's forward_auth is a reverse_proxy that
-    // rewrites to it); a matcher whose route only answers or skips its log cannot wake the app.
-    let Some(activation) = filename
-        .strip_suffix(".asleep")
-        .and_then(|key| key.strip_prefix("app-instance-"))
-        .map(|id| format!("{ACTIVATION_PATH}/{id}"))
-    else {
-        return false;
-    };
-    serde_json::from_slice(&response[headers + 4..])
-        .is_ok_and(|config| matches_marker(&config, root, &format!("/{filename}"), &activation))
-}
-
-fn matches_marker(config: &serde_json::Value, root: &str, file: &str, activation: &str) -> bool {
-    let mut handlers = Vec::new();
-    marker_handlers(config, root, file, &mut handlers);
-    first_answer(&handlers, root, file).is_some_and(|handler| {
-        let rewrite = handler.get("rewrite");
-        handler.get("handler").and_then(serde_json::Value::as_str) == Some("reverse_proxy")
-            && rewrite
-                .and_then(|r| r.get("uri"))
-                .and_then(serde_json::Value::as_str)
-                == Some(activation)
-            && rewrite
-                .and_then(|r| r.get("method"))
-                .and_then(serde_json::Value::as_str)
-                == Some("GET")
-    })
-}
-
-/// The first handler that answers a marked visit, which must be the activation proxy. The visit passes `vars` (Caddy's
-/// `log_skip`) and enters each `subroute` through its routes without a matcher or with the exact marker matcher; any other
-/// handler (a 503, an ordinary proxy) answers the visitor. Production nests the proxy this way (route 50: a `vars` route,
-/// then a sibling marker route whose `subroute` holds the proxy).
-fn first_answer<'a>(
-    handlers: &[&'a serde_json::Value],
-    root: &str,
-    file: &str,
-) -> Option<&'a serde_json::Value> {
-    handlers.iter().find_map(|handler| {
-        match handler.get("handler").and_then(serde_json::Value::as_str) {
-            Some("vars") => None,
-            Some("subroute") => {
-                let entered: Vec<_> = handler
-                    .get("routes")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|route| reached(route, root, file))
-                    .filter_map(|route| route.get("handle").and_then(serde_json::Value::as_array))
-                    .flatten()
-                    .collect();
-                first_answer(&entered, root, file)
-            }
-            _ => Some(*handler),
-        }
-    })
-}
-
-/// Whether a route carries the exact marker matcher.
-fn marked(route: &serde_json::Value, root: &str, file: &str) -> bool {
-    route
-        .get("match")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|matchers| {
-            matchers.iter().any(|matcher| {
-                let files = matcher.get("file");
-                files
-                    .and_then(|f| f.get("root"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some(root)
-                    && files
-                        .and_then(|f| f.get("try_files"))
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|candidates| {
-                            candidates
-                                .iter()
-                                .any(|candidate| candidate.as_str() == Some(file))
-                        })
-            })
-        })
-}
-
-/// The handlers that a marked visit reaches, in the order Caddy runs them. In a route list that holds a marker route, every route
-/// without a matcher runs too, so a catch-all ahead of the activation route answers the visit and the guard refuses it.
-fn marker_handlers<'a>(
-    config: &'a serde_json::Value,
-    root: &str,
-    file: &str,
-    handlers: &mut Vec<&'a serde_json::Value>,
-) {
-    match config {
-        serde_json::Value::Object(object) => {
-            if marked(config, root, file)
-                && let Some(handle) = object.get("handle").and_then(serde_json::Value::as_array)
-            {
-                handlers.extend(handle);
-            }
-            for value in object.values() {
-                marker_handlers(value, root, file, handlers);
-            }
-        }
-        serde_json::Value::Array(routes)
-            if routes.iter().any(|route| marked(route, root, file)) =>
-        {
-            handlers.extend(
-                routes
-                    .iter()
-                    .filter(|route| reached(route, root, file))
-                    .filter_map(|route| route.get("handle").and_then(serde_json::Value::as_array))
-                    .flatten(),
-            );
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                marker_handlers(value, root, file, handlers);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Whether a marked visit enters this route: it has no matcher or the exact marker matcher.
-fn reached(route: &serde_json::Value, root: &str, file: &str) -> bool {
-    route.get("match").is_none() || marked(route, root, file)
 }
 
 fn valid_id(id: &str) -> bool {

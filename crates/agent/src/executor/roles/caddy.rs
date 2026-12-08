@@ -22,10 +22,10 @@ pub fn unit(s: &Settings) -> String {
     format!("{}-caddy.service", s.prefix)
 }
 
-/// The folder of the Instances' asleep markers and access logs: Caddy's wake handler checks a marker, writes each
-/// Instance's access log here, and the agent dates an Instance's last visit by that log.
-pub fn hibernation(s: &Settings) -> String {
-    format!("{}/caddy/hibernation", s.lib())
+/// The folder of the development sites' upstream files, which Caddy reads on each request: a container's address,
+/// or the agent's `wake.sock` while the Instance sleeps.
+pub fn upstreams(s: &Settings) -> String {
+    format!("{}/caddy/upstreams", s.lib())
 }
 
 /// Caddy's admin socket.
@@ -87,7 +87,7 @@ pub fn base(s: &Settings) -> Base {
         storage: format!("{}/caddy", s.lib()),
         http_port: s.http_port,
         https_port: s.https_port,
-        hibernation: hibernation(&s),
+        upstreams: upstreams(&s),
         production: crate::executor::route::production(&s),
         authority: authority(&s),
     }
@@ -261,7 +261,11 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
         Step::Dir(Owned::root(conf, 0o755)),
         Step::Dir(Owned::root(s.lib(), 0o755)),
         Step::Dir(Owned::new(server.home.clone(), &user, &user, 0o750)),
-        Step::Dir(Owned::new(hibernation(s), &user, &user, 0o750)),
+        Step::Dir(Owned::new(upstreams(s), &user, &user, 0o750)),
+        // The asleep markers and access logs a sleeping Instance's wake once read; Caddy's counters date visits now.
+        Step::Remove {
+            path: format!("{}/caddy/hibernation", s.lib()),
+        },
     ];
     // Caddy's own `local` authority (`<storage>/pki`) signed private sites before the node held the Fleet Root CA; no
     // site uses it now, so its root and key go. The PKI files come before the configuration that names them. A new
@@ -512,12 +516,15 @@ mod tests {
             }))
         );
         assert_eq!(Target::of(&s).state, format!("{}/caddy.json", s.state));
-        // Caddy writes the Instances' access logs beside the asleep markers.
+        // Caddy reads the development sites' upstream files; the old markers and access logs go.
         assert!(steps.contains(&Step::Dir(Owned::new(
-            "/var/lib/orbit/caddy/hibernation",
+            "/var/lib/orbit/caddy/upstreams",
             "orbit-caddy",
             "orbit-caddy",
             0o750
         ))));
+        assert!(steps.contains(&Step::Remove {
+            path: "/var/lib/orbit/caddy/hibernation".into()
+        }));
     }
 }

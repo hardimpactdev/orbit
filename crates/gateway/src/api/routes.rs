@@ -1082,13 +1082,18 @@ async fn record_step_in_tx(step: &str, result: &Value, now: DateTime<Utc>) -> db
 /// Writes the stored `APP_URL` to Instance `id`'s `.env` (and, on a development Instance, its container's
 /// `instance.env`, restarting its running dev servers): the line itself on an active development Instance, the whole
 /// `.env` of a production Instance's live release. `false` when the Instance has nothing to write to now (not active,
-/// asleep, or no live release); its next deploy, `env:sync` or wake writes the stored value.
+/// asleep, or no live release); its next deploy, `env:sync` or wake writes the stored value. A sleeping development
+/// Instance's node keeps the new `instance.env` and writes it on the next wake, also a wake on a visit.
 async fn write_app_url(state: &AppState, id: i64) -> Result<bool, String> {
     use crate::db::instances as idb;
     let Some(i) = idb::get(id).await.map_err(db_err)? else {
         return Ok(false);
     };
-    if i.status != idb::status::ACTIVE || (!i.is_production() && i.power != idb::power::AWAKE) {
+    if i.status != idb::status::ACTIVE {
+        return Ok(false);
+    }
+    if !i.is_production() && i.power != idb::power::AWAKE {
+        operations::processes::sync_dev_env(state, id, "dev-env").await?;
         return Ok(false);
     }
     if i.is_production() {
@@ -1426,13 +1431,9 @@ async fn converge_node(
 
 /// The site the agent serves for one Route: a custom proxy's upstream, or the FrankenPHP port of the Instance an app
 /// Route serves (Orbit's container site: `<address>:8080` on the node's Instance bridge), with that Instance's id.
-/// `None` while that Instance has no container yet. An app Route carries the wake handler (Orbit's `container_wake`):
-/// while its development Instance sleeps, a visit first goes to `activation_origin`'s runtime activation endpoint.
-pub fn site(
-    r: &Route,
-    target: Option<&rdb::InstanceTarget>,
-    activation_origin: &str,
-) -> Result<Option<Value>, String> {
+/// `None` while that Instance has no container yet. The node keeps a sleeping development Instance's sites on its own
+/// `wake.sock` by `instance_id`, so a visit wakes it there.
+pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Value>, String> {
     // A production Instance's site follows its live release on the node, and answers 503 until the first release.
     if let (None, Some(t)) = (&r.upstream, target)
         && t.production
@@ -1465,7 +1466,6 @@ pub fn site(
     if let (None, Some(id)) = (&r.upstream, r.instance_id) {
         // The node swaps the sites of a sleeping Instance by this id.
         site["instance_id"] = json!(id);
-        site["wake"] = json!({"instance_id": id, "activation_origin": activation_origin});
     }
     Ok(Some(site))
 }
@@ -1545,7 +1545,7 @@ async fn converge_with(
                 Some(id) => rdb::instance_target(id).await.map_err(db_err)?,
                 None => None,
             };
-            sites.extend(site(r, target.as_ref(), &state.gateway_url)?);
+            sites.extend(site(r, target.as_ref())?);
         }
         (sites, keep)
     };
@@ -2150,9 +2150,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let origin = "http://10.0.0.1:8080";
         assert_eq!(
-            site(&r, None, origin).unwrap(),
+            site(&r, None).unwrap(),
             Some(
                 json!({"id": 4, "domain": "a.orbit", "publication": "private", "upstream": "http://127.0.0.1:9000"})
             )
@@ -2171,30 +2170,27 @@ mod tests {
             production: false,
         };
         // Node Caddy sends the whole site to the container's FrankenPHP, which owns /__orbit/vite.
-        let app = site(&r, Some(&t), origin).unwrap().unwrap();
+        let app = site(&r, Some(&t)).unwrap().unwrap();
         assert_eq!(app["upstream"], "http://10.253.0.20:8080");
         assert_eq!(app["instance_id"], 1);
         assert!(!app.to_string().contains("vite"), "{app}");
-        // Its visits wake the sleeping Instance through the Gateway first.
-        assert_eq!(
-            app["wake"],
-            json!({"instance_id": 1, "activation_origin": "http://10.0.0.1:8080"})
-        );
+        // A sleeping Instance's visits wake it on its node: no Gateway endpoint goes along.
+        assert!(app.get("wake").is_none(), "{app}");
         // A production Instance's site follows its live release, also before its first release has an address.
         let mut prod = t.clone();
         prod.production = true;
         prod.address = None;
         assert_eq!(
-            site(&r, Some(&prod), origin).unwrap(),
+            site(&r, Some(&prod)).unwrap(),
             Some(json!({"id": 4, "domain": "a.orbit", "publication": "private", "release": 1}))
         );
         // Not served before the container exists; refused when the Instance is gone or serves no web.
         t.address = None;
-        assert_eq!(site(&r, Some(&t), origin).unwrap(), None);
-        assert!(site(&r, None, origin).is_err());
+        assert_eq!(site(&r, Some(&t)).unwrap(), None);
+        assert!(site(&r, None).is_err());
         t.address = Some("10.253.0.20".into());
         t.web_port = None;
-        assert!(site(&r, Some(&t), origin).is_err());
+        assert!(site(&r, Some(&t)).is_err());
     }
 
     #[laravel::test(app = crate::app::testing)]

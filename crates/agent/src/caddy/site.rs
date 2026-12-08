@@ -15,12 +15,10 @@ pub struct Site {
     /// The production Instance whose live release serves the site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<u64>,
-    /// The Instance an app Route serves, also for a development Instance.
+    /// The development Instance an app Route serves. Caddy reads the site's upstream from its file, which holds the
+    /// agent's `wake.sock` while the Instance sleeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<u64>,
-    /// The wake handler of a development Instance's Route.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wake: Option<Wake>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,17 +28,6 @@ pub enum Publication {
     Private,
     /// A certificate from a public ACME authority.
     Public,
-}
-
-/// While the Instance sleeps (its asleep marker exists), a visit first goes to the Gateway's activation endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Wake {
-    pub instance_id: u64,
-    /// The Gateway's origin, such as `http://10.0.0.1:8080`.
-    pub activation_origin: String,
-    /// The `Host` the Gateway expects, when it is not the origin's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activation_host: Option<String>,
 }
 
 /// Where Caddy sends a request: `host:port`, or `unix/<path>` for a Unix socket, with TLS to the upstream or not.
@@ -61,13 +48,6 @@ impl Dial {
     }
 
     /// A plain HTTP upstream on a Unix socket.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the wake.sock upstream (Wave 4C) swaps sleeping Instances to it"
-        )
-    )]
     pub fn unix(path: &str) -> Self {
         Self::http(format!("unix/{path}"))
     }
@@ -152,9 +132,7 @@ pub fn valid_domain(domain: &str) -> bool {
 impl Site {
     /// The Instance whose state (a sleeping swap, a live release) may change this site's upstream.
     pub fn instance(&self) -> Option<u64> {
-        self.release
-            .or(self.instance_id)
-            .or(self.wake.as_ref().map(|w| w.instance_id))
+        self.release.or(self.instance_id)
     }
 
     /// Refuses a site the node cannot serve as sent.
@@ -174,29 +152,21 @@ impl Site {
                 ));
             }
         }
-        if let Some(wake) = &self.wake {
-            if self.release.is_some() {
+        if let Some(id) = self.instance_id {
+            if id == 0 || self.release.is_some() {
                 return Err(format!(
-                    "site {domain}: a production Route has no wake handler"
+                    "site {domain}: instance_id names a development Instance by a positive id"
                 ));
             }
-            if wake.instance_id == 0 {
+            // A sleeping Instance's site proxies to the agent's plain `wake.sock`, over the same transport.
+            if self
+                .upstream
+                .as_deref()
+                .is_some_and(|u| !u.starts_with("http://"))
+            {
                 return Err(format!(
-                    "site {domain}: wake.instance_id must be a positive integer"
+                    "site {domain}: a development Instance's upstream is plain http"
                 ));
-            }
-            Dial::from_url(&wake.activation_origin)
-                .map_err(|e| format!("site {domain}: wake.activation_origin {e}"))?;
-            if let Some(host) = &wake.activation_host {
-                let ok = !host.is_empty()
-                    && host
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
-                if !ok {
-                    return Err(format!(
-                        "site {domain}: wake.activation_host must be a host name"
-                    ));
-                }
             }
         }
         Ok(())
@@ -259,6 +229,14 @@ mod tests {
             site(json!({"id": 9, "domain": "shop.orbit", "publication": "public", "release": 12}))
                 .unwrap();
         assert_eq!(release.instance(), Some(12));
+        // A field the agent no longer reads (an older Gateway's wake handler) is ignored.
+        let dev = site(
+            json!({"id": 2, "domain": "b.orbit", "publication": "private",
+            "upstream": "http://10.0.0.5:8080", "instance_id": 7,
+            "wake": {"instance_id": 7, "activation_origin": "http://x"}}),
+        )
+        .unwrap();
+        assert_eq!(dev.instance(), Some(7));
         for bad in [
             json!({"id": 1, "domain": "a.orbit", "publication": "open", "upstream": "http://x"}),
             json!({"id": 1, "domain": "A.orbit", "publication": "private", "upstream": "http://x"}),
@@ -267,13 +245,11 @@ mod tests {
             json!({"id": 9, "domain": "a.orbit", "publication": "private", "release": 3, "upstream": "http://x"}),
             json!({"id": 9, "domain": "a.orbit", "publication": "private"}),
             json!({"id": 9, "domain": "a.orbit", "publication": "private", "release": 3,
-                "wake": {"instance_id": 3, "activation_origin": "http://x"}}),
+                "instance_id": 3}),
             json!({"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "http://x",
-                "wake": {"instance_id": 0, "activation_origin": "http://x"}}),
-            json!({"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "http://x",
-                "wake": {"instance_id": 7, "activation_origin": "ftp://x"}}),
-            json!({"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "http://x",
-                "wake": {"instance_id": 7, "activation_origin": "http://x", "activation_host": "a/b"}}),
+                "instance_id": 0}),
+            json!({"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "https://x",
+                "instance_id": 7}),
         ] {
             assert!(site(bad.clone()).is_err(), "{bad}");
         }

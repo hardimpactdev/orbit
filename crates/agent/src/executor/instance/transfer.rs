@@ -254,11 +254,11 @@ struct RestoreParams {
     address: String,
 }
 
-/// What the restore does with the asleep marker: it keeps it for the Gateway's rollback wake.
-const RESTORE_MARKER: super::power::Marker = super::power::Marker::Hold;
+/// What the restore does with the Instance's sites: it leaves them for the Gateway's rollback wake.
+const RESTORE_VISITORS: super::power::Visitors = super::power::Visitors::Hold;
 
 /// Params [`RestoreParams`]. Wakes or starts the exported source container again through the power path, at its
-/// recorded address and with the asleep marker kept, and drops the export. Answers `{container, address}`.
+/// recorded address and with its sites left as they are, and drops the export. Answers `{container, address}`.
 pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: RestoreParams = parse(params)?;
     if !valid_transfer(&p.transfer) {
@@ -269,9 +269,9 @@ pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> 
     if !incus::exists(&project, &name)? {
         return Err(format!("container {name} not found"));
     }
-    // The power path wakes a Frozen container (a failure before the export stopped it) and boots a Stopped one. It keeps
-    // the asleep marker: the Gateway's rollback wake renders the stale units before it releases visitors.
-    super::power::awake(ctx, p.instance_id, Some(&p.address), RESTORE_MARKER)?;
+    // The power path wakes a Frozen container (a failure before the export stopped it) and boots a Stopped one. It
+    // leaves the sites: the Gateway's rollback wake renders the stale units before it releases visitors.
+    super::power::awake(ctx, p.instance_id, Some(&p.address), RESTORE_VISITORS)?;
     let address = address(&project, &name)?;
     Ok(json!({"container": name, "address": address}))
 }
@@ -482,12 +482,11 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// A rollback's restore keeps the asleep marker, so no visit reaches the source's stale Process units before the
-    /// Gateway's rollback wake renders them and releases visitors.
+    /// A rollback's restore leaves the Instance's sites, so no visit is released to the source's stale Process units
+    /// before the Gateway's rollback wake renders them.
     #[test]
-    fn the_restore_keeps_the_asleep_marker() {
-        assert_eq!(RESTORE_MARKER, super::super::power::Marker::Hold);
-        assert_eq!(RESTORE_MARKER.probe(), orbit_power::WebProbe::Lifecycle);
+    fn the_restore_leaves_the_sites_to_the_rollback_wake() {
+        assert_eq!(RESTORE_VISITORS, super::super::power::Visitors::Hold);
     }
 
     /// A Frozen or Running source wakes through the power path before it stops; a Stopped one is left as it is; a

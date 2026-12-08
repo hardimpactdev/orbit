@@ -345,25 +345,24 @@ pub mod action {
     /// Params `{"process_id", "name", "runtime": "docker", "image", ...}`. Pulls a docker Process's new image, replaces
     /// its container, checks it, and brings the previous container back when the check fails.
     pub const PROCESS_UPDATE: &str = "process.update";
-    /// Params `{"instance_id"}`. Puts a running development Instance to sleep: its asleep marker first (Caddy then sends
-    /// a visit to the Gateway's activation endpoint), then an Incus freeze with memory pushed to swap; a container whose
-    /// memory does not fit in swap is stopped instead. Refuses while Caddy's loaded Route lacks the wake handler.
+    /// Params `{"instance_id", "address"?}`. Puts a running development Instance to sleep: its sites' upstream goes to
+    /// the agent's `wake.sock` first, then an Incus freeze with memory pushed to swap; a container whose memory does
+    /// not fit in swap is stopped instead. The same sleep the agent's idle path runs.
     pub const INSTANCE_SLEEP: &str = "instance.sleep";
-    /// Params `{"instance_id", "web"?, "ready_seconds"?, "address"?, "dev_env"?}`. Wakes a sleeping Instance:
-    /// prefetches its swapped memory, unfreezes it (or boots a container that sleep stopped), waits for its web port,
-    /// then removes the asleep marker. With `dev_env` (`{"domain"?, "dev_servers"}`, as [`INSTANCE_DEV_ENV`] takes it)
-    /// it first writes the container's `instance.env` and restarts the running dev servers when the file changed, all
-    /// before visitors reach it.
+    /// Params `{"instance_id", "web"?, "ready_seconds"?, "address"?, "dev_env"?}`. Wakes a sleeping Instance through
+    /// the same local path a visit to `wake.sock` takes: prefetches its swapped memory, unfreezes it (or boots a
+    /// container that sleep stopped), writes the container's `instance.env` from `dev_env` (`{"domain"?,
+    /// "dev_servers"}`, as [`INSTANCE_DEV_ENV`] takes it) and restarts the running dev servers when the file changed,
+    /// waits for its web port, then swaps its sites' upstream back to the container.
     pub const INSTANCE_WAKE: &str = "instance.wake";
     /// Params `{"instance_id", "domain"?, "dev_servers": [{"process_id", "name"}]}`. Writes a development container's
     /// `/etc/<prefix>/instance.env` (`APP_URL`, `ORBIT_DEV_SERVER_ORIGIN`) for `domain`; when the file changed and the
-    /// container runs, restarts each running dev server named. Answers `{changed, restarted}`.
+    /// container runs, restarts each running dev server named. A sleeping Instance keeps the file for its next wake.
+    /// Answers `{changed, restarted}`, or `{pending: true}` for a sleeping Instance.
     pub const INSTANCE_DEV_ENV: &str = "instance.dev_env";
     /// Params `{"instance_id", "github_token"}`. Puts a new token of the GitHub App in a running development Instance,
     /// where its workspace's Git and `gh` read it, as Orbit's refresher timer does.
     pub const INSTANCE_GITHUB_TOKEN: &str = "instance.github_token";
-    /// Params `{"instance_ids"}`. The time of each Instance's last visit: its access log's modification time.
-    pub const INSTANCE_ACTIVITY: &str = "instance.activity";
     /// Params `{"instance_id", "application", "lines"}`. The newest lines of the Instance's application log, redacted.
     pub const INSTANCE_LOGS: &str = "instance.logs";
     /// Params `{"instance_id", "transfer"}`. Wakes a sleeping container through the power path, stops it and sends its
@@ -502,7 +501,6 @@ pub mod action {
         INSTANCE_WAKE,
         INSTANCE_GITHUB_TOKEN,
         INSTANCE_DEV_ENV,
-        INSTANCE_ACTIVITY,
         INSTANCE_LOGS,
         INSTANCE_TRANSFER_EXPORT,
         INSTANCE_TRANSFER_IMPORT,
@@ -610,6 +608,27 @@ pub mod subject {
     /// Wildcard that matches every node's Schedule runs.
     pub fn schedule_runs_all(prefix: &str) -> String {
         format!("{prefix}.agent.*.schedule_runs")
+    }
+
+    /// `<prefix>.agent.<node>.power`: one [`super::PowerNotice`] request each time the node's agent wakes a sleeping
+    /// Instance on a visit, without the Gateway. The Gateway answers [`super::PowerNoticeReply`] once its record
+    /// follows; until then the node sends the notice again.
+    pub fn power(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.power")
+    }
+
+    /// Wildcard that matches every node's power notices.
+    pub fn power_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.power")
+    }
+
+    /// The node a power notice subject names, or None when the subject is not one.
+    pub fn power_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
+        subject
+            .strip_prefix(prefix)?
+            .strip_prefix(".agent.")?
+            .strip_suffix(".power")
+            .filter(|node| super::is_subject_token(node))
     }
 
     /// The node a Schedule run subject names, or None when the subject is not one.
@@ -789,6 +808,29 @@ pub struct ScheduleRun {
 /// The Gateway's answer to a [`ScheduleRun`]: `ok` once the run is recorded or needs no record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleRunReply {
+    pub ok: bool,
+}
+
+/// A node's notice that one of its development Instances changed power without the Gateway: a visit to its
+/// `wake.sock` woke it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerNotice {
+    pub instance_id: u64,
+    pub power: PowerState,
+}
+
+/// An Instance's power, as the Gateway records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerState {
+    Awake,
+    Asleep,
+}
+
+/// The Gateway's answer to a [`PowerNotice`]: `ok` once its record follows, or when it never can (another node's
+/// Instance, an unknown one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerNoticeReply {
     pub ok: bool,
 }
 

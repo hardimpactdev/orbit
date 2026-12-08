@@ -36,7 +36,7 @@ pub struct Storage {
     pub root: String,
 }
 
-/// Named logs. `default` drops access logs; each Instance with a wake handler logs its visits to its own file.
+/// Named logs: `default` drops access logs. An Instance's last visit comes from Caddy's request counters instead.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Logging {
     pub logs: BTreeMap<String, Log>,
@@ -44,21 +44,7 @@ pub struct Logging {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Log {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub writer: Option<FileWriter>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub include: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
-}
-
-/// A rolled log file.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct FileWriter {
-    pub output: &'static str,
-    pub filename: String,
-    pub roll_size_mb: u32,
-    pub roll_keep: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -74,6 +60,14 @@ pub struct Http {
     pub http_port: u16,
     pub https_port: u16,
     pub servers: BTreeMap<String, Server>,
+    pub metrics: Metrics,
+}
+
+/// Caddy's request metrics, served on the admin socket at `GET /metrics`. `per_host` labels every series with the
+/// request's host, so the agent counts each site's requests (`caddy_http_requests_total{host="..."}`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Metrics {
+    pub per_host: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -84,15 +78,6 @@ pub struct Server {
     pub tls_connection_policies: Vec<ConnectionPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<TrustedProxies>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logs: Option<ServerLogs>,
-}
-
-/// Which access logger each host writes to. Hosts without one are not logged.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ServerLogs {
-    pub logger_names: BTreeMap<String, Vec<String>>,
-    pub skip_unmapped_hosts: bool,
 }
 
 /// Forwarded headers are trusted from these sources only.
@@ -144,17 +129,9 @@ pub struct Matcher {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub header: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<FileMatch>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_ip: Option<RemoteIp>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not: Vec<Matcher>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct FileMatch {
-    pub root: String,
-    pub try_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -177,12 +154,9 @@ pub enum Handler {
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<String>,
     },
-    /// Sets variables; Orbit sets `log_skip` and the file server's `root`.
+    /// Sets variables; Orbit sets the file server's `root`.
     Vars {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        log_skip: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        root: Option<String>,
+        root: String,
     },
     Headers {
         response: HeaderOps,
@@ -198,8 +172,7 @@ pub struct HeaderOps {
     pub set: BTreeMap<String, Vec<String>>,
 }
 
-/// `reverse_proxy`. A forward auth is one too: it rewrites the request to the auth endpoint and copies the endpoint's
-/// 2xx answer into variables (`handle_response`).
+/// `reverse_proxy`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct ReverseProxy {
     pub upstreams: Vec<Upstream>,
@@ -207,12 +180,6 @@ pub struct ReverseProxy {
     pub transport: Option<Transport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flush_interval: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub headers: Option<RequestHeaders>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rewrite: Option<ProxyRewrite>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub handle_response: Vec<ResponseHandler>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -242,29 +209,6 @@ pub struct NetworkProxy {
 /// TLS to the upstream, with the system's trust.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TransportTls {}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RequestHeaders {
-    pub request: HeaderOps,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ProxyRewrite {
-    pub method: &'static str,
-    pub uri: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ResponseHandler {
-    #[serde(rename = "match")]
-    pub matches: StatusMatch,
-    pub routes: Vec<Route>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct StatusMatch {
-    pub status_code: Vec<u16>,
-}
 
 /// The TLS app: certificates loaded from files, the names to manage, and who issues them.
 #[derive(Debug, Clone, PartialEq, Serialize)]

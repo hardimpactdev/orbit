@@ -441,13 +441,13 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
 
 /// Writes development Instance `instance_id`'s `instance.env` for its domain now and restarts its running dev servers
 /// when the file changed: after a Route domain change (`route:create`, `route:update`, `route:target:set`,
-/// `instance:rename`). Only an active, awake development Instance gets it now; a sleeping one gets it on its wake
-/// (`instance.wake` carries the same file), before visitors reach it. Answers whether it was sent.
+/// `instance:rename`). Only an active development Instance gets it. A sleeping one's node keeps the file and writes it
+/// on the next wake, also a wake on a visit without the Gateway, before visitors reach it. Answers whether it was sent.
 pub async fn sync_dev_env(state: &AppState, instance_id: i64, step: &str) -> Result<bool, String> {
     let Some(i) = idb::get(instance_id).await.map_err(db_err)? else {
         return Ok(false);
     };
-    if i.is_production() || i.status != idb::status::ACTIVE || i.power != idb::power::AWAKE {
+    if i.is_production() || i.status != idb::status::ACTIVE {
         return Ok(false);
     }
     require_online(state, &i.node).await?;

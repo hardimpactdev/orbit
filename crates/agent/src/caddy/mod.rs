@@ -8,13 +8,14 @@
 //! - The Gateway's set of sites ([`Caddy::reconcile`]) replaces the agent's, except the sites it names as kept (another
 //!   Operation changes them). Every change keeps what only the agent knows (the merge rule in [`build`]): a sleeping
 //!   Instance's swapped upstream and each production Instance's live release.
-//! - A change that touches only some sites' handlers (a Route's new target, a sleep or wake swap, a production
-//!   Instance's first release) is one `PATCH /id/route-<id>` per touched route. Any other change (a new or removed
-//!   Route, a new domain, another publication) is one `POST /load` of the whole configuration, since it also changes
-//!   the TLS policies, the server list or the access logs. [`Caddy::bootstrap`] always loads the whole configuration.
-//! - A switch between releases changes no configuration: Caddy reads the live release's address per request from the
-//!   Instance's file ([`build`]), which the switch replaces under the mutex. Every reload of Caddy 2.11 closes the
-//!   connections its old servers accepted but had not read yet, so a switch that reloaded would drop requests.
+//! - A change that touches only some sites' handlers (a custom Route's new target, a production Instance's first
+//!   release) is one `PATCH /id/route-<id>` per touched route. Any other change (a new or removed Route, a new domain,
+//!   another publication) is one `POST /load` of the whole configuration, since it also changes the TLS policies or
+//!   the server list. [`Caddy::bootstrap`] always loads the whole configuration.
+//! - A sleep, a wake, a development Instance's new address and a switch between releases change no configuration:
+//!   Caddy reads an Instance's upstream per request from its file ([`build::upstream_files`]), which the change
+//!   replaces under the mutex before Caddy is told anything. Every reload of Caddy 2.11 closes the connections its old
+//!   servers accepted but had not read yet, so a swap that reloaded would drop requests.
 //!
 //! Caddy saves every applied configuration and starts from the last one (`caddy run --resume`), so a reboot serves
 //! the same routes before the agent runs.
@@ -22,6 +23,7 @@
 pub mod build;
 pub mod client;
 pub mod config;
+pub mod metrics;
 pub mod site;
 pub mod state;
 
@@ -89,7 +91,7 @@ impl Caddy {
         }
     }
 
-    #[cfg(test)]
+    /// The admin API on Caddy's socket.
     pub fn admin(&self) -> &Admin {
         &self.admin
     }
@@ -173,37 +175,17 @@ impl Caddy {
     ) -> Result<Applied, String> {
         let mut held = self.hold().await?;
         let mut state = held.state().clone();
-        let file = std::path::PathBuf::from(build::release_file(&self.base(), instance_id));
         let touched = state.sites_of(instance_id);
         match release {
-            Some(dial) => {
-                write_release(&file, &dial.address)?;
-                state.releases.insert(instance_id, dial);
-                held.commit(state, &touched).await
-            }
-            None => {
-                state.releases.remove(&instance_id);
-                let applied = held.commit(state, &touched).await?;
-                match std::fs::remove_file(&file) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("remove {}: {e}", file.display())),
-                }
-                Ok(applied)
-            }
-        }
+            Some(dial) => state.releases.insert(instance_id, dial),
+            None => state.releases.remove(&instance_id),
+        };
+        held.commit(state, &touched).await
     }
 
-    /// Swaps Instance `instance_id`'s sites to `upstream` while it sleeps (`Some`), or back to their own (`None`): one
-    /// `PATCH /id/route-<id>` per site. A full load keeps the swap until it is undone. The sleeping set is
-    /// `hold().await?.state().sleeping`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the wake.sock upstream (Wave 4C) swaps sleeping Instances"
-        )
-    )]
+    /// Swaps Instance `instance_id`'s sites to `upstream` while it sleeps (`Some`), or back to their own (`None`). It
+    /// replaces each site's upstream file and changes no configuration. A full load keeps the swap until it is undone.
+    /// The sleeping set is `hold().await?.state().sleeping`.
     pub async fn swap_upstream(
         &self,
         instance_id: u64,
@@ -256,7 +238,10 @@ impl Held<'_> {
     /// Makes Caddy serve `next`. When only the handlers of the `touched` sites' routes differ from what Caddy last
     /// applied, one `PATCH` per touched route; otherwise one `POST /load`. Saves `next` once Caddy applied it.
     pub async fn commit(&mut self, next: State, touched: &[i64]) -> Result<Applied, String> {
-        let after = build::config(&self.caddy.base(), &next);
+        let base = self.caddy.base();
+        let after = build::config(&base, &next);
+        // Caddy reads the files on each request: they hold the new upstreams before Caddy serves a site that dials one.
+        write_files(&build::upstream_files(&base, &next))?;
         let Some(before) = self.guard.applied.clone() else {
             return self.load(next).await;
         };
@@ -293,7 +278,9 @@ impl Held<'_> {
     }
 
     async fn load_with(&mut self, next: State, reread: bool) -> Result<Applied, String> {
-        let config = build::config(&self.caddy.base(), &next);
+        let base = self.caddy.base();
+        let config = build::config(&base, &next);
+        write_files(&build::upstream_files(&base, &next))?;
         // Unknown until Caddy answers: a load that broke off may or may not have been applied.
         self.guard.applied = None;
         self.caddy
@@ -306,6 +293,12 @@ impl Held<'_> {
 
     /// Saves `next` without telling Caddy, which does not run: the next load serves it.
     pub fn stage(&mut self, next: State) -> Result<(), String> {
+        let base = self.caddy.base();
+        remove_files(
+            &build::upstream_files(&base, self.state()),
+            &build::upstream_files(&base, &next),
+        )?;
+        write_files(&build::upstream_files(&base, &next))?;
         next.write(&self.caddy.state_path)?;
         self.guard.state = Some(next);
         self.guard.applied = None;
@@ -331,6 +324,12 @@ impl Held<'_> {
         applied: Applied,
     ) -> Result<Applied, String> {
         if self.guard.state.as_ref() != Some(&next) {
+            // Caddy no longer dials the files of gone sites and releases.
+            let base = self.caddy.base();
+            remove_files(
+                &build::upstream_files(&base, self.state()),
+                &build::upstream_files(&base, &next),
+            )?;
             next.write(&self.caddy.state_path)?;
             self.guard.state = Some(next);
         }
@@ -339,20 +338,44 @@ impl Held<'_> {
     }
 }
 
-/// Replaces the live release's address file whole, readable by Caddy.
-fn write_release(file: &std::path::Path, address: &str) -> Result<(), String> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+/// Replaces each upstream file whose content differs, whole, readable by Caddy. Reads every file first, so a file
+/// that is missing or stale (an agent that starts after an upgrade) is written even when the state did not change.
+fn write_files(files: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    for (path, address) in files {
+        let file = std::path::Path::new(path);
+        if std::fs::read(file).is_ok_and(|now| now == address.as_bytes()) {
+            continue;
+        }
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        orbit_host::file_publish(
+            file,
+            address.as_bytes(),
+            orbit_host::FileMode {
+                owner: None,
+                mode: 0o644,
+            },
+        )
+        .map_err(|e| format!("write {}: {e}", file.display()))?;
     }
-    orbit_host::file_publish(
-        file,
-        address.as_bytes(),
-        orbit_host::FileMode {
-            owner: None,
-            mode: 0o644,
-        },
-    )
-    .map_err(|e| format!("write {}: {e}", file.display()))
+    Ok(())
+}
+
+/// Removes the files in `before` that `after` no longer has.
+fn remove_files(
+    before: &std::collections::BTreeMap<String, String>,
+    after: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    for path in before.keys().filter(|p| !after.contains_key(*p)) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove {path}: {e}")),
+        }
+    }
+    Ok(())
 }
 
 /// The domain two sites share, if any.

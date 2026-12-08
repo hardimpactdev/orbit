@@ -864,7 +864,6 @@ pub(super) const DEBUG_ACTIONS: &[&str] = &[
     action::PING,
     action::INSTANCE_SLEEP,
     action::INSTANCE_WAKE,
-    action::INSTANCE_ACTIVITY,
     action::SCHEDULE_ENABLE,
     action::SCHEDULE_DISABLE,
     action::SCHEDULE_RUN,

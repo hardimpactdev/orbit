@@ -2,22 +2,23 @@
 //! Gateway's sites, merged with what only the agent knows (each production Instance's live release, each sleeping
 //! Instance's swapped upstream), the websocket role's servers and the certificate authority of private sites.
 //!
-//! The merge rule: a site's upstream is, in order, the sleeping Instance's swapped upstream, the production Instance's
-//! live release (a 503 answer before its first release), or the URL the Gateway sent. A full load from the Gateway only
-//! replaces the sites, so it never undoes a sleeping swap or a release switch.
+//! An Instance's upstream address never enters the configuration. A development Instance's site dials
+//! `{file.<upstreams>/route-<id>}` and a production Instance's site dials `{file.<production>/<id>/upstream}`; Caddy
+//! reads the file on each request. The merge rule decides what the file holds ([`upstream_file`]): the sleeping
+//! Instance's swapped upstream (the agent's `wake.sock`), else the live release or the URL the Gateway sent. So a sleep,
+//! a wake and a release switch replace one file and need no reload, and no request is dropped: every reload of Caddy
+//! 2.11 closes connections the old servers accepted but had not read yet. A full load from the Gateway only replaces
+//! the sites, so it never undoes a sleeping swap or a release switch.
 //!
-//! A live release's address never enters the configuration: the site dials `{file.<production>/<id>/upstream}`, which
-//! Caddy reads on each request, and a release switch replaces that file. So a switch needs no reload, and no request
-//! is dropped: every reload of Caddy 2.11 closes connections the old servers accepted but had not read yet.
+//! Caddy counts each host's requests (`metrics.per_host`), which date an Instance's last visit ([`super::metrics`]).
 
 use std::collections::BTreeMap;
 
 use super::config::{
     Admin, AdminConfig, Apps, Automation, CertificateAuthority, CertificateSelection, Certificates,
-    Config, ConnectionPolicy, FileMatch, FileWriter, Handler, HeaderOps, Http, Issuer, LoadedFile,
-    Log, Logging, Matcher, NetworkProxy, Pki, Policy, ProxyRewrite, RemoteIp, RequestHeaders,
-    ResponseHandler, ReverseProxy, Route, Server, ServerLogs, StatusMatch, Storage, Tls, Transport,
-    TransportTls, TrustedProxies, Upstream,
+    Config, ConnectionPolicy, Handler, HeaderOps, Http, Issuer, LoadedFile, Log, Logging, Matcher,
+    Metrics, NetworkProxy, Pki, Policy, RemoteIp, ReverseProxy, Route, Server, Storage, Tls,
+    Transport, TransportTls, TrustedProxies, Upstream,
 };
 use super::site::{Dial, Publication, Site};
 use super::state::{Authority, Listener, Registry, State};
@@ -48,8 +49,8 @@ pub struct Base {
     pub storage: String,
     pub http_port: u16,
     pub https_port: u16,
-    /// The folder of the Instances' asleep markers and access logs.
-    pub hibernation: String,
+    /// The folder of the development sites' upstream files; `route-<id>` holds the address site `id` proxies to.
+    pub upstreams: String,
     /// The folder of the production Instances' files; `<id>/upstream` holds the live release's address.
     pub production: String,
     /// The Fleet Root CA and the node's intermediate, as files Caddy reads. Without them Caddy makes its own
@@ -85,17 +86,14 @@ pub fn config(base: &Base, state: &State) -> Config {
     });
 
     let mut servers = BTreeMap::new();
-    let mut logs = BTreeMap::from([(
+    let logs = BTreeMap::from([(
         "default".to_owned(),
         Log {
-            writer: None,
-            include: Vec::new(),
             exclude: vec!["http.log.access".to_owned()],
         },
     )]);
     let mut https = Vec::new();
     let mut loopback = Vec::new();
-    let mut loggers = BTreeMap::new();
     let mut private = Vec::new();
     let mut public = Vec::new();
     for site in &sites {
@@ -112,26 +110,6 @@ pub fn config(base: &Base, state: &State) -> Config {
         match site.publication {
             Publication::Private => private.push(site.domain.clone()),
             Publication::Public => public.push(site.domain.clone()),
-        }
-        if let Some(wake) = &site.wake {
-            let name = access_logger(wake.instance_id);
-            loggers.insert(site.domain.clone(), vec![name.clone()]);
-            logs.insert(
-                name.clone(),
-                Log {
-                    writer: Some(FileWriter {
-                        output: "file",
-                        filename: format!(
-                            "{}/app-instance-{}.log",
-                            base.hibernation, wake.instance_id
-                        ),
-                        roll_size_mb: 1,
-                        roll_keep: 1,
-                    }),
-                    include: vec![format!("http.log.access.{name}")],
-                    exclude: Vec::new(),
-                },
-            );
         }
         if base.behind_front() && site.publication == Publication::Private {
             let mut routes = vec![Route {
@@ -168,10 +146,6 @@ pub fn config(base: &Base, state: &State) -> Config {
         source: "static",
         ranges: vec!["127.0.0.1/32".into(), "::1/128".into()],
     });
-    let server_logs = (!loggers.is_empty()).then(|| ServerLogs {
-        logger_names: loggers.clone(),
-        skip_unmapped_hosts: true,
-    });
     servers.insert(
         SITES.to_owned(),
         Server {
@@ -179,7 +153,6 @@ pub fn config(base: &Base, state: &State) -> Config {
             routes: https,
             tls_connection_policies: Vec::new(),
             trusted_proxies: trusted.clone(),
-            logs: server_logs.clone(),
         },
     );
     if !loopback.is_empty() {
@@ -190,7 +163,6 @@ pub fn config(base: &Base, state: &State) -> Config {
                 routes: loopback,
                 tls_connection_policies: Vec::new(),
                 trusted_proxies: trusted,
-                logs: server_logs,
             },
         );
     }
@@ -241,6 +213,7 @@ pub fn config(base: &Base, state: &State) -> Config {
                 http_port: base.http_port,
                 https_port: base.https_port,
                 servers,
+                metrics: Metrics { per_host: true },
             },
             tls: Tls {
                 certificates: (!load_files.is_empty()).then_some(Certificates { load_files }),
@@ -298,11 +271,6 @@ pub fn release_file(base: &Base, instance_id: u64) -> String {
     format!("{}/{instance_id}/upstream", base.production)
 }
 
-/// The name of an Instance's access logger.
-fn access_logger(instance_id: u64) -> String {
-    format!("app-instance-{instance_id}")
-}
-
 fn host(domain: &str) -> Matcher {
     Matcher {
         host: vec![domain.to_owned()],
@@ -310,10 +278,20 @@ fn host(domain: &str) -> Matcher {
     }
 }
 
-/// Where `site`'s visits go after the merge rule.
+/// The file that holds development site `site_id`'s upstream address, which Caddy reads on each request.
+pub fn site_file(base: &Base, site_id: i64) -> String {
+    format!("{}/route-{site_id}", base.upstreams)
+}
+
+/// Whether `site` proxies to a development Instance: its upstream address lives in [`site_file`].
+pub fn follows_file(site: &Site) -> bool {
+    site.instance_id.is_some() && site.release.is_none() && site.upstream.is_some()
+}
+
+/// What Caddy dials for `site`: a file placeholder for an Instance's site, the Gateway's URL for any other.
 pub fn upstream(base: &Base, state: &State, site: &Site) -> Option<Dial> {
-    if let Some(swapped) = site.instance().and_then(|id| state.sleeping.get(&id)) {
-        return Some(swapped.clone());
+    if follows_file(site) {
+        return Some(Dial::http(format!("{{file.{}}}", site_file(base, site.id))));
     }
     match (site.release, &site.upstream) {
         (Some(id), _) => state
@@ -325,8 +303,37 @@ pub fn upstream(base: &Base, state: &State, site: &Site) -> Option<Dial> {
     }
 }
 
-/// The routes inside a site's subroute: the application (a proxy, or a 503 before a first release) and the wake handler
-/// around it. A development container's FrankenPHP proxies `/__orbit/vite` itself.
+/// The file and the address it holds for each site whose upstream Caddy reads from a file, after the merge rule: a
+/// sleeping Instance's swapped upstream, else the site's own (the Gateway's URL, or the live release).
+pub fn upstream_files(base: &Base, state: &State) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    for site in state.sites.values() {
+        if let Some(file) = upstream_file(base, state, site) {
+            files.insert(file.0, file.1);
+        }
+    }
+    files
+}
+
+/// The upstream file of one site and what it holds, when Caddy reads the site's upstream from a file.
+pub fn upstream_file(base: &Base, state: &State, site: &Site) -> Option<(String, String)> {
+    let swapped = site.instance().and_then(|id| state.sleeping.get(&id));
+    if follows_file(site) {
+        let own = site
+            .upstream
+            .as_deref()
+            .and_then(|u| Dial::from_url(u).ok())?;
+        let dial = swapped.unwrap_or(&own);
+        return Some((site_file(base, site.id), dial.address.clone()));
+    }
+    let id = site.release?;
+    let live = state.releases.get(&id)?;
+    let dial = swapped.unwrap_or(live);
+    Some((release_file(base, id), dial.address.clone()))
+}
+
+/// The routes inside a site's subroute: the application (a proxy, or a 503 before a first release). A development
+/// container's FrankenPHP proxies `/__orbit/vite` itself.
 fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     let application = match upstream(base, state, site) {
         Some(dial) => proxy(&dial),
@@ -336,98 +343,10 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
             body: Some(UNAVAILABLE.to_owned()),
         },
     };
-    let routed = application;
-    let Some(wake) = &site.wake else {
-        return vec![Route {
-            handle: vec![routed],
-            ..Route::default()
-        }];
-    };
-    let probe = Matcher {
-        header: BTreeMap::from([("X-Orbit-Probe".to_owned(), vec!["1".to_owned()])]),
-        ..Matcher::default()
-    };
-    let asleep = Matcher {
-        file: Some(FileMatch {
-            root: base.hibernation.clone(),
-            try_files: vec![format!("/app-instance-{}.asleep", wake.instance_id)],
-        }),
-        not: vec![probe.clone()],
-        ..Matcher::default()
-    };
-    let skip = || Handler::Vars {
-        log_skip: Some(true),
-        root: None,
-    };
-    let origin = Dial::from_url(&wake.activation_origin)
-        .unwrap_or_else(|_| Dial::http(wake.activation_origin.clone()));
-    let mut request = BTreeMap::from([
-        (
-            "X-Forwarded-Method".to_owned(),
-            vec!["{http.request.method}".to_owned()],
-        ),
-        (
-            "X-Forwarded-Uri".to_owned(),
-            vec!["{http.request.uri}".to_owned()],
-        ),
-    ]);
-    if let Some(h) = &wake.activation_host {
-        request.insert("Host".to_owned(), vec![h.clone()]);
-    }
-    let activation = Handler::ReverseProxy(Box::new(ReverseProxy {
-        upstreams: vec![Upstream {
-            dial: origin.address.clone(),
-        }],
-        transport: Some(transport(&origin, false)),
-        headers: Some(RequestHeaders {
-            request: HeaderOps { set: request },
-        }),
-        rewrite: Some(ProxyRewrite {
-            method: "GET",
-            uri: format!("{}/{}", orbit_power::ACTIVATION_PATH, wake.instance_id),
-        }),
-        handle_response: vec![ResponseHandler {
-            matches: StatusMatch {
-                status_code: vec![2],
-            },
-            routes: vec![Route {
-                handle: vec![Handler::Vars {
-                    log_skip: None,
-                    root: None,
-                }],
-                ..Route::default()
-            }],
-        }],
-        ..ReverseProxy::default()
-    }));
-    vec![
-        Route {
-            matches: vec![probe],
-            handle: vec![skip()],
-            ..Route::default()
-        },
-        Route {
-            matches: vec![asleep.clone()],
-            handle: vec![skip()],
-            ..Route::default()
-        },
-        Route {
-            handle: vec![Handler::Subroute {
-                routes: vec![
-                    Route {
-                        matches: vec![asleep],
-                        handle: vec![activation],
-                        ..Route::default()
-                    },
-                    Route {
-                        handle: vec![routed],
-                        ..Route::default()
-                    },
-                ],
-            }],
-            ..Route::default()
-        },
-    ]
+    vec![Route {
+        handle: vec![application],
+        ..Route::default()
+    }]
 }
 
 /// The streaming proxy every site uses: no buffering and long requests allowed.
@@ -438,7 +357,6 @@ fn proxy(dial: &Dial) -> Handler {
         }],
         transport: Some(transport(dial, true)),
         flush_interval: Some(-1),
-        ..ReverseProxy::default()
     }))
 }
 
@@ -496,7 +414,6 @@ fn listener_server(listener: &Listener) -> Server {
         }],
         tls_connection_policies: Vec::new(),
         trusted_proxies: None,
-        logs: None,
     }
 }
 
@@ -521,8 +438,7 @@ fn registry_server(registry: &Registry) -> Server {
                 routes: vec![Route {
                     handle: vec![
                         Handler::Vars {
-                            log_skip: None,
-                            root: Some(registry.root.clone()),
+                            root: registry.root.clone(),
                         },
                         set("Content-Type", "application/json"),
                         set("Cache-Control", "no-store"),
@@ -590,7 +506,6 @@ fn registry_server(registry: &Registry) -> Server {
             }),
         }],
         trusted_proxies: None,
-        logs: None,
     }
 }
 

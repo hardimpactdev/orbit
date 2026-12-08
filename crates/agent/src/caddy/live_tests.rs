@@ -71,6 +71,33 @@ async fn backend(name: &'static str) -> u16 {
     port
 }
 
+/// A `wake.sock` stand-in: answers every request on Unix socket `path` with 200 and `name`.
+async fn unix_backend(path: &Path, name: &'static str) {
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{name}",
+                    name.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+}
+
 /// One plain HTTP request from loopback; answers the status and body.
 async fn get(port: u16, host: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -115,11 +142,11 @@ impl Live {
             storage: dir.path().join("storage").display().to_string(),
             http_port: http,
             https_port: free_port(),
-            hibernation: dir.path().join("hibernation").display().to_string(),
+            upstreams: dir.path().join("upstreams").display().to_string(),
             production: dir.path().join("production").display().to_string(),
             authority: None,
         };
-        std::fs::create_dir_all(&base.hibernation).unwrap();
+        std::fs::create_dir_all(&base.upstreams).unwrap();
         let config = serde_json::to_vec(&build::config(&base, &State::default())).unwrap();
         std::fs::write(dir.path().join("base.json"), config).unwrap();
         let socket = base.admin_socket.clone();
@@ -219,6 +246,11 @@ fn dev(id: i64, domain: &str, port: u16) -> Site {
         "upstream": format!("http://127.0.0.1:{port}"), "instance_id": id}))
 }
 
+fn custom(id: i64, domain: &str, port: u16) -> Site {
+    Live::site(json!({"id": id, "domain": domain, "publication": "private",
+        "upstream": format!("http://127.0.0.1:{port}")}))
+}
+
 fn production(id: i64, domain: &str, instance: u64) -> Site {
     Live::site(json!({"id": id, "domain": domain, "publication": "private", "release": instance}))
 }
@@ -262,16 +294,28 @@ async fn a_new_target_patches_only_its_route() {
     };
     let (a, b, c) = (backend("a").await, backend("b").await, backend("c").await);
     live.caddy
-        .reconcile(vec![dev(1, "a.orbit", a), dev(2, "b.orbit", b)], &[])
+        .reconcile(vec![custom(1, "a.orbit", a), dev(2, "b.orbit", b)], &[])
         .await
         .unwrap();
     // Only route 1's target changed: one PATCH of its route.
     let applied = live
         .caddy
-        .reconcile(vec![dev(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
+        .reconcile(vec![custom(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
         .await
         .unwrap();
     assert_eq!(applied, Applied::Patched);
+    // A development Instance's new address is a new file: Caddy's configuration does not change.
+    let moved = live
+        .caddy
+        .reconcile(vec![custom(1, "a.orbit", c), dev(2, "b.orbit", a)], &[])
+        .await
+        .unwrap();
+    assert_eq!(moved, Applied::Unchanged);
+    assert_eq!(get(live.http, "b.orbit").await, (200, "a".into()));
+    live.caddy
+        .reconcile(vec![custom(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
+        .await
+        .unwrap();
     assert_eq!(get(live.http, "a.orbit").await, (200, "c".into()));
     assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
     let route: Value = live
@@ -284,7 +328,7 @@ async fn a_new_target_patches_only_its_route() {
     // A new Route is a full load: it adds a TLS name too. Route 2, which another Operation changes, stays as served.
     let added = live
         .caddy
-        .reconcile(vec![dev(1, "a.orbit", c), dev(3, "d.orbit", a)], &[2])
+        .reconcile(vec![custom(1, "a.orbit", c), dev(3, "d.orbit", a)], &[2])
         .await
         .unwrap();
     assert_eq!(added, Applied::Loaded);
@@ -292,10 +336,12 @@ async fn a_new_target_patches_only_its_route() {
     assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
     let removed = live
         .caddy
-        .reconcile(vec![dev(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
+        .reconcile(vec![custom(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
         .await
         .unwrap();
     assert_eq!(removed, Applied::Loaded);
+    // Caddy no longer reads the file of the gone site.
+    assert!(!Path::new(&build::site_file(&live.caddy.base(), 3)).exists());
     assert_ne!(get(live.http, "d.orbit").await.1, "a");
 }
 
@@ -378,36 +424,35 @@ async fn a_release_switch_drops_no_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_full_load_keeps_a_sleeping_swap_and_a_live_release() {
+async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
     let Some(live) = Live::start().await else {
         return;
     };
-    let (app, waker, release) = (
-        backend("app").await,
-        backend("waker").await,
-        backend("release").await,
-    );
+    let (app, release) = (backend("app").await, backend("release").await);
+    let wake = live.path().join("wake.sock");
+    unix_backend(&wake, "waker").await;
     let sites = || vec![dev(7, "dev.orbit", app), production(8, "shop.orbit", 12)];
     live.caddy.reconcile(sites(), &[]).await.unwrap();
     live.caddy
         .switch_release(12, Some(Dial::http(format!("127.0.0.1:{release}"))))
         .await
         .unwrap();
+    // The sleep's swap changes the site's file only: Caddy's configuration stays as it is.
     let swapped = live
         .caddy
-        .swap_upstream(7, Some(Dial::http(format!("127.0.0.1:{waker}"))))
+        .swap_upstream(7, Some(Dial::unix(wake.to_str().unwrap())))
         .await
         .unwrap();
-    assert_eq!(swapped, Applied::Patched);
-    assert_eq!(get(live.http, "dev.orbit").await.1, "waker");
-    // The Gateway sends its whole set again; neither the swap nor the release goes back.
+    assert_eq!(swapped, Applied::Unchanged);
+    assert_eq!(get(live.http, "dev.orbit").await, (200, "waker".into()));
+    // The Gateway converges the node while the Instance sleeps; neither the swap nor the release goes back.
     assert_eq!(
         live.caddy.reconcile(sites(), &[]).await.unwrap(),
         Applied::Unchanged
     );
     assert_eq!(get(live.http, "dev.orbit").await.1, "waker");
     assert_eq!(get(live.http, "shop.orbit").await.1, "release");
-    // A new agent reads the same state and keeps them too.
+    // A new agent reads the same state and keeps them too, also through a full load.
     let next = Caddy::new(
         live.caddy.admin().socket(),
         live.caddy.base(),
@@ -416,8 +461,126 @@ async fn a_full_load_keeps_a_sleeping_swap_and_a_live_release() {
     assert_eq!(next.reconcile(sites(), &[]).await.unwrap(), Applied::Loaded);
     assert_eq!(get(live.http, "dev.orbit").await.1, "waker");
     assert_eq!(get(live.http, "shop.orbit").await.1, "release");
-    assert_eq!(next.swap_upstream(7, None).await.unwrap(), Applied::Patched);
+    assert!(next.hold().await.unwrap().state().sleeping.contains_key(&7));
+    assert_eq!(
+        next.swap_upstream(7, None).await.unwrap(),
+        Applied::Unchanged
+    );
     assert_eq!(get(live.http, "dev.orbit").await.1, "app");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sleep_and_wake_swap_drops_no_request() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let Ok(curl) = which("curl") else {
+        eprintln!("no curl: skipping the swap loop");
+        return;
+    };
+    let app = backend("app").await;
+    let wake = live.path().join("wake.sock");
+    unix_backend(&wake, "waker").await;
+    live.caddy
+        .reconcile(vec![dev(7, "dev.orbit", app)], &[])
+        .await
+        .unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let url = format!("http://127.0.0.1:{}/", live.http);
+    let looping = {
+        let (done, sent) = (Arc::clone(&done), Arc::clone(&sent));
+        std::thread::spawn(move || {
+            let mut answers = Vec::new();
+            while !done.load(Ordering::Relaxed) {
+                let out = std::process::Command::new(&curl)
+                    .args([
+                        "-s",
+                        "-w",
+                        " %{http_code}%{errormsg}",
+                        "-H",
+                        "Host: dev.orbit",
+                        &url,
+                    ])
+                    .output()
+                    .unwrap();
+                answers.push(String::from_utf8_lossy(&out.stdout).into_owned());
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+            answers
+        })
+    };
+    // Sleep and wake back and forth until the loop sent at least 300 requests across the swaps.
+    let mut round = 0;
+    while round < 20 || sent.load(Ordering::Relaxed) < 300 {
+        round += 1;
+        let to = (round % 2 == 1).then(|| Dial::unix(wake.to_str().unwrap()));
+        assert_eq!(
+            live.caddy.swap_upstream(7, to).await.unwrap(),
+            Applied::Unchanged
+        );
+    }
+    done.store(true, Ordering::Relaxed);
+    let answers = looping.join().unwrap();
+    let failed: Vec<&String> = answers
+        .iter()
+        .filter(|a| *a != "app 200" && *a != "waker 200")
+        .collect();
+    eprintln!(
+        "swap loop: {} requests across {round} swaps, {} failed",
+        answers.len(),
+        failed.len()
+    );
+    assert!(
+        failed.is_empty(),
+        "requests failed during the swaps: {failed:?}"
+    );
+    assert!(answers.iter().any(|a| a == "app 200") && answers.iter().any(|a| a == "waker 200"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caddy_counts_each_hosts_requests_and_a_restart_is_a_new_baseline() {
+    let Some(mut live) = Live::start().await else {
+        return;
+    };
+    let (a, b) = (backend("a").await, backend("b").await);
+    live.caddy
+        .reconcile(vec![dev(1, "a.orbit", a), dev(2, "b.orbit", b)], &[])
+        .await
+        .unwrap();
+    let counts = |text: &str| metrics::requests_per_host(text);
+    let before = counts(&live.caddy.admin().metrics().await.unwrap());
+    for _ in 0..3 {
+        assert_eq!(get(live.http, "a.orbit").await.0, 200);
+    }
+    assert_eq!(get(live.http, "b.orbit").await.0, 200);
+    let after = counts(&live.caddy.admin().metrics().await.unwrap());
+    let grew =
+        |host: &str| after.get(host).copied().unwrap_or(0) - before.get(host).copied().unwrap_or(0);
+    // Every request passes the site's route and its proxy: Caddy counts each handler, at least once per request.
+    assert!(grew("a.orbit") >= 3, "{after:?}");
+    assert!(grew("b.orbit") >= 1, "{after:?}");
+    assert!(grew("a.orbit") > grew("b.orbit"), "{after:?}");
+
+    let mut watch = metrics::Activity::default();
+    watch.sample(&after, 1_000);
+    assert_eq!(get(live.http, "b.orbit").await.0, 200);
+    watch.sample(&counts(&live.caddy.admin().metrics().await.unwrap()), 2_000);
+    assert_eq!(watch.last_visit(["b.orbit"]), Some(2_000));
+    assert_eq!(watch.last_visit(["a.orbit"]), Some(1_000));
+    // Caddy restarts: its counters start again from zero. A new baseline, not a visit.
+    live.stop().await;
+    live.run().await;
+    let restarted = counts(&live.caddy.admin().metrics().await.unwrap());
+    assert!(
+        restarted.get("a.orbit").copied().unwrap_or(0) < after["a.orbit"],
+        "{restarted:?}"
+    );
+    watch.sample(&restarted, 3_000);
+    assert_eq!(watch.last_visit(["a.orbit"]), Some(1_000));
+    assert_eq!(get(live.http, "a.orbit").await.0, 200);
+    watch.sample(&counts(&live.caddy.admin().metrics().await.unwrap()), 4_000);
+    assert_eq!(watch.last_visit(["a.orbit"]), Some(4_000));
 }
 
 #[tokio::test(flavor = "multi_thread")]

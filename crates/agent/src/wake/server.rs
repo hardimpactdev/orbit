@@ -1,0 +1,234 @@
+//! The HTTP side of `wake.sock`: hold each visit while its Instance wakes, then proxy it to the Instance.
+//!
+//! Every visit to a sleeping Instance's site reaches this server (Caddy dials `wake.sock` from the site's upstream
+//! file). The visit names its site by `Host`. Concurrent visits of one Instance share one wake ([`Waker`]); the first
+//! visit's wake runs on its own task, so it finishes even when every visitor gave up. A development Instance's visit
+//! waits until the wake ends; a production Instance's visit waits at most [`PROD_HOLD`], then gets `503` with
+//! `Retry-After: 30` while the wake goes on. Once the Instance is awake the held visits go straight to its container;
+//! every later visit goes there through Caddy, which the wake swapped back.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Shared};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Request, Response, StatusCode, header};
+use hyper_util::rt::TokioIo;
+use tokio::net::{TcpStream, UnixListener};
+
+/// How long a production Instance's visit waits for its wake before it gets `503`.
+pub const PROD_HOLD: Duration = Duration::from_secs(10);
+/// The `Retry-After` of a production visit that waited [`PROD_HOLD`] in vain, in seconds.
+pub const RETRY_AFTER: u64 = 30;
+
+/// How a held visit waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    /// A development Instance: the visit waits until the Instance is awake.
+    Dev,
+    /// A production Instance: the visit waits at most [`PROD_HOLD`].
+    Prod,
+}
+
+impl Flavor {
+    /// How long a visit of this flavor waits for the wake; `None` waits until it ends.
+    pub const fn hold(self) -> Option<Duration> {
+        match self {
+            Self::Dev => None,
+            Self::Prod => Some(PROD_HOLD),
+        }
+    }
+}
+
+/// The Instance a visit's site serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub instance_id: u64,
+    pub flavor: Flavor,
+}
+
+/// The node side of a wake.
+pub trait Backend: Send + Sync + 'static {
+    /// The Instance whose site serves request host `host` (without its port).
+    fn resolve(&self, host: &str) -> BoxFuture<'_, Option<Target>>;
+    /// Wakes Instance `instance_id` and swaps its sites back. Answers the container's `host:port` the held visits go
+    /// to.
+    fn wake(&self, instance_id: u64) -> BoxFuture<'static, Result<String, String>>;
+}
+
+type Wake = Shared<BoxFuture<'static, Result<String, String>>>;
+
+/// One wake per Instance at a time, shared by every visit that arrives while it runs.
+pub struct Waker<B> {
+    backend: Arc<B>,
+    running: Arc<Mutex<HashMap<u64, Wake>>>,
+    /// The hold of each flavor; tests shorten it.
+    hold: fn(Flavor) -> Option<Duration>,
+}
+
+impl<B: Backend> Waker<B> {
+    pub fn new(backend: Arc<B>) -> Self {
+        Self {
+            backend,
+            running: Arc::default(),
+            hold: Flavor::hold,
+        }
+    }
+
+    /// The wake of Instance `instance_id` that runs now, or a new one. Its task removes it once it ended, so a visit
+    /// after that starts the next wake, which finds the Instance awake.
+    fn wake(&self, instance_id: u64) -> Wake {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        running
+            .entry(instance_id)
+            .or_insert_with(|| {
+                let work = self.backend.wake(instance_id);
+                let running = Arc::clone(&self.running);
+                let task = tokio::spawn(async move {
+                    let result = work.await;
+                    running
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&instance_id);
+                    result
+                });
+                async move {
+                    task.await
+                        .unwrap_or_else(|_| Err("instance.wake_failed: the wake stopped".into()))
+                }
+                .boxed()
+                .shared()
+            })
+            .clone()
+    }
+}
+
+type Body = BoxBody<Bytes, hyper::Error>;
+
+fn text(status: StatusCode, message: &str) -> Response<Body> {
+    let mut response = Response::new(
+        Full::new(Bytes::from(format!("{}\n", message.trim())))
+            .map_err(|never: Infallible| match never {})
+            .boxed(),
+    );
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=UTF-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// `503` with `Retry-After`: the visitor tries again once the wake had time to end.
+fn retry_later(message: &str) -> Response<Body> {
+    let mut response = text(StatusCode::SERVICE_UNAVAILABLE, message);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from(RETRY_AFTER));
+    response
+}
+
+/// The request's host without a port.
+fn host(request: &Request<Incoming>) -> Option<String> {
+    let host = request.headers().get(header::HOST)?.to_str().ok()?;
+    let host = match host.rsplit_once(':') {
+        Some((name, port)) if !name.ends_with(']') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            name
+        }
+        _ => host,
+    };
+    Some(host.to_ascii_lowercase())
+}
+
+/// Answers one visit: hold it while its Instance wakes, then proxy it there.
+pub async fn handle<B: Backend>(
+    waker: Arc<Waker<B>>,
+    request: Request<Incoming>,
+) -> Response<Body> {
+    let Some(target) = (match host(&request) {
+        Some(host) => waker.backend.resolve(&host).await,
+        None => None,
+    }) else {
+        return text(StatusCode::BAD_GATEWAY, "No Instance serves this host.");
+    };
+    let wake = waker.wake(target.instance_id);
+    let woken = match (waker.hold)(target.flavor) {
+        None => wake.await,
+        Some(bound) => match tokio::time::timeout(bound, wake).await {
+            Ok(result) => result,
+            Err(_) => return retry_later("The Instance is waking. Try again shortly."),
+        },
+    };
+    match woken {
+        Ok(address) => proxy(&address, request).await,
+        Err(error) => {
+            tracing::warn!(instance = target.instance_id, %error, "wake on a visit failed");
+            let code = error
+                .split_once(':')
+                .map_or(error.as_str(), |(code, _)| code);
+            retry_later(&format!(
+                "The Instance could not wake ({code}). Try again shortly."
+            ))
+        }
+    }
+}
+
+/// Sends `request` to the container at `address` and streams its answer back.
+async fn proxy(address: &str, request: Request<Incoming>) -> Response<Body> {
+    let unreachable = |e: &dyn std::fmt::Display| {
+        tracing::warn!(%address, error = %e, "proxy a woken visit");
+        text(
+            StatusCode::BAD_GATEWAY,
+            "The Instance woke but did not answer.",
+        )
+    };
+    let stream = match TcpStream::connect(address).await {
+        Ok(stream) => stream,
+        Err(e) => return unreachable(&e),
+    };
+    let (mut sender, connection) =
+        match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+            Ok(pair) => pair,
+            Err(e) => return unreachable(&e),
+        };
+    tokio::spawn(connection);
+    match sender.send_request(request).await {
+        Ok(response) => response.map(BodyExt::boxed),
+        Err(e) => unreachable(&e),
+    }
+}
+
+/// Serves `listener` until it fails: one task per connection, HTTP/1.1 as Caddy speaks it to an upstream.
+pub async fn serve<B: Backend>(
+    listener: UnixListener,
+    waker: Arc<Waker<B>>,
+) -> std::io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let waker = Arc::clone(&waker);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request| {
+                let waker = Arc::clone(&waker);
+                async move { Ok::<_, Infallible>(handle(waker, request).await) }
+            });
+            if let Err(error) = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                tracing::debug!(%error, "wake.sock connection ended");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

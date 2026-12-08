@@ -214,6 +214,16 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
+            let notices = (*state).clone();
+            laravel::task::spawn(async move {
+                // Without it a wake on a visit is recorded only by the next idle check; systemd restarts the Gateway.
+                if let Err(err) = crate::power_notices::run(notices).await {
+                    tracing::error!(%err, "power notice listener ended");
+                }
+                std::process::exit(1);
+            });
+            // The idle sleep of development containers: one read of each node per sleep interval.
+            laravel::task::spawn(operations::idle::run((*state).clone()));
             let github = (*state).clone();
             // Keeps the App's token fresh in every running dev Instance; a lost loop loses only freshness.
             laravel::task::spawn(crate::github::refresh(github));

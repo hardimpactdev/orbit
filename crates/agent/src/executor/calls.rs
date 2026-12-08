@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    DatabaseQuery, DatabaseSchema, DatabaseTables, Handler, ProcessLogs, ProcessLogsReply,
-    QueryRows, SchemaTables, TableNames, ToolScan, ToolScanReply,
+    ActivityReply, DatabaseQuery, DatabaseSchema, DatabaseTables, Handler, InstanceActivity,
+    ProcessLogs, ProcessLogsReply, QueryRows, SchemaTables, TableNames, ToolScan, ToolScanReply,
 };
 
 use super::{Context, database, processes};
@@ -19,6 +19,14 @@ fn redacted<T>(result: Result<T, String>) -> Result<T, String> {
 }
 
 impl Handler for Calls {
+    fn instance_activity(&self, call: InstanceActivity) -> Result<ActivityReply, String> {
+        if call.instance_ids.len() > 1000 {
+            return Err("validation.failed: instance_ids holds at most 1,000 ids".into());
+        }
+        let caddy = crate::caddy::node(&self.0.roles);
+        crate::caddy::block_on(crate::caddy::metrics::read(caddy, &call.instance_ids))?
+    }
+
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String> {
         redacted(processes::logs_call(&self.0, &call))
     }

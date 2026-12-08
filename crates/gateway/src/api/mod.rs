@@ -54,7 +54,6 @@ use crate::AppState;
 /// browser and webhook routes without it.
 pub fn routes(route: &mut Router) {
     route.get("/health", async || Json(json!({"status": "ok"})));
-    instances::power::activation_routes(route);
     // Opened by the operator's browser and by GitHub, which carry no bearer token.
     route.prefix("/api/v1").group(github::public_routes);
     route
