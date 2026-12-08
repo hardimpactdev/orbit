@@ -1,7 +1,7 @@
-//! The runtime folder: the static PHP build (with FrankenPHP), Composer, Node.js and Vite+ (`vp`).
+//! The runtime folder: static PHP (with FrankenPHP), Composer, Phpactor, Node.js and Vite+ (`vp`).
 //!
 //! Layout:
-//! - `<root>/<version>/{php/<php>/bin/{php,frankenphp},composer/composer.phar,node/node-v<node>-linux-x64/...,vite-plus/vp,vite-plus-home,bin/{composer,node,npm,npx,vp}}`
+//! - `<root>/<version>/{php/<php>/bin/{php,frankenphp},composer/composer.phar,phpactor/phpactor.phar,node/node-v<node>-linux-x64/...,vite-plus/vp,vite-plus-home,bin/{composer,node,npm,npx,vp}}`
 //! - `<root>/vite-plus/<vp-home-id>` (the read-only Vite+ home that `vite-plus-home` links to)
 //! - `<root>/current` pointing at `<version>`
 //!
@@ -21,6 +21,12 @@ use sha2::{Digest as _, Sha256};
 use super::{Owned, Settings, Step, fetch, pins, script};
 
 const BUILD: &str = include_str!("../../../../../node/scripts/runtime-build.sh");
+
+/// Phpactor 2026.11.22.0, installed as a PHAR and run with the pinned PHP.
+pub(in crate::executor) const PHPACTOR: pins::Artifact = pins::Artifact {
+    url: "https://github.com/phpactor/phpactor/releases/download/2026.11.22.0/phpactor.phar",
+    sha256: "1ae84e18348754a94ad28b14d3ec341aded0d2c082be61e155bc33fc42690659",
+};
 
 /// Development Instances (`app-dev`) or production releases (`app-prod`). Names the container host's project and pool;
 /// both build their runtime from the same folder.
@@ -52,9 +58,15 @@ pub fn version() -> String {
     short_digest(&[
         pins::STATIC_PHP.sha256,
         pins::COMPOSER.sha256,
+        PHPACTOR.sha256,
         pins::NODE.sha256,
         pins::VP_CLI.sha256,
     ])
+}
+
+/// The Phpactor PHAR inside a development container's read-only runtime mount.
+pub(in crate::executor) fn phpactor(s: &Settings) -> String {
+    format!("{}/current/phpactor/phpactor.phar", root(s))
 }
 
 /// The Vite+ home's folder name under `<root>/vite-plus/`: 12 hex characters of the SHA-256 of the `vp` release (which
@@ -109,6 +121,10 @@ pub fn install(s: &Settings) -> Vec<Step> {
                 vite_plus_home_id(),
             ],
         ),
+        fetch(
+            &PHPACTOR,
+            format!("{root}/{}/phpactor/phpactor.phar", version()),
+        ),
         Step::Link {
             path: format!("{root}/current"),
             target: version(),
@@ -160,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn install_fetches_php_composer_node_and_vp_then_flips_current() {
+    fn install_fetches_php_composer_node_vp_and_phpactor_then_flips_current() {
         let s = settings("orbit");
         let steps = install(&s);
         assert_eq!(
@@ -185,13 +201,14 @@ mod tests {
                 pins::COMPOSER.url,
                 pins::NODE.url,
                 pins::VP_CLI.url,
+                PHPACTOR.url,
             ]
         );
         assert!(
             !steps.iter().any(|st| matches!(st, Step::File { .. })),
             "no vendored file goes onto the node"
         );
-        let Some(Step::Script { name, args, .. }) = steps.get(steps.len() - 2) else {
+        let Some(Step::Script { name, args, .. }) = steps.get(steps.len() - 3) else {
             panic!("{steps:?}")
         };
         assert_eq!(*name, "runtime-build");
@@ -210,6 +227,31 @@ mod tests {
                 path: "/opt/orbit-runtime/current".into(),
                 target: version(),
             })
+        );
+    }
+
+    #[test]
+    fn phpactor_is_verified_in_the_runtime_version_before_it_becomes_current() {
+        let s = settings("orbit");
+        let steps = super::super::app_dev::install(&s);
+        let install = steps.iter().position(|step| {
+            matches!(step, Step::Fetch { url, sha256, dest }
+                if url.ends_with("/2026.11.22.0/phpactor.phar")
+                    && sha256 == "1ae84e18348754a94ad28b14d3ec341aded0d2c082be61e155bc33fc42690659"
+                    && dest == &format!("/opt/orbit-runtime/{}/phpactor/phpactor.phar", version()))
+        });
+        let publish = steps.iter().position(|step| {
+            matches!(step, Step::Link { path, target }
+                if path == "/opt/orbit-runtime/current" && target == &version())
+        });
+        assert!(
+            install
+                .zip(publish)
+                .is_some_and(|(install, publish)| install < publish)
+        );
+        assert_eq!(
+            phpactor(&s),
+            "/opt/orbit-runtime/current/phpactor/phpactor.phar"
         );
     }
 
