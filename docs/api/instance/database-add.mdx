@@ -32,7 +32,7 @@ The `.env` edit updates existing keys in place, appends missing keys at the end,
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the attachment write from a synchronous Gateway-only record write (deferred to `env:sync`) into a short `instance.database_add` Operation (`202 Accepted`, or `200 OK` when unchanged) that sends a sealed `instance.connection_environment` order over NATS JetStream (`orbit.agent.{node}.orders`) with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), carries attachment access into every release plan, and waits for running `instance.clone` and `instance.rollback` Operations.
-- Aligned refusal codes (`env.owner_unavailable`, `instance.lifecycle_busy`, `operation.target_busy`, `database.environment_conflict`, `websocket.registry_pending`, `database.network_unavailable`, `409 operation.idempotency_conflict`, `503 node.liveness_unknown`) and `Idempotency-Key` safe retries with `orbit-gateway`.
+- Aligned refusal codes (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive`, `operation.target_busy`, `database.environment_conflict`, `websocket.registry_pending`, `database.network_unavailable`, `409 operation.idempotency_conflict`, `503 node.liveness_unknown`) and `Idempotency-Key` safe retries with `orbit-gateway`.
 - Being built: `network` (`lan`), `shared` attachments carried to copies, the `sqlite` driver, exact Route domain selector for `{instance}`, and the `instance-database-add` MCP tool.
 </Accordion>
 
@@ -44,6 +44,7 @@ The `.env` edit updates existing keys in place, appends missing keys at the end,
 | `404` | `not_found` | The Instance or database connection does not exist. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running. |
+| `409` | `process.target_inactive` | The development Instance is asleep. The change does not wake it: run [`instance:wake`](/api/instance/wake) first. |
 | `409` | `operation.target_busy` | The database is not `active`. |
 | `409` | `database.environment_conflict` | The add would change keys the Instance stores and `replace` is not `true`. |
 | `409` | `websocket.registry_pending` | The Instance also attaches a WebSocket app, but no websocket node has confirmed the app's last change yet. Run [`websocket:sync`](/api/websocket/sync). |

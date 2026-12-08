@@ -29,7 +29,7 @@ description: "Detach a database connection from an Instance and remove its keys 
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the detach from a synchronous Gateway-only record write into an `instance.database_remove` Operation (`202 Accepted`) over sealed NATS JetStream orders (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that updates the container's network ACL and removes Orbit-written `.env` lines by SHA-256 fingerprint.
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while removing the stored keys), and waits for running `instance.clone` and `instance.rollback` Operations.
-- Aligned refusal codes (`database.attachment_missing`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.registry_pending`, `409 operation.idempotency_conflict`, `503 node.liveness_unknown`) and `Idempotency-Key` safe retries with `orbit-gateway`.
+- Aligned refusal codes (`database.attachment_missing`, `env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive`, `websocket.registry_pending`, `409 operation.idempotency_conflict`, `503 node.liveness_unknown`) and `Idempotency-Key` safe retries with `orbit-gateway`.
 - Being built: exact Route domain selector for `{instance}` and the `instance-database-remove` MCP tool.
 </Accordion>
 
@@ -42,6 +42,7 @@ description: "Detach a database connection from an Instance and remove its keys 
 | `404` | `database.attachment_missing` | The Instance does not attach this database under `prefix`. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running. |
+| `409` | `process.target_inactive` | The development Instance is asleep. The change does not wake it: run [`instance:wake`](/api/instance/wake) first. |
 | `409` | `websocket.registry_pending` | The Instance also attaches a WebSocket app, but no websocket node has confirmed the app's last change yet. Run [`websocket:sync`](/api/websocket/sync). |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.database_remove` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `prefix` is invalid, the body holds an unknown field, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |

@@ -1,9 +1,11 @@
-//! An Instance's `.env`: `env:update` stores one key and writes its line at once; `env:sync` writes every stored key.
+//! An Instance's `.env`: `env:update` writes one key's line and then stores it; `env:sync` writes every stored key.
 //!
 //! The values are the Instance's `environment`, one encrypted row per key (`APP_KEY`). Both commands run the same
 //! Operation kind, `instance.sync_environment`: the node writes the named keys' lines into `.env` and leaves every other
-//! line as it is ([`action::INSTANCE_SYNC_ENVIRONMENT`]). The Operation's input holds key names only; the job reads the
-//! values from the store when it runs, also after a Gateway restart. Its result names keys and never a value.
+//! line as it is ([`action::INSTANCE_SYNC_ENVIRONMENT`]). The Operation's input holds key names only. `env:sync` reads
+//! the values from the store when it runs; `env:update` keeps its new value in the Operation's secret ([`update`]) and
+//! stores it only once the node wrote it, so the store never holds a value the `.env` lacks. Both read their values
+//! again after a Gateway restart. The result names keys and never a value.
 //!
 //! Admission checks the stored configuration as Orbit's `InstanceEnvironmentValidator` does: key names, value size, the
 //! number of keys and the size of the file they make. Omega stores each value as written, so a value holds no
@@ -11,6 +13,7 @@
 
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::{JobResult, db_err, require_online, send_action, send_step};
 use crate::{AppState, db::instances as idb};
@@ -96,7 +99,42 @@ pub async fn job(
     keys: Vec<String>,
     force: bool,
 ) -> JobResult {
-    write(&state, instance_id, command, keys, force, None).await
+    write(&state, instance_id, command, keys, force, None, &Map::new()).await
+}
+
+/// The secret `env:update` keeps for its Operation: the values it writes, by key.
+pub fn pending(values: Map<String, Value>) -> Value {
+    json!({"set": values})
+}
+
+/// `env:update`'s job: writes the values held in Operation `operation`'s secret ([`pending`]) into the Instance's
+/// `.env`, then stores them. A failed write stores nothing, so the store and the file never disagree.
+pub async fn update(state: AppState, instance_id: i64, operation: Uuid) -> JobResult {
+    let secret = super::secret(operation).await?;
+    let set = secret["set"]
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("operation {operation} holds no environment values"))?;
+    let keys: Vec<String> = set.keys().cloned().collect();
+    let out = write(
+        &state,
+        instance_id,
+        "update".into(),
+        keys,
+        false,
+        None,
+        &set,
+    )
+    .await?;
+    laravel::db::transaction(async |_| {
+        for (key, value) in &set {
+            idb::put_environment(instance_id, key, value).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(db_err)?;
+    Ok(out)
 }
 
 /// [`job`]'s `update` of `keys`, sent as the job's named step `step`, so a job that writes the same keys more than
@@ -107,9 +145,19 @@ pub async fn write_step(
     keys: Vec<String>,
     step: &str,
 ) -> JobResult {
-    write(state, instance_id, "update".into(), keys, false, Some(step)).await
+    write(
+        state,
+        instance_id,
+        "update".into(),
+        keys,
+        false,
+        Some(step),
+        &Map::new(),
+    )
+    .await
 }
 
+/// Writes `keys` from the store, with `pending` values over the stored ones.
 async fn write(
     state: &AppState,
     instance_id: i64,
@@ -117,6 +165,7 @@ async fn write(
     keys: Vec<String>,
     force: bool,
     step: Option<&str>,
+    pending: &Map<String, Value>,
 ) -> JobResult {
     let i = idb::get(instance_id)
         .await
@@ -132,7 +181,9 @@ async fn write(
                 i.project_id
             )
         })?;
-    let set = lines(&i.environment, &keys);
+    let mut environment = i.environment.clone();
+    environment.extend(pending.clone());
+    let set = lines(&environment, &keys);
     if set.is_empty() {
         return Err(format!(
             "env.configuration_missing: instance {instance_id} stores none of the keys to write"
@@ -163,7 +214,7 @@ async fn write(
         "operation": command,
         "force": force,
         "keys": written,
-        "key_count": i.environment.len(),
+        "key_count": environment.len(),
         "changed": out["environment"]["status"] == "changed",
         "environment": out["environment"],
         "restarted": out["restarted"],

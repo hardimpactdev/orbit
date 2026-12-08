@@ -39,7 +39,7 @@ Optional JSON body. Unknown fields are rejected with `422`.
   4. On the `app-prod` node, `orbit-agent` holds the release lock, confirms the live release container is running (`process.target_inactive` if stopped), writes `{application}/.env` (`0640`), runs `php artisan config:cache --no-interaction` when `bootstrap/cache/config.php` is present, reloads the web server unit, and cycles each active listed Process unit.
   5. Reports the live commit, whether cached config was updated (`runtime`), and the cycled Process units in the Operation's `result`. Nothing is rolled back on failure; fix the error and repeat `env:sync`.
 - **Development Instances (`instance.sync_environment`)**:
-  1. Verifies the Instance is `active` on an online node (`409 env.owner_unavailable`), has no holding Operation (`409 instance.lifecycle_busy`), and stores at least one key (`409 env.configuration_missing`).
+  1. Verifies the Instance is `active` on an online node (`409 env.owner_unavailable`), has no holding Operation (`409 instance.lifecycle_busy`), is awake (`409 process.target_inactive`; env:sync does not wake it), and stores at least one key (`409 env.configuration_missing`).
   2. Starts an `instance.sync_environment` Operation (input holds key names and `force` only) and returns HTTP `202 Accepted`.
   3. Reads the encrypted values from the Gateway database when the job runs and publishes an `instance.sync_environment` order on NATS JetStream (`orbit.agent.{node}.orders`).
   4. On the `app-dev` node, `orbit-agent` updates every stored key in place inside `{application}/.env` (leaving unlisted lines, permissions, and owner intact, or replacing the file with only the stored keys when `force` is `true`) and cycles running units.
@@ -68,6 +68,6 @@ Optional JSON body. Unknown fields are rejected with `422`.
 | `409` | `env.owner_unavailable` | The development Instance is not `active`, or its serving node is offline. |
 | `409` | `env.configuration_missing` | The development Instance stores no environment variables to write. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle, attachment, or environment sync Operation holds this Instance (or a production Instance is not `active`). |
-| `409` | `process.target_inactive` | The production Instance has no live release yet. |
+| `409` | `process.target_inactive` | The production Instance has no live release yet, or the development Instance is asleep (env:sync does not wake it: run [`instance:wake`](/api/instance/wake) first). |
 | `422` | `validation.failed` | Invalid JSON body, non-boolean `force`, or unknown fields. |
 | `500` | `internal` | Internal database error. |

@@ -51,7 +51,9 @@ pub fn routes(route: &mut Router) {
 }
 
 /// Inside a database transaction: checks that the Instance is active on an online node, with no other lifecycle,
-/// Process, Schedule or attach Operation running (Orbit's `env.owner_unavailable` and `instance.lifecycle_busy`).
+/// Process, Schedule or attach Operation running (Orbit's `env.owner_unavailable` and `instance.lifecycle_busy`), and
+/// that a development Instance is awake: these changes write its running container and never wake it (Orbit's
+/// `process.target_inactive`).
 /// Callers wait for in-flight Processes outside the transaction with [`super::wait_for_processes`] first.
 pub(super) async fn settled_instance_tx(
     state: &AppState,
@@ -80,6 +82,15 @@ pub(super) async fn settled_instance_tx(
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             format!("another change of instance {} is running", i.id),
+        ));
+    }
+    if !i.is_production() && i.power != idb::power::AWAKE {
+        return Err(ApiError::conflict(
+            "process.target_inactive",
+            format!(
+                "instance {} is asleep; this change does not wake it: wake it first",
+                i.id
+            ),
         ));
     }
     let app = application(&i, &super::project_of(&i).await?);
@@ -895,6 +906,44 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{busy}");
         assert_eq!(code(&busy), "instance.lifecycle_busy");
+    }
+
+    /// A sleeping development Instance refuses every attach change, as Orbit does: the change writes its running
+    /// container and never wakes it. Nothing is recorded.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_sleeping_instance_refuses_attach_changes(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
+        wdb::create("shop", "sid", "skey", "ssec", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        idb::set_power(id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let before = idb::get(id).await.unwrap().unwrap().environment;
+        for (method, rest) in [
+            (Method::PUT, "database-connections/shop-dev"),
+            (Method::PUT, "websocket-apps/shop"),
+        ] {
+            let (status, res) = call(&s, method, &uri(id, rest), None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{rest}: {res}");
+            assert_eq!(code(&res), "process.target_inactive", "{rest}");
+        }
+        assert!(ddb::targets(id).await.unwrap().is_empty());
+        assert_eq!(idb::get(id).await.unwrap().unwrap().environment, before);
+        attached(id).await;
+        let app = wdb::get("shop").await.unwrap().unwrap();
+        wdb::set_target(id, app.id, Utc::now()).await.unwrap();
+        for rest in ["database-connections/shop-dev", "websocket-apps/shop"] {
+            let (status, res) = call(&s, Method::DELETE, &uri(id, rest), None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{rest}: {res}");
+            assert_eq!(code(&res), "process.target_inactive", "{rest}");
+        }
+        assert!(
+            crate::db::running_operations().await.unwrap().is_empty(),
+            "a refused change started an Operation"
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

@@ -587,6 +587,9 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 res
             })
         }
+        environment::KIND if op.input["operation"] == "update" => {
+            Box::pin(environment::update(s, int("instance_id")?, op.id))
+        }
         environment::KIND => {
             let keys = serde_json::from_value(op.input["keys"].clone()).ok()?;
             Box::pin(environment::job(

@@ -7,12 +7,12 @@
 //! the first release the sync contacts no node and answers `release: pending`, and the first release renders the value.
 //!
 //! A development Instance:
-//! `env:update` stores the value encrypted and then runs the sync for that one key, so the Instance's `.env` holds the
-//! new line at once and every other line stays. `env:sync` writes every stored key. Both answer 202 with an
+//! `env:update` writes the one key's line into the Instance's `.env` and stores the value encrypted once the node wrote
+//! it; a failed write stores nothing. `env:sync` writes every stored key. Both answer 202 with an
 //! `instance.sync_environment` Operation ([`environment`]). Every other line of `.env` stays, so a key added by hand
-//! survives; `env:sync` with `force: true` writes exactly the stored keys, as Orbit's `--force` replaces the file. The
-//! Operation is a value never shows in a reply, an Operation or a log. A
-//! stored value stays stored when the node's write fails: `env:sync` writes it again.
+//! survives; `env:sync` with `force: true` writes exactly the stored keys, as Orbit's `--force` replaces the file. A
+//! value never shows in a reply, an Operation or a log. A sleeping Instance is refused (Orbit's
+//! `process.target_inactive`): neither command wakes it.
 
 use axum::{
     Json, extract::Path, extract::rejection::JsonRejection, http::StatusCode, response::Response,
@@ -134,13 +134,16 @@ async fn update(
         after.insert(keys[0].clone(), Value::String(value.clone()));
         environment::validate(&after).map_err(|e| invalid(&e))?;
         let input = environment::input(i.id, "update", &keys, false);
-        idb::put_environment(i.id, &keys[0], &after[&keys[0]]).await?;
         let op = operations::record(&i.node, environment::KIND, input).await?;
+        // The value is stored only once the node wrote it; until then the Operation's secret holds it.
+        let set = serde_json::Map::from_iter([(keys[0].clone(), after[&keys[0]].clone())]);
+        crate::db::put_operation_secret(op.id, &environment::pending(set)).await?;
         Ok((i.id, op))
     })
     .await?;
+    let op_id = op.id;
     operations::run(&state, op.clone(), move |s| {
-        environment::job(s, instance_id, "update".into(), keys, false)
+        environment::update(s, instance_id, op_id)
     });
     Ok(accepted(op))
 }
@@ -425,6 +428,79 @@ mod tests {
         let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(runs(&s)[2].params["replace"], true);
+    }
+
+    fn failing_agent() -> Application {
+        crate::app::testing_with(|s| {
+            s.bus = Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Agent::new(
+                    |_, _| Err("instance.env_write_failed: .env is read-only".into()),
+                )),
+            );
+        })
+    }
+
+    /// The node's write fails: the value is not stored, so the store never holds what `.env` lacks, and the Operation
+    /// keeps no copy of it.
+    #[laravel::test(app = failing_agent)]
+    async fn a_failed_update_stores_nothing(app: Application) {
+        let s = state(&app).await;
+        let id = fleet(&s).await;
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/instances/{id}/environment/APP_KEY"),
+            Some(json!({"value": SECRET})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let op = res["data"]["id"].as_str().unwrap();
+        let done = finished(&s, op).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let stored = idb::get(id).await.unwrap().unwrap().environment;
+        assert_eq!(
+            stored["APP_KEY"], "k",
+            "a failed write changed the stored value"
+        );
+        assert_eq!(stored.len(), 1);
+        assert!(
+            db::operation_secret(op.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_operations_hold_none_of(&[SECRET]).await;
+    }
+
+    /// A sleeping development Instance refuses `env:update` and `env:sync` with Orbit's `process.target_inactive`:
+    /// neither wakes it, and nothing is stored.
+    #[laravel::test(app = with_agent)]
+    async fn a_sleeping_instance_refuses_env_changes(app: Application) {
+        let s = state(&app).await;
+        let id = fleet(&s).await;
+        idb::set_power(id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/instances/{id}/environment/MAIL_PASSWORD"),
+            Some(json!({"value": SECRET})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "process.target_inactive");
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/environment/sync"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "process.target_inactive");
+        assert_eq!(idb::get(id).await.unwrap().unwrap().environment.len(), 1);
+        assert!(runs(&s).is_empty());
     }
 
     #[laravel::test(app = with_agent)]

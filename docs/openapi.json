@@ -2636,7 +2636,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `operation.target_busy`, `database.environment_conflict`, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `operation.target_busy`, `database.environment_conflict`, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2729,7 +2729,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2809,7 +2809,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2876,7 +2876,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6527,7 +6527,7 @@
         "tags": [
           "Environment"
         ],
-        "description": "Stores one environment variable encrypted in SQLite and starts `env.sync` (production Instances) or `instance.sync_environment` (development Instances) to write it into the Instance's `.env`. Before a production Instance's first release, `env.sync` contacts no node and succeeds with `release: pending`; the first release renders the value.",
+        "description": "Writes one environment variable into the Instance's `.env` and stores it encrypted in SQLite. A production Instance stores it at once and starts `env.sync`; a development Instance starts `instance.sync_environment` and stores the value only once the node wrote it, so a failed write stores nothing. A sleeping development Instance is refused with `409 process.target_inactive`. Before a production Instance's first release, `env.sync` contacts no node and succeeds with `release: pending`; the first release renders the value.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -6579,7 +6579,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `process.target_inactive` for a stopped development Instance).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `process.target_inactive` for a sleeping development Instance).",
             "content": {
               "application/json": {
                 "schema": {
