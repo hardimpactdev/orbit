@@ -55,7 +55,7 @@ sequenceDiagram
         B->>N: Pull role.remove order
         Note over N: Uninstall role software<br/>keep shared parts until last role
         %%> What it does:
-        %%> - stops and removes the role's units, files, Incus project/pool/bridge and bridge ufw rules, keeping shared parts (Caddy, runtime) until the last role using them goes
+        %%> - stops and removes the role's units, files, and Incus project/pool/bridge (plus coexistence bridge rules on shared hosts), keeping shared parts (Caddy, runtime) until the last role using them goes
         %%> - refuses (for example `instance.host_busy`) if an Incus project or owned storage pool still holds containers
         N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
         B-->>GW: Deliver receipt

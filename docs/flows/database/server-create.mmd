@@ -41,11 +41,11 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
     %%> Next:
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    %% deviation: binds server on the node's private address and Instance bridge gateway (with ufw bridge rule and container ACL on attach) instead of an Incus proxy device — recorded database design decision
+    %% deviation: binds server on the node's private address and Instance bridge gateway (isolated by Incus NIC ACLs and Orbit's netlink firewall) instead of an Incus proxy device — recorded database design decision
     G->>A: Order database_server.create<br/>&lt;op&gt;.database-server.create.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a sealed JetStream order with `driver`, `slug`, `tag`, `port`, private `address`, and admin `password` (plus `default_open` and recorded ACL `users` for `redis`) on `orbit.agent.{node}.orders` (15 min timeout)
-    %%> - `orbit-agent` ensures the server's ufw bridge rule when the Instance bridge is present, and closes it again when the create fails
+    %%> - `orbit-agent` binds on the private address and Instance bridge; Incus NIC ACLs and Orbit's netlink firewall enforce per-container access while keeping WAN locked out
     alt Valkey (redis)
       A->>PG: Pull image, volume, write /data/users.acl and start<br/>valkey/valkey:8.1 · orbit-<slug>-data · 0600 hashes
       %%> What it does:

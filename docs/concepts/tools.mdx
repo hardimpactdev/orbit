@@ -65,7 +65,7 @@ Some apt packages belong to the Node itself, and no Tool may install, update, ad
 | Code | Packages |
 | --- | --- |
 | `tool.package_role_owned` | Every package a Node role installs, read from the role definitions: for example `caddy`, `incus-base` and `incus-client` (app-dev, app-prod), `docker.io` and `docker-ce` (database), `wireguard-tools` (vpn), and the helpers the roles need, such as `curl`, `git`, `zstd` and `openssl`. Every role counts, whichever roles the Node holds. |
-| `tool.package_protected` | The other packages Orbit protects on its hosts: the bootstrap packages (`sudo`, `ufw`, `gnupg`, `openssh-client`, `libnss-resolve`, `wireguard`), `openssh-server`, `conn-server`, `valkey-server`, `dpkg-repack`, `incus`, and the packages of Orbit's other roles, such as `jq` and `logrotate`. |
+| `tool.package_protected` | The other packages Orbit protects on its hosts: the bootstrap packages (`sudo`, `gnupg`, `openssh-client`, `libnss-resolve`, `wireguard`), `ufw`, `openssh-server`, `conn-server`, `valkey-server`, `dpkg-repack`, `incus`, and the packages of Orbit's other roles, such as `jq` and `logrotate`. |
 
 [`tool:adopt`](/api/tool/adopt) of a protected package answers `tool.adoption_unsupported`. Removing a Tool for a reserved package, made before the package became reserved, gives up the record only: the package stays.
 
