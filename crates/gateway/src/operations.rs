@@ -1512,7 +1512,7 @@ mod resume_tests {
             ),
             (
                 "database_user.create",
-                json!({"database": "shop", "username": "r", "read_only": false, "replication": false}),
+                json!({"database": "shop", "username": "r", "read_only": false, "replication": false, "attempt": "a"}),
             ),
             (
                 "websocket.app_create",
