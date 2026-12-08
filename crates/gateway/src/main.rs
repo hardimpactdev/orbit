@@ -22,6 +22,7 @@ mod pki;
 mod power_notices;
 mod presence;
 mod presets;
+mod project_import;
 mod realtime;
 mod redact;
 mod schedule_runs;
@@ -348,6 +349,9 @@ impl AppState {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("import")) {
+        return project_import::run();
+    }
     // `orbit-gateway nats-config` prints the authorization part of `nats.conf` (public keys only).
     if std::env::args().nth(1).as_deref() == Some("nats-config") {
         return match nats_seed().and_then(|seed| nats_auth::Keys::from_seed(&seed)) {

@@ -10,6 +10,9 @@ orbit-redact = { path = "../redact" }
 orbit-extension = { path = "../extension" }
 orbit-ext-conn = { path = "../ext-conn" }
 anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider", "stream"] }
+laravel-core = { package = "laravel-rust-core", version = "=0.1.4" }
 laravel-rust.workspace = true
 laravel-database.workspace = true
 async-nats.workspace = true
