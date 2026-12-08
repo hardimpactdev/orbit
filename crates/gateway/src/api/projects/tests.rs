@@ -492,6 +492,52 @@ async fn project_processes_round_trip_with_redacted_environment(app: Application
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn project_process_create_rejects_redacted_secrets(app: Application) {
+    let s = state(&app).await;
+    create(&s, laravel("orbit")).await;
+    let base = format!("{P}/orbit/processes");
+    let mut process = docker_process();
+    process["spec"]["environment"]["REDIS_PASSWORD"] = json!("[REDACTED]");
+
+    let (status, body) = call(&s, Method::POST, &base, Some(process)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed")
+    );
+    let (_, body) = call(&s, Method::GET, &base, None).await;
+    assert_eq!(body["data"], json!([]));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn project_process_update_promotes_systemd_template_in_place(app: Application) {
+    let s = state(&app).await;
+    create(&s, laravel("orbit")).await;
+    let base = format!("{P}/orbit/processes");
+    let dev = json!({"name": "worker", "environments": ["development"], "spec": {
+        "runtime": "systemd", "command": ["/bin/worker"],
+        "environment": {"MODE": "dev"}, "required_mount_paths": ["/mnt/data"]
+    }});
+    let (status, body) = call(&s, Method::POST, &base, Some(dev)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["data"]["id"].as_str().unwrap();
+    let at = format!("{base}/{id}");
+
+    let prod = json!({"name": "worker", "environments": ["production"], "spec": {
+        "environment": null, "required_mount_paths": null
+    }});
+    let (status, body) = call(&s, Method::PUT, &at, Some(prod)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["id"], id);
+    assert_eq!(body["data"]["environments"], json!(["production"]));
+    assert_eq!(
+        body["data"]["spec"],
+        json!({"runtime": "systemd", "command": ["/bin/worker"]})
+    );
+    let (_, persisted) = call(&s, Method::GET, &at, None).await;
+    assert_eq!(persisted["data"], body["data"]);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn project_process_bodies_are_checked(app: Application) {
     let s = state(&app).await;
     create(&s, laravel("orbit")).await;

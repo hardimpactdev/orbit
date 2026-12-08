@@ -51,15 +51,6 @@ const SPEC_KEYS: &[&str] = &[
     "preset_version",
 ];
 
-/// Spec members that `null` sets rather than removes.
-const COLLECTIONS: &[&str] = &[
-    "command",
-    "environment",
-    "ports",
-    "volumes",
-    "required_mount_paths",
-];
-
 pub fn routes(route: &mut crate::api::Api<'_>) {
     route.get(
         "project:process:list",
@@ -187,7 +178,7 @@ struct Body {
     spec: Option<Map<String, Value>>,
 }
 
-fn parse_body(v: Value) -> ApiResult<Body> {
+fn parse_body(v: Value, write: SpecWrite) -> ApiResult<Body> {
     let Value::Object(mut top) = v else {
         return Err(ApiError::validation(
             "body",
@@ -203,6 +194,14 @@ fn parse_body(v: Value) -> ApiResult<Body> {
             "the top-level object contains unsupported keys",
         ));
     }
+    if let Some(spec) = top.get("spec")
+        && let Some(field) = redacted_spec_fields(spec, write).into_iter().next()
+    {
+        return Err(ApiError::validation(
+            &field,
+            "redacted values cannot be submitted; send only the fields you want to change",
+        ));
+    }
     let spec = match top.remove("spec") {
         None => None,
         Some(Value::Object(spec)) => {
@@ -210,12 +209,6 @@ fn parse_body(v: Value) -> ApiResult<Body> {
                 return Err(ApiError::validation(
                     "spec",
                     "the process specification object contains unsupported keys",
-                ));
-            }
-            if spec.get("environment").is_some_and(|e| !e.is_object()) {
-                return Err(ApiError::validation(
-                    "spec.environment",
-                    "must be a JSON object",
                 ));
             }
             if let Some(Value::Array(volumes)) = spec.get("volumes") {
@@ -247,15 +240,24 @@ fn parse_body(v: Value) -> ApiResult<Body> {
     })
 }
 
-/// Applies sent spec members to the stored spec. A runtime change starts from an empty spec;
-/// `null` removes a scalar member and sets a collection (which validation then refuses).
-pub fn merge_spec(stored: &Map<String, Value>, changes: &Map<String, Value>) -> Map<String, Value> {
-    let mut spec = match changes.get("runtime") {
-        Some(r) if Some(r) != stored.get("runtime") => Map::new(),
-        _ => stored.clone(),
+/// Applies sent members, starting from an empty spec on create or when the runtime changes.
+fn merge_spec(
+    stored: Option<&Map<String, Value>>,
+    changes: &Map<String, Value>,
+) -> Map<String, Value> {
+    let runtime = changes.get("runtime");
+    let mut spec = match stored {
+        Some(s) if runtime.is_none() || runtime == s.get("runtime") => s.clone(),
+        _ => Map::new(),
     };
     for (k, v) in changes {
-        if v.is_null() && !COLLECTIONS.contains(&k.as_str()) {
+        let remove = v.is_null()
+            && match k.as_str() {
+                "command" | "ports" | "volumes" => false,
+                "environment" | "required_mount_paths" => stored.is_some(),
+                _ => true,
+            };
+        if remove {
             spec.remove(k);
         } else {
             spec.insert(k.clone(), v.clone());
@@ -264,25 +266,39 @@ pub fn merge_spec(stored: &Map<String, Value>, changes: &Map<String, Value>) -> 
     spec
 }
 
-/// Refuses `[REDACTED]` anywhere in a sent spec except as a whole environment value.
-fn refuse_redacted(v: &Value, path: &str) -> ApiResult<()> {
+#[derive(Clone, Copy)]
+pub(crate) enum SpecWrite {
+    Create,
+    Update,
+}
+
+/// Lists fields with redaction markers. Only an update may preserve existing environment values.
+pub(crate) fn redacted_spec_fields(spec: &Value, write: SpecWrite) -> Vec<String> {
+    let mut fields = Vec::new();
+    collect_redacted_fields(spec, "spec", write, &mut fields);
+    fields
+}
+
+fn collect_redacted_fields(v: &Value, path: &str, write: SpecWrite, fields: &mut Vec<String>) {
     match v {
-        Value::String(s) if s.contains(REDACTED) => Err(ApiError::validation(
-            path,
-            "redacted values cannot be submitted; send only the fields you want to change",
-        )),
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .try_for_each(|(i, item)| refuse_redacted(item, &format!("{path}.{i}"))),
-        Value::Object(map) => map.iter().try_for_each(|(k, item)| {
-            if path == "spec.environment" && item.as_str() == Some(REDACTED) {
-                Ok(())
-            } else {
-                refuse_redacted(item, &format!("{path}.{k}"))
+        Value::String(s) if s.contains(REDACTED) => fields.push(path.to_owned()),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                collect_redacted_fields(item, &format!("{path}.{i}"), write, fields);
             }
-        }),
-        _ => Ok(()),
+        }
+        Value::Object(map) => {
+            for (k, item) in map {
+                if matches!(write, SpecWrite::Update)
+                    && path == "spec.environment"
+                    && item.as_str() == Some(REDACTED)
+                {
+                    continue;
+                }
+                collect_redacted_fields(item, &format!("{path}.{k}"), write, fields);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -538,7 +554,7 @@ fn validate_spec(
                 }
             }
             Some(_) => e.add("spec.environment", "must have at most 100 variables"),
-            None => e.add("spec.environment", "must be an object"),
+            None => e.add("spec.environment", "must be a JSON object"),
         }
         if !development && !docker {
             e.add(
@@ -773,8 +789,8 @@ async fn create(
     crate::api::transaction(async move || {
         let Json(StrictValue(body)) = body?;
         let p = find_project(&project).await?;
-        let body = parse_body(body)?;
-        let mut spec = body.spec.as_ref().map(|s| merge_spec(&Map::new(), s));
+        let body = parse_body(body, SpecWrite::Create)?;
+        let mut spec = body.spec.as_ref().map(|s| merge_spec(None, s));
         let (name, environments) = validate(
             &body.name,
             &body.environments,
@@ -808,12 +824,12 @@ async fn update(
     crate::api::transaction(async move || {
         let Json(StrictValue(body)) = body?;
         let p = find_project(&project).await?;
-        if let Some(spec) = body.get("spec") {
-            refuse_redacted(spec, "spec")?;
-        }
-        let body = parse_body(body)?;
+        let body = parse_body(body, SpecWrite::Update)?;
         let stored = find_process(p.id, &process).await?;
-        let spec = body.spec.as_ref().map(|s| merge_spec(&stored.spec, s));
+        let spec = body
+            .spec
+            .as_ref()
+            .map(|s| merge_spec(Some(&stored.spec), s));
         let (name, environments) = validate(
             &body.name,
             &body.environments,
@@ -1037,7 +1053,7 @@ mod tests {
 
     fn check_edit(stored: &Map<String, Value>, sent: Value) -> Vec<String> {
         let sent = obj(sent);
-        let merged = merge_spec(stored, &sent);
+        let merged = merge_spec(Some(stored), &sent);
         let mut e = Errors::default();
         validate_spec(
             &mut e,
@@ -1093,7 +1109,7 @@ mod tests {
             json!({"runtime": "docker", "image": "r", "command": ["x"], "restart_policy": "always"}),
         );
         let merged = merge_spec(
-            &stored,
+            Some(&stored),
             &obj(json!({"command": ["y"], "restart_policy": null})),
         );
         assert_eq!(
@@ -1101,7 +1117,7 @@ mod tests {
             json!({"runtime": "docker", "image": "r", "command": ["y"]})
         );
         let merged = merge_spec(
-            &stored,
+            Some(&stored),
             &obj(json!({"runtime": "systemd", "command": ["/y"]})),
         );
         assert_eq!(
@@ -1112,9 +1128,14 @@ mod tests {
 
     #[test]
     fn redacted_values_only_as_whole_environment_values() {
-        assert!(refuse_redacted(&json!({"environment": {"A": REDACTED}}), "spec").is_ok());
-        assert!(refuse_redacted(&json!({"command": ["/x", REDACTED]}), "spec").is_err());
-        assert!(refuse_redacted(&json!({"environment": {"A": "x[REDACTED]"}}), "spec").is_err());
+        let spec = json!({
+            "command": ["/x", REDACTED],
+            "environment": {"A": REDACTED, "B": "x[REDACTED]"}
+        });
+        assert_eq!(
+            redacted_spec_fields(&spec, SpecWrite::Update),
+            ["spec.command.1", "spec.environment.B"]
+        );
     }
 
     #[test]

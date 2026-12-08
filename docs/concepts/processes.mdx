@@ -67,9 +67,8 @@ Updating a Docker Process replaces its container and discards the old container'
 Values inside `spec.environment` are stored encrypted in the Gateway:
 
 - API read responses replace every value with `[REDACTED]`.
-- `PUT` merges supplied `spec` fields into the stored `spec` (starting clean when `runtime` changes, and removing scalar fields set to `null`).
-- Sending `[REDACTED]` for an existing key inside `spec.environment` preserves the stored secret without exposing it.
-- Sending `[REDACTED]` anywhere outside `spec.environment` is refused by validation.
+- `PUT` merges supplied `spec` fields into the stored `spec`. Changing `runtime` starts a new spec. Setting `environment`, `required_mount_paths`, or a nullable field to `null` removes it.
+- On `PUT`, sending `[REDACTED]` as the exact value of an existing `spec.environment` key preserves that secret. Create rejects `[REDACTED]` in any `spec` value.
 
 ### Development presets
 

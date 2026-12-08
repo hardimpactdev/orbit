@@ -12,9 +12,10 @@ description: "Update a Project process template."
 - **Partial `spec` merge**:
   - `name`, `environments`, and `spec` are all required in the body.
   - Omitted `spec` fields keep their stored values.
-  - Setting a scalar or nullable `spec` field (such as `working_directory`, `environment_file`, `restart_policy`, `keep_alive`, `restart_on_deploy`, or `health_check`) to `null` removes it. Setting a collection field (`command`, `environment`, `ports`, `volumes`, `required_mount_paths`) to `null` fails validation (`422`).
+  - Set `environment`, `required_mount_paths`, or a nullable field such as `environment_file` to `null` to remove it. Setting `command`, `ports`, or `volumes` to `null` fails validation (`422`).
+  - To promote a `systemd` template without a development preset, send `environments: ["production"]` and clear any development-only fields in the same request. The template keeps its `id`.
   - Changing `spec.runtime` starts from an empty `spec`, so all required fields for the new runtime must be sent.
-  - The merged `spec` follows the same validation rules as [`project:process:create`](/api/project-process/create): `restart_policy` accepts `null` or `never`, `on-failure`, `always`, or `unless-stopped`; `restart_on_deploy` accepts a boolean or `null` on both `development` and `production` templates.
+  - The merged `spec` follows the same runtime rules as [`project:process:create`](/api/project-process/create). `restart_policy` accepts `null`, `never`, `on-failure`, `always`, or `unless-stopped`. `restart_on_deploy` accepts a boolean or `null` on both `development` and `production` templates.
   - Omitted `read_only` fields on `spec.volumes` items are normalized to `false`.
 - **Redacted secrets**: Sending `"[REDACTED]"` as the exact value of an existing key in `spec.environment` keeps the stored secret for that key. Sending `"[REDACTED]"` for an unknown environment key, as part of a longer string, or anywhere else in `spec` fails validation (`422`).
 - **Presets**: An existing preset (`vite` or `vp-dev`) must keep its stored `preset`, `preset_version`, and canonical command; `preset_version` cannot be set to `null`. The canonical commands are `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]` for `vite` and `["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"]` for `vp-dev`. Other fields, such as `environment` or `restart_on_deploy`, can change.

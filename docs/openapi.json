@@ -1524,7 +1524,7 @@
         "tags": [
           "Project processes"
         ],
-        "description": "Creates a Project process template for new Instances.",
+        "description": "Creates a Project process template for new Instances. Spec values containing `[REDACTED]` fail validation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -13685,7 +13685,7 @@
       "ProjectProcessSpecUpdate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Partial spec merged onto the stored spec. Changing `runtime` starts from an empty spec. Setting a scalar field to `null` removes it. Send `[REDACTED]` for an existing `environment` key to keep its stored secret.",
+        "description": "Partial spec merged onto the stored spec. Changing `runtime` starts from an empty spec. Set a nullable field to `null` to remove it. Send `[REDACTED]` for an existing `environment` key to keep its stored secret.",
         "properties": {
           "runtime": {
             "type": "string",
@@ -13718,12 +13718,16 @@
             "maxLength": 4096
           },
           "environment": {
-            "type": "object",
+            "type": [
+              "object",
+              "null"
+            ],
             "maxProperties": 100,
             "additionalProperties": {
               "type": "string",
               "maxLength": 4096
-            }
+            },
+            "description": "Environment variables for `docker` or development-only `systemd` templates. Set to `null` to remove all variables."
           },
           "ports": {
             "type": "array",
@@ -13803,12 +13807,16 @@
             "description": "Canonical path to an environment file inside the Instance's `/srv/workspace`; `null` removes it."
           },
           "required_mount_paths": {
-            "type": "array",
+            "type": [
+              "array",
+              "null"
+            ],
             "maxItems": 64,
             "items": {
               "type": "string",
               "maxLength": 4096
-            }
+            },
+            "description": "Required mount paths for development-only `systemd` templates. Set to `null` to remove the mount requirements."
           },
           "preset": {
             "type": "string",
