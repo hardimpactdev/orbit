@@ -269,7 +269,7 @@ pub(super) mod tests {
     }
 
     fn slow_reading_agent() -> Application {
-        crate::app::testing_with(|s| set_reading_agent(s, std::time::Duration::from_secs(135)))
+        crate::app::testing_mcp_with(|s| set_reading_agent(s, std::time::Duration::from_secs(135)))
     }
 
     fn set_reading_agent(s: &mut AppState, delay: std::time::Duration) {
@@ -331,6 +331,26 @@ pub(super) mod tests {
             if status == StatusCode::UNPROCESSABLE_ENTITY {
                 assert_eq!(res["error"]["code"], "database.query_failed");
             }
+        }
+        // MCP dispatches the same reads in-process and must allow them the same budget.
+        for (id, name, arguments) in [
+            (1, "database-tables", json!({"database": "shop"})),
+            (
+                2,
+                "database-query",
+                json!({"database": "shop", "sql": "SELECT 1", "write": false}),
+            ),
+        ] {
+            let response = app
+                .post("/mcp")
+                .json(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            let reply: Value = serde_json::from_str(&response.text()).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
         }
         assert_eq!(crate::api::tests::operation_count().await, 0);
     }

@@ -125,6 +125,10 @@ pub fn routes(route: &mut Router) {
     route
         .middleware(identify_caller)
         .middleware(admit_caller)
+        // MCP dispatches the slow synchronous database reads in-process, so it needs their budget, not the default.
+        .middleware(laravel::http::middleware::Timeout::after(
+            crate::operations::DATABASE_READ_TIMEOUT + std::time::Duration::from_secs(10),
+        ))
         .group(|route| {
             let mut api = Api::new(route, &mut operations, "");
             api.post("mcp:tools", "/mcp", crate::mcp::handle);
