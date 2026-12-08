@@ -1644,17 +1644,24 @@ fn wanted_vite(target: &rdb::InstanceTarget) -> Option<String> {
 /// Whether Caddy serves an active app Route of Instance `instance_id` with another dev-server upstream than the
 /// Instance now runs: an Operation that changed its dev server must then converge the node. Comparing with what Caddy
 /// last published, not with the Instance's state before the change, keeps a converge that failed earlier from being
-/// lost on retry.
+/// lost on retry. A Route whose published upstream was never recorded counts as stale, so the first such Operation
+/// converges and records it. A production Instance runs no dev server and Caddy never served one for it.
 pub(crate) async fn dev_server_stale(instance_id: i64) -> laravel::Result<bool> {
     let published = rdb::published_vites(instance_id).await?;
     if published.is_empty() {
         return Ok(false);
     }
-    let wanted = rdb::instance_target(instance_id)
-        .await?
-        .as_ref()
-        .and_then(wanted_vite);
-    Ok(published.iter().any(|p| *p != wanted))
+    let Some(target) = rdb::instance_target(instance_id).await? else {
+        return Ok(false);
+    };
+    if target.production {
+        return Ok(false);
+    }
+    let wanted = wanted_vite(&target);
+    Ok(published.iter().any(|p| match p {
+        rdb::PublishedVite::Unknown => true,
+        rdb::PublishedVite::Known(vite) => *vite != wanted,
+    }))
 }
 
 /// The first of `required` the node skipped.

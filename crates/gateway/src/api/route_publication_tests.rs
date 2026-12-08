@@ -471,6 +471,100 @@ fn start_and_stop_of_a_dev_server_preset_reroute_the_dev_server() {
     }));
 }
 
+/// A Route published before Orbit recorded what dev-server upstream Caddy serves has it unknown. The first stop or start
+/// of the dev server converges the node either way and records it; a later change that leaves it as published does not.
+#[test]
+fn an_unknown_published_dev_server_counts_as_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, _| {
+        Ok(match kind {
+            action::PROCESS_CREATE | action::PROCESS_START => json!({"state": "active"}),
+            action::PROCESS_STOP => json!({"state": "inactive"}),
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, _) = dev_instance_with_route(&agent).await;
+        let now = Utc::now();
+        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
+            .await
+            .unwrap();
+        let vp = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "prod".into(),
+                instance_id: Some(i),
+                project_process_id: None,
+                name: "vp-dev".into(),
+                runtime: "systemd".into(),
+                spec:
+                    json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
+                                         "--base=/__orbit/vite/"],
+                             "preset": "vp-dev", "preset_version": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(vp.id, "active", None, Some("active"), now)
+            .await
+            .unwrap();
+        let forget = async || {
+            db::sql("UPDATE routes SET published_vite = NULL, published_vite_known = 0")
+                .unwrap()
+                .update()
+                .await
+                .unwrap();
+        };
+        let converges = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+                .collect::<Vec<_>>()
+        };
+        let run = async |verb: &str| {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/processes/{}/{verb}", vp.id),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{verb}: {done}");
+        };
+
+        // Stop from unknown: Caddy may still serve the old port, so the node converges without the dev server.
+        assert!(crate::api::routes::dev_server_stale(i).await.unwrap());
+        run("stop").await;
+        assert_eq!(converges().len(), 1, "the stop converges");
+        assert_eq!(converges()[0].params["sites"][0].get("vite_upstream"), None);
+        assert!(!crate::api::routes::dev_server_stale(i).await.unwrap());
+
+        // Start from unknown converges with the dev server.
+        forget().await;
+        run("start").await;
+        assert_eq!(converges().len(), 2, "the start converges");
+        assert_eq!(
+            converges()[1].params["sites"][0]["vite_upstream"],
+            "http://10.253.0.30:5173"
+        );
+
+        // Recorded now: a restart that keeps the dev server converges nothing.
+        run("restart").await;
+        assert_eq!(converges().len(), 2);
+    }));
+}
+
 /// A failed APP_URL write puts the Route, the Instance's domain and its APP_URL back, and serves the old name again.
 #[test]
 fn a_failed_app_url_write_puts_the_route_back() {

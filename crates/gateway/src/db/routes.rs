@@ -211,7 +211,7 @@ pub async fn for_instance(instance_id: i64) -> Result<Vec<Route>> {
 
 /// Records the dev-server upstream Caddy now serves for Route `id` (`None` when it serves none).
 pub async fn set_published_vite(id: i64, vite: Option<&str>) -> Result<()> {
-    sql("UPDATE routes SET published_vite = ?2 WHERE id = ?1")?
+    sql("UPDATE routes SET published_vite = ?2, published_vite_known = 1 WHERE id = ?1")?
         .bind(id)
         .bind(vite)
         .update()
@@ -219,15 +219,30 @@ pub async fn set_published_vite(id: i64, vite: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The dev-server upstream Caddy last published for one Route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishedVite {
+    /// No converge recorded it yet (a Route published before Orbit recorded it).
+    Unknown,
+    /// The upstream Caddy serves, `None` when it serves none.
+    Known(Option<String>),
+}
+
 /// The dev-server upstream Caddy last published for each active app Route of Instance `instance_id`.
-pub async fn published_vites(instance_id: i64) -> Result<Vec<Option<String>>> {
-    sql("SELECT published_vite FROM routes
+pub async fn published_vites(instance_id: i64) -> Result<Vec<PublishedVite>> {
+    sql("SELECT published_vite, published_vite_known FROM routes
          WHERE instance_id = ?1 AND status = 'active' AND upstream IS NULL ORDER BY id")?
     .bind(instance_id)
     .select()
     .await?
     .iter()
-    .map(|r| r.try_get(0))
+    .map(|r| {
+        Ok(if r.try_get::<i64>(1)? == 0 {
+            PublishedVite::Unknown
+        } else {
+            PublishedVite::Known(r.try_get(0)?)
+        })
+    })
     .collect()
 }
 
