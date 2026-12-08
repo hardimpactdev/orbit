@@ -268,8 +268,59 @@ fn recovery_required(step: String, output: Output) -> ProcessError {
 /// answer for them.
 pub trait Programs {
     fn run(&mut self, program: &str, arguments: &[&str]) -> Output;
+    fn check_account(&mut self, user: &str) -> Result<(), ProcessError> {
+        let output = self.run("getent", &["passwd", "--", user]);
+        match output.exit_code {
+            0 => Ok(()),
+            2 => Err(invalid(&format!("no account {user} on the system"))),
+            _ => Err(converge_failed("check-account".into(), output)),
+        }
+    }
+
+    fn converge<F: Files>(
+        node: &mut Node<Self, F>,
+        spec: &super::render::Spec,
+        files: &super::render::Files,
+        desired: Desired,
+    ) -> Result<Converged, ProcessError>
+    where
+        Self: Sized,
+    {
+        let staged = stage(node, spec.id, &files.unit, &files.content)?;
+        let (state, backup_left) = if staged.in_desired_state(desired) {
+            (staged.state.unwrap_or_else(|| "unknown".into()), false)
+        } else {
+            let activated = activate(node, &files.unit, Change::after(&staged), desired)?;
+            (status(node, spec.id, &files.unit)?, activated.backup_left)
+        };
+        Ok(Converged {
+            changed: staged.staged,
+            state,
+            backup_left,
+        })
+    }
+
+    fn control_unit<F: Files>(
+        node: &mut Node<Self, F>,
+        change: Control,
+        process_id: u64,
+        unit: &str,
+    ) -> Result<String, ProcessError>
+    where
+        Self: Sized,
+    {
+        control(node, change, process_id, unit)?;
+        status(node, process_id, unit)
+    }
+
     /// The command that starts `journalctl`; the read adds its own arguments.
     fn journalctl(&self) -> Command;
+}
+
+pub struct Converged {
+    pub changed: bool,
+    pub state: String,
+    pub backup_left: bool,
 }
 
 /// The files a call reads and writes: units, candidates, backups and environment files. Every
@@ -457,7 +508,7 @@ impl<P: Programs, F: Files> Node<P, F> {
     }
 
     /// The unit's text when it is the Process's own, `None` when it is absent.
-    fn owned_unit(
+    pub(super) fn owned_unit(
         &mut self,
         process_id: u64,
         unit: &str,
@@ -484,31 +535,7 @@ impl<P: Programs, F: Files> Node<P, F> {
         {
             return Ok("absent".into());
         }
-        let output = self.run("systemctl", &["is-active", unit]);
-        let state = output.stdout.trim().to_string();
-        if systemd_not_found(&output) {
-            return Ok("absent".into());
-        }
-        if output.ok() {
-            return Ok(if state.is_empty() {
-                "unknown".into()
-            } else {
-                state
-            });
-        }
-        let known = [
-            "active",
-            "reloading",
-            "inactive",
-            "failed",
-            "activating",
-            "deactivating",
-            "maintenance",
-        ];
-        if known.contains(&state.as_str()) {
-            return Ok(state);
-        }
-        Err(status_failed("status".into(), output))
+        process_state(self.run("systemctl", &["is-active", unit]))
     }
 
     fn daemon_reload(&mut self) -> Output {
@@ -525,6 +552,33 @@ impl<P: Programs, F: Files> Node<P, F> {
     ) -> Result<bool, ProcessError> {
         Ok(self.owned_unit(process_id, unit, step, fail)?.is_some())
     }
+}
+
+pub(super) fn process_state(output: Output) -> Result<String, ProcessError> {
+    let state = output.stdout.trim().to_string();
+    if systemd_not_found(&output) {
+        return Ok("absent".into());
+    }
+    if output.ok() {
+        return Ok(if state.is_empty() {
+            "unknown".into()
+        } else {
+            state
+        });
+    }
+    let known = [
+        "active",
+        "reloading",
+        "inactive",
+        "failed",
+        "activating",
+        "deactivating",
+        "maintenance",
+    ];
+    if known.contains(&state.as_str()) {
+        return Ok(state);
+    }
+    Err(status_failed("status".into(), output))
 }
 
 /// The unit's state.
@@ -625,11 +679,11 @@ impl Staged {
     }
 }
 
-fn candidate_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
+pub(super) fn candidate_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
     node.candidates.join(unit)
 }
 
-fn backup_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
+pub(super) fn backup_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
     node.candidates.join(format!(".{unit}.backup"))
 }
 

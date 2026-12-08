@@ -38,8 +38,8 @@ use super::roles::{instances, runtime};
 use container::Container;
 use render::{DEFAULT_RESTART_POLICY, Placement, Spec};
 use unit::{
-    Change, Control, Desired, Files, Local, Node, Output, ProcessError, Programs, System,
-    converge_failed, invalid, logs_failed, marked, unit_name, valid_process_name,
+    Control, Desired, Files, Local, Node, Output, ProcessError, Programs, System, converge_failed,
+    invalid, logs_failed, marked, unit_name, valid_process_name,
 };
 
 /// Where systemd reads units the agent writes, on the node and in a container.
@@ -79,7 +79,7 @@ fn in_container(ctx: &Context, instance_id: u64) -> Result<Node<Container, Conta
     let found = incus::instance(&project, &name)?;
     check_container_running(found.as_ref().map(|p| p.status.as_str()))
         .map_err(|e| e.to_string())?;
-    let c = Container { project, name };
+    let c = Container::new(project, name);
     Ok(node_with(ctx, c.clone(), c))
 }
 
@@ -91,10 +91,7 @@ fn in_release(
 ) -> Result<(Node<Container, Container>, instance::Live), String> {
     let live = instance::live(ctx, instance_id)?
         .ok_or_else(|| ProcessError::TargetUnavailable {}.to_string())?;
-    let c = Container {
-        project: live.project.clone(),
-        name: live.name.clone(),
-    };
+    let c = Container::new(live.project.clone(), live.name.clone());
     let found = incus::instance(&c.project, &c.name)?;
     check_container_running(found.as_ref().map(|p| p.status.as_str()))
         .map_err(|e| e.to_string())?;
@@ -335,9 +332,7 @@ fn create<P: Programs, F: Files>(
     start: bool,
 ) -> Result<Value, ProcessError> {
     let files = render::render(&spec, &node.prefix, environment_dir)?;
-    if !account_exists(node, &spec.user)? {
-        return Err(invalid(&format!("no account {} on the system", spec.user)));
-    }
+    node.programs.check_account(&spec.user)?;
     // The environment file is named by its content, so the unit that names it changes with it:
     // the previous unit keeps its own file until the new one is active, and a rollback brings
     // back both.
@@ -352,14 +347,7 @@ fn create<P: Programs, F: Files>(
     } else {
         Desired::Stopped
     };
-    let activated = unit::stage(node, spec.id, &files.unit, &files.content).and_then(|staged| {
-        if staged.in_desired_state(desired) {
-            Ok((staged, unit::Activated { backup_left: false }))
-        } else {
-            unit::activate(node, &files.unit, Change::after(&staged), desired).map(|a| (staged, a))
-        }
-    });
-    let (staged, activated) = match activated {
+    let converged = match P::converge(node, &spec, &files, desired) {
         Ok(done) => done,
         Err(error) => {
             if written && let Some((path, _)) = &files.environment {
@@ -377,16 +365,11 @@ fn create<P: Programs, F: Files>(
         converge_failed,
     )
     .is_err();
-    let state = if staged.in_desired_state(desired) {
-        staged.state.clone().unwrap_or_else(|| "unknown".to_owned())
-    } else {
-        unit::status(node, spec.id, &files.unit)?
-    };
     Ok(json!({
         "unit": files.unit,
-        "changed": staged.staged,
-        "state": state,
-        "backup_left": activated.backup_left,
+        "changed": converged.changed,
+        "state": converged.state,
+        "backup_left": converged.backup_left,
         "environment_left": environment_left,
     }))
 }
@@ -471,16 +454,6 @@ fn digest_file(name: &str) -> bool {
     })
 }
 
-/// Whether the system has an account named `user`: `getent passwd` exits 2 for none.
-fn account_exists<P: Programs, F>(node: &mut Node<P, F>, user: &str) -> Result<bool, ProcessError> {
-    let out = node.programs.run("getent", &["passwd", "--", user]);
-    match out.exit_code {
-        0 => Ok(true),
-        2 => Ok(false),
-        _ => Err(converge_failed("check-account".into(), out)),
-    }
-}
-
 /// Params [`Target`], or [`docker::DockerTarget`] for a docker Process. Starts and enables the unit.
 pub fn start_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     control_action(ctx, params, Control::Start)
@@ -514,8 +487,7 @@ fn control_on<P: Programs, F: Files>(
     control: Control,
 ) -> Result<Value, ProcessError> {
     let unit = unit_name(&node.prefix, target.process_id, &target.name)?;
-    unit::control(node, control, target.process_id, &unit)?;
-    let state = unit::status(node, target.process_id, &unit)?;
+    let state = P::control_unit(node, control, target.process_id, &unit)?;
     Ok(json!({"unit": unit, "state": state}))
 }
 
@@ -683,10 +655,7 @@ pub fn dependent_targets(
                         e.insert(std::sync::Arc::new(live)).clone()
                     }
                 };
-                let c = Container {
-                    project: live.project.clone(),
-                    name: live.name.clone(),
-                };
+                let c = Container::new(live.project.clone(), live.name.clone());
                 targets.push(Box::new(ReleaseUnit {
                     unit: check::Unit {
                         node: node_with(ctx, c.clone(), c),
@@ -1443,8 +1412,12 @@ mod tests {
     #[test]
     fn the_node_answers_for_root_and_missing_accounts() {
         let mut node = node_with(&crate::executor::tests::ctx(), System, Local);
-        assert!(account_exists(&mut node, "root").unwrap());
-        assert!(!account_exists(&mut node, "orbit-no-such-account").unwrap());
+        assert!(node.programs.check_account("root").is_ok());
+        assert!(
+            node.programs
+                .check_account("orbit-no-such-account")
+                .is_err()
+        );
     }
 
     /// A real run against systemd, as root in a throwaway container:

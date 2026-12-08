@@ -1,23 +1,15 @@
-//! An Instance container as the system a Process unit lives on, reached through the node's Incus: programs run through
-//! `orbit-incus` exec (the REST API), files are written and read through `orbit-host` (`file.ensure` and `file.read` at
-//! the instance), and the few file steps neither has (rename, copy, list) run as small commands in the container.
-//!
-//! The unit lifecycle in [`super::unit`] is the same as on the node. This replaces the `incus exec` and `incus file
-//! push` calls that `instance.start` made for Project processes, and follows Orbit's container Processes
-//! (`ContainerProcesses`): units, candidates and environment files live in the container's own `/etc`.
-//!
-//! Arguments are paths, unit names and modes only. File content goes to `orbit-host` as a blob, so a secret never
-//! reaches an argument list.
+//! Process units inside an Instance. The agent stages file content over Incus and publishes the unit
+//! and its systemd state in one exec.
 
 use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use orbit_incus::{FileKind, FileOwner, FilePath, Local, LocalCommand};
 
-use super::unit::{Files, Output, Programs};
-use crate::executor::instance::incus::{host_error, incus_error, pull_file};
+use super::unit::{self, Control, Converged, Desired, Files, Node, Output, ProcessError, Programs};
+use crate::executor::instance::incus::incus_error;
 
 /// How long one command in the container may take. systemd may wait out a unit's stop timeout (90 s by default) before
 /// a restart.
@@ -27,10 +19,13 @@ const SECS: u64 = 150;
 const MAX_STREAM_BYTES: usize = 64 * 1024;
 
 /// One Instance container in its Incus project.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Container {
     pub project: String,
     pub name: String,
+    client: Local,
+    #[cfg(test)]
+    runner: Option<TestRunner>,
 }
 
 fn path_text(path: &Path) -> io::Result<&str> {
@@ -43,22 +38,42 @@ fn tail(bytes: &[u8]) -> String {
 }
 
 impl Container {
-    fn at(&self) -> serde_json::Value {
-        json!({"instance": {"project": self.project, "name": self.name}})
+    pub fn new(project: String, name: String) -> Self {
+        Self {
+            project,
+            name,
+            client: Local::default(),
+            #[cfg(test)]
+            runner: None,
+        }
+    }
+
+    fn file<'a>(&'a self, path: &'a Path) -> io::Result<FilePath<'a>> {
+        FilePath::new(&self.project, &self.name, path_text(path)?).map_err(file_error)
     }
 
     /// Runs `argv` in the container as root and answers how it ended.
     fn exec(&self, argv: &[&str]) -> Result<Output, String> {
+        #[cfg(test)]
+        if let Some(runner) = &self.runner {
+            return runner.exec(argv);
+        }
         let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
-        let done = orbit_incus::Inner::node(None)
-            .and_then(|incus| {
-                incus.exec(
-                    &self.project,
-                    &self.name,
-                    &argv,
-                    Instant::now() + Duration::from_secs(SECS),
-                )
-            })
+        let done = self
+            .client
+            .exec(
+                &self.project,
+                &self.name,
+                &LocalCommand {
+                    argv: &argv,
+                    uid: 0,
+                    gid: 0,
+                    cwd: "/",
+                    stdin: None,
+                    max_output: MAX_STREAM_BYTES,
+                },
+                deadline(),
+            )
             .map_err(incus_error)?;
         Ok(Output {
             exit_code: i32::try_from(done.code).unwrap_or(-1),
@@ -86,6 +101,119 @@ impl Container {
 }
 
 impl Programs for Container {
+    fn check_account(&mut self, _user: &str) -> Result<(), ProcessError> {
+        // The guest verifies the account in the same exec that applies the unit.
+        Ok(())
+    }
+
+    fn converge<F: Files>(
+        node: &mut Node<Self, F>,
+        spec: &super::render::Spec,
+        files: &super::render::Files,
+        desired: Desired,
+    ) -> Result<Converged, ProcessError> {
+        let unit = &files.unit;
+        let current = node.owned_unit(spec.id, unit, "inspect-unit", unit::converge_failed)?;
+        let changed = current.as_deref() != Some(&files.content);
+        let candidate = unit::candidate_path(node, unit);
+        let backup = unit::backup_path(node, unit);
+        let installed = node.units.join(unit);
+        let file_failure =
+            |step: &str, error: io::Error| unit::converge_failed(step.into(), Output::io(&error));
+        if changed {
+            node.files
+                .make_dir(&node.candidates, 0o755)
+                .map_err(|error| file_failure("prepare-unit-candidate", error))?;
+            node.files
+                .write_root(&candidate, &files.content, 0o644)
+                .map_err(|error| file_failure("stage-unit", error))?;
+        }
+        let path = |path| path_text(path).map_err(|error| file_failure("stage-unit", error));
+        let output = node.programs.run(
+            "sh",
+            &[
+                "-c",
+                APPLY_UNIT,
+                "sh",
+                &spec.user,
+                unit,
+                path(&candidate)?,
+                path(&installed)?,
+                path(&backup)?,
+                if changed {
+                    if current.is_some() {
+                        "replace"
+                    } else {
+                        "create"
+                    }
+                } else {
+                    "reload"
+                },
+                if desired == Desired::Running {
+                    "running"
+                } else {
+                    "stopped"
+                },
+            ],
+        );
+        if output.exit_code != 0 {
+            if changed {
+                let _ = node.files.remove(&candidate);
+            }
+            return Err(activation_error(
+                output,
+                &spec.user,
+                unit,
+                current.is_some() && changed,
+                changed,
+                desired,
+            ));
+        }
+        let mut lines = output.stdout.lines();
+        let state = lines.next().unwrap_or("unknown").to_owned();
+        let backup_left = lines.next() == Some("backup-left");
+        Ok(Converged {
+            changed,
+            state,
+            backup_left,
+        })
+    }
+
+    fn control_unit<F: Files>(
+        node: &mut Node<Self, F>,
+        change: Control,
+        process_id: u64,
+        unit: &str,
+    ) -> Result<String, ProcessError> {
+        let (step, fail): (&str, unit::Fail) = match change {
+            Control::Start => ("start", unit::start_failed),
+            Control::Stop => ("stop", unit::stop_failed),
+            Control::Restart => ("restart", unit::restart_failed),
+        };
+        if node.owned_unit(process_id, unit, step, fail)?.is_none() {
+            return Err(ProcessError::NotFound { step: step.into() });
+        }
+        let script = r#"
+fail() { printf '%s\n' "$1"; exit 99; }
+case "$1" in
+    start) systemctl enable --now -- "$2" >/dev/null || fail start ;;
+    stop) systemctl disable --now -- "$2" >/dev/null || fail stop ;;
+    restart) systemctl enable -- "$2" >/dev/null || fail restart-enable
+             systemctl restart -- "$2" >/dev/null || fail restart ;;
+esac
+exec systemctl is-active -- "$2"
+"#;
+        let output = node.programs.run("sh", &["-c", script, "sh", step, unit]);
+        if output.exit_code == 99 || output.exit_code == 127 {
+            let failed = output.stdout.trim();
+            return Err(fail(
+                if failed.is_empty() { step } else { failed }.into(),
+                output,
+            ));
+        }
+        unit::process_state(output)
+    }
+
     fn run(&mut self, program: &str, arguments: &[&str]) -> Output {
         let mut argv = vec![program];
         argv.extend_from_slice(arguments);
@@ -115,34 +243,56 @@ impl Programs for Container {
 
 impl Files for Container {
     fn read(&mut self, path: &Path) -> io::Result<Option<String>> {
-        let file =
-            pull_file(&self.project, &self.name, path_text(path)?).map_err(io::Error::other)?;
-        file.map(|(bytes, _)| String::from_utf8(bytes).map_err(io::Error::other))
+        let mut bytes = Vec::new();
+        self.client
+            .get_file(self.file(path)?, &mut bytes, deadline())
+            .map_err(file_error)?
+            .map(|_| String::from_utf8(bytes).map_err(io::Error::other))
             .transpose()
     }
 
     fn write_root(&mut self, path: &Path, content: &str, mode: u32) -> io::Result<()> {
-        let mut system = orbit_host::NodeSystem::new();
-        let blob = system.blob(content.as_bytes().to_vec());
-        orbit_host::file_ensure(
-            &system,
-            &json!({"state": "file", "at": self.at(), "path": path_text(path)?, "content": blob,
-                "owner": {"uid": 0, "gid": 0, "mode": format!("{mode:04o}")}}),
-        )
-        .map(drop)
-        .map_err(|f| io::Error::other(host_error(f)))
+        let path = self.file(path)?;
+        let owner = root_owner(mode);
+        let deadline = deadline();
+        if let Some(info) = self.client.stat_file(path, deadline).map_err(file_error)?
+            && (info.kind != FileKind::File || info.owner != owner)
+        {
+            return Err(io::Error::other(
+                "the existing file has unexpected ownership or mode",
+            ));
+        }
+        self.client
+            .put_file(
+                path,
+                owner,
+                u64::try_from(content.len()).map_err(io::Error::other)?,
+                content.as_bytes(),
+                deadline,
+            )
+            .map_err(file_error)
     }
 
     fn make_dir(&mut self, path: &Path, mode: u32) -> io::Result<()> {
-        let path = path_text(path)?;
-        self.must(&["mkdir", "-p", "--", path])?;
-        orbit_host::file_ensure(
-            &orbit_host::NodeSystem::new(),
-            &json!({"state": "directory", "at": self.at(), "path": path,
-                "owner": {"uid": 0, "gid": 0, "mode": format!("{mode:04o}")}}),
-        )
-        .map(drop)
-        .map_err(|f| io::Error::other(host_error(f)))
+        let location = self.file(path)?;
+        let owner = root_owner(mode);
+        let deadline = deadline();
+        match self
+            .client
+            .stat_file(location, deadline)
+            .map_err(file_error)?
+        {
+            Some(info) if info.kind == FileKind::Directory && info.owner == owner => return Ok(()),
+            Some(_) => {
+                return Err(io::Error::other(
+                    "the existing directory has unexpected ownership or mode",
+                ));
+            }
+            None => {}
+        }
+        self.client
+            .make_dir(location, owner, deadline)
+            .map_err(file_error)
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
@@ -151,26 +301,13 @@ impl Files for Container {
     }
 
     fn remove(&mut self, path: &Path) -> io::Result<bool> {
-        let existed = pull_file(&self.project, &self.name, path_text(path)?)
-            .map_err(io::Error::other)?
-            .is_some();
-        orbit_host::file_ensure(
-            &orbit_host::NodeSystem::new(),
-            &json!({"state": "absent", "at": self.at(), "path": path_text(path)?}),
-        )
-        .map_err(|f| io::Error::other(host_error(f)))?;
-        Ok(existed)
+        self.client
+            .delete_file(self.file(path)?, deadline())
+            .map_err(file_error)
     }
 
     fn remove_dir(&mut self, path: &Path) -> io::Result<bool> {
-        let out = self.must(&[
-            "sh",
-            "-c",
-            "[ ! -d \"$1\" ] || { rmdir -- \"$1\" && echo removed; }",
-            "sh",
-            path_text(path)?,
-        ])?;
-        Ok(out.trim() == "removed")
+        self.remove(path)
     }
 
     fn copy_preserving(&mut self, from: &Path, to: &Path) -> io::Result<()> {
@@ -185,17 +322,242 @@ impl Files for Container {
     }
 
     fn list(&mut self, path: &Path) -> io::Result<Vec<String>> {
-        let out = self.must(&[
-            "sh",
-            "-c",
-            "[ ! -d \"$1\" ] || ls -1A -- \"$1\"",
-            "sh",
-            path_text(path)?,
-        ])?;
-        Ok(out
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect())
+        self.client
+            .list_files(self.file(path)?, deadline())
+            .map_err(file_error)
     }
+}
+
+fn file_error(failure: orbit_incus::Failure) -> io::Error {
+    io::Error::other(incus_error(failure))
+}
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(SECS)
+}
+
+fn root_owner(mode: u32) -> FileOwner {
+    FileOwner {
+        uid: 0,
+        gid: 0,
+        mode,
+    }
+}
+
+// Files on the live unit's filesystem are renamed atomically. Rollback and its systemd commands share the exec.
+// Arguments contain only validated names and paths. Unit and environment content travel through the file API.
+const APPLY_UNIT: &str = r#"
+user=$1 unit=$2 candidate=$3 installed=$4 backup=$5 change=$6 desired=$7
+fail() { printf '%s\n' "$1"; exit 1; }
+getent passwd -- "$user" >/dev/null
+case $? in 0) ;; 2) fail no-account ;; *) fail check-account ;; esac
+state() {
+    current=$(systemctl is-active -- "$unit") && { printf '%s\n' "${current:-unknown}"; return; }
+    case "$current" in
+        active|reloading|inactive|failed|activating|deactivating|maintenance) printf '%s\n' "$current" ;;
+        *) return 1 ;;
+    esac
+}
+reload() { systemctl daemon-reload >/dev/null; }
+restore() {
+    if [ "$change" = replace ]; then mv -f -T -- "$backup" "$installed" || fail restore-unit
+    else rm -f -- "$installed" || fail restore-unit; fi
+    reload || fail rollback-daemon-reload
+}
+if [ "$change" = reload ]; then
+    current=$(state) || fail status
+    case "$desired:$current" in running:active|stopped:inactive) printf '%s\n' "$current"; exit 0 ;; esac
+else
+    systemd-analyze verify "$candidate" >/dev/null || fail verify-unit
+    if [ "$change" = replace ]; then
+        cp --preserve=mode,ownership,timestamps -- "$installed" "$backup" || fail backup-unit
+    fi
+    mv -f -T -- "$candidate" "$installed" || fail activate-unit
+fi
+if ! reload; then
+    [ "$change" = reload ] || restore
+    fail daemon-reload
+fi
+activate() {
+    if [ "$desired" = stopped ]; then systemctl disable --now -- "$unit" >/dev/null
+    else systemctl enable -- "$unit" >/dev/null && systemctl restart -- "$unit" >/dev/null; fi
+}
+if ! activate; then
+    if [ "$change" != reload ]; then
+        systemctl disable --now -- "$unit" >/dev/null || fail stop-replacement-unit
+        restore
+        if [ "$change" = replace ]; then
+            if [ "$desired" = stopped ]; then verb=disable; else verb=enable; fi
+            systemctl "$verb" --now -- "$unit" >/dev/null || fail restore-service-state
+        fi
+    fi
+    if [ "$desired" = stopped ]; then fail stop; else fail start; fi
+fi
+current=$(state) || fail status
+printf '%s\n' "$current"
+if [ "$change" = replace ] && ! rm -f -- "$backup"; then printf '%s\n' backup-left; fi
+"#;
+
+fn activation_error(
+    output: Output,
+    user: &str,
+    unit: &str,
+    replacing: bool,
+    restored: bool,
+    desired: Desired,
+) -> ProcessError {
+    let step = output.stdout.trim().to_owned();
+    match step.as_str() {
+        "no-account" => unit::invalid(&format!("no account {user} on the system")),
+        "verify-unit" => ProcessError::CandidateInvalid {
+            step,
+            artifact: unit.into(),
+            output,
+        },
+        "daemon-reload" => ProcessError::ActivationFailed { step, output },
+        "stop-replacement-unit" => ProcessError::RecoveryRequired { step, output },
+        "restore-unit" | "rollback-daemon-reload" | "restore-service-state" => {
+            ProcessError::RollbackFailed { step, output }
+        }
+        "status" => ProcessError::StatusFailed { step, output },
+        "start" | "stop" if replacing => ProcessError::ActivationFailed { step, output },
+        "start" if desired == Desired::Running => ProcessError::StartFailed {
+            step,
+            restored,
+            output,
+        },
+        "stop" if desired == Desired::Stopped => ProcessError::StopFailed {
+            step,
+            restored,
+            output,
+        },
+        _ => unit::converge_failed(
+            if step.is_empty() {
+                "apply-unit".into()
+            } else {
+                step
+            },
+            output,
+        ),
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct TestRunner {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    path: String,
+}
+
+#[cfg(test)]
+impl TestRunner {
+    fn exec(&self, argv: &[&str]) -> Result<Output, String> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let output = Command::new(argv[0])
+            .args(&argv[1..])
+            .env("PATH", &self.path)
+            .output()
+            .map_err(|error| error.to_string())?;
+        Ok(Output {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: tail(&output.stdout),
+            stderr: tail(&output.stderr),
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn changing_a_container_process_uses_one_exec() {
+    use super::render::{Placement, Spec};
+    use std::{
+        collections::BTreeMap,
+        fs,
+        os::unix::fs::PermissionsExt as _,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    let scratch = tempfile::tempdir().expect("scratch unit store");
+    let root = scratch.path();
+    let units = root.join("units");
+    let bin = root.join("bin");
+    fs::create_dir(&units).expect("unit folder");
+    fs::create_dir(&bin).expect("fake programs");
+    for (name, script) in [
+        ("getent", "#!/bin/sh\nexit 0\n"),
+        ("systemd-analyze", "#!/bin/sh\nexit 0\n"),
+        (
+            "systemctl",
+            "#!/bin/sh\nif [ \"$1\" = is-active ]; then echo active; fi\n",
+        ),
+    ] {
+        let path = bin.join(name);
+        fs::write(&path, script).expect("fake program");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make it executable");
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut guest = Container::new("orbit-dev".into(), "instance-7".into());
+    guest.runner = Some(TestRunner {
+        calls: Arc::clone(&calls),
+        path: format!("{}:/usr/bin:/bin", bin.display()),
+    });
+    let mut node = Node {
+        prefix: "orbit".into(),
+        units,
+        candidates: root.join("candidates"),
+        programs: guest,
+        files: unit::Local,
+    };
+    let mut spec = Spec {
+        id: 7,
+        name: "queue".into(),
+        user: "agent".into(),
+        working_directory: Some("/srv/workspace".into()),
+        command: vec!["/usr/bin/true".into()],
+        environment: BTreeMap::new(),
+        required_mount_paths: Vec::new(),
+        restart_policy: "on-failure".into(),
+        environment_file: None,
+        instance_env: None,
+        placement: Placement::Container {
+            home: "/home/agent".into(),
+            path: "/usr/bin:/bin".into(),
+        },
+    };
+    let env = root.join("env");
+    let env = env.to_str().expect("UTF-8 path");
+    super::create(&mut node, env, spec.clone(), true).expect("create a Process");
+    let before = calls.load(Ordering::Relaxed);
+    spec.command = vec!["/usr/bin/false".into()];
+    let updated = super::create(&mut node, env, spec, true).expect("update the Process");
+    assert_eq!(
+        calls.load(Ordering::Relaxed) - before,
+        1,
+        "container exec calls for one update"
+    );
+    assert_eq!(updated["changed"], true);
+    assert_eq!(updated["state"], "active");
+    let before = calls.load(Ordering::Relaxed);
+    let restarted = Container::control_unit(
+        &mut node,
+        Control::Restart,
+        7,
+        "orbit-process-7-queue.service",
+    )
+    .expect("restart the Process");
+    assert_eq!(restarted, "active");
+    assert_eq!(
+        calls.load(Ordering::Relaxed) - before,
+        1,
+        "container exec calls for one restart"
+    );
+    assert!(
+        fs::read_to_string(node.units.join("orbit-process-7-queue.service"))
+            .expect("the live unit")
+            .contains("/usr/bin/false")
+    );
 }

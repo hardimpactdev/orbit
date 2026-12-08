@@ -680,10 +680,7 @@ impl<'a> Node<'a> {
             render::web_unit(&n, &p.web).as_bytes(),
         )?;
         exec(&self.project, name, 60, &["systemctl", "daemon-reload"])?;
-        let container = Container {
-            project: self.project.clone(),
-            name: name.to_owned(),
-        };
+        let container = Container::new(self.project.clone(), name.to_owned());
         let installed =
             processes::install_release_definitions(self.ctx, &container, self.id, &p.processes)?;
         let mut units = Vec::new();
