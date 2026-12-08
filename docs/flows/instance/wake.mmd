@@ -4,7 +4,7 @@ sequenceDiagram
   %% kind: instance.wake
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; a visit wakes the Instance on its node through the agent's wake.sock, without the Gateway
   %% deviation: Whole-action instance.wake over NATS JetStream orders and receipts replaces signed WebSocket wake plus Swamp fallback for stopped containers — the agent boots a stopped container itself
-  %% not built yet: container ldconfig -X and update-ca-certificates updates on wake
+  %% not built yet: container ldconfig -X update on wake
   %% not built yet: wait up to 30 s for T3 server environment endpoint (instance.t3_unready)
   %% not built yet: post-wake Conn session renewal (conn.environment_renew), held session renewals/revokes, and dated session extension
   %% not built yet: production Instance live release container wake
@@ -36,10 +36,10 @@ sequenceDiagram
     %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores pages through the restore pool, unfreezes, and closes swap limits
     %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake; a boot first reserves the recorded `address` on `eth0`
     %%> - a resumed or booted container that holds another address than `address` is stopped again, keeps its Routes on the agent's `wake.sock`, and fails with `instance.address_changed`; a running container at `address` whose `eth0` reserves none gets it reserved
-    %%> - with `dev_env` (or the newer file the node kept while the Instance slept), waits for systemd and writes the container's `instance.env` before visitors reach it; when the file changed (the domain changed while the Instance slept), restarts the running `vite` or `vp-dev` unit
+    %%> - with `dev_env` (or the newer file the node kept while the Instance slept), waits for systemd and writes the container's `instance.env` before visitors reach it; when the file changed (the domain changed while the Instance slept), cycles the running `vite` or `vp-dev` unit
     %%> - then closes swap limits, waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), and points the Routes' upstream files back at the container
     %%> Not built yet:
-    %%> - `ldconfig -X`, `update-ca-certificates`, and waiting up to 30 s for T3 (`instance.t3_unready`)
+    %%> - `ldconfig -X`, and waiting up to 30 s for T3 (`instance.t3_unready`)
     alt awake
       A-->>GW: Journaled receipt<br/>resumed or booted · restore
       Note over GW: Record power: awake<br/>Operation succeeded

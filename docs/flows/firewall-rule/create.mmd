@@ -20,7 +20,7 @@ sequenceDiagram
   %%> - the bearer token (`401 unauthorized`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
   %%> - the port and source are valid (`422 validation_failed`); the Gateway sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
   %%> - no other firewall change runs on the node; the Gateway holds one per node (`409 operation.target_busy`)
-  %%> - a deny includes no protected port, whatever its source and protocol: SSH 22 and the node's SSH port, WireGuard, NATS on the gateway node, a port one of the node's roles needs (`422 firewall_rule.protected_port`), so a deny never cuts the node off
+  %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Gateway config and node settings (SSH, WireGuard, gateway ports, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off
   %%> - an opposite action for the same port, protocol and source is refused (`409 firewall_rule.conflict`); a both-protocol rule beside a single-protocol rule on the same port and source is refused, for either action (`409 firewall_rule.overlap`)
   %%> Allowed:
   %%> - overlapping rules with a different scope, such as a broad deny with an allow for one source
@@ -47,6 +47,7 @@ sequenceDiagram
     %%> - one order on the node's JetStream consumer, its params sealed to the node's key
     Note over N: Plan the table<br/>rules file · narrow-first order
     %%> What it does:
+    %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`)
     %%> - adds the rule to the node's rules, or finds it already there
     %%> - places narrower sources above broader ones, allow or deny, so an exception for one address wins over a rule for anywhere
     %%> - renders the whole `inet orbit_firewall` table: one line per protocol on the input hook, and one on the forward hook for a container's published port

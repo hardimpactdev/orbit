@@ -7,7 +7,7 @@ Orbit runs one Reverb container on the node with the `websocket` [role](/concept
 
 ## Websocket nodes and apps
 
-The node runs a digest-pinned Reverb image. Its Caddy listener serves Instances over HTTPS on `reverb.<suffix>:8443`. Reverb reads `apps.json` from a directory mounted read-only in the container. The agent replaces the file when the registry changes, and Reverb loads it without restarting.
+The node runs a digest-pinned Reverb image. Its Caddy listener serves Instances over HTTPS on `reverb.<suffix>:8443`. Reverb reads `apps.json` from a directory mounted read-only in the container. The agent replaces the file when the registry changes, and Reverb loads it without stopping.
 
 Each websocket app has its own generated credentials stored in the Gateway:
 
@@ -71,7 +71,7 @@ Exposing an app's WebSocket endpoint on its existing public app [Route](/concept
 
 The Gateway stores app credentials encrypted in SQLite and publishes each app in the `orbit_websocket_apps` JetStream KV bucket. Each entry is sealed to the websocket node's key. Only nodes assigned the websocket role get the app subscription. The agent requests snapshots through Core NATS and applies live KV changes, including deletes, on top. The Gateway replies only to the requesting node's inbox.
 
-Reverb keeps the last valid file while the Gateway is unreachable or the file cannot be read. A running node refreshes the file when its agent reconnects.
+Reverb keeps the last valid file while the Gateway is unreachable or the file cannot be read. A running node reloads the file when its agent reconnects.
 
 ## Next steps
 

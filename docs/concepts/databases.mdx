@@ -14,23 +14,23 @@ Orbit manages your application databases on your own hardware without putting ad
 The `database` [role](/concepts/nodes-and-roles#roles) prepares a Linux node to run Docker and marks it as a host for managed database servers. The role owns no database containers itself: managed servers run as isolated containers on that node.
 
 - **Shared nodes:** `database` shares a node with `app-dev`, `app-prod`, `websocket`, and other workload roles in any order. Dedicated control-plane and public-edge roles (`gateway`, `vpn`, `ingress`) stay separate.
-- **Reboots:** Docker brings each server container back at boot (restart `unless-stopped`), but a container whose address bind fails stays down, and the Instance bridge's address exists only once Incus has brought the bridge up. So the role keeps three things in place:
+- **Reboots:** Docker brings each server container back at boot (`unless-stopped`), but a container whose address bind fails stays down, and the Instance bridge's address exists only once Incus has brought the bridge up. So the role keeps three things in place:
   - The kernel setting `net.ipv4.ip_nonlocal_bind = 1`, in `/etc/sysctl.d/60-orbit-nonlocal-bind.conf` and live, so Docker can bind an address the node does not hold yet.
-  - The drop-in `/etc/systemd/system/docker.service.d/orbit-database.conf` (`Wants=` and `After=incus.service`), so Docker starts after Incus where the node has it. A change reloads systemd and never restarts Docker. So does a drop-in that already matches while systemd holds an older copy of `docker.service` (`NeedDaemonReload`).
+  - The drop-in `/etc/systemd/system/docker.service.d/orbit-database.conf` (`Wants=` and `After=incus.service`), so Docker starts after Incus where the node has it. A change reloads systemd and never cycles Docker. So does a drop-in that already matches while systemd holds an older copy of `docker.service` (`NeedDaemonReload`).
   - Every active server's container running. The agent keeps the servers the Gateway records `active` in `/var/lib/orbit/agent/database-servers.json`: each [`node:converge`](/api/node/converge) sets it from the Gateway's records, and `database:server:create` and `database:server:destroy` record their own outcome. Only the container named `orbit-db-<slug>` of such a server counts. A server whose create failed, a container another replace keeps aside, and a container that is still in its first start are never started. A down container of an active server makes the role drift (`database server <slug> container running`), and `node:converge` starts it again. A container that a destroy removes in the meantime is gone, not an error. Before the agent knows the active servers, it reports and starts none.
 - **Role removal:** Removing the `database` role deletes the role assignment, the Docker drop-in, and the kernel setting file (its live value stays until the next boot); Docker stays installed.
 
 ## Database servers
 
-A **database server** is a managed PostgreSQL 18 server running in an isolated container on a node with the `database` role. The Gateway generates and stores its admin password encrypted and uses it to create databases and scoped users.
+A **database server** is a managed PostgreSQL (`postgres:18`), MySQL (`mysql:8.4`), or Valkey (`valkey/valkey:8.1`) server running in an isolated Docker container on a node with the `database` role. The Gateway generates and stores its admin password encrypted and uses it to create databases and scoped users.
 
-### Creating a PostgreSQL server
+### Creating a database server
 
 [`database:server:create`](/api/database/server-create) creates the server record and its container in one `database_server.create` Operation (`202 Accepted`):
 
 1. Generates a random admin password and stores it encrypted on the server record.
-2. Starts the pinned `postgres:18`, `mysql:8.4`, or `valkey/valkey:8.1` container (`orbit-db-<slug>`) with its own Docker data volume (`orbit-<slug>-data`) and a per-server Instance bridge firewall rule (a failed first create closes it again; [`node:converge`](/api/node/converge) keeps the rule only for `active` servers). For SQL engines, when the volume is uninitialized, the agent mounts the initial password from a root-only `0600` tmpfs file for the first initialization run, removes the file, and replaces the container without any password variable so the admin password never appears in container metadata.
-3. Ensures a kept volume adopts the Gateway's admin password—resetting PostgreSQL's SCRAM verifier over local peer auth, running a one-shot `--skip-networking --init-file` reset (with SQL on stdin only) for MySQL when TCP login fails on an initialized volume, or publishing `/data/users.acl` under the per-server ACL lock (`valkey-<slug>.lock`) for Valkey—and verifies admin login and server version over TCP.
+2. Runs a temporary container against the server's Docker data volume (`orbit-<slug>-data`) to initialize the volume or adopt the Gateway's admin password on a kept volume—passing SQL passwords through a root-only tmpfs directory (`/run/orbit-init`, piped on stdin via `POSTGRES_PASSWORD_FILE` or `MYSQL_ROOT_PASSWORD_FILE`, and resetting PostgreSQL SCRAM verifiers or MySQL `--init-file` on kept volumes) or publishing `/data/users.acl` via native `ACL SETUSER` and `ACL SAVE` under the per-server ACL lock (`valkey-<slug>.lock`) for Valkey.
+3. Starts the permanent pinned `postgres:18`, `mysql:8.4`, or `valkey/valkey:8.1` container (`orbit-db-<slug>`) through `bollard` with no password environment variables, bound to the node's private address and (when present) the Instance bridge gateway, and verifies admin login and server version over TCP.
 4. Retrying `database:server:create` after a `failed` create with the same `slug`, `node`, `driver`, `tag`, and `port` resumes setup; an active server with the same `slug` or a failed retry that changes `node`, `driver`, `tag`, or `port` refuses with `database.server_slug_conflict`. Every database Operation that changes a server (including writes, imports, Valkey ACL updates, and default-user closure) claims a per-server fence (`409 operation.target_busy`), so concurrent changes to the same server never interleave. Reads (`database:query` without `write`, and `database:tables`) take no server fence: they run side by side and are refused only while a server Operation runs.
 
 ### Private publication
@@ -45,13 +45,13 @@ On PostgreSQL servers, local sockets use `peer` authentication and every TCP con
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
-| [`database:server:create`](/api/database/server-create) | `database_server.create` | Register and verify a managed PostgreSQL server on a `database` node. |
+| [`database:server:create`](/api/database/server-create) | `database_server.create` | Register and verify a managed PostgreSQL, MySQL, or Valkey server on a `database` node. |
 | [`database:server:list`](/api/database/server-list) | — | List registered database servers and their status (no passwords). |
 | [`database:server:show`](/api/database/server-show) | — | Show one database server, its node, port, and hosted databases (no passwords). |
 | [`database:server:update`](/api/database/server-update) | `database_server.close` | Enforce password authentication for the Valkey default user. |
 | [`database:server:destroy`](/api/database/server-destroy) | `database_server.destroy` | Remove an unused database server container while keeping its data volume. |
 
-PostgreSQL (`pgsql`, port 5432), MySQL (`mysql`, port 3306, TLS required) and Valkey (`redis`, port 6379) run in Docker on database Nodes. Each gets its own named data volume. A temporary container sets the admin credentials before the server starts. The permanent SQL containers can restart using the credentials stored in their volume. Valkey loads its saved ACL from the volume on every start.
+PostgreSQL (`pgsql`, port 5432), MySQL (`mysql`, port 3306, TLS required) and Valkey (`redis`, port 6379) run in Docker on database Nodes. Each gets its own named data volume. A temporary container sets the admin credentials before the server starts. The permanent SQL containers start again using the credentials stored in their volume. Valkey loads its saved ACL from the volume on every start.
 
 ## Databases
 
@@ -60,7 +60,7 @@ A **database** is an individual logical database hosted on a managed database se
 - **Scoped ownership and locale.** Orbit creates a PostgreSQL owner with access to its own database and verifies the login. PostgreSQL accepts an optional `C.UTF-8` or `C` locale at creation. Create application objects as the managed owner in schema `public`.
 - **Separate environments:** Development Instances and production Instances get separate databases so experiments and automated test runs never touch live data.
 - **Managed settings.** A managed connection keeps its identity and credentials. Attempts to update them return `409 database.server_connection_managed`.
-- **Safe retries.** An identical request within 24 hours of a failed create reuses the recorded names and credentials. A fresh create that finds a database owned by another login releases its reservation.
+- **Safe retries.** An identical request within 24 hours of a failed create reuses the recorded names and credentials. A new create that finds a database owned by another login releases its reservation.
 - **Registering existing databases.** [Register a database](/api/database/register) verifies the owner, its privileges, and its password before adding the connection. Orbit preserves the database and credentials during registration.
 - **Instance-owned databases and parallel test pools:** Passing `instance_id` (and optional `test_processes`, `1` to `32`, default `8`) to [`database:create`](/api/database/create) creates an Instance-owned SQL database together with its base test database (`<database>_test`) and numbered parallel worker databases (`<database>_test_test_1..N`) under a shared owner login per `(server, Instance)`. Instances borrow clean worker slots via [`database:test-pool:lease`](/api/database/test-pool-lease), reset and return them via [`database:test-pool:release`](/api/database/test-pool-release), and reclaim expired slots via [`database:test-pool:cleanup`](/api/database/test-pool-cleanup). Expired slots are never reused until cleaned.
 - **Safe removal.** Orbit refuses to [destroy a database](/api/database/destroy) while any Instance attaches it or while a test pool lease is active. The Node checks ownership and use before dropping databases. A shared owner login stays available to its other connections.

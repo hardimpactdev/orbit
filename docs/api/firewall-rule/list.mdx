@@ -26,7 +26,7 @@ curl -s -H "Authorization: Bearer $TOKEN" "$GATEWAY/api/v1/firewall-rules?node=b
 
 <Accordion title="Changes from Orbit">
 - `firewall-rule:list` replaces `firewall:list`. Nodes are filtered by name with `node` instead of `node_id`.
-- `managed` lists the ports Orbit keeps open; the node's table holds no rule for them, since its chains accept by default.
+- `managed` lists the protected ports Orbit derives from Gateway configuration and node settings; on dedicated nodes the agent's default-drop nftables host floor admits them, and on shared hosts with an external active `ufw` the table runs in coexistence mode.
 - `live` reads the node's nftables table instead of the last UFW report.
 </Accordion>
 

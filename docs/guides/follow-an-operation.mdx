@@ -96,7 +96,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     - **Resumed Operations.** The five long jobs—`node.add`, `instance.create`, `instance.deploy`, `instance.transfer` and `node.converge`—resume automatically under the **same Operation ID** when the Gateway starts again. While the Gateway is unreachable, polling calls fail at the network layer; once it comes back up, keep polling the same UUID. There is no separate `resumed` status: `status` stays `"running"` with `poll_after_seconds` backing off from `2` to `15`, or returns `"succeeded"` / `"failed"` immediately if the agent already finished and its journaled receipt was read. Before it resumes jobs, the Gateway reads node presence from the presence bucket, so a resumed job sees each live node online at once. Completed orders on the node are answered from the agent's results journal without running twice, and `progress` keeps phases reported before and after.
     - **Interrupted Operations.** Every other Operation is short and does not resume. After Gateway downtime, `operation:show` returns `status: "failed"`, `finished_at` set, `poll_after_seconds: null`, `result: null`, and `error` starting with `operation.interrupted`. The records it held are released, so stop polling and start the request again.
 
-    See [Operations](/concepts/operations#lifecycle-and-restarts) for what resumes and what each interrupted Operation leaves.
+    See [Operations](/concepts/operations#lifecycle-and-recovery) for what resumes and what each interrupted Operation leaves.
   </Step>
 
   <Step title="Read result on success" titleSize="h2">

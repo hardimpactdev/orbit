@@ -15,7 +15,7 @@ Each part of Orbit has one clear responsibility in the repository.
 | Extension core | `crates/extension` | Defines the `Extension` trait, `Registry`, `Switches` store trait, `Tool`, and `Refusal` types shared between the Gateway and optional extension crates (`crates/ext-*`). |
 | Node agent | `crates/agent` | Single Rust binary running as a systemd unit on every managed Linux node. Its `observer` reports heartbeats and node state; its `executor` carries out whole actions using ported system crates. |
 | Protocol | `crates/proto` | Shared Rust message types (`Order`, `Receipt`, `Heartbeat`, `NodeState`), role list, and NATS subject, stream, and KV bucket builders. |
-| Executor crates | `crates/{incus,host,git,docker,firewall,power,redact}` | Focused libraries used by the agent (and shared redaction in the Gateway) to talk directly to Incus, Docker, Linux host primitives, Git, kernel nftables, container sleep/wake, and secret redaction. |
+| Executor crates | `crates/{incus,host,git,docker,firewall,proxy,power,redact}` | Focused libraries used by the agent (and shared redaction in the Gateway) to talk directly to Incus, Docker (`bollard`), Linux host primitives, Git, kernel nftables, container egress proxying, container sleep/wake, and secret redaction. |
 | Proof workflows | `swamp/` | Swamp workflows used only for automated proofs, not for operating nodes. |
 
 Orbit has no CLI. Panels, scripts, and coding agents talk directly to the Gateway through the HTTP API or MCP server. Operations start only through the HTTP API, MCP, or the Gateway itself; node agents never start Operations.
@@ -74,11 +74,12 @@ One binary contains two modules:
 
 - **Observer (`observer/`).** Puts a heartbeat into the presence bucket every 5 seconds (including the node's public seal key), watches role files and package state, puts keyed state digests into the node state bucket, and supports read-only Tool Manager scans. A node counts as online for 15 seconds after its last presence put. Puts from unregistered node names are ignored until the node is added with [`node:add`](/api/node/add).
 - **Executor (`executor/`).** Pulls whole-action orders from JetStream, keeps a root-only results journal, and executes actions through focused Rust crates:
-  - `orbit-incus` uses typed Rust requests for Incus resources and streams files and command output over the local Unix socket. A container Process stages its unit over the file API, then validates and publishes it in one exec. A Schedule stages its script and units over the file API and applies them together in the guest. The agent queues final Schedule run records on the node when a release stops and retains them until the Gateway acknowledges them.
+  - `orbit-incus` — slim typed Rust client over `/var/lib/incus/unix.socket` for Incus resources, streaming files, and command output without shelling out to the `incus` CLI. A container Process stages its unit over the file API, then validates and publishes it in one exec. A Schedule stages its script and units over the file API and applies them together in the guest. The agent queues final Schedule run records on the node when a release stops and retains them until the Gateway acknowledges them.
   - `orbit-host` — manages files, `.env` editing, systemd units, HTTP probes, apt packages, PostgreSQL helpers, and locks on the host or inside an Incus container.
-  - `orbit-git` — handles repository mirrors, fetches, bundles, and checkouts with in-memory credentials.
-  - `orbit-docker` — talks directly to the Docker Engine API over its Unix socket for managed database containers, images, and volumes.
-  - `orbit-firewall` — manages the node's nftables table directly over netlink.
+  - `orbit-git` — slim typed Git client for repository mirrors, fetches, bundles, and checkouts with in-memory credentials.
+  - `orbit-docker` — typed Docker Engine client built on `bollard` over `/var/run/docker.sock` for managed database servers (PostgreSQL, MySQL, Valkey), `docker` Processes, and `orbit-reverb`.
+  - `orbit-firewall` — manages the node's nftables table directly over kernel netlink (plus a two-rule bridge coexistence shim when an external active `ufw` is present).
+  - `orbit-proxy` — standalone Rust HTTP/CONNECT egress proxy (`orbit-proxy.service`) on `<bridge-gw>:3128` enforcing socket-boundary IP and private-TLD checks for Instance containers.
   - `orbit-power` — freezes and wakes development Instance containers using swap-backed memory snapshots.
   - `orbit-redact` — provides the shared key sanitizer (deciding which keys are secret while preserving allowlisted public keys and numeric metrics) and secret-pattern text redaction for logs, Activity properties, and error outputs (shared with the Gateway).
 
@@ -87,9 +88,9 @@ One binary contains two modules:
 `orbit-agent` is managed as a core [Tool](/concepts/tools) (manager `agent`) and cannot be removed. When updated to a pinned release:
 
 1. Downloads the release tarball and verifies its SHA-256 digest before unpacking.
-2. Builds the next complete runtime version folder (`/opt/orbit-runtime/<version>`), hard-linking shared runtime parts such as PHP and Composer alongside the new agent binary.
+2. Builds the next versioned agent folder (`/opt/orbit-agent/<version>`) beside the running version.
 3. Journals the result and sends its receipt, then runs the swap from a transient systemd unit (`orbit-agent-install.service`).
-4. Flips `current`, cycles the agent service, and requires a heartbeat within 30 seconds plus 5 seconds of staying active; it also cycles the agent inside running Instance containers that mount the runtime folder read-only.
+4. Flips `/opt/orbit-agent/current`, cycles the agent service, and requires a heartbeat within 30 seconds plus 5 seconds of staying active.
 5. Automatically flips `current` back to the previous version if any health check fails.
 
 ### Node firewall
@@ -118,6 +119,7 @@ Each change replaces the whole table in one kernel transaction, so the node neve
 | `firewall.rule_overlap` | A rule for both protocols would sit beside a `tcp` or `udp` rule on the same port and source. |
 | `firewall.rule_id_taken` | Another rule already has this `id`. |
 | `firewall.rule_limit` | The node already holds 512 rules. |
+| `firewall.allow_unavailable` | An external active firewall owns inbound access on this shared host, so operator `allow` rules are refused. |
 | `firewall.apply_failed`, `firewall.verify_failed` | The kernel refused the table, or the table read back differs. Nothing changed on refusal. |
 | `firewall.read_failed`, `firewall.store_failed` | The table or the rules file could not be read or written. |
 
@@ -142,7 +144,7 @@ A node is any Linux machine enrolled in an Orbit fleet. Roles are assigned durin
 | `gateway` | Marks the node running the Gateway, NATS JetStream, and the Gateway SQLite database. |
 | `app-dev` | Hosts development Instances in Incus containers (creating `/var/lib/orbit/instance-pool` and its own btrfs pool on nested nodes, with AppArmor off inside containers and role downloads routed through the node's egress proxy) with Caddy, Mailpit, FrankenPHP, static PHP, and Composer. |
 | `app-prod` | Hosts production Instances in Incus release containers with Caddy and the production PHP runtime. |
-| `database` | Runs managed PostgreSQL database servers in Docker. |
+| `database` | Runs managed PostgreSQL, MySQL, and Valkey database servers in Docker. |
 | `websocket` | Runs the Reverb websocket server and Caddy. |
 | `vpn` | Runs the fleet's WireGuard hub and private DNS server. |
 | `ingress` | Runs the public edge web proxy for Routes. |

@@ -3772,7 +3772,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.create` Operation that reserves the domain (or restarts an identical `failed` Route), runs a web proxy converge (`route.caddy_converge`) on the serving node, and for an Instance Route records `instances.domain` and `APP_URL` and writes `APP_URL` to the Instance's `.env` (rolling back on `route.app_url_failed`).",
+        "description": "Starts a `route.create` Operation that reserves the domain (or retries an identical `failed` Route), runs a web proxy converge (`route.caddy_converge`) on the serving node, and for an Instance Route records `instances.domain` and `APP_URL` and writes `APP_URL` to the Instance's `.env` (rolling back on `route.app_url_failed`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"

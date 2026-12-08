@@ -77,6 +77,6 @@ Each command prints one JSON line with the root's `source` (`generated` or `impo
 | `fleet_ca.key_invalid` | The key is encrypted, a SEC1 `EC PRIVATE KEY` (convert it with `openssl pkcs8 -topk8 -nocrypt`), or not a key. |
 | `fleet_ca.key_mismatch` | The key does not belong to the certificate. |
 
-A refused import leaves the stored root as it was. After a replaced root, [converge](/api/node/converge) every node: each gets a new node CA, and its Instance images rebuild with the new root.
+A refused import leaves the stored root as it was. After a replaced root, [converge](/api/node/converge) every node: each gets a new node CA, and its Instance images build again with the new root.
 
 To trust the root on a device, save the `certificate` from `fleet-ca show` as a file and add it to the device's trust store.

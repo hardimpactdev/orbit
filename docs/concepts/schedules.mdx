@@ -29,7 +29,7 @@ A **Project schedule** is a Schedule every new development Instance of a Project
 
 Each run starts as the Instance's app account, `www-data`, in a login Bash shell with a clean environment: `HOME=/var/www`, the container's `PATH` (the runtime folder's PHP and programs first), `USER`, `LOGNAME`, and `SHELL`. Nothing else from systemd's or Orbit's environment reaches the command. For Laravel Projects, the working directory is the application folder; for other Projects, it is `/srv/workspace`. A run that is still going when the timer fires again is not started twice, because systemd starts a service only once at a time.
 
-The timer sets `Persistent=false` and `DeferReactivation=true`, so restarting a container or rolling back a production release never fires catch-up runs for time spent stopped.
+The timer sets `Persistent=false` and `DeferReactivation=true`, so cycling a container or rolling back a production release never fires catch-up runs for time spent stopped.
 
 ### Where the command is kept
 

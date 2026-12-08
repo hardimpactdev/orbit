@@ -9,7 +9,7 @@ Issues a new public key and signing secret for the app. The app ID stays the sam
 
 The Gateway publishes the updated app before rolling out its credentials. Orbit updates each attached Instance's stored `REVERB_*` environment. Awake Instances get the new values in `.env` and running units reload. Asleep, inactive, or offline development Instances report `skipped` in `result.instance_rollout`. Their stored values are available for the next environment sync.
 
-Use the new public key for new client connections. Reverb reloads the credentials without restarting the container.
+Use the new public key for new client connections. Reverb reloads the credentials without stopping the container.
 
 Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `websocket.app_rotate` with the same target replays the stored Operation (`202 Accepted`); reusing it for `websocket.app_rotate` with a different target returns `409` (`operation.idempotency_conflict`); reusing it across a different WebSocket registry kind (`websocket.app_create`, `websocket.app_destroy`, `websocket.sync`) returns `409` (`websocket.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries). See [Operation status](/api/operation/show) for the result.
 

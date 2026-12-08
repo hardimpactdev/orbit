@@ -47,7 +47,7 @@ sequenceDiagram
     %%> What it does:
     %%> - loads the node's whole Caddy configuration with the new domain and publication through the admin socket; the old domain goes in the same step
     opt TLS probe, edge firewall, and private DNS (not built yet)
-      %% not built yet: TLS SNI probe before cutover, opening/closing edge ufw 80/443 on publication change, and moving private DNS on VPN node with 31 s DNS grace wait for domains outside the Gateway suffix
+      %% not built yet: TLS SNI probe before cutover, and moving private DNS on VPN node with 31 s DNS grace wait for domains outside the Gateway suffix
       A->>N: Probe TLS · update edge · move DNS (31 s)<br/>not built yet
     end
     alt converge succeeds
@@ -63,7 +63,7 @@ sequenceDiagram
         %%> - a failed write restores the Route, the Instance's `domain` and the `APP_URL` it stored before (saved with the forward record), renders the old domain again, and fails the Operation (`route.app_url_failed`)
         opt an active, awake development Instance
           GW->>A: instance.dev_env order<br/>domain · dev_servers
-          A->>N: Rewrite /etc/orbit/instance.env<br/>restart running vite or vp-dev
+          A->>N: Rewrite /etc/orbit/instance.env<br/>cycle running vite or vp-dev
           %%> - the container's `APP_URL` and `ORBIT_DEV_SERVER_ORIGIN` follow the new domain; no unit is rendered again
           %%> - a sleeping Instance gets the file on its next wake
         end

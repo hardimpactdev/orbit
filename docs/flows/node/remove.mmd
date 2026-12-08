@@ -47,7 +47,6 @@ sequenceDiagram
       loop each role except gateway and vpn, failed ones included
         Note over GW: Check node liveness<br/>15 s presence window
         %%> What it does:
-        %%> - skips any role whose `role.remove.<role>` step already finished before a Gateway restart
         %%> - fails with `node.unreachable` when the node is offline
         GW->>B: Publish role.remove order<br/>orbit.agent.{node}.orders
         %%> What it does:
@@ -61,8 +60,6 @@ sequenceDiagram
         B-->>GW: Deliver receipt
       end
       Note over GW: Check node liveness<br/>15 s presence window
-      %%> What it does:
-      %%> - skips `node.remove` if its step already finished before a Gateway restart
       GW->>B: Publish node.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a sealed JetStream `Order` (`node.remove`, 30-second timeout) with order ID `<operation>.node.remove.0` when the node is online (a presence put within the last 15 seconds)

@@ -52,7 +52,7 @@ sequenceDiagram
     else node is online
       %% not built yet: restoring public recovery SSH when the last role leaves and withdrawing fleet Caddy sites and private DNS records
       opt the last role leaves (being built)
-        Note over N: Keep public SSH access (being built)<br/>ufw recovery rule
+        Note over N: Keep public SSH access (being built)<br/>SSH recovery rule
         %%> Status:
         %%> - being built: restoring public recovery SSH before removing the node's last role
       end

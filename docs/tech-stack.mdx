@@ -15,11 +15,12 @@ The control plane, node agent, and system libraries live in one Cargo workspace 
 | `crates/extension` | `orbit-extension` | Extension trait, switch registry, store trait, MCP tool descriptors, and refusal types for optional `crates/ext-*` extension crates. |
 | `crates/agent` | `orbit-agent` | Node daemon containing the `observer` and `executor` modules, including self-update as a core Tool. |
 | `crates/proto` | `orbit-proto` | Shared message types, role list, and NATS subject and JetStream stream builders. |
-| `crates/incus` | `orbit-incus` | Incus REST API client over the Unix socket for containers, snapshots, devices, pools, projects, profiles, networks, and exec. |
+| `crates/incus` | `orbit-incus` | Slim typed Rust client over `/var/lib/incus/unix.socket` for containers, snapshots, devices, pools, projects, profiles, networks, files, and exec. |
 | `crates/host` | `orbit-host` | Host and container primitives for files, `.env` editing, systemd units, HTTP probes, apt packages, PostgreSQL helpers, and locks. |
-| `crates/git` | `orbit-git` | Git fetch, bundle, checkout, and worktree inspection on the host or inside a container. |
-| `crates/docker` | `orbit-docker` | Docker Engine API client over the Unix socket for containers, images, and volumes. |
-| `crates/firewall` | `orbit-firewall` | Native Linux nftables table management over netlink. |
+| `crates/git` | `orbit-git` | Slim typed Git client for fetch, bundle, checkout, and worktree inspection on the host or inside a container. |
+| `crates/docker` | `orbit-docker` | Typed Docker Engine client built on `bollard` over `/var/run/docker.sock` for database servers, `docker` Processes, and `orbit-reverb`. |
+| `crates/firewall` | `orbit-firewall` | Native Linux nftables table management over kernel netlink (with a two-rule bridge coexistence shim for shared hosts). |
+| `crates/proxy` | `orbit-proxy` | Standalone Rust HTTP/CONNECT egress proxy (`hyper` + `tokio`) enforcing socket-boundary IP and private-TLD checks for Instance containers. |
 | `crates/power` | `orbit-power` | Swap-backed freeze and prefetched wake for development Instance containers. |
 | `crates/redact` | `orbit-redact` | Shared secret redaction for logs, errors, and Operation inputs. |
 
@@ -28,7 +29,8 @@ The control plane, node agent, and system libraries live in one Cargo workspace 
 - **Async runtime:** `tokio` (multi-threaded runtime, timers, networking, and signals) and `futures`.
 - **Gateway framework and data layer:** `laravel-rust` (on `axum` and `sqlx`) for the application lifecycle, routing, bearer middleware, service container, HTTP tests, and SQLite database access in WAL mode. Pending database schema files run automatically when the Gateway starts.
 - **Encrypted secrets:** Every stored secret—database passwords, WebSocket app secrets, Instance `.env` values, and Process and Project process specs—is stored in a `laravel-rust` `Encrypted<T>` column encrypted with the Gateway's `APP_KEY`. Key rotation uses `APP_PREVIOUS_KEYS`, and the Gateway refuses to start without a valid `APP_KEY`.
-- **Messaging:** `async-nats` for NATS JetStream key-value buckets that hold node presence and node state, and JetStream whole-action orders, receipts, and transfer object storage.
+- **Messaging:** `async-nats` for NATS JetStream key-value buckets (`orbit_presence`, `orbit_node_state`, `orbit_websocket_apps`), Core NATS request/reply calls, direct post-commit live events, and JetStream whole-action orders, receipts, and transfer object storage.
+- **Containers and PKI:** `bollard` (in `orbit-docker`) for Docker Engine calls over `/var/run/docker.sock`, `hyper` (in `orbit-proxy`) for the standalone container egress proxy, and `rcgen` (in `orbit-gateway`) for the Fleet Root CA and per-node intermediate certificates.
 - **Private DNS:** `hickory-server` inside the agent on `vpn` nodes for authoritative private fleet DNS.
 - **Serialization and observability:** `serde`, `serde_json`, `chrono`, `uuid`, `tracing`, `anyhow`, and `libc`.
 
@@ -43,9 +45,10 @@ Orbit combines its Rust binaries with proven Linux services on managed nodes.
 | **Incus** | Runs isolated Linux containers for development Instances on `app-dev` nodes and release containers on `app-prod` nodes. |
 | **FrankenPHP and static PHP** | Serves web traffic inside Instance containers (FrankenPHP) and provides the CLI PHP binary from the runtime folder (mounted read-only in development Instances, part of the image in production releases). |
 | **Node.js and Vite+** | Ship in the same runtime folder with `npm`, `npx` and `vp` (Vite+ installs its own package from the lock in its pinned release archive), so Instances run Node tooling and `vite` or `vp-dev` Processes without a Project install. |
-| **Docker** | Runs managed PostgreSQL database servers on `database` nodes. |
-| **Caddy** | Serves HTTP and HTTPS traffic for Routes and Cluster Routers. |
-| **Reverb** | Runs the managed realtime websocket server (one server per `websocket` node). |
+| **Docker** | Runs managed PostgreSQL, MySQL, and Valkey database servers on `database` nodes, `docker` Processes, and the `orbit-reverb` container on `websocket` nodes. |
+| **Caddy** | Managed `<prefix>-caddy` driven through its `admin.sock` JSON API for Routes, Fleet Root CA intermediates, and per-host request counters. |
+| **orbit-proxy** | Standalone Rust HTTP/CONNECT egress proxy (`orbit-proxy.service`) on `<bridge-gw>:3128` validating resolved IPs at the socket boundary for containers. |
+| **Reverb** | Upstream Laravel Reverb (`orbit-reverb`) container per `websocket` node, hot-reloading a bind-mounted `apps.json` fed from NATS KV `orbit_websocket_apps`. |
 | **WireGuard** | Connects fleet nodes in a hub-and-peer private network managed by the `vpn` role. |
 | **nftables** | Enforces per-node operator firewall rules managed directly over kernel netlink. |
 | **systemd** | Supervises `orbit-gateway`, NATS, `orbit-agent`, Instance Processes, and Schedules on Linux nodes and inside containers. |

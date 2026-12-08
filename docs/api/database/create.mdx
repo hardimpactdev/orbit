@@ -31,7 +31,7 @@ description: "Create a managed PostgreSQL or MySQL database and owner login, or 
      - **PostgreSQL.** Creates the login and any missing databases, limits database and schema access, and verifies the owner login. A database held by another owner returns `database.name_conflict`.
      - **MySQL.** Creates the login and any missing schemas, applies grants on the named schemas and test pool, and verifies the owner login over TLS. An existing schema without the owner's grants returns `database.name_conflict`.
      - **Valkey.** Checks the logical database index, applies the scoped user's rules with `ACL SETUSER`, verifies the login, and persists the change with `ACL SAVE`.
-  6. Marks the connection `active` on success or `failed` on failure. When a fresh create finds a conflicting database before making changes, the Gateway releases the reservation.
+  6. Marks the connection `active` on success or `failed` on failure. When a new create finds a conflicting database before making changes, the Gateway releases the reservation.
 - **Redaction**: Passwords are stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 

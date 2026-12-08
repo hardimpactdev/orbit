@@ -34,7 +34,7 @@ The Gateway keeps one in-process lock map for everything an admission or a runni
 
 A running Operation also holds the Instances it works on: the Instance in its input, a production Instance's candidate during `instance.clone`, and the Instance a `route:target:set` moves away from. A Route Operation (`route.create`, `route.update`, `route.target_set` or `route.destroy`) also holds its Route, so another Operation on that Route answers `409 operation.target_busy`. Recording the Operation takes the hold, so the next admission sees it. The Operation's end releases it. A rejected admission whose transaction rolls back takes no hold.
 
-Some admissions wait for a hold to end, such as a change of an Instance's Processes or Schedules (up to 30 seconds, then `409 process.operation_busy`). Such a wait wakes as soon as a hold is released; it does not poll. The map lives in memory. After a Gateway restart, every running Operation takes its holds again from its stored input before any job resumes.
+Some admissions wait for a hold to end, such as a change of an Instance's Processes or Schedules (up to 30 seconds, then `409 process.operation_busy`). Such a wait wakes as soon as a hold is released; it does not poll. The map lives in memory. After the Gateway stops and starts again, every running Operation takes its holds again from its stored input before any job resumes.
 
 ## Safe retries
 
@@ -117,7 +117,7 @@ Example of a newly admitted `running` Operation:
 }
 ```
 
-## Lifecycle and restarts
+## Lifecycle and recovery
 
 An Operation moves through three states:
 
@@ -157,13 +157,9 @@ A resumed job works as follows:
 
 Every other kind runs in one Gateway task. A secret it needs that no record holds (a new database login's password, a candidate Process spec, an `env:update` value, the admitted setup steps, a Conn session's seal key) lives only in that task's memory. The database never holds it, not even encrypted.
 
-When the Gateway starts again, every `running` short Operation is marked `failed` with `finished_at` set, `poll_after_seconds` set to `null`, and this `error`:
+When the Gateway starts again, every `running` short Operation is marked `failed` with `finished_at` set, `poll_after_seconds` set to `null`, and an `error` starting with `operation.interrupted` indicating that the Gateway stopped while the Operation ran and the caller should run it again.
 
-```text
-operation.interrupted: the Gateway restarted while this Operation ran; run it again
-```
-
-A durable Operation whose job cannot be rebuilt (a malformed `input`, or nodes another job holds) ends the same way.
+A durable Operation whose job cannot be constructed from its stored records (a malformed `input`, or nodes another job holds) ends the same way.
 
 Startup recovery also puts the records an interrupted Operation held into the state its own failure path writes, so the caller's retry is admitted:
 

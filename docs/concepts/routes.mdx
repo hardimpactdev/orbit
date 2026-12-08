@@ -58,7 +58,7 @@ A converge publishes `active` Routes, plus the `pending` Route its own Operation
 
 Every change keeps what only the node knows: each production Instance's live release. Caddy saves each configuration it applies and starts from the last one (`caddy run --resume`), so after a reboot it serves the same Routes before the agent runs.
 
-Route upstreams always live on the node or inside the fleet, so the web proxy connects to them directly and never sends upstream requests through the node's egress proxy (such as the proxy set via [`node:add`](/api/node/add) `instance_proxy` or host proxy environment variables). The same holds for a sleeping Instance's wake request to the Gateway and for a Cluster Router's requests to member nodes.
+Route upstreams always live on the node or inside the fleet, so the web proxy connects to them directly and never sends upstream requests through the node's egress proxy (such as the proxy set via [`node:add`](/api/node/add) `instance_proxy` or host proxy environment variables). The same holds for a Cluster Router's requests to member nodes.
 
 If Caddy refuses a configuration, it keeps serving its previous one and the [Operation](/concepts/operations) reports the error. Running convergence again produces the exact same configuration.
 
@@ -68,7 +68,7 @@ A Route Operation (`route.create`, `route.update`, `route.target_set` or `route.
 
 Each converge names the Routes that another running Operation holds in `keep`. The node leaves those Routes as it serves them, and their own Operation publishes or withdraws them. Sends to one node run one at a time: a converge waits while another send to the same node runs, so the node applies the site sets in the order the Gateway computed them. This wait is short and never refuses the Operation.
 
-A Route change also holds the Instances it touches, since it rewrites their domain, `APP_URL`, `.env` and dev-server units. `route:create`, `route:update`, `route:target:set`, `route:destroy` and a domain `instance:rename` answer `409 operation.target_busy` while a deploy, rollback, `env:sync`, Process change or another Operation holds the target Instance (or, for `route:target:set`, the Route's current Instance). While the Route change runs, it holds its Instances the same way (`route:target:set` holds both the new and the previous Instance): a deploy, rollback or other Instance change is refused or waits.
+A Route change also holds the Instances it touches, since it rewrites their domain, `APP_URL`, `.env`, and `instance.env`. `route:create`, `route:update`, `route:target:set`, `route:destroy` and a domain `instance:rename` answer `409 operation.target_busy` while a deploy, rollback, `env:sync`, Process change or another Operation holds the target Instance (or, for `route:target:set`, the Route's current Instance). While the Route change runs, it holds its Instances the same way (`route:target:set` holds both the new and the previous Instance): a deploy, rollback or other Instance change is refused or waits.
 
 ## Serving a Cluster through its Router
 
