@@ -718,3 +718,51 @@ async fn restart_on_deploy_opt_out_reaches_production_env_sync(app: Application)
         sync_run.params
     );
 }
+
+/// Orbit's `UpdateInstanceEnvironmentAction` stores the key of a production Instance before its first release: the sync
+/// contacts no node, and the first release's `.env` holds the key.
+#[laravel::test(app = release_agent)]
+async fn env_update_before_the_first_release_reaches_that_release(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes(&agent).await;
+    let id = production(false).await;
+    let (st, res) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/instances/{id}/environment/STRIPE_SECRET"),
+        Some(json!({"value": "sk-first-release"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["kind"], "env.sync");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["release"], "pending");
+    assert!(agent.runs().is_empty(), "{:?}", agent.runs());
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().environment["STRIPE_SECRET"],
+        "sk-first-release"
+    );
+    // env:sync still has nothing to sync before the first release.
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/environment/sync"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (st, res["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("process.target_inactive"))
+    );
+
+    let done = deploy(&s, id, &"2".repeat(40)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let release = &of(&agent.runs(), action::INSTANCE_DEPLOY)[0];
+    let env = release["environment"].as_str().unwrap();
+    assert!(
+        env.lines().any(|l| l == "STRIPE_SECRET=sk-first-release"),
+        "the first release's .env lacks the key"
+    );
+}

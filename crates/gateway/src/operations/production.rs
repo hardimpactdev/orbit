@@ -414,10 +414,15 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
 
 /// env.sync of a production Instance (Orbit's production `env:sync`): the live release gets the `.env` the Gateway
 /// renders from the Instance's values, its configuration cache again when it has one and a web server reload; then the
-/// Instance's running Processes that restart on deploy restart. The next deploy renders the same `.env`.
+/// Instance's running Processes that restart on deploy restart. The next deploy renders the same `.env`. Before the
+/// first release it contacts no node and answers `release: pending`.
 pub async fn sync_environment(state: AppState, id: i64) -> JobResult {
     let started = Instant::now();
     let (i, p) = load(id).await?;
+    if i.release_live.is_none() {
+        // No release holds a `.env` yet: the first release renders the stored values.
+        return Ok(json!({"instance_id": i.id, "release": "pending"}));
+    }
     require_online(&state, &i.node).await?;
     let restart: Vec<Value> = crate::db::processes::list_processes(
         &crate::db::processes::Owner::Instance(i.id),

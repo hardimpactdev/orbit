@@ -6516,7 +6516,7 @@
         "tags": [
           "Environment"
         ],
-        "description": "Stores one environment variable encrypted in SQLite and starts `env.sync` (production Instances) or `instance.sync_environment` (development Instances) to write it into the Instance's `.env`.",
+        "description": "Stores one environment variable encrypted in SQLite and starts `env.sync` (production Instances) or `instance.sync_environment` (development Instances) to write it into the Instance's `.env`. Before a production Instance's first release, `env.sync` contacts no node and succeeds with `release: pending`; the first release renders the value.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -6568,7 +6568,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `process.target_inactive`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `process.target_inactive` for a stopped development Instance).",
             "content": {
               "application/json": {
                 "schema": {

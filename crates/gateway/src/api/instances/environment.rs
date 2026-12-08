@@ -3,7 +3,8 @@
 //!
 //! A production Instance syncs through its live release (`env.sync`, Orbit's production `env:sync`): the release gets
 //! the `.env` the Gateway renders, its configuration cache again and a web server reload, and its running Processes
-//! that restart on deploy restart. `env:update` of a production Instance stores the value and starts that sync.
+//! that restart on deploy restart. `env:update` of a production Instance stores the value and starts that sync; before
+//! the first release the sync contacts no node and answers `release: pending`, and the first release renders the value.
 //!
 //! A development Instance:
 //! `env:update` stores the value encrypted and then runs the sync for that one key, so the Instance's `.env` holds the
@@ -70,14 +71,20 @@ fn update_body(body: Result<Json<Value>, JsonRejection>) -> ApiResult<String> {
         .map_err(|_| refused())
 }
 
-/// A production Instance whose live release can take a sync: active, with no other change running.
-async fn production_ready(i: &idb::Instance) -> ApiResult<()> {
+/// A production Instance whose values can change: active, with no other change running.
+async fn production_settled(i: &idb::Instance) -> ApiResult<()> {
     if i.status != status::ACTIVE || idb::busy(i.id, &operations::instances::busy_kinds()).await? {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             format!("instance {} is {} or busy", i.id, i.status),
         ));
     }
+    Ok(())
+}
+
+/// A production Instance whose live release can take a sync: settled, with a live release.
+async fn production_ready(i: &idb::Instance) -> ApiResult<()> {
+    production_settled(i).await?;
     if i.release_live.is_none() {
         return Err(ApiError::conflict(
             "process.target_inactive",
@@ -100,7 +107,8 @@ async fn update(
     if found.is_production() {
         let (instance_id, op) = crate::api::transaction(async || {
             let i = find(&id).await?;
-            production_ready(&i).await?;
+            // Before the first release the value is only stored: the sync finds no release and the release renders it.
+            production_settled(&i).await?;
             let mut after = i.environment.clone();
             after.insert(key.clone(), Value::String(value.clone()));
             environment::validate(&after).map_err(|e| invalid(&e))?;
