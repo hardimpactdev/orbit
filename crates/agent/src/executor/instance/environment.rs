@@ -299,12 +299,12 @@ mod tests {
     }
 
     fn respond(mut stream: UnixStream, status: &str, headers: &str, body: &str) {
-        write!(
-            stream,
+        // The client rejects a symlink from its headers and can close before a separate body write.
+        let response = format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}\r\n{body}",
             body.len()
-        )
-        .unwrap();
+        );
+        stream.write_all(response.as_bytes()).unwrap();
     }
 
     fn mock_sync(serve_files: impl FnOnce(UnixListener) + Send + 'static) -> Result<Value, String> {
