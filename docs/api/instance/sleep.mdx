@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/sleep"
 description: "Put a development Instance to sleep to free its node's memory."
 ---
 
-Puts a development Instance to sleep. The node freezes its container, or stops it when its memory does not fit in swap, so an Instance nobody visits costs almost no memory. The next visit to one of its Routes wakes it again through the [runtime activation](/api/instance/runtime-activation) endpoint, and [`instance:wake`](/api/instance/wake) wakes it on request.
+Puts a development Instance to sleep. The node freezes its container, or stops it when its memory does not fit in swap, so an Instance nobody visits costs almost no memory. The next visit to one of its Routes wakes it again on its node (see [How a visit wakes the Instance](/concepts/sleep-transfer-and-logs#how-a-visit-wakes-the-instance)), and [`instance:wake`](/api/instance/wake) wakes it on request. The Gateway's idle check starts the same sleep for an Instance nobody visited for a whole idle window (see [How Orbit knows an Instance is idle](/concepts/sleep-transfer-and-logs#how-orbit-knows-an-instance-is-idle)).
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/12/sleep
@@ -15,7 +15,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.sleep` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Admission**: the Instance must be `active`, and no other lifecycle Operation (create, deploy, destroy, sleep, wake, transfer or an attachment change) may hold it (`409 instance.lifecycle_busy`).
-- **Execution**: starts an `instance.sleep` Operation and returns `202 Accepted`. Publishes a sealed `instance.sleep` order (`<operation>.instance.sleep.0`) with `route: false` when no active app Route serves the Instance (without `route`, the node checks the wake handler), and the Instance's recorded `address`, which the node reserves on the container's network interface first so a container that sleep stops boots at the same address. Only then does the node check that its Caddy sends visits to the wake handler; an Instance without a Route sleeps without that check. A node whose agent does not name `instance.sleep.route` and `instance.sleep.address` in its heartbeat gets neither: it checks the wake handler and reserves no address. When the node's Caddy does not yet send visits to the wake handler, the Gateway renders the node's Routes again (`<operation>.route.caddy-converge.0`) and tries once more (`<operation>.instance.sleep.1`). A sleep the node could not finish (`instance.container_sleep_incomplete`) is followed by a wake (`<operation>.instance.wake.0`), so the Instance is not left unavailable.
+- **Execution**: starts an `instance.sleep` Operation and returns `202 Accepted`. Publishes a sealed `instance.sleep` order (`<operation>.instance.sleep.0`) with the Instance's recorded `address`, which the node reserves on the container's network interface first so a container that sleep stops boots at the same address. The node then points the Instance's Routes at its agent's wake socket, and freezes or stops the container; a freeze that fails while the container still runs points the Routes back. A sleep the node could not finish (`instance.container_sleep_incomplete`) is followed by a wake (`<operation>.instance.wake.0`), so the Instance is not left unavailable.
 - **Result**: on success the Instance's `power` is `asleep` and the result holds the node's report: `sleep` (`frozen` or `stopped`), the memory plan and the bytes reclaimed.
 - **Repeating**: a sleep of a sleeping Instance is safe; the node holds one lock per Instance.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
@@ -28,8 +28,10 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 - Replaced CLI, idle sweep, Conn callers, and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`).
 - Removed the pre-admission signed live-guest read and `409 instance.executor_unavailable`: admission checks Gateway records only, and the Operation checks node liveness and container presence on execution.
 - Replaced signed executor attempts and explicit journal-read RPC with sealed whole-action `instance.sleep` orders (`<operation>.instance.sleep.0`) on NATS JetStream (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`).
-- Added automatic recovery inside the Operation: `instance.sleep_route_unready` triggers `route.caddy_converge` and one retry, and `instance.container_sleep_incomplete` triggers `instance.wake` so the container is not left unavailable.
-- Automatic idle sleep sweep, Conn-triggered sleep, task liveness guard (and last read of T3 threads), container schedule timer quiescing, and production Instance sleep are kept in the flow as not built yet.
+- Added automatic recovery inside the Operation: `instance.container_sleep_incomplete` triggers `instance.wake` so the container is not left unavailable.
+- The node points the Instance's Routes at its agent's wake socket before the freeze, instead of an asleep marker that sends visits to the Gateway; no wake handler check or Route render precedes the sleep.
+- The idle sleep reads Caddy's per-host request counters through the agent once per sleep interval, instead of access log times.
+- Conn-triggered sleep, task liveness guard (and last read of T3 threads), container schedule timer quiescing, and production Instance sleep are kept in the flow as not built yet.
 </Accordion>
 
 ## Error codes
@@ -44,4 +46,4 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
-A sleep that fails on the node reports one of these codes in the Operation's `error`: `instance.sleep_route_unready`, `instance.container_sleep_incomplete`, `instance.container_frozen_unmanaged` or `instance.container_freeze_failed`.
+A sleep that fails on the node reports one of these codes in the Operation's `error`: `instance.container_sleep_incomplete`, `instance.container_frozen_unmanaged` or `instance.container_freeze_failed`.

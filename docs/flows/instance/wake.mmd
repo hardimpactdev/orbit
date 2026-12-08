@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/wake.mmd
   %% command: instance:wake
   %% kind: instance.wake
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; Caddy visits use the separate runtime-activation endpoint
+  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; a visit wakes the Instance on its node through the agent's wake.sock, without the Gateway
   %% deviation: Whole-action instance.wake over NATS JetStream orders and receipts replaces signed WebSocket wake plus Swamp fallback for stopped containers — the agent boots a stopped container itself
   %% not built yet: container ldconfig -X and update-ca-certificates updates on wake
   %% not built yet: wait up to 30 s for T3 server environment endpoint (instance.t3_unready)
@@ -21,7 +21,7 @@ sequenceDiagram
   C->>GW: instance:wake<br/>POST /api/v1/instances/{instance}/wake
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/wake` with a bearer token and optional `Idempotency-Key` header
-  %%> - a visitor hitting a sleeping Route uses `GET /api/v1/runtime-activations/app-instance/{instance}` instead
+  %%> - a visit to a sleeping Route never comes here: Caddy sends it to the agent's `wake.sock`, which runs the same wake on the node, proxies the visit, and tells the Gateway (`orbit.agent.{node}.power`)
   Note over GW: Admit<br/>active · no lifecycle Operation
   %%> Guards:
   %%> - bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
@@ -31,13 +31,13 @@ sequenceDiagram
   else admitted
     GW-->>C: 202 Accepted<br/>instance.wake Operation · poll_after_seconds
     GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · <op>.instance.wake.0 · dev_env
-    A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · wait for systemd · keep marker
+    A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · wait for systemd · Routes on wake.sock
     %%> What it does:
     %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores pages through the restore pool, unfreezes, and closes swap limits
     %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake; a boot first reserves the recorded `address` on `eth0`
-    %%> - a resumed or booted container that holds another address than `address` is stopped again, keeps its asleep marker, and fails with `instance.address_changed`; a running container at `address` whose `eth0` reserves none gets it reserved
-    %%> - with `dev_env`, waits for systemd and keeps the asleep marker while it writes the container's `instance.env`; when the file changed (the domain changed while the Instance slept), restarts the running `vite` or `vp-dev` unit
-    %%> - then closes swap limits, waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), and removes the asleep marker
+    %%> - a resumed or booted container that holds another address than `address` is stopped again, keeps its Routes on the agent's `wake.sock`, and fails with `instance.address_changed`; a running container at `address` whose `eth0` reserves none gets it reserved
+    %%> - with `dev_env` (or the newer file the node kept while the Instance slept), waits for systemd and writes the container's `instance.env` before visitors reach it; when the file changed (the domain changed while the Instance slept), restarts the running `vite` or `vp-dev` unit
+    %%> - then closes swap limits, waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), and points the Routes' upstream files back at the container
     %%> Not built yet:
     %%> - `ldconfig -X`, `update-ca-certificates`, and waiting up to 30 s for T3 (`instance.t3_unready`)
     alt awake
@@ -48,7 +48,7 @@ sequenceDiagram
         Note over GW: Renew Gateway and held sessions<br/>extend dated sessions
       end
     else instance.web_unready or failure
-      A-->>GW: Failed receipt<br/>marker stays
+      A-->>GW: Failed receipt<br/>Routes stay on wake.sock
       Note over GW: Operation failed<br/>power stays asleep
     end
     loop poll_after_seconds (2–15 s) until terminal

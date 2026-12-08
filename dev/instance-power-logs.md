@@ -6,26 +6,20 @@ The agent side is built and proven; the Gateway endpoints come after the laravel
 
 | Kind | Params | Output |
 | --- | --- | --- |
-| `instance.sleep` | `{"instance_id": u64, "route": bool}` (`route`: an active app Route serves it; only then the wake-handler check runs) | `{"sleep": "frozen"\|"stopped", "plan": "ready"\|"skipped", "reason": str\|null, "processes", "mapping_bytes", "ram_bytes", "swap_bytes", "residual_anon_bytes", "residual_file_bytes", "total_us", "reclaim_us", "swap_subtree"}` |
-| `instance.wake` | `{"instance_id": u64, "web"?: bool (default true), "ready_seconds"?: 1..300 (default 30)}` | `{"wake": "resumed"\|"booted", "restore": "complete"\|"partial"\|"skipped"\|"not_needed", "reason", "processes", "pages_read", "pages_failed", "restore_us", "total_us"}` |
-| `instance.activity` | `{"instance_ids": [u64]}` (at most 1,000) | `{"times": {"<id>": unix_seconds\|null}}` |
+| `instance.sleep` | `{"instance_id": u64, "address"?: str}` | `{"sleep": "frozen"\|"stopped", "plan": "ready"\|"skipped", "reason": str\|null, "processes", "mapping_bytes", "ram_bytes", "swap_bytes", "residual_anon_bytes", "residual_file_bytes", "total_us", "reclaim_us", "swap_subtree"}` |
+| `instance.wake` | `{"instance_id": u64, "web"?: bool (default true), "ready_seconds"?: 1..300 (default 30), "address"?, "dev_env"?}` | `{"wake": "resumed"\|"booted", "restore": "complete"\|"partial"\|"skipped"\|"not_needed", "reason", "processes", "pages_read", "pages_failed", "restore_us", "total_us"}` |
 
-Errors the Gateway acts on: `instance.sleep_route_unready` (Caddy's loaded config does not send a marked visit to the activation endpoint: publish the Route with `wake` first), `instance.container_sleep_incomplete` (the container is unavailable and keeps its state: send `instance.wake`), `instance.container_frozen_unmanaged`, `instance.container_freeze_failed`, `instance.web_unready` (marker kept), `instance.restore_readers_busy`. Both actions are safe to repeat; the agent holds one lock per Instance.
+`instance.activity` is a call (`orbit_proto::rpc::InstanceActivity`), not an order: `{"instance_ids": [u64]}` (at most 1,000) answers `{"last_visit": {"<id>": unix_seconds}, "sleeping": [id]}`. The agent reads Caddy's `GET /metrics` on the admin socket (`caddy_http_requests_total{host=...}`, `metrics.per_host`) and dates a visit by the read that saw a host's count grow; a drop is a new baseline.
 
-### Route wake handler
+Errors the Gateway acts on: `instance.container_sleep_incomplete` (the container is unavailable and keeps its state: send `instance.wake`), `instance.container_frozen_unmanaged`, `instance.container_freeze_failed`, `instance.web_unready` (the sites stay on `wake.sock`), `instance.restore_readers_busy`. Both actions are safe to repeat; the agent holds one lock per Instance.
 
-`route.caddy_converge` takes an optional `wake` on each site:
+### Local wake
 
-```json
-{"id": 4, "domain": "shop.orbit", "publication": "private", "upstream": "http://10.240.2.214:8080",
- "wake": {"instance_id": 7, "activation_origin": "http://10.0.0.1:8080", "activation_host": "gateway.orbit"}}
-```
+A development site dials `{file./var/lib/<prefix>/caddy/upstreams/route-<id>}`. Sleep writes `unix//run/<prefix>/wake.sock` into it (`caddy::Caddy::swap_upstream`, no reload), then freezes. The agent serves `wake.sock` (`crates/agent/src/wake`): it finds the Instance by `Host`, shares one wake per Instance, runs the same wake as `instance.wake` under the Instance's order hold and power lock, writes the container address back into the file, proxies the held visits, and sends `orbit_proto::PowerNotice` on `<prefix>.agent.<node>.power` (the Gateway answers `PowerNoticeReply`). A development visit waits until the wake ends; a production visit waits 10 s, then gets `503` with `Retry-After: 30`.
 
-`activation_origin` is `http://` or `https://`; `activation_host` is optional. Caddy's `forward_auth` sends a marked visit as `GET <origin>/api/v1/runtime-activations/app-instance/<id>` (Orbit's path, `orbit_power::ACTIVATION_PATH`). The Gateway endpoint must: send `instance.wake` to the Instance's node, answer `2xx` when it succeeds (Caddy then proxies the visit), and answer non-2xx otherwise (Caddy returns that answer to the visitor). It holds the visit while the wake runs (30 s default). Requests with `X-Orbit-Probe: 1` skip the handler and the access log.
+Idle policy is the Gateway's (`operations::idle`, `ORBIT_HIBERNATION_*`): one `instance.activity` call per node per sleep interval, sleep after 1 hour without a visit or an own Operation, a never-sleep list, switch off by default.
 
-Idle policy stays in the Gateway (Orbit: sleep after 1 hour without a visit; a never-sleep list). It reads `instance.activity`; a wake counts as activity because the woken visit is not logged.
-
-Files on the node: markers and access logs in `/var/lib/<prefix>/caddy/hibernation` (`app-instance-<id>.asleep`, `app-instance-<id>.log`, rolled at 1 MiB), sleep state in `/var/lib/<prefix>/agent/power/<id>`. `instance.destroy` removes all of them.
+Files on the node: the upstream files above, sleep state in `/var/lib/<prefix>/agent/power/<id>`, and an `instance.env` kept for a sleeping Instance in `/var/lib/<prefix>/agent/dev-env/<id>.json`. `instance.destroy` removes them.
 
 ## Transfer
 
@@ -79,8 +73,8 @@ The Gateway subscribes to `<prefix>.logs.<node>.*`, redacts again against stored
 | `apps/agent/src/logs/limits.rs`, `events.rs` | `crates/agent/src/executor/logs/{limits,events}.rs` |
 | `apps/agent/src/logs/controller.rs`, `mod.rs` | `crates/agent/src/executor/logs/{controller,mod}.rs` (list by action, events on NATS) |
 | `apps/agent/src/commands/application_log.rs` | folded into `instance.logs` through the Laravel tail |
-| `apps/agent/src/commands/hibernation.rs` (`times`, marker) | `crates/agent/src/executor/instance/power.rs` (`instance.activity`) |
-| `gw:route_publication/caddy/routes.rs` (`container_wake`, `activation`) | `crates/agent/src/executor/route.rs` |
+| `apps/agent/src/commands/hibernation.rs` (`times`, marker) | `crates/agent/src/caddy/metrics.rs` (`instance.activity` call) |
+| `gw:route_publication/caddy/routes.rs` (`container_wake`, `activation`) | `crates/agent/src/wake` (`wake.sock`) |
 | `gw:families/instance/transfer.rs` (digest-bound relay, 16 GiB) | `crates/agent/src/executor/instance/transfer.rs` (container export over the object store) |
 | `feat/gateway-rust-migration`: `apps/agent/crates/power/src/{incus,lib,tests}.rs` (project-scoped operation wait, `Incus::at`, the stopped-and-same-container check after a swap-full stop, `has_frozen_limits`) | `crates/power/src/{incus,lib,tests}.rs` |
 | `feat/gateway-rust-migration`: `apps/agent/crates/contract/src/redact.rs` (bare GitHub tokens, wrapped error-box pieces, JWTs, `redact_credentials`) and its corpus cases | `crates/redact/src/lib.rs`, `crates/redact/tests/redaction_cases.json` |

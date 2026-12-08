@@ -14,7 +14,7 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Allow-list**: `kind` must be one of the 12 allow-listed debug actions:
   - Diagnostics: `ping`
-  - Instances: `instance.sleep`, `instance.wake`, `instance.activity`
+  - Instances: `instance.sleep`, `instance.wake`
   - Schedules: `schedule.enable`, `schedule.disable`, `schedule.run`
   - Firewall: `firewall.allow`, `firewall.deny`, `firewall.remove`, `firewall.list`
   - Tools: `tool.manager_list`

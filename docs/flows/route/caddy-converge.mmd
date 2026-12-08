@@ -30,7 +30,7 @@ sequenceDiagram
     Note over GW: Start Operation and build Route set<br/>route.caddy_converge · active Routes · keep
     %%> What it does:
     %%> - starts a `route.caddy_converge` Operation as `running`
-    %%> - loads every `active` Route on the node (plus any `pending` Route this Operation makes live), resolving development Instance Routes to container port 8080 (with wake handler) and production Routes to the Instance's live release
+    %%> - loads every `active` Route on the node (plus any `pending` Route this Operation makes live), resolving development Instance Routes to container port 8080 (a sleeping Instance's Routes stay on the agent's wake socket) and production Routes to the Instance's live release
     %%> - names in `keep` the Routes another running Operation holds (on the Route or its Instance); the node leaves them as it serves them
     %%> - waits while another send to the same node runs, so the node applies the site sets in the order they were computed
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds

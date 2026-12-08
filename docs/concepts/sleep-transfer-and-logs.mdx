@@ -9,25 +9,41 @@ Use [`instance:sleep`](/api/instance/sleep), [`instance:wake`](/api/instance/wak
 
 ## Sleep and wake
 
-A sleeping Instance keeps its [Route](/concepts/routes) and its address. Its first visit wakes it, and the visitor gets the page as soon as the app answers, usually in well under a second.
+A sleeping Instance keeps its [Route](/concepts/routes) and its address. Its first visit wakes it on its node, and the visitor gets the page as soon as the app answers, usually in well under a second. The Gateway is not part of that visit: the node wakes the Instance itself and tells the Gateway afterwards.
 
 ### What sleep does
 
-Sleep first creates the Instance's asleep marker, then freezes the container and pushes its memory to swap. The agent records which memory pages each process had in RAM, so wake can read those pages back. When the container's memory does not fit in swap, sleep powers the container off instead, and the next wake boots it. Sleep first reserves the container's recorded address on its network interface, so a booted container comes back at the same address that its Route sends visits to, however long it was off. A running container whose address is not reserved yet, such as one that never sleeps, gets it reserved by the next [`node:converge`](/api/node/converge) of its node's `app-dev` role.
+Sleep first points the Instance's Routes on the node at the node agent's wake socket (`/run/orbit/wake.sock`), so no visit reaches a container that is freezing. The node's web proxy reads each development Route's upstream from a small file on every request, so this switch changes no proxy configuration and drops no request. Then sleep freezes the container and pushes its memory to swap. The agent records which memory pages each process had in RAM, so wake can read those pages back. When the container's memory does not fit in swap, sleep powers the container off instead, and the next wake boots it. A sleep that fails while the container still runs points the Routes back at it.
 
-Sleep refuses while the Instance's Route on the node has no wake handler (`instance.sleep_route_unready`), so a sleeping Instance is never left without a way to wake it. An Instance without an active app Route, such as a package or a copy without a domain, has no visit to wake it, so it sleeps without that check; wake it with [`instance:wake`](/api/instance/wake).
+Sleep first reserves the container's recorded address on its network interface, so a booted container comes back at the same address that its Route sends visits to, however long it was off. A running container whose address is not reserved yet, such as one that never sleeps, gets it reserved by the next [`node:converge`](/api/node/converge) of its node's `app-dev` role. A [`route:converge`](/api/route/converge) while an Instance sleeps keeps its Routes on the wake socket.
 
 ### How a visit wakes the Instance
 
-Each development Instance's Route carries a wake handler. While the asleep marker exists, the node's web proxy first sends the visit to the Gateway's [runtime activation](/api/instance/runtime-activation) endpoint. The Gateway asks the agent to wake the Instance and answers once it runs; then the visit goes to the app as usual.
+While the Instance sleeps, the node's web proxy sends each visit to the agent's wake socket, which finds the Instance by the visit's host name. Visits that arrive together share one wake. The agent wakes the Instance as [`instance:wake`](/api/instance/wake) does, points its Routes back at the container, and passes the held visits straight to the app. It then tells the Gateway, which records `power` as `awake`. A notice the Gateway misses is corrected by the next idle check.
 
-Wake prefetches the recorded memory pages back from swap, unfreezes the container (or boots a container that sleep powered off, at its recorded address; a container that comes up with another, booted or resumed, is stopped again and fails the wake with `instance.address_changed`), and keeps the marker while it writes the container's [`instance.env`](/concepts/processes#the-dev-servers-origin) and, when the domain changed while the Instance slept, restarts its running dev server. Only then does it wait up to 30 seconds for the app's web port to answer and remove the marker, and the Gateway records `power` as `awake`. A failed write or restart keeps the marker and the Instance `asleep`, so the next visit wakes it and tries again. A wake that fails keeps the marker, so visitors never reach an app that does not answer.
+| Instance | How long a visit waits | When the wake takes longer or fails |
+| --- | --- | --- |
+| Development | Until the wake ends. | `503` with `Retry-After: 30`. |
+| Production | 10 seconds. | `503` with `Retry-After: 30`; the wake goes on. |
+
+Production Instances do not sleep yet, so only development Instances use this path today.
+
+Wake prefetches the recorded memory pages back from swap and unfreezes the container, or boots a container that sleep powered off at its recorded address. A container that comes up with another address, booted or resumed, is stopped again and fails the wake with `instance.address_changed`. Before visitors reach the app, wake writes the container's [`instance.env`](/concepts/processes#the-dev-servers-origin) when its domain changed while it slept, and restarts its running dev server. The node keeps a new `instance.env` that the Gateway sends to a sleeping Instance and writes it on this wake, also when a visit starts it. Wake then waits up to 30 seconds for the app's web port to answer. A wake that fails keeps the Routes on the wake socket, so visitors never reach an app that does not answer.
 
 Lifecycle actions that need a sleeping development container running ([`instance:deploy`](/api/instance/deploy), `instance:setup`, [`instance:clone`](/api/instance/clone), [`instance:rename`](/api/instance/rename) with `branch`, and [`instance:destroy`](/api/instance/destroy) when teardown steps are configured, including on a `failed`, `asleep` Instance) wake it through the power path first without waiting for an HTTP app probe, write `instance.env` the same way, and only then update `power` to `awake`. A rolled-back [`instance:transfer`](/api/instance/transfer) wakes the source the same way.
 
 ### How Orbit knows an Instance is idle
 
-The web proxy writes every visit to the Instance's access log on the node, except wake requests and health probes (requests with the header `X-Orbit-Probe: 1`). The time the log last changed is the Instance's last visit. The access log is kept to 1 MiB.
+The node's web proxy counts the requests of every host it serves. Once per sleep interval the Gateway asks each node for its development Instances' last visits, and the agent reads those counters: a host whose count grew since the last read had a visit. When the web proxy restarts, its counts start from zero again; the agent takes the new counts as a fresh start, not as visits. When the agent starts, every Instance counts as visited at that moment.
+
+The same check puts idle Instances to sleep. An Instance sleeps when it had no visit and no finished Operation of its own (such as a wake or a deploy) for a whole idle window, and nothing else holds it. Production Instances, Instances that are not `active`, and Instances without a Route on their node never sleep this way. Each check starts at most 5 sleeps. The check also corrects the Gateway's `power` when it differs from what the node reports.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ORBIT_HIBERNATION_CONTAINER_SLEEP` | `false` | `true` lets idle development Instances sleep by themselves. |
+| `ORBIT_HIBERNATION_IDLE_SECONDS` | `3600` | How long an Instance is idle before it sleeps. |
+| `ORBIT_HIBERNATION_SWEEP_SECONDS` | `600` (at least `60`) | The sleep interval: how often the Gateway checks. |
+| `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` | none | Comma-separated Instance IDs that never sleep by themselves. |
 
 ## Power on and off
 

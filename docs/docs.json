@@ -200,7 +200,6 @@
               "api/instance/deploy-step-destroy",
               "api/instance/sleep",
               "api/instance/wake",
-              "api/instance/runtime-activation",
               "api/instance/transfer",
               "api/instance/rename",
               "api/instance/logs",

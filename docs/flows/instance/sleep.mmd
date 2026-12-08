@@ -5,8 +5,10 @@ sequenceDiagram
   %% deviation: HTTP/MCP bearer auth replaces CLI, idle sweep, Conn callers, and WireGuard node access checks — idle sweep and Conn callers are not built yet
   %% deviation: No pre-admission signed live-guest read or 409 instance.executor_unavailable — admission checks Gateway records only, and the Operation verifies node online and container presence on execution
   %% deviation: Whole-action instance.sleep over NATS JetStream orders and receipts replaces signed executor attempts and explicit journal-read RPC — resent orders are answered from the agent's journal
-  %% deviation: On instance.sleep_route_unready, the Gateway runs route.caddy_converge and retries instance.sleep once; on instance.container_sleep_incomplete, it sends instance.wake so the container is not left unavailable
-  %% not built yet: automatic idle sleep sweep and Conn-triggered sleep
+  %% deviation: On instance.container_sleep_incomplete, the Gateway sends instance.wake so the container is not left unavailable
+  %% deviation: The node points the Instance's Routes at its agent's wake.sock before the freeze instead of an asleep marker; no wake-handler check or Route render precedes the sleep
+  %% deviation: The idle sweep reads Caddy's per-host request counters through the agent (instance.activity call) once per sleep interval instead of access log times
+  %% not built yet: Conn-triggered sleep
   %% not built yet: task liveness guard and last read of T3 threads before sleep
   %% not built yet: quiesce container systemd schedule timers before sleep
   %% not built yet: production Instance live release container sleep
@@ -25,8 +27,9 @@ sequenceDiagram
   C->>GW: Request sleep<br/>POST /api/v1/instances/{instance}/sleep
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/sleep` with a bearer token and optional `Idempotency-Key` header
+  %%> - the Gateway's idle check starts the same Operation for an Instance idle for a whole window (`ORBIT_HIBERNATION_*`)
   %%> Not built yet:
-  %%> - automatic idle sweep and Conn callers
+  %%> - Conn callers
   GW->>DB: Check access and state<br/>active · no lifecycle Operation
   %%> Guards:
   %%> - bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
@@ -42,20 +45,13 @@ sequenceDiagram
     opt Container schedules (not built yet)
       GW->>A: Quiesce container timers
     end
-    GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders · <op>.instance.sleep.0 · route · address
-    A->>I: Lock target · check wake route<br/>marker · freeze or stop · reclaim memory
+    GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders · <op>.instance.sleep.0 · address
+    A->>I: Lock target · Routes to wake.sock<br/>freeze or stop · reclaim memory
     %%> What it does:
-    %%> - `route` is true when an active app Route serves the Instance; only then it checks Caddy's loaded configuration for the wake handler (`instance.sleep_route_unready` if missing)
     %%> - first reserves the recorded `address` on the container's `eth0`, so a container that sleep stops boots at the same address (`instance.address_changed` when it reserves another)
-    %%> - writes the asleep marker, opens swap limits, freezes via Incus (or stops when memory does not fit in swap), records memory plan and reclaims into swap
+    %%> - points the Instance's Routes' upstream files at the agent's `wake.sock` (no Caddy reload; a freeze that fails with the container still running points them back), opens swap limits, freezes via Incus (or stops when memory does not fit in swap), records memory plan and reclaims into swap
     I-->>A: Report state and counters
     A-->>GW: Journal and send receipt<br/>orbit.agent.{node}.receipts
-    opt instance.sleep_route_unready
-      GW->>A: route.caddy_converge<br/><op>.route.caddy-converge.0 · render Routes with wake
-      A-->>GW: Receipt
-      GW->>A: Retry instance.sleep order once<br/><op>.instance.sleep.1
-      A-->>GW: Receipt
-    end
     alt slept
       GW->>DB: Record power: asleep<br/>Operation succeeded
     else instance.container_sleep_incomplete

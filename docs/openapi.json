@@ -3019,7 +3019,7 @@
                       "null"
                     ],
                     "maxLength": 255,
-                    "description": "Pinned container image, `repository@sha256:<64 lowercase hex>`. Required for `docker`, disallowed for `systemd`. A tag before the digest (`redis:7@sha256:\u2026`) is dropped, since Docker pulls by the digest alone. Only the registry host may carry a `:port`."
+                    "description": "Pinned container image, `repository@sha256:<64 lowercase hex>`. Required for `docker`, disallowed for `systemd`. A tag before the digest (`redis:7@sha256:…`) is dropped, since Docker pulls by the digest alone. Only the registry host may carry a `:port`."
                   },
                   "working_directory": {
                     "type": [
@@ -3630,7 +3630,7 @@
                   "image": {
                     "type": "string",
                     "pattern": "^[a-z0-9._/:-]+@sha256:[0-9a-f]{64}$",
-                    "description": "docker only. Pinned container image, `repository@sha256:<64 lowercase hex>`. Required for `docker`, disallowed for `systemd`. A tag before the digest (`redis:7@sha256:\u2026`) is dropped, since Docker pulls by the digest alone. Only the registry host may carry a `:port`."
+                    "description": "docker only. Pinned container image, `repository@sha256:<64 lowercase hex>`. Required for `docker`, disallowed for `systemd`. A tag before the digest (`redis:7@sha256:…`) is dropped, since Docker pulls by the digest alone. Only the registry host may carry a `:port`."
                   },
                   "ports": {
                     "type": "array",
@@ -11725,7 +11725,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.sleep` Operation. The node freezes the container, or stops it when its memory does not fit in swap. The Instance's Routes then send the next visit to the runtime activation endpoint, which wakes it.",
+        "description": "Starts an `instance.sleep` Operation. The node freezes the container, or stops it when its memory does not fit in swap. The Instance's sites then send the next visit to the node's agent, which wakes it on the node.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
@@ -12086,37 +12086,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/runtime-activations/app-instance/{instance}": {
-      "get": {
-        "operationId": "runtime-activation",
-        "summary": "Wake a sleeping Instance for a visit",
-        "tags": [
-          "Instances"
-        ],
-        "security": [],
-        "description": "Caddy's `forward_auth` on the Instance's own node calls this for a visit to a sleeping Instance. It needs no bearer token; only a request from the address of the Instance's node is accepted. It starts an `instance.wake` Operation once no other Operation holds the Instance, waiting up to 30 seconds for one that does, and the visit waits while the Instance wakes.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/InstanceRef"
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "The Instance is awake; Caddy proxies the visit."
-          },
-          "503": {
-            "description": "The caller is not the Instance's node, the Instance is not active, another Operation still holds it after 30 seconds, or the wake failed. A short plain-text reason that Caddy shows the visitor.",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
                 }
               }
             }
@@ -15550,7 +15519,6 @@
           "ping",
           "instance.sleep",
           "instance.wake",
-          "instance.activity",
           "schedule.enable",
           "schedule.disable",
           "schedule.run",

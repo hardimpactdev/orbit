@@ -60,7 +60,7 @@ sequenceDiagram
       Note over A: Run teardown steps, then remove container<br/>teardown · Incus · ACL · mirror · sleep state
       %%> What it does:
       %%> - runs Project teardown steps as `agent` in `/srv/workspace` when a workspace was checked out (`instance.teardown_step_failed`, `instance.teardown_step_unavailable`, `command.deadline_exceeded`)
-      %%> - force-deletes `instance-{id}` and its snapshots, removes its container network ACL, removes the bare Git mirror, and clears sleep state, asleep marker, and access logs
+      %%> - force-deletes `instance-{id}` and its snapshots, removes its container network ACL, removes the bare Git mirror, and clears its sleep state and wake socket swap
     else production Instance
       Note over A: Remove release containers, volume, and files<br/>prepare · live · old · shared volume · release dir
       %%> What it does:
