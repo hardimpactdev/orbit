@@ -310,7 +310,7 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
         route::publish(s, websocket::LISTENER_FILE, &desired, &lock)?
     };
     // Caddy makes its local authority when it first serves a `tls internal` site.
-    let root = caddy::server(s).authority_root()?;
+    let root = caddy::server(s).authority_root();
     let deadline = Instant::now() + Duration::from_secs(15);
     let certificate = loop {
         match fs::read_to_string(&root) {

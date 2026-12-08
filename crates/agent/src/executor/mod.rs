@@ -4,7 +4,6 @@
 //! action module and add one arm to `dispatch`.
 
 mod accounts;
-mod adopt;
 pub mod agent_install;
 pub mod bus;
 mod converge;
@@ -76,10 +75,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_SETUP => node_setup::node_setup(ctx, &req.params),
         action::NODE_CONVERGE => converge::converge(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => route::converge(ctx, &req.params),
-        action::CADDY_ADOPT_INSPECT => adopt::inspect(ctx, &req.params),
-        action::CADDY_ADOPT => adopt::adopt(ctx, &req.params),
-        action::CADDY_ADOPTED_PUBLISH => adopt::publish(ctx, &req.params),
-        action::CADDY_ADOPT_RESTORE => adopt::restore(ctx, &req.params),
         action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
         action::DATABASE_SERVER_CLOSE => database::server_close(ctx, &req.params),
         action::DATABASE_CREATE => database::create(ctx, &req.params),
@@ -613,7 +608,6 @@ pub(crate) mod tests {
     fn ok_data_results_stay_intact_through_finalize() {
         let digest = "a".repeat(64);
         let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
-        let site_text = "api.example.com {\n    reverse_proxy https://backend.internal {\n        header_up Authorization \"Bearer upstream-secret-token-12345\"\n    }\n}\n";
 
         // database.read keeps 64-hex Sanctum tokens intact.
         let db = finalize(
@@ -627,22 +621,6 @@ pub(crate) mod tests {
             })),
         );
         assert_eq!(db.output["rows"][0]["token"], digest);
-
-        // caddy.adopt and caddy.adopt_inspect keep site text (including Bearer headers) and fingerprints intact.
-        for kind in [action::CADDY_ADOPT, action::CADDY_ADOPT_INSPECT] {
-            let adopt = finalize(
-                Uuid::new_v4(),
-                kind,
-                Ok(json!({
-                    "sha256": digest,
-                    "served": {"shop.test": digest},
-                    "sites": [{"name": "api", "text": site_text}]
-                })),
-            );
-            assert_eq!(adopt.output["sha256"], digest, "{kind}");
-            assert_eq!(adopt.output["served"]["shop.test"], digest, "{kind}");
-            assert_eq!(adopt.output["sites"][0]["text"], site_text, "{kind}");
-        }
 
         let ws = finalize(
             Uuid::new_v4(),

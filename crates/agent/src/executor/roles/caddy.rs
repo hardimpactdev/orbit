@@ -344,8 +344,8 @@ pub fn binary(s: &Settings) -> String {
     format!("{}/caddy/{}/caddy", s.opt(), pins::CADDY_VERSION)
 }
 
-/// The Caddy that serves this node's sites: `<prefix>-caddy`, or the node's own Caddy once Orbit adopted it
-/// (`caddy.adopt`). Both import the same sites folder, `<etc>/caddy/sites`.
+/// The Caddy that serves this node's sites: Orbit's own `<prefix>-caddy`, which imports the sites folder
+/// `<etc>/caddy/sites`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Server {
     pub unit: String,
@@ -357,38 +357,18 @@ pub struct Server {
     pub binary: String,
     /// The Caddy user's home: Caddy's default storage lives under it.
     pub home: String,
-    pub adopted: bool,
 }
 
 impl Server {
-    /// A systemd drop-in named `name` for this Caddy's unit. A role adds its settings to whichever Caddy serves the
-    /// node through one, so the adopted unit and `<prefix>-caddy` get them the same way.
+    /// A systemd drop-in named `name` for this Caddy's unit. A role adds its settings to Caddy through one.
     pub fn dropin(&self, name: &str) -> String {
         format!("{}/{name}.conf", self.dropin_dir())
     }
 
-    /// Caddy's storage folder: `<lib>/caddy` for `<prefix>-caddy` (its Caddyfile names it), and for an adopted Caddy the
-    /// folder its Caddyfile's global options name, else Caddy's default under its user's home.
-    pub fn storage(&self) -> Result<String, String> {
-        if !self.adopted {
-            return Ok(self.home.clone());
-        }
-        let text = std::fs::read_to_string(&self.caddyfile)
-            .map_err(|e| format!("read {}: {e}", self.caddyfile))?;
-        let parsed = crate::executor::adopt::caddyfile::parse(&text)
-            .map_err(|e| format!("{}: {e}", self.caddyfile))?;
-        Ok(crate::executor::adopt::storage(
-            &parsed.preamble,
-            &self.home,
-        ))
-    }
-
-    /// The root certificate of Caddy's local authority, which signs its `tls internal` sites.
-    pub fn authority_root(&self) -> Result<String, String> {
-        Ok(format!(
-            "{}/pki/authorities/local/root.crt",
-            self.storage()?
-        ))
+    /// The root certificate of Caddy's local authority, which signs its `tls internal` sites. Caddy's storage is
+    /// `<lib>/caddy`, its home, which its Caddyfile names.
+    pub fn authority_root(&self) -> String {
+        format!("{}/pki/authorities/local/root.crt", self.home)
     }
 
     /// The unit's drop-in folder. Other drop-ins may live in it, so a role never removes it.
@@ -398,14 +378,10 @@ impl Server {
 
     /// The environment `caddy validate` and `caddy adapt` run with, so they see the Caddy user's own folders.
     pub fn env(&self) -> Vec<(&'static str, String)> {
-        if self.adopted {
-            vec![("HOME", self.home.clone())]
-        } else {
-            vec![
-                ("XDG_CONFIG_HOME", self.home.clone()),
-                ("XDG_DATA_HOME", self.home.clone()),
-            ]
-        }
+        vec![
+            ("XDG_CONFIG_HOME", self.home.clone()),
+            ("XDG_DATA_HOME", self.home.clone()),
+        ]
     }
 
     /// Validation environment entries formatted as `KEY=VALUE` for `orbit_host::caddy_publish`.
@@ -417,7 +393,8 @@ impl Server {
     }
 }
 
-fn managed_server(s: &Settings) -> Server {
+/// The Caddy that serves the node's sites.
+pub fn server(s: &Settings) -> Server {
     Server {
         unit: unit(s),
         caddyfile: format!("{}/caddy/Caddyfile", s.etc()),
@@ -425,28 +402,7 @@ fn managed_server(s: &Settings) -> Server {
         group: user(s),
         binary: binary(s),
         home: format!("{}/caddy", s.lib()),
-        adopted: false,
     }
-}
-
-/// The adoption record: which of the node's own Caddy Orbit took over (`caddy.adopt` writes it).
-pub fn adopted_record(s: &Settings) -> String {
-    format!("{}/adopted-caddy/adopted.json", s.lib())
-}
-
-/// The Caddy that serves the node's sites now.
-pub fn server(s: &Settings) -> Server {
-    std::fs::read(adopted_record(s))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Server>(&b).ok())
-        .filter(|a| a.adopted)
-        .unwrap_or_else(|| managed_server(s))
-}
-
-/// Whether the node serves its sites with an adopted Caddy. Its Caddy role then installs nothing that would run a
-/// second Caddy beside it.
-pub fn adopted(s: &Settings) -> bool {
-    server(s).adopted
 }
 
 fn deb(s: &Settings) -> String {
@@ -486,9 +442,6 @@ pub fn install(s: &Settings) -> Vec<Step> {
 
 /// The install steps for the Caddy `server` that serves the node's sites.
 pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
-    if server.adopted {
-        return adopted_install(s, server);
-    }
     let user = user(s);
     let conf = format!("{}/caddy", s.etc());
     let caddyfile_path = format!("{conf}/Caddyfile");
@@ -516,7 +469,7 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
         Step::Caddy(Publish::Caddyfile {
             owned: Owned::new(caddyfile_path.clone(), "root", &user, 0o640),
             content: caddyfile(s),
-            server: managed_server(s),
+            server: server.clone(),
             lock: lock_path(s),
             reload: CaddyReload::None,
         }),
@@ -536,35 +489,7 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
     ]
 }
 
-/// On a node whose own Caddy Orbit adopted: only the folders Orbit's sites and certificates live in. The adopted Caddy
-/// keeps its own binary, unit and Caddyfile; `caddy.adopt` made that Caddyfile import the sites folder.
-fn adopted_install(s: &Settings, server: &Server) -> Vec<Step> {
-    let conf = format!("{}/caddy", s.etc());
-    vec![
-        Step::Dir(Owned::root(s.etc(), 0o755)),
-        Step::Dir(Owned::root(conf.clone(), 0o755)),
-        Step::Dir(Owned::root(format!("{conf}/sites"), 0o755)),
-        Step::Dir(Owned::root(s.lib(), 0o755)),
-        Step::Dir(Owned::new(
-            format!("{}/caddy", s.lib()),
-            &server.user,
-            &server.group,
-            0o750,
-        )),
-        Step::Dir(Owned::new(
-            hibernation(s),
-            &server.user,
-            &server.group,
-            0o750,
-        )),
-    ]
-}
-
 pub fn uninstall(s: &Settings) -> Vec<Step> {
-    // An adopted Caddy serves the node's own sites too; only `caddy.adopt_restore` ends the adoption.
-    if adopted(s) {
-        return Vec::new();
-    }
     vec![
         Step::Caddy(Publish::Uninstall {
             unit: unit(s),
@@ -606,39 +531,9 @@ mod tests {
 
     #[test]
     fn the_local_authority_lives_in_the_serving_caddys_storage() {
-        let s = settings("orbit");
         assert_eq!(
-            server(&s).authority_root().unwrap(),
+            server(&settings("orbit")).authority_root(),
             "/var/lib/orbit/caddy/pki/authorities/local/root.crt"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let caddyfile = dir.path().join("Caddyfile");
-        let adopted = |preamble: &str| {
-            std::fs::write(
-                &caddyfile,
-                format!("{preamble}import /etc/orbit/caddy/sites/*.caddy\n"),
-            )
-            .unwrap();
-            Server {
-                unit: "caddy.service".into(),
-                caddyfile: caddyfile.to_string_lossy().into_owned(),
-                user: "caddy".into(),
-                group: "caddy".into(),
-                binary: "/usr/bin/caddy".into(),
-                home: "/var/lib/caddy".into(),
-                adopted: true,
-            }
-            .authority_root()
-            .unwrap()
-        };
-        // Caddy's default storage under its user's home, or the folder the global options name.
-        assert_eq!(
-            adopted(""),
-            "/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt"
-        );
-        assert_eq!(
-            adopted("{\n\tstorage file_system /srv/caddy\n}\n\n"),
-            "/srv/caddy/pki/authorities/local/root.crt"
         );
     }
 
@@ -659,7 +554,7 @@ mod tests {
             .expect("unit file");
         assert!(unit.contains("User=orbit-caddy"));
         assert!(unit.contains("ExecStart=/opt/orbit/caddy/2.11.7/caddy run"));
-        // A role's settings for Caddy come in drop-ins, the same for an adopted Caddy.
+        // A role's settings for Caddy come in drop-ins.
         assert!(!unit.contains("EnvironmentFile"));
         assert!(steps.iter().any(|st| matches!(
             st,

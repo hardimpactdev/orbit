@@ -19,8 +19,6 @@
 //! are served all the same.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use orbit_host::{CaddyReload, FileLock, NodeSystem};
@@ -472,11 +470,6 @@ pub(super) fn reload(s: &super::roles::Settings, lock: &FileLock) -> Result<(), 
     .map_err(|f| format!("{}: {}", f.code, f.detail))
 }
 
-/// Every site file name in the node's sites folder.
-pub(super) fn site_files(s: &super::roles::Settings) -> Result<Vec<String>, String> {
-    list_caddy_files(&format!("{}/caddy/sites", s.etc()))
-}
-
 /// Validates the node's live Caddy configuration as the Caddy user.
 pub(super) fn validate_live(s: &super::roles::Settings) -> Result<(), String> {
     let server = caddy::server(s);
@@ -507,44 +500,11 @@ pub(super) fn validate(server: &caddy::Server, config: &str) -> Result<(), Strin
     .map_err(|e| format!("caddy validate: {e}"))
 }
 
-fn list_caddy_files(dir: &str) -> Result<Vec<String>, String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .map_err(|e| format!("read {dir}: {e}"))?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".caddy") && !n.starts_with('.'))
-        .collect();
-    names.sort();
-    Ok(names)
-}
-
-pub(super) fn group_id(name: &str) -> Result<u32, String> {
-    super::group_id(name).map_err(|e| format!("{e}: is Caddy installed?"))
-}
-
-pub(super) fn make_dir(path: &str, gid: u32) -> Result<(), String> {
-    fs::create_dir(path).map_err(|e| format!("create {path}: {e}"))?;
-    std::os::unix::fs::chown(path, Some(0), Some(gid)).map_err(|e| e.to_string())?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())
-}
-
-/// A root-owned file the Caddy group reads (0640).
-pub(super) fn write(path: &str, content: &[u8], gid: u32) -> Result<(), String> {
-    use std::io::Write;
-    let _ = fs::remove_file(path);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o640)
-        .open(path)
-        .map_err(|e| format!("write {path}: {e}"))?;
-    f.write_all(content)
-        .map_err(|e| format!("write {path}: {e}"))?;
-    std::os::unix::fs::chown(Path::new(path), Some(0), Some(gid)).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     const PROD: &str = "/var/lib/orbit/production";
 
@@ -903,7 +863,6 @@ mod tests {
                 group: "orbit-caddy".into(),
                 binary: "/opt/orbit/caddy/2.11.7/caddy".into(),
                 home: "/var/lib/orbit/caddy".into(),
-                adopted: false,
             }
         }
 

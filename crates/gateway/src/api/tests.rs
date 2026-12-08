@@ -108,8 +108,6 @@ async fn optional_json_bodies_answer_in_the_envelope(app: Application) {
     let state = state(&app).await;
     for (method, uri) in [
         (Method::DELETE, "/api/v1/routes/1"),
-        (Method::POST, "/api/v1/nodes/edge/caddy/adopt"),
-        (Method::POST, "/api/v1/nodes/edge/caddy/restore"),
         (Method::PUT, "/api/v1/instances/1/database-connections/shop"),
         (
             Method::DELETE,
@@ -1507,7 +1505,6 @@ async fn stalled_subscriber_reports_unknown_and_recovers(app: Application) {
             "/api/v1/websocket-apps",
             Some(json!({"name": "chat"})),
         ),
-        (Method::POST, "/api/v1/nodes/n1/caddy/adopt", None),
         (Method::GET, "/api/v1/tool-inventory?node=n1", None),
         (Method::GET, "/api/v1/tool-managers?node=n1", None),
         (

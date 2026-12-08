@@ -827,9 +827,7 @@ fi"#;
         if !routes.iter().any(|r| r.publication == "private") {
             return None;
         }
-        crate::executor::roles::caddy::server(self.s())
-            .authority_root()
-            .ok()
+        Some(crate::executor::roles::caddy::server(self.s()).authority_root())
     }
 
     fn unit_names(units: &[Unit]) -> Vec<String> {

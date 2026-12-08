@@ -4,7 +4,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub mod caddyfile;
 pub mod docker;
 pub mod health_check;
 pub mod object;
@@ -242,16 +241,6 @@ pub mod action {
     /// node's Caddy serves. The agent writes one site file per Route, validates, swaps and reloads. A site with
     /// `"vite_upstream"` proxies `/__orbit/vite` and `/__orbit/vite/*` to the Instance's dev server.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
-    /// Params `{"unit"?}`. Read only: the node's own Caddy (unit, Caddyfile split into preamble and sites, the
-    /// certificates in its storage) before or after Orbit adopted it.
-    pub const CADDY_ADOPT_INSPECT: &str = "caddy.adopt_inspect";
-    /// Params `{"sha256", "unit"?}`. Backs up the node's own Caddy and adopts it: each site into its own file, the same
-    /// configuration (checked with `caddy adapt`), one validated reload, the same served certificates.
-    pub const CADDY_ADOPT: &str = "caddy.adopt";
-    /// Params `{"sites": [{"name", "text"}], "mark"?}`. The node serves exactly these adopted sites, in one reload.
-    pub const CADDY_ADOPTED_PUBLISH: &str = "caddy.adopted_publish";
-    /// Params `{"backup"}`. Puts the backed-up Caddyfile back in one validated reload and ends the adoption.
-    pub const CADDY_ADOPT_RESTORE: &str = "caddy.adopt_restore";
     /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).
@@ -467,10 +456,6 @@ pub mod action {
         NODE_SETUP,
         NODE_CONVERGE,
         ROUTE_CADDY_CONVERGE,
-        CADDY_ADOPT_INSPECT,
-        CADDY_ADOPT,
-        CADDY_ADOPTED_PUBLISH,
-        CADDY_ADOPT_RESTORE,
         DATABASE_SERVER_CREATE,
         DATABASE_CREATE,
         DATABASE_REGISTER,

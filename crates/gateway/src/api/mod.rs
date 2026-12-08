@@ -2,7 +2,6 @@
 
 pub(crate) mod activity;
 pub(crate) mod audit;
-pub(crate) mod caddy;
 mod conn;
 pub(crate) mod converge;
 pub(crate) mod databases;
@@ -72,7 +71,6 @@ pub fn routes(route: &mut Router) {
             github::routes(route);
             github_token::routes(route);
             nodes::routes(route);
-            caddy::routes(route);
             node_settings::routes(route);
             firewall_rules::routes(route);
             conn::routes(route);

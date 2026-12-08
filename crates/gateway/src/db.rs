@@ -9,7 +9,6 @@ use serde::Serialize;
 use uuid::Uuid;
 
 pub mod activities;
-pub mod caddy;
 pub mod capacity;
 pub mod conn;
 pub mod databases;

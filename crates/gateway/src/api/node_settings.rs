@@ -475,16 +475,6 @@ async fn relocate(
             ),
         ));
     }
-    if role == "ingress"
-        && !crate::db::caddy::get(&source)
-            .await?
-            .is_some_and(|a| a.status != crate::db::caddy::status::RESTORED)
-    {
-        return Err(ApiError::conflict(
-            "ingress.sites_unknown",
-            format!("Orbit does not serve node {source}'s public sites; adopt its Caddy first"),
-        ));
-    }
     let claim = claim_node_operation(&state, &[source.clone(), node.clone()])?;
     let op = super::transaction(async || {
         ensure_no_running_node_operation(&source).await?;

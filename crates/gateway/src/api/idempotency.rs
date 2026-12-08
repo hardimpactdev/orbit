@@ -150,13 +150,6 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     ),
     endpoint("POST", "/api/v1/nodes/{}/converge", "node.converge"),
     endpoint("POST", "/api/v1/nodes/converge", "node.converge"),
-    endpoint("POST", "/api/v1/nodes/{}/caddy/adopt", "caddy.adopt"),
-    endpoint("POST", "/api/v1/nodes/{}/caddy/restore", "caddy.restore"),
-    endpoint(
-        "PUT",
-        "/api/v1/nodes/{}/caddy/sites/{}",
-        "caddy.site_update",
-    ),
     Endpoint {
         method: "POST",
         path: "/api/v1/nodes/{}/firewall-rules",

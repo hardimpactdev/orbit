@@ -273,15 +273,11 @@ async fn relocate_keeps_the_role_on_the_source_until_the_target_has_it(app: Appl
 async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: Application) {
     let state = state(&app).await;
     node("gw-src", &["gateway"]).await;
-    node("ing-src", &["ingress"]).await;
     for (idx, (role, from, held, held_status)) in [
         ("gateway", "gw-src", "app-dev", "active"),
         ("gateway", "gw-src", "app-prod", "active"),
         ("gateway", "gw-src", "database", "active"),
         ("gateway", "gw-src", "ingress", "pending"),
-        ("ingress", "ing-src", "gateway", "active"),
-        ("ingress", "ing-src", "app-dev", "active"),
-        ("ingress", "ing-src", "database", "pending"),
     ]
     .into_iter()
     .enumerate()

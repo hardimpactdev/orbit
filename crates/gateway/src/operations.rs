@@ -8,7 +8,6 @@ pub mod converge;
 pub mod deployments;
 pub mod environment;
 pub mod firewall;
-pub mod ingress_watch;
 pub mod instances;
 pub mod power;
 pub mod production;
@@ -109,9 +108,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::TOOL_INSTALL
         | action::TOOL_UPDATE
         | action::TOOL_REMOVE
-        | action::TOOL_APT_REPOSITORY_ADD
-        | action::CADDY_ADOPT
-        | action::CADDY_ADOPT_RESTORE => ROLE_ACTION_TIMEOUT,
+        | action::TOOL_APT_REPOSITORY_ADD => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY => DEPLOY_ACTION_TIMEOUT,
         action::INSTANCE_CREATE
         | action::INSTANCE_SETUP
@@ -401,8 +398,7 @@ fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'stati
 /// `Ok` results ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) are redacted with
 /// [`orbit_redact::redact_credentials`], so a secret in a failed step's output (an agent's stderr,
 /// an SSH bootstrap error, or a converge step error) reaches neither the log, the store, nor
-/// `operation:show`. Data results (such as `database.read` rows and `caddy.adopt` site text) stay
-/// intact.
+/// `operation:show`. Data results (such as `database.read` rows) stay intact.
 fn conclude(op: &mut Operation, outcome: JobResult) {
     match outcome {
         Ok(mut result) => {
@@ -1505,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn conclude_preserves_database_read_tokens_and_caddy_adopt_data() {
+    fn conclude_preserves_database_read_tokens() {
         let sanctum_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let mut db_op = Operation {
             id: Uuid::new_v4(),
@@ -1532,32 +1528,6 @@ mod tests {
             db_op.result.as_ref().unwrap()["rows"][0]["token"],
             sanctum_hash
         );
-
-        let site_text = "api.example.com {\n    reverse_proxy https://backend {\n        header_up Authorization \"Bearer upstream-secret-token-12345\"\n    }\n}\n";
-        let mut caddy_op = Operation {
-            id: Uuid::new_v4(),
-            kind: "caddy.adopt".into(),
-            node: "edge".into(),
-            input: json!({"unit": "caddy.service"}),
-            status: Status::Running,
-            result: None,
-            error: None,
-            created_at: Utc::now(),
-            finished_at: None,
-        };
-        conclude(
-            &mut caddy_op,
-            Ok(json!({
-                "sha256": sanctum_hash,
-                "served": {"api.example.com": sanctum_hash},
-                "sites": [{"name": "api", "text": site_text}]
-            })),
-        );
-        assert_eq!(caddy_op.status, Status::Succeeded);
-        let result = caddy_op.result.as_ref().unwrap();
-        assert_eq!(result["sha256"], sanctum_hash);
-        assert_eq!(result["served"]["api.example.com"], sanctum_hash);
-        assert_eq!(result["sites"][0]["text"], site_text);
     }
 
     #[test]

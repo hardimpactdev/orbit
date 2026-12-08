@@ -89,7 +89,7 @@ fn registry_site(s: &Settings) -> String {
     format!("{}/caddy/sites/{REGISTRY_FILE}", s.etc())
 }
 
-/// The drop-in that gives the Caddy serving the node's sites the registry token: `<prefix>-caddy` or an adopted Caddy.
+/// The drop-in that gives `<prefix>-caddy` the registry token.
 fn caddy_dropin(s: &Settings, server: &caddy::Server) -> String {
     server.dropin(&format!("{}-websocket", s.prefix))
 }
@@ -406,18 +406,6 @@ mod tests {
         );
     }
 
-    fn adopted() -> caddy::Server {
-        caddy::Server {
-            unit: "caddy.service".into(),
-            caddyfile: "/etc/caddy/Caddyfile".into(),
-            user: "caddy".into(),
-            group: "caddy".into(),
-            binary: "/usr/bin/caddy".into(),
-            home: "/var/lib/caddy".into(),
-            adopted: true,
-        }
-    }
-
     fn file(steps: &[Step], path: &str) -> String {
         steps
             .iter()
@@ -432,7 +420,6 @@ mod tests {
     fn the_registry_token_reaches_orbits_own_caddy_by_a_dropin() {
         let s = settings("orbit-omega");
         let own = caddy::server(&s);
-        assert!(!own.adopted);
         let steps = install_for(&s, &own);
         let dropin = "/etc/systemd/system/orbit-omega-caddy.service.d/orbit-omega-websocket.conf";
         assert!(
@@ -456,133 +443,14 @@ mod tests {
     fn caddy_starts_after_incus_and_restarts_until_the_bridge_address_exists() {
         // Reverb's listener for Instances binds the bridge's address, which Incus brings up. Incus is socket-activated, so
         // at boot After= alone orders nothing: Wants= puts Incus in the boot so Caddy starts behind its bridge.
-        for server in [caddy::server(&settings("orbit-omega")), adopted()] {
-            let steps = install_for(&settings("orbit-omega"), &server);
-            let dropin = file(&steps, &server.dropin("orbit-omega-websocket"));
-            assert!(dropin.contains("\nWants=incus.service\n"), "{dropin}");
-            assert!(dropin.contains("\nAfter=incus.service\n"), "{dropin}");
-            assert!(dropin.contains("\nStartLimitIntervalSec=0\n"), "{dropin}");
-            assert!(dropin.contains("\nRestart=on-failure\n"), "{dropin}");
-            assert!(dropin.contains("\nRestartSec=2\n"), "{dropin}");
-        }
-    }
-
-    #[test]
-    fn install_on_an_adopted_caddy_uses_its_unit_group_and_a_dropin() {
-        let s = settings("orbit-omega");
-        let steps = install_for(&s, &adopted());
-        // Nothing names the `<prefix>-caddy` account or unit, which an adopted node does not have.
-        let plan = format!("{steps:?}");
-        assert!(!plan.contains("orbit-omega-caddy"), "{plan}");
-        // The adopted unit reads the registry token from a drop-in and reloads with it under the Caddy lock.
-        let dropin = "/etc/systemd/system/caddy.service.d/orbit-omega-websocket.conf";
-        // An adopted unit has no drop-in folder yet: the role makes it before the drop-in.
-        let dir = steps
-            .iter()
-            .position(|st| {
-                *st == Step::Dir(Owned::root("/etc/systemd/system/caddy.service.d", 0o755))
-            })
-            .expect("drop-in folder");
-        let written = steps
-            .iter()
-            .position(|st| matches!(st, Step::File { owned, .. } if owned.path == dropin))
-            .unwrap();
-        assert!(dir < written);
-        assert!(
-            file(&steps, dropin)
-                .contains("EnvironmentFile=-/etc/orbit-omega/websocket/registry.env\n")
-        );
-        let reload = steps
-            .iter()
-            .position(|st| {
-                matches!(
-                    st,
-                    Step::Caddy(caddy::Publish::Service {
-                        unit,
-                        reload_when,
-                        lock,
-                        ..
-                    }) if unit == "caddy.service"
-                        && lock == "/run/lock/orbit-omega/caddy.lock"
-                        && reload_when.iter().any(|p| p == dropin)
-                        && reload_when
-                            .iter()
-                            .any(|p| p.ends_with("websocket-registry.caddy"))
-                )
-            })
-            .expect("the adopted Caddy reloads on the registry site and drop-in");
-        let reverb = steps
-            .iter()
-            .position(|st| {
-                matches!(st, Step::Service { unit, .. } if unit == "orbit-omega-websocket.service")
-            })
-            .unwrap();
-        assert!(reload < reverb);
-        // The adopted Caddy's group reads the key, the snapshot and the site.
-        assert!(steps.iter().any(|st| matches!(st,
-            Step::Script { name: "registry-cert", args, .. } if args[2] == "caddy")));
-        assert!(steps.contains(&Step::SecretFile {
-            owned: Owned::new(
-                "/var/lib/orbit-omega/websocket-registry/snapshot.json",
-                "root",
-                "caddy",
-                0o640
-            ),
-            template: EMPTY_SNAPSHOT.into(),
-        }));
-        assert!(steps.contains(&Step::Dir(Owned::new(
-            "/var/lib/orbit-omega/websocket-registry",
-            "root",
-            "caddy",
-            0o750
-        ))));
-    }
-
-    #[test]
-    fn removal_on_an_adopted_caddy_drops_the_dropin_and_reloads_that_caddy() {
-        let s = settings("orbit-omega");
-        let steps = uninstall_for(&s, &adopted());
-        let dropin_path = "/etc/systemd/system/caddy.service.d/orbit-omega-websocket.conf";
-        let dropin = steps
-            .iter()
-            .position(|st| {
-                *st == Step::Remove {
-                    path: dropin_path.into(),
-                }
-            })
-            .expect("drop-in removed");
-        let remove_sites = steps
-            .iter()
-            .position(|st| {
-                matches!(
-                    st,
-                    Step::Caddy(caddy::Publish::RemoveSites {
-                        sites_dir,
-                        names,
-                        server,
-                        lock,
-                        reload_when,
-                    }) if sites_dir == "/etc/orbit-omega/caddy/sites"
-                        && names == &["websocket-registry.caddy", "websocket-instances.caddy"]
-                        && server.unit == "caddy.service"
-                        && lock == "/run/lock/orbit-omega/caddy.lock"
-                        && reload_when == &[dropin_path]
-                )
-            })
-            .expect("the adopted Caddy removes sites and reloads under the Caddy lock");
-        assert!(dropin < remove_sites);
-        assert!(!format!("{steps:?}").contains("orbit-omega-caddy"));
-        // The release folders and their install lock go with the role.
-        for path in [
-            "/opt/orbit-omega/websocket",
-            "/opt/orbit-omega/websocket.releases",
-            "/opt/orbit-omega/websocket.install.lock",
-        ] {
-            assert!(
-                steps.contains(&Step::Remove { path: path.into() }),
-                "{path}"
-            );
-        }
+        let server = caddy::server(&settings("orbit-omega"));
+        let steps = install_for(&settings("orbit-omega"), &server);
+        let dropin = file(&steps, &server.dropin("orbit-omega-websocket"));
+        assert!(dropin.contains("\nWants=incus.service\n"), "{dropin}");
+        assert!(dropin.contains("\nAfter=incus.service\n"), "{dropin}");
+        assert!(dropin.contains("\nStartLimitIntervalSec=0\n"), "{dropin}");
+        assert!(dropin.contains("\nRestart=on-failure\n"), "{dropin}");
+        assert!(dropin.contains("\nRestartSec=2\n"), "{dropin}");
     }
 
     #[test]

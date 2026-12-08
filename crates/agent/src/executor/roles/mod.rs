@@ -381,7 +381,7 @@ pub fn parts(role: &str) -> &'static [Part] {
             Part::RuntimeCache,
         ],
         "websocket" => &[Part::Caddy, Part::Runtime, Part::RuntimeCache],
-        // The public edge: Caddy only. On a node whose own Caddy Orbit adopted, that Caddy is the part.
+        // The public edge: Caddy only.
         "ingress" => &[Part::Caddy],
         _ => &[],
     }

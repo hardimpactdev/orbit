@@ -78,7 +78,8 @@ pub(crate) fn group_id(name: &str) -> io::Result<Option<u32>> {
     )
 }
 
-/// The name of the group with `gid`, or `None` when the node has none.
+/// The name of the group with `gid`, or `None` when the node has none. The tests read their own group by it.
+#[cfg(test)]
 pub(crate) fn group_name(gid: u32) -> io::Result<Option<String>> {
     lookup(
         // SAFETY: as in `user`.

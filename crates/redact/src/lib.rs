@@ -310,8 +310,7 @@ pub fn redact_tail_bytes(text: &str, max_bytes: usize) -> String {
 ///
 /// Only these fields carry raw command or step error text and are passed through
 /// [`redact_credentials`]. Every other `Ok` result field is structured data and keeps its own rules
-/// (for example, database reads redact only the connection password plus [`redact_text`], and
-/// adopted Caddy site text stays intact).
+/// (for example, database reads redact only the connection password plus [`redact_text`]).
 pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
     // Agent `node.converge` action: per-role failed-step error.
     ("node.converge", &["roles", "*", "error"]),
@@ -683,7 +682,7 @@ mod credential_tests {
             "https://[REDACTED]@host failed"
         );
 
-        // Data actions stay completely intact: 64-hex tokens in database.read and Bearer headers in caddy.adopt.
+        // Data actions stay completely intact: 64-hex tokens in database.read.
         let mut db_read = json!({
             "columns": ["token"],
             "rows": [{"token": token_hex}],
@@ -693,18 +692,6 @@ mod credential_tests {
         let db_before = db_read.clone();
         redact_command_output("database.read", &mut db_read);
         assert_eq!(db_read, db_before);
-
-        let mut caddy = json!({
-            "sha256": token_hex,
-            "served": {"shop.test": token_hex},
-            "sites": [{
-                "name": "api",
-                "text": "api.example.com {\n    reverse_proxy https://backend {\n        header_up Authorization \"Bearer upstream-secret-token-12345\"\n    }\n}\n"
-            }]
-        });
-        let caddy_before = caddy.clone();
-        redact_command_output("caddy.adopt", &mut caddy);
-        assert_eq!(caddy, caddy_before);
 
         // redact_credentials is idempotent across every secret shape.
         let sample = format!(
