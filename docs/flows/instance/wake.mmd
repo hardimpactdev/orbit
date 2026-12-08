@@ -34,7 +34,8 @@ sequenceDiagram
     A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · wait for systemd · keep marker
     %%> What it does:
     %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores pages through the restore pool, unfreezes, and closes swap limits
-    %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake; a boot first reserves the recorded `address` on `eth0` and fails with `instance.address_changed` when the container comes up with another
+    %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake; a boot first reserves the recorded `address` on `eth0`
+    %%> - a resumed or booted container that holds another address than `address` is stopped again, keeps its asleep marker, and fails with `instance.address_changed`; a running container at `address` whose `eth0` reserves none gets it reserved
     %%> - with `hold_marker`, waits for systemd and keeps the asleep marker, so visits still go to the wake handler while the Gateway renders stale units
     %%> Not built yet:
     %%> - `ldconfig -X`, `update-ca-certificates`, and waiting up to 30 s for T3 (`instance.t3_unready`)

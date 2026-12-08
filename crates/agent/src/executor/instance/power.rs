@@ -130,21 +130,28 @@ fn yes() -> bool {
 
 /// Brings an existing development container to Running through `orbit_power`: restores and unfreezes a Frozen
 /// container, or discards stale sleep state and boots a Stopped one, then finishes the wake to close swap limits and
-/// remove the asleep marker. A resumed container then runs `after_resume`: it thawed without a boot, so what a
-/// converge wrote while it was frozen still has to reach its running units. Answers `("resumed"|"booted", receipt)`.
+/// remove the asleep marker. Either way the running container passes `check` (its recorded address) before the wake
+/// stands; a container that fails it is parked (`park`: stopped, its marker back) so it never serves at a wrong address
+/// and the next wake boots and checks it again. A resumed container then runs `after_resume`: it thawed without a boot,
+/// so what a converge wrote while it was frozen still has to reach its running units. Answers
+/// `("resumed"|"booted", receipt)`.
 fn wake_with<T>(
     mut wake_once: impl FnMut() -> Result<T, String>,
-    mut boot: impl FnMut() -> Result<(), String>,
+    boot: impl FnOnce() -> Result<(), String>,
+    check: impl FnOnce() -> Result<(), String>,
+    park: impl FnOnce(),
     after_resume: impl FnOnce(),
 ) -> Result<(&'static str, T), String> {
     match wake_once() {
         Ok(receipt) => {
+            check().inspect_err(|_| park())?;
             after_resume();
             Ok(("resumed", receipt))
         }
         // Sleep stopped a container whose memory did not fit in swap: boot it, then finish the wake.
         Err(e) if e == "instance.container_stopped" => {
             boot()?;
+            check().inspect_err(|_| park())?;
             let receipt = wake_once()?;
             Ok(("booted", receipt))
         }
@@ -153,8 +160,9 @@ fn wake_with<T>(
 }
 
 /// Wakes Instance `instance_id` through `orbit_power`, booting a Stopped container first when sleep stopped it.
-/// Waits for DHCP only when `probe` requires the web port, or when `pin` names the address the boot must keep: the
-/// boot reserves it on the NIC first and refuses when the container comes up with another.
+/// Waits for DHCP only when `probe` requires the web port, or when `pin` names the address the container must keep: a
+/// boot reserves it on the NIC first, and a resumed or booted container that holds another address is stopped again and
+/// refused (`instance.address_changed`).
 fn wake_container(
     ctx: &Context,
     instance_id: u64,
@@ -168,11 +176,13 @@ fn wake_container(
     let _held = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let project = project(&ctx.roles);
+    let name = container_name(instance_id);
+    let marker = power.marker_path(&id);
+    let asleep = marker.exists();
     wake_with(
         || power.wake(&id, probe, ready).map_err(|e| e.to_string()),
         || {
-            let project = project(&ctx.roles);
-            let name = container_name(instance_id);
             // A boot reads the container's node-bound files: they name this node's gateway, wherever the container
             // or its image was made.
             super::rebind::rewrite(&ctx.roles, &project, &name, None)?;
@@ -180,29 +190,37 @@ fn wake_container(
                 super::pin_address(&project, &name, ip)?;
             }
             start_container(&project, &name, None)?;
-            if probe == WebProbe::Required || pin.is_some() {
-                let got = address(&project, &name)?;
-                if let Some(ip) = pin.filter(|ip| *ip != got) {
-                    return Err(format!(
-                        "instance.address_changed: container {name} came up with {got}, not {ip}"
-                    ));
-                }
+            if probe == WebProbe::Required && pin.is_none() {
+                address(&project, &name)?;
             }
             Ok(())
+        },
+        || match pin {
+            Some(ip) => check_address(&project, &name, ip),
+            None => Ok(()),
+        },
+        || {
+            if let Err(error) =
+                super::incus::ensure(&project, &name, 120, json!({"state": "stopped"}))
+            {
+                tracing::warn!(container = %name, %error, "stop after an address mismatch failed");
+            }
+            if asleep && let Err(error) = std::fs::write(&marker, b"") {
+                tracing::warn!(container = %name, %error, "asleep marker restore failed");
+            }
         },
         // As Orbit's wake runs its maintenance after the outcome: a failure is logged, the wake stands, and the next
         // converge that finds the container running repairs the manager environment.
         || {
             let s = &ctx.roles;
-            let name = container_name(instance_id);
             let deferrals = s.conn_deferrals();
-            match egress::refresh_woken_container(&s.prefix, &deferrals, &project(s), &name) {
+            match egress::refresh_woken_container(&s.prefix, &deferrals, &project, &name) {
                 Ok(true) => {
                     tracing::info!(container = %name, "egress NO_PROXY refreshed after wake")
                 }
                 // The manager is current, but a restart an earlier attach or converge deferred may still be due.
                 Ok(false) => {
-                    if let Err(error) = super::conn::refresh_proxy(&deferrals, &project(s), &name) {
+                    if let Err(error) = super::conn::refresh_proxy(&deferrals, &project, &name) {
                         tracing::warn!(container = %name, %error, "conn-server NO_PROXY refresh after wake failed");
                     }
                 }
@@ -212,6 +230,19 @@ fn wake_container(
             }
         },
     )
+}
+
+/// The running container holds `ip`, the address the Gateway records, and its NIC reserves it: a container that was
+/// running unpinned keeps it from now on. Refuses (`instance.address_changed`) a container that holds another address,
+/// which is not pinned, as the `app-dev` converge leaves it.
+fn check_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
+    let got = address(project, name)?;
+    if got != ip {
+        return Err(format!(
+            "instance.address_changed: container {name} came up with {got}, not {ip}"
+        ));
+    }
+    super::pin_address(project, name, ip)
 }
 
 /// Wakes an existing development container through `orbit_power` (unfreezing a Frozen container, or discarding stale
@@ -440,26 +471,28 @@ mod tests {
 
     #[test]
     fn wake_with_resumes_frozen_without_booting_and_boots_stopped_then_finishes_wake() {
-        // Frozen (or already Running): power.wake succeeds on the first call; boot is never called, and the
-        // resumed container runs its after-resume refresh once.
-        let mut boots = 0;
-        let mut refreshes = 0;
+        // Frozen (or already Running): power.wake succeeds on the first call; boot is never called, the address is
+        // checked, and the resumed container runs its after-resume refresh once.
+        let events = std::cell::RefCell::new(Vec::new());
         let (how, receipt) = wake_with(
             || Ok("complete"),
             || {
-                boots += 1;
+                events.borrow_mut().push("boot");
                 Ok(())
             },
-            || refreshes += 1,
+            || {
+                events.borrow_mut().push("check");
+                Ok(())
+            },
+            || events.borrow_mut().push("park"),
+            || events.borrow_mut().push("refresh"),
         )
         .unwrap();
-        assert_eq!(
-            (how, receipt, boots, refreshes),
-            ("resumed", "complete", 0, 1)
-        );
+        assert_eq!((how, receipt), ("resumed", "complete"));
+        assert_eq!(*events.borrow(), ["check", "refresh"]);
 
         // Stopped-asleep: first wake discards stale plan and returns instance.container_stopped;
-        // boot starts the container, and the second wake clears the asleep marker.
+        // boot starts the container, the address is checked, and the second wake clears the asleep marker.
         let events = std::cell::RefCell::new(Vec::new());
         let stopped = std::cell::Cell::new(true);
         let (how, receipt) = wake_with(
@@ -477,11 +510,19 @@ mod tests {
                 stopped.set(false);
                 Ok(())
             },
+            || {
+                events.borrow_mut().push("check");
+                Ok(())
+            },
+            || events.borrow_mut().push("park"),
             || events.borrow_mut().push("refresh"),
         )
         .unwrap();
         assert_eq!((how, receipt), ("booted", "not_needed"));
-        assert_eq!(*events.borrow(), ["wake:stopped", "boot", "wake:finish"]);
+        assert_eq!(
+            *events.borrow(),
+            ["wake:stopped", "boot", "check", "wake:finish"]
+        );
 
         // Any other error propagates without attempting a boot.
         let mut boots = 0;
@@ -491,10 +532,60 @@ mod tests {
                 boots += 1;
                 Ok(())
             },
+            || panic!("a failed wake checks nothing"),
+            || panic!("a failed wake parks nothing"),
             || panic!("a failed wake never refreshes"),
         )
         .unwrap_err();
         assert_eq!(err, "instance.container_frozen_unmanaged");
         assert_eq!(boots, 0);
+    }
+
+    /// A container at another address than the recorded one is stopped again (parked) and the wake fails, on the boot
+    /// path and on the running path alike: it never serves at the wrong address, and the next wake boots and checks it.
+    #[test]
+    fn a_wake_at_another_address_parks_the_container_and_fails() {
+        let changed = || -> Result<(), String> {
+            Err("instance.address_changed: container instance-3 came up with 10.253.0.9, not 10.253.0.30".into())
+        };
+        // Boot path: the second wake (which would remove the marker) never runs.
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = wake_with(
+            || {
+                let first = events.borrow().is_empty();
+                events.borrow_mut().push("wake");
+                if first {
+                    Err("instance.container_stopped".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                events.borrow_mut().push("boot");
+                Ok(())
+            },
+            changed,
+            || events.borrow_mut().push("park"),
+            || events.borrow_mut().push("refresh"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("instance.address_changed"), "{err}");
+        assert_eq!(*events.borrow(), ["wake", "boot", "park"]);
+
+        // Running path: a container that already runs is checked too, and parked without its refresh.
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = wake_with(
+            || {
+                events.borrow_mut().push("wake");
+                Ok(())
+            },
+            || panic!("a running container is not booted"),
+            changed,
+            || events.borrow_mut().push("park"),
+            || events.borrow_mut().push("refresh"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("instance.address_changed"), "{err}");
+        assert_eq!(*events.borrow(), ["wake", "park"]);
     }
 }
