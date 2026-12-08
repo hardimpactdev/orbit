@@ -9,7 +9,7 @@
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use super::{JobResult, apply_role, db_err, role_remove};
+use super::{JobResult, RoleDispatch, apply_role, db_err, role_remove};
 use crate::{AppState, db};
 
 pub const KIND: &str = "node.role_relocate";
@@ -18,7 +18,7 @@ pub const KIND: &str = "node.role_relocate";
 pub const RELOCATABLE: &[&str] = &["gateway", "websocket"];
 
 pub async fn job(state: AppState, role: String, from: String, to: String) -> JobResult {
-    let mut target = apply_role(&state, &to, &role).await?;
+    let mut target = apply_role(&state, &to, &role, RoleDispatch::RequireOnline).await?;
     let registry = target
         .as_object_mut()
         .and_then(|t| t.remove("registry"))
