@@ -310,10 +310,10 @@ class RunnerExecutionTest(unittest.TestCase):
 
     def test_wait_nodes_online_waits_for_agents_and_ignores_the_serving_record(self):
         fleet = fleet_module.Fleet(FakeFleet().nodes)
-        gateway = {'name': 'gateway', 'agent': False, 'online': False}
+        gateway = {'name': 'gateway', 'agent': {'state': 'agentless', 'since': None}, 'online': False}
         responses = [
-            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {}, 'online': False}]}},
-            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {}, 'online': True}]}},
+            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {'state': 'offline', 'since': None}, 'online': False}]}},
+            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {'state': 'online', 'since': None}, 'online': True}]}},
         ]
         with patch.object(fleet, 'api', side_effect=responses) as api, patch.object(fleet_module.time, 'sleep') as sleep:
             fleet.wait_nodes_online(seconds=5)

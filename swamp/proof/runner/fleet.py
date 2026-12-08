@@ -269,7 +269,7 @@ class Fleet:
                 reply = self.api({'method': 'GET', 'path': '/api/v1/nodes', 'query': {'limit': 200}}, timeout=5)
                 nodes = dot_at(reply.get('body'), 'data')
                 if reply['status'] == 200 and isinstance(nodes, list):
-                    offline = [node['name'] for node in nodes if node['agent'] is not False and not node['online']]
+                    offline = [node['name'] for node in nodes if (node.get('agent') or {}).get('state') != 'agentless' and not node['online']]
                     if not offline:
                         return
                     last_err = f'offline: {", ".join(offline)}'
